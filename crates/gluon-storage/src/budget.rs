@@ -19,9 +19,9 @@
 //!
 //! # The ledger
 //!
-//! [`Ledger`] holds the limits and the live counters. Each structure
+//! `Ledger` holds the limits and the live counters. Each structure
 //! charges itself: a memtable on every insert and releases its total when
-//! dropped; a table on open and on drop ([`Charge`]); a table builder as
+//! dropped; a table on open and on drop (`Charge`); a table builder as
 //! its buffers grow. The counters are atomics, so `memory_usage` takes no
 //! engine lock.
 //!
@@ -33,15 +33,15 @@
 //!
 //! - **retired memtables:** a flushed memtable leaves the memtables share
 //!   when the flush installs the version that drops it
-//!   (`Memtable::retire`), and is charged as reader-held ([`ReaderCharge`])
+//!   (`Memtable::retire`), and is charged as reader-held (`ReaderCharge`)
 //!   until its last holder drops it. So writers never wait on a memtable
 //!   that a reader holds. These bytes are also counted apart
-//!   ([`Ledger::reader_memtables`]);
+//!   (`Ledger::reader_memtables`);
 //! - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
 //!   buffers, a `MetaCharge` updated when their capacity changes.
 //!
 //! `Db::iter` refuses (`OverBudget`) once the retired memtables readers
-//! hold reach the memtables share's limit ([`Ledger::readers_at_cap`]).
+//! hold reach the memtables share's limit (`Ledger::readers_at_cap`).
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,7 +70,7 @@ pub struct Share {
     pub live: u64,
 }
 
-/// Live memory per share (slice 028).
+/// Live memory per share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryUsage {
@@ -83,39 +83,37 @@ pub struct MemoryUsage {
     pub block_cache: Share,
     /// The reserve for flush and compaction working buffers.
     pub background: Share,
-    /// Slice CC (C7, design 06 §5.3, review round 3 m5): the decoder
-    /// pool, a fixed term of `compression.decoder_contexts ×
-    /// compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), charged
-    /// at every open (also with no codec): its limit and live bytes are
-    /// both that term. **It is taken from the metadata share**: metadata
-    /// is the budget less memtables, block cache, background and this
-    /// term, at least 16 MiB.
+    /// The decoder pool, a fixed term of `compression.decoder_contexts ×
+    /// compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), charged at
+    /// every open (also with no codec): its limit and live bytes are both
+    /// that term. **It is taken from the metadata share**: metadata is the
+    /// budget less memtables, block cache, background and this term, at
+    /// least 16 MiB.
     pub decoder_pool: Share,
     /// Table metadata (filters, indexes, fences, block handles): the rest
     /// of the budget, at least 16 MiB.
     pub metadata: Share,
-    /// Metadata's live bytes exceed its limit. Phase 1 only reports this;
-    /// slice 029 pages metadata to enforce the share.
+    /// Metadata's live bytes exceed its limit: the tables that cannot
+    /// be evicted (L0's, and those a read or a compaction holds) need more
+    /// than the share.
     pub over: bool,
-    /// Slice 050 (G): the metadata charge every table the current version
-    /// holds loaded would take in its Full form: a Full table's charge; a
-    /// shell's, its exact Full charge once a region read learned it (a
-    /// demotion, or a load or promotion that read the region and did not
-    /// keep it), else its footer's estimate (implied bytes, keys and
-    /// overhead). More than
+    /// The metadata charge every table the current version holds loaded
+    /// would take in its Full form: a Full table's charge; a shell's, its
+    /// exact Full charge once a region read learned it (a demotion, or a
+    /// load or promotion that read the region and did not keep it), else its
+    /// footer's estimate (implied bytes, keys and overhead). More than
     /// `metadata.limit` means the store pages its metadata
     /// ([`Db::table_cache_stats`](crate::Db::table_cache_stats) counts the
     /// pages).
     pub metadata_wanted: u64,
-    /// Slice 049d (decision 3): compactions refused at the range tombstone
-    /// carry since the store opened: the merged fragments' charge did not
-    /// fit the background share, or `merge` returned `TooLarge`. Each
-    /// ended before it created an output, with `OverBudget`, and did not
-    /// poison the store.
+    /// Compactions refused at the range tombstone carry since the store
+    /// opened: the merged fragments' charge did not fit the background
+    /// share, or `merge` returned `TooLarge`. Each ended before it created
+    /// an output, with `OverBudget`, and did not poison the store.
     pub carry_refusals: u64,
-    /// Slice 059b (§2.3): compaction picks refused since the store opened
-    /// because their inputs include a table the store has isolated as
-    /// corrupt (`Db::bad_tables`). None poisoned the store.
+    /// Compaction picks refused since the store opened because their inputs
+    /// include a table the store has isolated as corrupt (`Db::bad_tables`).
+    /// None poisoned the store.
     pub corrupt_refusals: u64,
 }
 
@@ -335,15 +333,15 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 ///
 /// ```text
 /// flush      = 1.5 MiB + 4 × block_bytes
-///              + 4.5 × max(0, list cap − 256 KiB)   (slice 049d)
+///              + 4.5 × max(0, list cap − 256 KiB)
 /// compaction = 1.5 MiB + 4 × block_bytes
 ///              + (l0 stop + max_imms + 1) × (block_bytes + 8.5 KiB)
 ///              + 8 × max(table_bytes / 48 + 1, 8192)
 /// reserve    = flush + compaction       every mode
 /// ```
 ///
-/// IL3 (design 06 §I.4.3): under `ValueLayout::Interleaved { max_back }`
-/// each term also holds `ilv_held = (130 + max_back) × 4,096 B`.
+/// Under `ValueLayout::Interleaved { max_back }` each term also holds
+/// `ilv_held = (130 + max_back) × 4,096 B`.
 ///
 /// One flush and one compaction can run at once in every mode: `Threads`
 /// has a worker for each, and in `Inline` and `Manual` modes two threads
@@ -368,7 +366,7 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// (a flush keeps no per-key buffer).
 ///
 /// Entries smaller than 16 + 16 bytes are covered by the key cut
-/// ([`output_key_limit`]). `tests/memory_budget_reserve.rs` measures a
+/// (`output_key_limit`). `tests/memory_budget_reserve.rs` measures a
 /// flush and a compaction of tiny entries at the defaults against the
 /// terms, and `tests/memory_budget_review.rs` a compaction of 3-byte keys.
 ///
@@ -436,10 +434,9 @@ pub(crate) fn write_mode(o: &Options) -> crate::compress::WriteMode {
     }
 }
 
-/// Slice CC (C7, design 06 §5.3): the decoder pool's fixed term,
-/// `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES`. A
-/// function of the options alone; taken from the metadata share's
-/// remainder ([`MemoryUsage::decoder_pool`]).
+/// The decoder pool's fixed term, `compression.decoder_contexts ×
+/// compress::DECODER_CONTEXT_BYTES`. A function of the options alone; taken
+/// from the metadata share's remainder ([`MemoryUsage::decoder_pool`]).
 pub fn decoder_pool_bytes(o: &Options) -> u64 {
     u64::from(o.compression.decoder_contexts)
         .saturating_mul(crate::compress::DECODER_CONTEXT_BYTES as u64)

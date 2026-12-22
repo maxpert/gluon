@@ -3,9 +3,9 @@
 //!
 //! # Identity and contents
 //!
-//! A version holds one [`TableHandle`] per table: what the manifest
+//! A version holds one `TableHandle` per table: what the manifest
 //! records (number, key range, size, seqs, entries, nonce and origin) and
-//! a slot for the table's contents, a [`LoadedTable`] (slice 040: an open
+//! a slot for the table's contents, a `LoadedTable` (an open
 //! table v2, `Table2`: its filter and index pages, index level 0 and the
 //! fence), loaded on first use through [`Fs`] (the footer page, then the
 //! filter and index pages: 2 reads) and dropped when the cache evicts it.
@@ -15,12 +15,12 @@
 //! A loaded table reads its pages through the block cache (4 KiB pages
 //! keyed by table, logical page and class; `cache.rs`), and only on a
 //! block-cache miss through its file, which sits in a slot of its own
-//! ([`FileSlot`]): opened on demand, closed when the cache evicts it.
+//! (`FileSlot`): opened on demand, closed when the cache evicts it.
 //!
 //! # Two bounds
 //!
 //! - **Descriptors (hard).** At most `max_open_files` table files are open
-//!   at any instant: the count [`TableCache::files`] covers every open
+//!   at any instant: the count `TableCache::files` covers every open
 //!   table file and every open in progress, and an open first reserves its
 //!   place. If the bound is reached, the least recently used idle,
 //!   unpinned file is closed *before* the new one opens; if every unpinned
@@ -35,7 +35,7 @@
 //!   table v2 builder charges everything it buffers, the index entries
 //!   and filter hashes included, to the background share.) Every charge
 //!   that grows goes
-//!   through [`MetaCharge::set`], which first evicts the least recently
+//!   through `MetaCharge::set`, which first evicts the least recently
 //!   used unpinned table until the growth fits the share, under the cache
 //!   lock, so `metadata.live` never passes the limit while something could
 //!   be evicted. Pinned tables (below) are never evicted. A table a read
@@ -54,14 +54,14 @@
 //! table's last two pages (one 8 KiB read), then:
 //!
 //! - **F1:** an L0 table loads Full (and pinned). Any other loads Full only
-//!   if [`full_estimate`] fits the share's free room now with no eviction,
+//!   if `full_estimate` fits the share's free room now with no eviction,
 //!   leaving room for every table the cache has a handle for but has never
 //!   loaded to load as a shell (decision of this slice: so that an open,
 //!   which makes every handle first, never demotes a table it just loaded
 //!   Full); else it loads as a shell, with no further read. Once the
 //!   region is read, the table stays Full only if its exact charge fits
 //!   the same way; else it becomes a shell at once (review F3). A table
-//!   just written ([`TableCache::register`]) has its whole region read and
+//!   just written (`TableCache::register`) has its whole region read and
 //!   verified whatever its form (review F1).
 //! - **F2:** a get on a shell promotes it afterwards (one region read, on
 //!   the reading thread) when its Full charge fits the free room (its own
@@ -84,7 +84,7 @@
 //! - a quarter of the limit (`PIN_FRACTION`), or
 //! - the limit less a reserve: the metadata that L0, flushes and an L0
 //!   compaction may still load, estimated as the new table's metadata per
-//!   file byte times [`pin_reserve`] file bytes (review fix 2).
+//!   file byte times `pin_reserve` file bytes (review fix 2).
 //!
 //! A pinned table stays loaded until its handle drops (a compaction
 //! removed it) and is read through a `OnceLock` with no reference count
@@ -144,7 +144,7 @@
 //!
 //! - **No long-lived pin live** (the store counts them): the compaction
 //!   waits for its inputs' handles to drop
-//!   ([`TableCache::wait_unreferenced`]), as since slice 029, then deletes
+//!   (`TableCache::wait_unreferenced`), then deletes
 //!   them. Transient readers never wait for a compaction, so the wait ends.
 //!   It also ends when the store is poisoned or shuts down (slice 030, F9):
 //!   the compaction then leaves its inputs on disk, and the next open
@@ -152,13 +152,13 @@
 //!   (slice 026, rule (a)).
 //! - **A long-lived pin live when the wait starts, or taken during it**:
 //!   the compaction stops waiting and hands its inputs (their numbers and
-//!   `Weak` handles) to the store's [`DeferredTables`], then returns. The
+//!   `Weak` handles) to the store's `DeferredTables`, then returns. The
 //!   wait's stop condition reads the pin count under the cache lock, and
 //!   a new pin wakes the cache's waiters while a compaction waits, so no
 //!   wakeup is lost.
 //! - **The purge** (`Core::purge`) takes out every deferred compaction's
 //!   inputs once none of their handles is alive
-//!   ([`DeferredTables::take_unreferenced`]) and deletes them exactly as a
+//!   (`DeferredTables::take_unreferenced`) and deletes them exactly as a
 //!   compaction does: their cached pages erased, the files removed oldest
 //!   data first with a directory sync after each group (slice RPR-1,
 //!   `Core::delete_tables`), then the manifest told they are gone
@@ -180,7 +180,7 @@
 //! and no engine lock is taken under it. No I/O runs under it. Drops that
 //! may run under it (an evicted table, file or handle) never take it again:
 //! a thread-local mark says which cache's lock the thread holds
-//! ([`TableCache::wake`]).
+//! (`TableCache::wake`).
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -193,7 +193,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use arc_swap::ArcSwapOption;
 
 use crate::budget::{self, Charge, Ledger};
-use crate::cache::{Pages, SharedPages};
 use crate::compaction::build_path;
 use crate::error::{Error, Result};
 use crate::fs::{BlockBuf, Fs, ReadableFile};
@@ -201,7 +200,7 @@ use crate::key::{Kind, Seq};
 use crate::manifest::TableMeta;
 use crate::page::{Canary, planted};
 use crate::range_del::FragList;
-use crate::table::{SharedCache, table_path};
+use crate::table::table_path;
 use crate::table2::{MetaPageStats, ObjectIdentity, PAGE_SIZE, Table2, Table2Cache, ValueKind};
 
 /// Tables loaded while the metadata share's live bytes are at most
@@ -293,7 +292,7 @@ pub(crate) fn pin_reserve(
 /// A store whose tables' Full metadata does not fit its metadata share
 /// pages it: `shells > 0`, and `meta_page_reads` counts the index and
 /// filter pages its reads fetch (see also
-/// [`MemoryUsage::metadata_wanted`](crate::MemoryUsage::metadata_wanted)).
+/// [`MemoryUsage::metadata_wanted`](crate::budget::MemoryUsage::metadata_wanted)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct TableCacheStats {
@@ -480,9 +479,6 @@ fn push_ring<T>(ring: &mut VecDeque<Weak<T>>, swept: &mut usize, w: Weak<T>) {
 pub(crate) struct TableCache {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
-    /// The store's block cache of table v2 pages (slice 040), which every
-    /// loaded table reads through.
-    block_cache: Option<SharedPages>,
     ledger: Arc<Ledger>,
     max_open: u64,
     /// Table files open, or reserved by an open in progress. Raised only
@@ -567,14 +563,12 @@ impl TableCache {
     pub(crate) fn new(
         fs: Arc<dyn Fs>,
         dir: PathBuf,
-        block_cache: Option<SharedPages>,
         ledger: Arc<Ledger>,
         max_open: u64,
     ) -> Arc<TableCache> {
         Arc::new(TableCache {
             fs,
             dir,
-            block_cache,
             ledger,
             max_open,
             files: AtomicU64::new(0),
@@ -679,11 +673,6 @@ impl TableCache {
         self.read_gap.store(gap, Ordering::Relaxed);
     }
 
-    /// The reader gap tables loaded now take.
-    pub(crate) fn read_gap(&self) -> u8 {
-        self.read_gap.load(Ordering::Relaxed)
-    }
-
     /// IL5: sets `Options::interleave_get_pages` for the tables loaded
     /// from now on (the store sets it once, before any table loads).
     pub(crate) fn set_ilv_get_pages(&self, pages: u8) {
@@ -719,23 +708,6 @@ impl TableCache {
 
     pub(crate) fn ledger(&self) -> &Arc<Ledger> {
         &self.ledger
-    }
-
-    pub(crate) fn dir(&self) -> &std::path::Path {
-        &self.dir
-    }
-
-    /// The block cache of a v1 table (`table::Table::load`): none. Slice
-    /// 040: the engine loads only table v2, and its block cache holds v2
-    /// pages ([`TableCache::pages`]); v1 tables are test oracles, opened
-    /// outside a store.
-    pub(crate) fn block_cache(&self) -> Option<SharedCache> {
-        None
-    }
-
-    /// The store's block cache of table v2 pages, if it has one.
-    pub(crate) fn pages(&self) -> Option<&Pages> {
-        self.block_cache.as_deref()
     }
 
     pub(crate) fn stats(&self) -> TableCacheStats {
@@ -2451,6 +2423,7 @@ impl LoadedTable {
     }
 
     /// `table` around a table opened outside a store (tests): not charged.
+    #[cfg(test)]
     pub(crate) fn fixed(table: Table2) -> LoadedTable {
         LoadedTable {
             table,
@@ -2877,6 +2850,7 @@ impl Drop for TableHandle {
 impl TableHandle {
     /// A handle around `table`, opened outside any table cache; it is
     /// never evicted. For tests and test hooks.
+    #[cfg(test)]
     pub(crate) fn fixed(meta: TableMeta, table: Arc<LoadedTable>) -> Arc<TableHandle> {
         Arc::new(TableHandle {
             meta,
@@ -3098,7 +3072,7 @@ mod tests {
             background: 1 << 30,
             metadata: limit,
         }));
-        let cache = TableCache::new(fs, PathBuf::from("/t"), None, Arc::clone(&ledger), 64);
+        let cache = TableCache::new(fs, PathBuf::from("/t"), Arc::clone(&ledger), 64);
         (ledger, cache)
     }
 

@@ -145,14 +145,9 @@ pub(super) fn seq_width(span: u64) -> usize {
     }
 }
 
-/// The stored head of `rest` (design 01 §6.1) as page bytes: the first
-/// `min(4, len)` bytes, zero padded, big-endian, top bit flipped, stored
-/// little-endian.
-pub(super) fn stored_head(rest: &[u8]) -> [u8; 4] {
-    crate::key::head(rest).to_le_bytes()
-}
-
-/// The inverse of [`stored_head`]: the four head bytes as key bytes.
+/// A stored head (the first `min(4, len)` bytes of the
+/// rest of the key, zero padded, big-endian, top bit flipped, stored
+/// little-endian) as key bytes.
 pub(super) fn head_key_bytes(stored: [u8; 4]) -> [u8; 4] {
     (u32::from_le_bytes(stored) ^ 0x8000_0000).to_be_bytes()
 }

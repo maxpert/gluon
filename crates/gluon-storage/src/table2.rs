@@ -3474,7 +3474,7 @@ impl MetaClass {
 /// The frame (slice 045: one page, aligned to 4 KiB, so that the uncached
 /// `StdFs` reads a page straight into it: one OS read, no bounce buffer, no
 /// copy) is a [`PageFrame`]: since slice 054 a frame of the cache's wired
-/// frame arena ([`FrameArena`]), or a boxed frame of its own (no arena, or
+/// frame arena (`FrameArena`), or a boxed frame of its own (no arena, or
 /// the arena's fallback). A clone's frame is boxed.
 #[derive(Clone)]
 pub struct CachedPage {
@@ -3585,7 +3585,7 @@ pub trait Table2Cache {
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>);
 
     /// Slice 054: the frame arena the cache's pages are read or copied
-    /// into ([`FrameArena`]); `None` (the default): boxed frames, as before.
+    /// into (`FrameArena`); `None` (the default): boxed frames, as before.
     #[inline]
     fn frames(&self) -> Option<&FrameArena> {
         None
@@ -4022,7 +4022,7 @@ pub struct EntryRef<'a> {
 /// Slice 050 (A): in one of two forms. **Full** (`shell` is `None`): the
 /// filter and index pages, index level 0 decoded and the fence, as before.
 /// **Shell**: the footer, cutoffs and seed, and the root index page,
-/// verified once ([`Shell`]); `meta`, `level0` and `fence` are empty, and
+/// verified once (`Shell`); `meta`, `level0` and `fence` are empty, and
 /// every read pages the filter and index through the cache (B, C, D). The
 /// Full paths are unchanged behind one branch on `shell`.
 pub struct Table2 {
@@ -4593,7 +4593,7 @@ impl Table2 {
     /// fence built over it.
     ///
     /// Slice 050: a shell keeps its root page's frame ([`PAGE_CHARGE`](
-    /// crate::cache::PAGE_CHARGE)) and its [`Shell`].
+    /// crate::cache::PAGE_CHARGE)) and its `Shell`.
     ///
     /// Slice 049a: both forms add the range-tombstone list's exact bytes
     /// ([`FragList::memory_bytes`]); a Full table's region holds the
@@ -8016,17 +8016,17 @@ pub(crate) fn hint_groups(entries: u64, key_pages: u32, left: u64) -> u64 {
 ///   cached (slice 041), and a failing group's error comes when the scan
 ///   reaches it.
 /// - **Read sizes (slice 041).** Through a cache (and a user scan of a
-///   store with no cache, [`Table2Iter::adaptive`]) the reads are
+///   store with no cache, `Table2Iter::adaptive`) the reads are
 ///   adaptive, as RocksDB's auto read-ahead: the first miss reads one
 ///   group, the one needed; each later miss reads twice as many groups as
 ///   the read before, up to [`READAHEAD_PAGES`] pages; a seek to a group
 ///   outside the buffer's span starts again at one group, a seek inside
 ///   it reads nothing and keeps the size. A read is whole groups, at
 ///   least one (a group longer than the size is read whole). An engine
-///   scan's iterator ([`Table2Iter::hinted`], ruling R1) starts (and
+///   scan's iterator (`Table2Iter::hinted`) starts (and
 ///   starts again after a seek) at the groups its limit spans instead of
 ///   one, and every read holds at most the groups the entries it still
-///   asks for span ([`hint_groups`]). A `Direct`
+///   asks for span (`hint_groups`). A `Direct`
 ///   iterator ([`Table2::iter`], compaction's inputs) reads up to
 ///   [`READAHEAD_PAGES`] pages from the first read.
 ///

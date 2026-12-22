@@ -34,7 +34,7 @@
 //! # Concurrency
 //!
 //! Readers take no lock (fix F2, `the design notes`):
-//! they load the current [`SuperVersion`] (memtable, sealed memtables,
+//! they load the current `SuperVersion` (memtable, sealed memtables,
 //! version) from an [`ArcSwap`], then the visible seq from an atomic, and
 //! read through the pinned `Arc`s. A table a compaction removed stays
 //! readable through its handle until the last reader drops it. Only
@@ -243,20 +243,20 @@ fn number_after(n: u64) -> Result<u64> {
 /// down); this only guards against a hang if that reasoning were wrong.
 const MAX_COMPACTIONS_PER_CALL: usize = 1024;
 
-/// Engine options (m0-plan §P5). The struct is `#[non_exhaustive]` (slice
-/// 028, API-11): outside this crate, start from `Options::default()` and
-/// assign the fields to change.
+/// The options a store is opened with. The struct is `#[non_exhaustive]`:
+/// outside this crate, start from `Options::default()` and assign the fields
+/// to change.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Options {
     /// Flush the memtable once its approximate size reaches this.
     pub memtable_bytes: usize,
-    /// Target size of a WAL segment: at most `u32::MAX` (slice 033; a
-    /// larger value is `InvalidArgument` at open).
+    /// Target size of a WAL segment: at most `u32::MAX` (a larger
+    /// value is `InvalidArgument` at open).
     pub wal_segment_bytes: u64,
-    /// Accepted and validated, but unused since slice 040: table v2 lays
-    /// data out in 4 KiB pages ([`Options::inline_value_max`] and the
-    /// close rules decide what a page holds).
+    /// Accepted and validated, but unused: tables lay data out in 4 KiB
+    /// pages ([`Options::inline_value_max`] and the close rules decide what
+    /// a page holds).
     pub block_bytes: usize,
     /// Cut compaction outputs at this size.
     pub table_bytes: u64,
@@ -271,20 +271,19 @@ pub struct Options {
     /// Largest encoded batch body ([`WriteBatch::encoded_len`]) a write
     /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB: one
     /// batch must not push a flushed table's index block past its `u32`
-    /// length. Default 192 MiB, the default memtables share (slice 028).
+    /// length. Default 192 MiB, the default memtables share.
     ///
-    /// Slice 028: a batch is also refused (`InvalidArgument`) by its memtable
+    /// A batch is also refused (`InvalidArgument`) by its memtable
     /// charge, not only by its encoded size: one whose charge (its keys,
     /// values and 80 bytes a version) is above the memtables share plus the
     /// metadata share's unused bytes at the time of the write. A batch
     /// whose charge is above the memtables share alone waits until every
     /// memtable is flushed and goes in alone.
     pub max_batch_bytes: usize,
-    /// Capacity of the block cache shared by every table, in bytes
-    /// (slice 012). Default 8 MiB; 0 disables the cache.
+    /// Capacity of the block cache shared by every table, in bytes. Default
+    /// 8 MiB; 0 disables the cache.
     pub block_cache_bytes: u64,
-    /// Where flushes and compactions run (slice 018). Default
-    /// [`Background::Threads`] (slice DEF1; `Inline` before it).
+    /// Where flushes and compactions run. Default [`Background::Threads`].
     ///
     /// Under `Threads` a flush or compaction that fails poisons the store:
     /// later writes and `flush` return `Poisoned`, [`Db::background_error`]
@@ -292,16 +291,15 @@ pub struct Options {
     /// with `close`.
     pub background: Background,
     /// A write that must seal the memtable while this many sealed
-    /// memtables await their flush waits (slice 018; RocksDB's
+    /// memtables await their flush waits (RocksDB's
     /// `max_write_buffer_number`). Default 2; at least 1.
     pub max_imms: usize,
-    /// Writes wait while L0 holds this many tables (slice 018; RocksDB's
-    /// `level0_stop_writes_trigger`). Default 20 (slice DEF1; 12 before
-    /// it); at least 1. The effective
+    /// Writes wait while L0 holds this many tables (RocksDB's
+    /// `level0_stop_writes_trigger`). Default 20; at least 1. The effective
     /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
     pub l0_stop_trigger: usize,
     /// The one memory budget every in-memory structure draws from, in
-    /// bytes (slice 028). Default and minimum 256 MiB. Open splits it into
+    /// bytes. Default and minimum 256 MiB. Open splits it into
     /// the memtables share (`memtable_bytes × (max_imms + 1)`), the block
     /// cache (`block_cache_bytes`), the background reserve
     /// ([`crate::budget::background_reserve`]) and table metadata (the
@@ -314,30 +312,29 @@ pub struct Options {
     /// reserve at the defaults; a larger cache, larger memtables or more
     /// `compression.threads` need a larger budget.
     pub memory_budget: u64,
-    /// The most table files the table cache keeps open (slice 029, a
-    /// class 2 derived option). `None`, the default, derives it from the
-    /// process's `RLIMIT_NOFILE` soft limit: half of it, at least 64 and at
-    /// most 65,536. `Some(n)` overrides it.
+    /// The most table files the table cache keeps open. `None`, the default,
+    /// derives it from the process's `RLIMIT_NOFILE` soft limit: half of it,
+    /// at least 64 and at most 65,536. `Some(n)` overrides it.
     pub max_open_files: Option<usize>,
-    /// Slice 030 (F3, ruling 7), slice 033 (WAL v2): when the WAL proves
-    /// damage to records that were synced, open fails with `Corruption`
-    /// (true, the default) rather than recover what precedes the damage and
-    /// keep the original segment in `lost/` (see [`Db::recovery_report`]).
-    /// The proof is a later record of the same segment whose `synced_end`
-    /// (how far a completed sync had made the segment durable when it was
-    /// written) lies past the bad record, or, for a segment whose header is
-    /// bad, any record of that segment. A bad record that no later record
-    /// proves synced (the last record of the log, or anything after the
-    /// last proven sync) reads as a torn tail and ends recovery either way:
-    /// a crash may have cut it, and no record says otherwise.
+    /// When the WAL proves damage to records that were synced, open fails
+    /// with `Corruption` (true, the default) rather than recover what
+    /// precedes the damage and keep the original segment in `lost/` (see
+    /// [`Db::recovery_report`]). The proof is a later record of the same
+    /// segment whose `synced_end` (how far a completed sync had made the
+    /// segment durable when it was written) lies past the bad record, or,
+    /// for a segment whose header is bad, any record of that segment. A bad
+    /// record that no later record proves synced (the last record of the
+    /// log, or anything after the last proven sync) reads as a torn tail and
+    /// ends recovery either way: a crash may have cut it, and no record says
+    /// otherwise.
     pub paranoid_checks: bool,
-    /// Slice 032 (a full disk): the size of `<dir>/RESERVE`, a file of
-    /// zeros that keeps that much of the disk for the next open. `None`,
-    /// the default, is `2 × wal_segment_bytes + 2 × memtable_bytes`
-    /// (256 MiB at the defaults), computed at open from the options given:
-    /// room for the open to rewrite the WAL tail, start a segment and flush
-    /// what it replays. `Some(0)` disables it, and a read-write open then
-    /// removes an existing `RESERVE`.
+    /// The size of `<dir>/RESERVE`, a file of zeros that keeps that much of
+    /// the disk for the next open. `None`, the default, is `2 ×
+    /// wal_segment_bytes + 2 × memtable_bytes` (256 MiB at the defaults),
+    /// computed at open from the options given: room for the open to rewrite
+    /// the WAL tail, start a segment and flush what it replays. `Some(0)`
+    /// disables it, and a read-write open then removes an existing
+    /// `RESERVE`.
     ///
     /// A read-write open creates the file, when it is missing or of
     /// another size, as its last step (zeros, synced, its directory entry
@@ -362,7 +359,7 @@ pub struct Options {
     /// rerun may still find the disk full. A read-only open
     /// ([`Options::read_only`]) then still serves every acknowledged write.
     pub reserve_bytes: Option<u64>,
-    /// Slice 032: open the store for reading only. The open writes nothing
+    /// Open the store for reading only. The open writes nothing
     /// at all: no file or directory is created (not even `LOCK`, which
     /// must exist), renamed, removed or synced, nothing goes to `lost/`.
     /// It replays the WAL tail into memory, as a read-write open does, and
@@ -373,64 +370,58 @@ pub struct Options {
     /// [`Db::run_background_once`] return [`Error::ReadOnly`], and no
     /// background work starts. For a full disk with no reserve left.
     pub read_only: bool,
-    /// Slice 036 (DUR-3): roll to a new manifest, a snapshot of the live
-    /// version, once the current manifest passes this size while the store
-    /// is open. Bounds both the manifest's size on disk and the work an
-    /// open does to replay it. Validation and the roll rule are slice 036's.
+    /// Roll to a new manifest, a snapshot of the live version, once the
+    /// current manifest passes this size while the store is open. Bounds
+    /// both the manifest's size on disk and the work an open does to replay
+    /// it. At least 64 KiB; default 64 MiB.
     pub max_manifest_bytes: u64,
-    /// Slice 040 (G3): `C`, the largest value a table v2 key page stores
-    /// inline; larger values go to value pages (run pages under
-    /// [`ValueLayout::Runs`]) or the large region. A packed value counts
-    /// its stored length. `0..=2,048`, default 1,024 (512 before slice
-    /// FLIP1). Recorded per table, so any table reads under any setting.
+    /// `C`, the largest value a table v2 key page stores inline; larger
+    /// values go to value pages (run pages under [`ValueLayout::Runs`]) or
+    /// the large region. A packed value counts its stored length.
+    /// `0..=2,048`, default 1,024. Recorded per table, so any table reads
+    /// under any setting.
     pub inline_value_max: u32,
-    /// Slice 040: `O`, the inline cutoff for versions older than a key's
+    /// `O`, the inline cutoff for versions older than a key's
     /// newest. `0..=inline_value_max`, default 0.
     pub old_version_inline_max: u32,
-    /// Slice 040: the tie rule's minimum fill in percent (design 04 §1.4),
-    /// `0..=100`, default 75.
+    /// The tie rule's minimum fill in percent, `0..=100`, default 75.
     pub tie_min_fill: u8,
-    /// Slice 043 (G4, design 04 §2.4): the most of the block cache, in
-    /// percent, that key pages with run pages may hold protected from
-    /// eviction by other pages. A cap, not a reservation: room they leave
-    /// is for any page, and above the cap key pages compete as any other.
-    /// Applied per cache shard. `0..=100`, default 50; 0 protects nothing.
-    /// Slice 061: 50, not 100, as at 100 key pages with runs that exceed a
-    /// small cache starve run pages; scan resistance comes from S3-FIFO and
-    /// the `Low` scan priority, not the share (POC I7).
+    /// The most of the block cache, in percent, that key pages with run
+    /// pages may hold protected from eviction by other pages. A cap, not a
+    /// reservation: room they leave is for any page, and above the cap key
+    /// pages compete as any other. Applied per cache shard. `0..=100`,
+    /// default 50; 0 protects nothing. At 100, key pages with runs that
+    /// exceed a small cache starve run pages.
     pub key_page_share: u8,
-    /// Slice 025 (design 04 §4.6): the entry cache's share of
-    /// `block_cache_bytes`, in percent, rounded down to the byte
-    /// (`block_cache_bytes × share / 100`). 0, the default, turns the cache
-    /// off. At most 50, and at least 4 MiB of bytes when on; the block
-    /// cache keeps the rest, so the total is unchanged.
+    /// The entry cache's share of `block_cache_bytes`, in percent, rounded
+    /// down to the byte (`block_cache_bytes × share / 100`). 0, the default,
+    /// turns the cache off. At most 50, and at least 4 MiB of bytes when on;
+    /// the block cache keeps the rest, so the total is unchanged.
     pub entry_cache_share: u8,
-    /// Slice 025: the largest entry the entry cache keeps,
-    /// `align8(32 + key + value)` bytes (design 04 §4.2). Default 1,024.
-    /// No bound: an entry larger than the cache's probation ring is simply
-    /// not cached. Values over 65,536 bytes are never cached.
+    /// The largest entry the entry cache keeps, `align8(32 + key + value)`
+    /// bytes. Default 1,024. No bound: an entry larger than the cache's
+    /// probation ring is simply not cached. Values over 65,536 bytes are
+    /// never cached.
     pub entry_cache_max_entry_bytes: u32,
-    /// Slice 044a (G5, design 04 §3.2): the reader gap `g`, in pages: a
-    /// point read moves up to `g` pages it does not need between two it
-    /// needs rather than split the read. A key page that misses the cache
-    /// is read with its group's whole run when the run is at most `min(g +
-    /// 1, 63)` pages; a run value's missing pages are read in clusters at
-    /// gap `g`. The writer's run cap for small values is `R = min(g + 1,
-    /// 64)`, so groups of small values are read whole. `0..=63`, default 1
-    /// (`R` = 2: the default writes the bytes it wrote before).
+    /// The reader gap `g`, in pages: a point read moves up to `g` pages it
+    /// does not need between two it needs rather than split the read. A key
+    /// page that misses the cache is read with its group's whole run when
+    /// the run is at most `min(g + 1, 63)` pages; a run value's missing
+    /// pages are read in clusters at gap `g`. The writer's run cap for small
+    /// values is `R = min(g + 1, 64)`, so groups of small values are read
+    /// whole. `0..=63`, default 1 (`R` = 2).
     pub read_gap_pages: u8,
-    /// Slice 046: the adaptive I/O controller (§3, §4). True (the default):
-    /// the gate limits table I/O in flight to the controller's targets and
-    /// `g` and the compaction read size follow the device. False: the gate
-    /// counts and reports but never waits, and `g` and the compaction read
-    /// size stay static (`read_gap_pages`, 64 pages). For A/B runs and
-    /// count-exact tests.
+    /// The adaptive I/O controller. True (the default): the gate limits
+    /// table I/O in flight to the controller's targets and `g` and the
+    /// compaction read size follow the device. False: the gate counts and
+    /// reports but never waits, and `g` and the compaction read size stay
+    /// static (`read_gap_pages`, 64 pages). For A/B runs and count-exact
+    /// tests.
     pub adaptive_io: bool,
-    /// Slice 050 (decision 5): the most of each block cache shard, in
-    /// percent, that paged metadata pages (index and filter pages of
-    /// tables held as shells) may hold at the `Meta` priority. `0..=100`,
-    /// default 50. Above the share a new metadata page demotes the oldest
-    /// to `Normal`.
+    /// The most of each block cache shard, in percent, that paged metadata
+    /// pages (index and filter pages of tables held as shells) may hold at
+    /// the `Meta` priority. `0..=100`, default 50. Above the share a new
+    /// metadata page demotes the oldest to `Normal`.
     pub meta_page_share: u8,
     /// Slice 050 (decision 6), a test and bench knob: caps the metadata
     /// share's limit at `min(the remainder of the budget, value)`; it may
@@ -438,65 +429,57 @@ pub struct Options {
     /// unallocated. `None`, the default, leaves the share as it is.
     #[doc(hidden)]
     pub metadata_limit: Option<u64>,
-    /// Slice 049d (design 05 §4.3, §8): the cap on one memtable's range
-    /// tombstone list, `MemFrags::bytes()`. The memtable is sealed once
-    /// its list reaches it. 0, the default, means derived:
-    /// `memtable_bytes / 256`, clamped to 64 KiB..=256 KiB. Otherwise
-    /// 4 KiB..=`min(memtable_bytes / 8, 16 MiB)` (049d decision 4); a
-    /// value outside is `InvalidArgument` at open.
+    /// The cap on one memtable's range tombstone list, `MemFrags::bytes()`.
+    /// The memtable is sealed once its list reaches it. 0, the default,
+    /// means derived: `memtable_bytes / 256`, clamped to 64 KiB..=256 KiB.
+    /// Otherwise 4 KiB..=`min(memtable_bytes / 8, 16 MiB)`; a value outside is `InvalidArgument` at open.
     pub memtable_range_del_bytes: u64,
-    /// Slice 049d (design 05 §4.3, §6.4, §8): the cap on the range
-    /// tombstone section of one compaction output; an output is cut once
-    /// its pending fragments pass it. Default 256 KiB; 4 KiB..=16 MiB, else
-    /// `InvalidArgument` at open.
+    /// The cap on the range tombstone section of one compaction output; an
+    /// output is cut once its pending fragments pass it. Default 256 KiB; 4
+    /// KiB..=16 MiB, else `InvalidArgument` at open.
     pub table_range_del_bytes: u64,
-    /// Slice 054: the block cache's page frames come from a wired frame
-    /// arena (`gluon_sys::WiredFrames`), sized to the cache's capacity
-    /// plus the readers' spare frames and a small headroom, and wired with
-    /// `mlock` slab by slab as the cache fills (macOS only; elsewhere the
-    /// arena is allocated but not wired). True, the default: wired. False:
-    /// no arena; every frame is a boxed frame of its own, as before the
-    /// slice (for A/B runs on one binary). An `mlock` failure or an
+    /// The block cache's page frames come from a wired frame arena
+    /// (`gluon_sys::WiredFrames`), sized to the cache's capacity plus the
+    /// readers' spare frames and a small headroom, and wired with `mlock`
+    /// slab by slab as the cache fills (macOS only; elsewhere the arena is
+    /// allocated but not wired). True, the default: wired. False: no arena;
+    /// every frame is a boxed frame of its own. An `mlock` failure or an
     /// exhausted arena falls back to a plain boxed frame, counted in
-    /// [`Db::frame_stats`]; it never fails a read or the open. The arena
-    /// is heap (charged as the cache's pages are: `PAGE_CHARGE` each),
+    /// [`Db::frame_stats`]; it never fails a read or the open. The arena is
+    /// heap (charged as the cache's pages are: `PAGE_CHARGE` each),
     /// allocated one 1 MiB slab at a time as frames are first handed out.
     pub wire_frames: bool,
-    /// Slice 060 (§0, design 06 ruling R15): lean pages, a writer option.
-    /// When set, a compaction whose output has nothing below it writes
-    /// seq 0 for each kept version no reader can tell from its seq (§2.1),
-    /// and the table builder omits the empty `vend` column of a key page
-    /// whose value heap is empty, setting its `NO_VEND` flag (§3). When
-    /// clear, every table is byte-identical to the tables written before
-    /// the slice. Readers need no switch: both are self-describing.
-    /// Default `true` (`false` before slice FLIP1).
+    /// Lean pages, a writer option. When set, a compaction whose output has
+    /// nothing below it writes seq 0 for each kept version no reader can
+    /// tell from its seq, and the table builder omits the empty `vend`
+    /// column of a key page whose value heap is empty, setting its `NO_VEND`
+    /// flag. When clear, neither is done. Readers need no switch: both are
+    /// self-describing. Default `true`.
     pub lean_pages: bool,
-    /// IL3 (design 06 §I.6): the value layout of the tables written from
-    /// now on: [`ValueLayout::Interleaved`] with `max_back` in `1..=16`,
-    /// else `InvalidArgument` at open, or [`ValueLayout::Runs`]. Default
-    /// `Interleaved { max_back: 4 }` (`Runs` before slice FLIP1). Changes
-    /// bytes on disk; recorded per table
-    /// (`ILV_TABLE`), so readers need no setting.
+    /// The value layout of the tables written from now on:
+    /// [`ValueLayout::Interleaved`] with `max_back` in `1..=16`, else
+    /// `InvalidArgument` at open, or [`ValueLayout::Runs`]. Default
+    /// `Interleaved { max_back: 4 }`. Changes bytes on disk; recorded per
+    /// table, so readers need no setting.
     pub value_layout: ValueLayout,
-    /// IL5 (design 06 §I.3.1, §I.6): the most pages a cold point get on an
-    /// ILV table reads in its one read through the get map (the key page,
-    /// its carried page and the value's own pages); a longer range reads
-    /// the key page alone, then the value's pages. `1..=64`, default 8; 1
-    /// always reads the key page first. Out of range is `InvalidArgument`
-    /// at open. Changes no byte on disk.
+    /// The most pages a cold point get on an ILV table reads in its one read
+    /// through the get map (the key page, its carried page and the value's
+    /// own pages); a longer range reads the key page alone, then the value's
+    /// pages. `1..=64`, default 8; 1 always reads the key page first. Out of
+    /// range is `InvalidArgument` at open. Changes no byte on disk.
     pub interleave_get_pages: u8,
-    /// Value compression (design 06 §11.1, §I.6), one field each in
+    /// Value compression, one field each in
     /// [`CompressionOptions`](crate::compress::CompressionOptions). Default:
-    /// simdlz at every level (no codec before slice FLIP1). The decoder
-    /// pool (`decoder_contexts`) is created and charged at every open,
-    /// whatever the codec, as a fixed term taken from the metadata share's
-    /// remainder ([`MemoryUsage::decoder_pool`](crate::budget::MemoryUsage)).
+    /// simdlz at every level. The decoder pool (`decoder_contexts`) is
+    /// created and charged at every open, whatever the codec, as a fixed
+    /// term taken from the metadata share's remainder
+    /// ([`MemoryUsage::decoder_pool`](crate::budget::MemoryUsage)).
     pub compression: crate::compress::CompressionOptions,
-    /// Slice OPS-2: count the reads ([`OpStats::gets`],
-    /// [`OpStats::gets_found`] and [`OpStats::iterators`], which are `None`
-    /// without it). Off by default: with one reader and every get served
-    /// from the cache, counting made a get 1.2% slower (353 to 357 ns).
-    /// Everything else in [`Db::stats`] is always counted.
+    /// Count the reads ([`OpStats::gets`], [`OpStats::gets_found`] and
+    /// [`OpStats::iterators`], which are `None` without it). Off by default:
+    /// with one reader and every get served from the cache, counting made a
+    /// get 1.2% slower (353 to 357 ns). Everything else in [`Db::stats`] is
+    /// always counted.
     pub count_reads: bool,
 }
 
@@ -514,35 +497,31 @@ pub struct FrameStats {
     /// Frames that were plain boxed frames instead, since the open: an
     /// `mlock` failure or an exhausted arena.
     pub fallbacks: u64,
-    /// Slice 054 §10 (ruling R1): the arena's slabs allocated now. The
-    /// arena holds heap lazily, one slab (at most 1 MiB of frames, with its
-    /// side table, ruling R2) at a time, so this grows with the frames
-    /// handed out. 0 with no arena.
+    /// The arena's slabs allocated now. The arena holds heap
+    /// lazily, one slab (at most 1 MiB of frames, with its side
+    /// table) at a time, so this grows with the frames handed out. 0
+    /// with no arena.
     pub slabs: u64,
-    /// Slice 054 §10 (ruling R1): the arena's frames handed out now (held
+    /// The arena's frames handed out now (held
     /// by the cache, a spare pool or a reader) and not given back.
     pub frames_out: u64,
-    /// Slice 058: single-page reads staged through a packed staging slot
+    /// Single-page reads staged through a packed staging slot
     /// (read into the slot, then copied into the frame) since the open.
     pub staged: u64,
-    /// Slice 058: single-page reads that found no free staging slot and
-    /// read straight into the frame since the open.
+    /// Single-page reads that found no free staging slot and read straight
+    /// into the frame since the open.
     pub staging_full: u64,
 }
 
-/// OPT1 (design 06 §I.6 "`Db::stats`"): what the store's tables hold, per
-/// level, and what its reads did since the open ([`Db::stats`]). Slice
-/// OPS-2: also its writes, stalls and background work since the open, and
-/// what holds old data back now.
+/// What the store's tables hold, per level; what its reads, writes, stalls
+/// and background work came to since the open; and what holds old data back
+/// now ([`Db::stats`]).
 ///
 /// Counts are kept in memory only, so they start at 0 at every open. The
 /// parts are read one after the other, not at one instant. Related numbers
 /// that have a call of their own: [`Db::memory_usage`] (the memory budget),
 /// [`Db::io_stats`] (I/O operations, bytes and waits), [`Db::bad_tables`]
 /// (damaged tables) and [`Db::background_error`].
-///
-/// Red-commit interface (the field names are the test-author's reading of
-/// §I.6's list; the slice file names none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DbStats {
@@ -551,25 +530,25 @@ pub struct DbStats {
     pub levels: Vec<LevelStats>,
     /// The store's read counters since the open.
     pub reads: ReadStats,
-    /// Slice OPS-2: the operations since the open.
+    /// The operations since the open.
     pub ops: OpStats,
-    /// Slice OPS-2: the writer stalls since the open, and the one going on.
+    /// The writer stalls since the open, and the one going on.
     pub stalls: StallStats,
-    /// Slice OPS-2: flushes, compactions and the log since the open.
+    /// Flushes, compactions and the log since the open.
     pub background: BackgroundStats,
-    /// Slice OPS-2: what holds old data back now.
+    /// What holds old data back now.
     pub retention: RetentionStats,
-    /// Slice OPS-2: the bytes that are due to move down a level now: all of
+    /// The bytes that are due to move down a level now: all of
     /// L0 once it holds `l0_compaction_trigger` tables, and what each deeper
     /// level holds above its target size. An estimate of the work waiting,
     /// without the tables below that a compaction rewrites with them.
     pub compaction_backlog_bytes: u64,
 }
 
-/// OPT1 (§I.6): one level's loaded tables, from what their footers hold
-/// (so the same after a reopen). The counts that need the key pages
-/// walked (entries by kind, raw fallbacks, packed stored bytes) are in
-/// [`crate::verify::TableReport`], per table (maintainer's ruling 1).
+/// One level's loaded tables, from what their footers hold (so the same
+/// after a reopen). The counts that need the key pages walked (entries by
+/// kind, raw fallbacks, packed stored bytes) are in
+/// [`crate::verify::TableReport`], per table.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LevelStats {
@@ -592,15 +571,14 @@ pub struct LevelStats {
     /// The level's tables not loaded when [`Db::stats`] ran: left out of
     /// every count above (stats loads no table).
     pub tables_not_loaded: u64,
-    /// Slice OPS-2: the level's tables, loaded or not.
+    /// The level's tables, loaded or not.
     pub tables: u64,
-    /// Slice OPS-2: the size of their files.
+    /// The size of their files.
     pub bytes: u64,
 }
 
-/// OPT1 (§I.6): the store's read counters since the open, summed over its
-/// reader threads (per-thread counters, never a shared atomic on the get
-/// path).
+/// The store's read counters since the open, summed over its reader threads
+/// (per-thread counters, never a shared atomic on the get path).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadStats {
@@ -637,9 +615,8 @@ pub struct ReadStats {
 #[doc(hidden)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RangeDelStats {
-    /// The current super version's `rd_static` (design 05 §5.1): some
-    /// table has `rd_fragments > 0` or some sealed memtable has its flag
-    /// set.
+    /// The current super version's `rd_static`: some table has
+    /// `rd_fragments > 0` or some sealed memtable has its flag set.
     pub rd_static: bool,
     /// The mutable memtable's `has_range_dels`.
     pub mem_flag: bool,
@@ -652,19 +629,18 @@ pub struct RangeDelStats {
     pub tables: Vec<TableRangeDels>,
     /// Slice 049e §3: point versions (values and point tombstones) that
     /// compactions dropped because a fragment of `M` with `gc > p`
-    /// covered them (§2.1), or because they were in a lower input skipped
+    /// covered them, or because they were in a lower input skipped
     /// whole (§2.4: covered by a `gc` above every one), since open.
     pub gc_versions_dropped: u64,
     /// Slice 049e §3: fragments of `M` whose floor (`gc`) compactions
-    /// dropped because nothing lay beneath them (§2.2), since open.
+    /// dropped because nothing lay beneath them, since open.
     pub gc_floors_dropped: u64,
     /// Slice 049e §3: lower inputs that compactions skipped without
-    /// reading them (§2.4), since open.
+    /// reading them, since open.
     pub inputs_skipped: u64,
 }
 
-/// Slice 059b (OPS-1 / DUR-5, `the design notes`
-/// §2.2): a table a compaction found corrupt while it read it as an input,
+/// A table a compaction found corrupt while it read it as an input,
 /// and has isolated: kept as it is, reported, and kept out of compaction.
 /// In memory only, empty at open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -693,16 +669,15 @@ pub struct TableRangeDels {
     pub rd_max_seq: Seq,
     pub rd_covered: u64,
     /// The section's stream bytes: the sum of its records' encoded
-    /// lengths (design 05 §2.2), what `table_range_del_bytes` caps.
+    /// lengths, what `table_range_del_bytes` caps.
     pub section_bytes: u64,
 }
 
-/// Where flushes and compactions run (slice 018).
+/// Where flushes and compactions run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Background {
     /// On the writer's thread, under the writer mutex: a put may run a
-    /// whole flush and compaction. The pre-018 behaviour, kept for
-    /// deterministic tests.
+    /// whole flush and compaction. For deterministic tests.
     Inline,
     /// On worker threads the `Db` owns, joined by [`Db::close`] or `Drop`.
     /// The default.
@@ -1132,10 +1107,10 @@ pub(crate) use crate::table_cache::TableHandle;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Version {
     pub levels: Vec<Vec<Arc<TableHandle>>>,
-    /// Slice 049d (design 05 §5.1): per level, the indexes in `levels` of
-    /// its marked tables (a tag 8 record with `rd_fragments > 0`), in the
-    /// level's order. Set by [`Version::indexed`] before the version is
-    /// shared; empty levels at the end are left out.
+    /// Per level, the indexes in `levels` of its marked tables (a tag 8
+    /// record with `rd_fragments > 0`), in the level's order. Set by
+    /// [`Version::indexed`] before the version is shared; empty levels at
+    /// the end are left out.
     pub rd_tables: Vec<Vec<usize>>,
 }
 
@@ -1259,9 +1234,9 @@ impl Drop for Snapshot {
     }
 }
 
-/// What [`Db::iter`] reads (slice 048a): a snapshot and bounds on user
-/// keys. `#[non_exhaustive]`: start from `IterOptions::default()` and use
-/// the builder methods.
+/// What [`Db::iter`] reads: a snapshot and bounds on user keys.
+/// `#[non_exhaustive]`: start from `IterOptions::default()` and use the
+/// builder methods.
 #[derive(Debug, Default, Clone, Copy)]
 #[non_exhaustive]
 pub struct IterOptions<'a> {
@@ -1271,9 +1246,9 @@ pub struct IterOptions<'a> {
     pub lower_bound: Option<&'a [u8]>,
     /// Exclusive upper bound on user keys. Copied by `Db::iter`.
     pub upper_bound: Option<&'a [u8]>,
-    /// Slice CD (C10, design 06 §5.2): a key-only scan. The iterator
-    /// positions on the same keys and decodes no packed value; `value()`
-    /// is not meaningful (a packed value reads as empty).
+    /// A key-only scan. The iterator positions on the same keys and decodes
+    /// no packed value; `value()` is not meaningful (a packed value reads as
+    /// empty).
     pub keys_only: bool,
 }
 
@@ -1296,7 +1271,7 @@ impl<'a> IterOptions<'a> {
         self
     }
 
-    /// Slice CD (C10): a key-only scan (see the `keys_only` field).
+    /// A key-only scan (see the `keys_only` field).
     pub fn keys_only(mut self) -> Self {
         self.keys_only = true;
         self
@@ -1848,42 +1823,41 @@ pub struct RecoveryReport {
     /// The names in `lost/` of every file the open moved there, tables and
     /// WAL segments, ascending: what [`Db::lost_files`] returns. After a
     /// rerun (`reserve_released`), with what the failed first attempt set
-    /// aside (slice 032, review round 1, finding 7).
+    /// aside.
     pub lost_files: Vec<String>,
     /// The names in `lost/` of the WAL segments whose recovery stopped at a
-    /// damaged record that a valid record follows (F3), ascending.
+    /// damaged record that a valid record follows, ascending.
     pub damaged_wal: Vec<String>,
     /// The most the open charged to the memtables share, its memtables and
     /// the raw WAL bytes it held, as seen each time it took hold of raw WAL
-    /// bytes (slice 030 review round 2).
+    /// bytes.
     pub memtables_peak: u64,
-    /// Slice 032: the open removed `RESERVE` after running out of space,
+    /// The open removed `RESERVE` after running out of space,
     /// and reran (see [`Options::reserve_bytes`]).
     pub reserve_released: bool,
-    /// Slice 032: the open could not create (or grow) `RESERVE` for lack
+    /// The open could not create (or grow) `RESERVE` for lack
     /// of space, so there is none, or only the old, shorter one: the next
     /// open on a full disk has that much, or nothing, to release.
     pub reserve_missing: bool,
-    /// Slice 032: a read-only open only (empty otherwise). The store files
+    /// A read-only open only (empty otherwise). The store files
     /// a read-write open would delete or move to `lost/`, left in place:
     /// unreferenced tables in the store directory, and `wal/` segments off
     /// the chain or below its floor and stray seals (as `wal/{name}`). Not
     /// listed: temporary files and `build-` files. Ascending.
     pub unreferenced: Vec<String>,
-    /// Slice 031 (the 032 lows): the most the open charged to the
-    /// background share of the memory budget at once, among them the
-    /// buffers `lost/` copies and compares a file through, the `CURRENT`
-    /// read-back, a replay's flushes and the `RESERVE` writes: the highest
-    /// of its attempts' peaks (each attempt charges a ledger of its own),
-    /// the last one's counting step 10.
+    /// The most the open charged to the background share of the memory
+    /// budget at once, among them the buffers `lost/` copies and compares a
+    /// file through, the `CURRENT` read-back, a replay's flushes and the
+    /// `RESERVE` writes: the highest of its attempts' peaks (each attempt
+    /// charges a ledger of its own), the last one's counting step 10.
     pub background_peak: u64,
-    /// Slice FMT-A: the features the manifest named that a reader may
-    /// ignore and this build does not know (the u32 at 0x20 of its header);
-    /// 0 for a store this build wrote.
+    /// The features the manifest named that a reader may ignore and this
+    /// build does not know (the u32 at 0x20 of its header); 0 for a store
+    /// this build wrote.
     pub manifest_ignorable: u32,
 }
 
-/// What [`Db::checkpoint`] wrote (slice OPS-4).
+/// What [`Db::checkpoint`] wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CheckpointReport {
@@ -1928,7 +1902,11 @@ impl fmt::Debug for VersionPin {
     }
 }
 
-/// An open store. `Send + Sync`.
+/// An open store. `Send + Sync`: share it between threads by reference or in
+/// an `Arc`.
+///
+/// Open one with [`Db::open`] and end with [`Db::close`]. The [crate
+/// documentation](crate) has an example.
 pub struct Db {
     core: Arc<Core>,
     /// The worker threads (`Background::Threads`), joined by `close` or
@@ -3485,110 +3463,104 @@ impl Db {
     ///
     /// 1. Creates `dir` and `dir/wal`, and syncs, deepest first, the parent
     ///    of `dir` and of every ancestor of `dir`, so that any directory it
-    ///    created is durable (slice 030, F7), then `dir` and `dir/wal`. An
-    ///    ancestor whose sync fails with EACCES, EISDIR, EBADF or EINVAL is
-    ///    passed over for an existing store; a new store then fails open
-    ///    with that error, since it could not be made durable.
+    ///    created is durable, then `dir` and `dir/wal`. An ancestor whose
+    ///    sync fails with EACCES, EISDIR, EBADF or EINVAL is passed over for
+    ///    an existing store; a new store then fails open with that error,
+    ///    since it could not be made durable.
     ///
     ///    Then takes the store lock, an exclusive [`Fs::lock`] on
-    ///    `<dir>/LOCK` (slice 026, DUR-1), before anything else is read or
-    ///    written. A lock another `Db` holds (in this process or another)
-    ///    is [`Error::Busy`], and the open has changed nothing. The lock is
+    ///    `<dir>/LOCK`, before anything else is read or written. A lock
+    ///    another `Db` holds (in this process or another) is
+    ///    [`Error::Busy`], and the open has changed nothing. The lock is
     ///    held until the `Db` and its worker threads are gone.
     /// 2. Recovers the manifest. With no `CURRENT`, a directory holding a
-    ///    table, or a WAL segment longer than its header (slice 030, F2;
-    ///    slice FMT-W: whether or not a record in it verifies), is
-    ///    `Corruption` (nothing is deleted); otherwise the store is new: the
-    ///    leftovers of a first open that never completed (`MANIFEST-*`,
-    ///    `CURRENT.tmp`, `wal/*.log`, `wal/*.seal`) are deleted and the
-    ///    directories synced, but for a manifest that could not be read
-    ///    (slice FMT-W).
-    /// 3. Loads every table of the version through the table cache
-    ///    (slice 029), verifying its footer, filter and index: within
-    ///    `max_open_files` descriptors and the metadata share, evicting as
-    ///    it goes. L0's tables stay loaded.
+    ///    table, or a WAL segment longer than its header (whether or
+    ///    not a record in it verifies), is `Corruption` (nothing is
+    ///    deleted); otherwise the store is new: the leftovers of a first
+    ///    open that never completed (`MANIFEST-*`, `CURRENT.tmp`,
+    ///    `wal/*.log`, `wal/*.seal`) are deleted and the directories synced,
+    ///    but for a manifest that could not be read.
+    /// 3. Loads every table of the version through the table cache,
+    ///    verifying its footer, filter and index: within `max_open_files`
+    ///    descriptors and the metadata share, evicting as it goes. L0's
+    ///    tables stay loaded.
     /// 4. Recovers the WAL from the manifest's `log_number` and replays it,
-    ///    one segment at a time, into a new memtable at the records' seqs
-    ///    (slice 028). When, at a segment end, the memtable passes the
-    ///    memtables share plus the metadata share's unused bytes
-    ///    (`Ledger::replay_over`), it is flushed to an L0 table (synced,
-    ///    under its `build-` name) and the floor raised to the next segment;
-    ///    the snapshot of step 8 records both.
+    ///    one segment at a time, into a new memtable at the records' seqs.
+    ///    When, at a segment end, the memtable passes the memtables share
+    ///    plus the metadata share's unused bytes (`Ledger::replay_over`), it
+    ///    is flushed to an L0 table (synced, under its `build-` name) and
+    ///    the floor raised to the next segment; the snapshot of step 8
+    ///    records both.
     ///
-    ///    Missing or damaged evidence (slice 030), each `Corruption` before
+    ///    Missing or damaged evidence, each `Corruption` before
     ///    anything is written:
     ///    - no WAL segment at all while the manifest's `last_seq` is above 0
-    ///      and no table holds it (F2);
+    ///      and no table holds it;
     ///    - with [`Options::paranoid_checks`], a WAL segment newer than the
-    ///      tail whose header is bad but which holds a record (ruling 7);
-    ///      since the slice 032 follow-up, likewise one below the tail and
-    ///      off the chain (at or above the floor, or below it); or a tail
-    ///      whose reading stops at a damaged record D that a later record of
-    ///      the same segment proves synced: its `head_check` and checksum
-    ///      verify (under the segment's seeds), its `synced_end` lies past
-    ///      D and its seq is at least the one D should have had; links are
-    ///      not checked (F3, WAL v2; see `wal::Chain::tail_damaged`).
-    ///      Without it,
+    ///      tail whose header is bad but which holds a record;
+    ///      likewise one below the tail and off the chain (at or above the
+    ///      floor, or below it); or a tail whose reading stops at a damaged
+    ///      record D that a later record of the same segment proves synced:
+    ///      its `head_check` and checksum verify (under the segment's
+    ///      seeds), its `synced_end` lies past D and its seq is at least the
+    ///      one D should have had; links are not checked. Without it,
     ///      recovery stops at the damage and step 6 keeps the damaged
     ///      segments in `lost/` (see [`Db::recovery_report`]).
     /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.
-    /// 6. Copies each damaged segment (ruling 7, `paranoid_checks` off)
-    ///    into `lost/`, reusing a copy already there (F6), each written
+    /// 6. Copies each damaged segment (`paranoid_checks` off)
+    ///    into `lost/`, reusing a copy already there, each written
     ///    through `<dir>/LOST.tmp`, synced, its entry synced, renamed into
     ///    `lost/` and `lost/` synced: before step 7, whose new segment would
     ///    put them below the tail. Then seals the WAL tail as recovery read
     ///    it. A damaged tail (F3, `paranoid_checks` off) is first copied
     ///    whole into `lost/` the same way.
     /// 7. Creates WAL segment N continuing the tail.
-    /// 8. Renames the replay's tables to their final names and syncs `dir`
-    ///    (slice RPR-1). Installs manifest M with a snapshot of the version,
-    ///    the recovered `log_number` and `next_file` above every number in use or present,
+    /// 8. Renames the replay's tables to their final names and syncs `dir`.
+    ///    Installs manifest M with a snapshot of the version, the recovered
+    ///    `log_number` and `next_file` above every number in use or present,
     ///    tables in `lost/` included (suffixed names too; numbers at or
     ///    above `u64::MAX / 2` excepted), so a table restored from `lost/`
-    ///    later never collides with a newer one. M also carries the proof
-    ///    of the provably dead tables still present (slice 030, F1; see
-    ///    step 9).
+    ///    later never collides with a newer one. M also carries the proof of
+    ///    the provably dead tables still present (see step 9).
     /// 9. Garbage, now that M is durable and current. First the provably
-    ///    dead tables are deleted (slice 026 rule (a), DUR-2): the
-    ///    unreferenced ones a `RemoveTable` edit of the recovered manifest
-    ///    (the one `CURRENT` named, up to its torn tail) names. Slice 030
-    ///    (F1) moved this after step 8: before it, the edit that names them
-    ///    may be readable but not durable (a process crash between its
-    ///    `write(2)` and its sync, or a failed sync), and the durable
-    ///    manifest would still reference them. M carries their proof (see
-    ///    `ManifestWriter::create_carrying`), so an open that dies before
-    ///    the deletes leaves it for the next one. Every other unreferenced
-    ///    table is moved to the lost-files directory `<dir>/lost/` (see
-    ///    [`Db::lost_files`]), never overwriting a file there, unless a file
-    ///    there holds the same table (F6), when it is deleted instead. WAL
-    ///    segments off the chain, stray seals, old manifests, `CURRENT.tmp`,
-    ///    a leftover `LOST.tmp` and the `build-` files of interrupted flushes
-    ///    and compactions (slice RPR-1) are deleted; the damaged segments
-    ///    among them only now, after M is current, as their copies are in `lost/`
-    ///    since step 6. Then the directories are synced: `lost/` before the
-    ///    source. Slice FMT-W: a segment off the chain that is another
-    ///    store's (its header names another store's key, and no record in it
-    ///    is this store's) is moved to `lost/` as a stray table is, as is
-    ///    (slice RPR-1) one with a bad header that is longer than a header
-    ///    and holds no record of this store, and one
-    ///    that could not be read is left where it is, with every one below
-    ///    it.
+    ///    dead tables are deleted: the unreferenced ones a `RemoveTable`
+    ///    edit of the recovered manifest (the one `CURRENT` named, up to its
+    ///    torn tail) names. Not before step 8: until then the edit that
+    ///    names them may be readable but not durable (a process crash
+    ///    between its `write(2)` and its sync, or a failed sync), and the
+    ///    durable manifest would still reference them. M carries their proof
+    ///    (see `ManifestWriter::create_carrying`), so an open that dies
+    ///    before the deletes leaves it for the next one. Every other
+    ///    unreferenced table is moved to the lost-files directory
+    ///    `<dir>/lost/` (see [`Db::lost_files`]), never overwriting a file
+    ///    there, unless a file there holds the same table, when it is
+    ///    deleted instead. WAL segments off the chain, stray seals, old
+    ///    manifests, `CURRENT.tmp`, a leftover `LOST.tmp` and the `build-`
+    ///    files of interrupted flushes and compactions are deleted; the
+    ///    damaged segments among them only now, after M is current, as their
+    ///    copies are in `lost/` since step 6. Then the directories are
+    ///    synced: `lost/` before the source. A segment off the chain that is
+    ///    another store's (its header names another store's key, and no
+    ///    record in it is this store's) is moved to `lost/` as a stray table
+    ///    is, as is one with a bad header that is longer than a header and
+    ///    holds no record of this store, and one that could not be read is
+    ///    left where it is, with every one below it.
     ///
     ///    So no WAL segment that holds a record is deleted without a durable
     ///    copy in `lost/`, unless it is garbage the WAL chain decides: below
     ///    the floor with a valid header, or off the chain with a valid
     ///    header of this store (`wal::find_chain_keyed`). The dead tables go
-    ///    in the order of [`deletion_groups`], `dir` synced between groups.
+    ///    in the order of `deletion_groups`, `dir` synced between groups.
     ///
-    /// 10. Slice 032: `<dir>/RESERVE` (see [`Options::reserve_bytes`]),
-    ///     the last write of the open: created if missing or of another
-    ///     size (zeros, at most 1 MiB an append from a buffer charged to
-    ///     the background share, synced, then `dir` synced; a shorter one
-    ///     is grown through `RESERVE.tmp`, renamed over it), removed if
-    ///     `reserve_bytes` is `Some(0)`, else left alone (`keep_reserve`).
-    ///     Its length is read right after the lock, before the open writes
-    ///     anything; then a leftover `RESERVE.tmp`, and since slice 031 a
-    ///     leftover `LOST.tmp`, is removed and `dir` synced. Out of space here, the open succeeds without it
+    /// 10. `<dir>/RESERVE` (see [`Options::reserve_bytes`]), the last write
+    ///     of the open: created if missing or of another size (zeros, at
+    ///     most 1 MiB an append from a buffer charged to the background
+    ///     share, synced, then `dir` synced; a shorter one is grown through
+    ///     `RESERVE.tmp`, renamed over it), removed if `reserve_bytes` is
+    ///     `Some(0)`, else left alone (`keep_reserve`). Its length is read
+    ///     right after the lock, before the open writes anything; then a
+    ///     leftover `RESERVE.tmp`, and a leftover `LOST.tmp`, is removed and
+    ///     `dir` synced. Out of space here, the open succeeds without it
     ///     ([`RecoveryReport::reserve_missing`]).
     ///
     /// Any failure before step 6 writes nothing of the old store but the
@@ -3596,7 +3568,7 @@ impl Db {
     /// is ever deleted or changed, and a plain `<dir>/lost+found` is never
     /// read or touched.
     ///
-    /// Slice 032 (a full disk):
+    /// A full disk:
     /// - Every write of steps 2 to 10 goes through `OpenFs`: a file is
     ///   handed to the OS (`flush`) before each `sync`, so that a
     ///   `StorageFull` is out of space when a create, an append or a
@@ -3607,8 +3579,8 @@ impl Db {
     ///   unless its manifest was installed, after which every one of them
     ///   is referenced. Installed means `CURRENT` names it: a rename onto
     ///   `CURRENT` that returns an error is followed by a read of `CURRENT`
-    ///   (review round 2, L3; a rename can complete and still fail), and a
-    ///   failed read counts as installed. Never a file in `lost/`.
+    ///   (a rename can complete and still fail), and a failed read counts as
+    ///   installed. Never a file in `lost/`.
     /// - If the attempt ran out of space and `RESERVE` exists, the open
     ///   removes it, syncs `dir`, and runs steps 2 to 10 once more under
     ///   the same lock ([`RecoveryReport::reserve_released`]). Every other
@@ -4023,7 +3995,6 @@ impl Db {
         let tables = TableCache::new(
             Arc::clone(fs),
             dir.clone(),
-            cache.clone(),
             Arc::clone(&ledger),
             table_cache::max_open_files(opts.max_open_files),
         );
@@ -4791,21 +4762,21 @@ impl Db {
     /// the effective `l0_stop_trigger` tables, and, if it must seal the
     /// memtable, while `max_imms` sealed memtables await their flush. In
     /// `Manual` mode only another thread's [`Db::run_background_once`] can
-    /// end such a wait. Slice 059b: if L0's compaction is refused because
+    /// end such a wait. If L0's compaction is refused because
     /// its inputs include a table isolated as corrupt ([`Db::bad_tables`]),
     /// nothing will free L0, and the write returns `Corruption` naming the
     /// table and `gluon-fsck --repair` instead of waiting (once no L0
-    /// compaction that could free L0 runs). Review 1: in `Inline` mode too,
+    /// compaction that could free L0 runs). This holds in `Inline` mode too,
     /// which otherwise never waits on L0, so L0 stays at most at the stop
     /// trigger behind an isolated table.
     ///
-    /// The memtables share (slice 028): a write whose memtable charge
-    /// would take the live memtable bytes (active and sealed memtables,
-    /// each counted until dropped) past `memtable_bytes × (max_imms + 1)`
-    /// seals the memtable. `Inline` then flushes at once; `Threads` waits
-    /// until the flushes bring the bytes back within the share. `Manual`
-    /// does not wait on bytes, only on the sealed count above. A batch
-    /// larger than the share goes in once no memtable bytes are live.
+    /// The memtables share: a write whose memtable charge would take the
+    /// live memtable bytes (active and sealed memtables, each counted until
+    /// dropped) past `memtable_bytes × (max_imms + 1)` seals the memtable.
+    /// `Inline` then flushes at once; `Threads` waits until the flushes
+    /// bring the bytes back within the share. `Manual` does not wait on
+    /// bytes, only on the sealed count above. A batch larger than the share
+    /// goes in once no memtable bytes are live.
     pub fn write(&self, batch: &WriteBatch, sync: bool) -> Result<Seq> {
         self.core.writable()?;
         self.core.write(batch, sync)
@@ -4825,23 +4796,22 @@ impl Db {
         self.write(&b, self.core.opts.sync_writes)
     }
 
-    /// Slice 049d (design 05 §1.5): deletes every key in `[start, end)`;
-    /// `None` is no upper bound. One batch of one op 3, syncing iff
-    /// `Options::sync_writes`; returns its sequence. `InvalidArgument` as
+    /// Deletes every key in `[start, end)`; `None` is no upper bound. One
+    /// batch of one op 3, syncing iff `Options::sync_writes`; returns its
+    /// sequence. `InvalidArgument` as
     /// [`WriteBatch::validate`](crate::WriteBatch) says: `end = Some(e)`
     /// with `start >= e` (`Some(b"")` included), or a bound longer than
-    /// 1,024 bytes. Nothing is written then, and the store is not
-    /// poisoned.
+    /// 1,024 bytes. Nothing is written then, and the store is not poisoned.
     ///
-    /// **How many a store holds (slice RD-1).** There is no limit on the
-    /// total: when a compaction cannot take in the range deletes of its
-    /// inputs at once, the engine first moves tables further down, one at a
-    /// time, and writes wait for that as for any compaction. What must fit
-    /// the memory of one compaction is the range deletes of L0, or of one
-    /// deeper table. With the default options and short bounds, deletes that
-    /// do not overlap fit (500,000 measured with a [`Snapshot`] held). With
-    /// a small `memory_budget` or `metadata_limit`, very long bounds, or
-    /// many deletes that overlap while a snapshot is held, they may not: in
+    /// **How many a store holds.** There is no limit on the total: when a
+    /// compaction cannot take in the range deletes of its inputs at once,
+    /// the engine first moves tables further down, one at a time, and writes
+    /// wait for that as for any compaction. What must fit the memory of one
+    /// compaction is the range deletes of L0, or of one deeper table. With
+    /// the default options and short bounds, deletes that do not overlap fit
+    /// (500,000 measured with a [`Snapshot`] held). With a small
+    /// `memory_budget` or `metadata_limit`, very long bounds, or many
+    /// deletes that overlap while a snapshot is held, they may not: in
     /// `Threads` and `Manual` modes every write then returns `OverBudget`
     /// once L0 is at `l0_stop_trigger`, nothing is lost, and reads go on.
     /// Drop old snapshots, or open the store with a larger budget.
@@ -4853,10 +4823,9 @@ impl Db {
 
     /// Makes every write so far durable.
     ///
-    /// On a poisoned store (slice 030, F5) this still syncs the WAL if no
-    /// WAL write or sync failed (a background step poisoned the store),
-    /// then returns `Poisoned`; after a WAL failure it returns `Poisoned`
-    /// at once.
+    /// On a poisoned store this still syncs the WAL if no WAL write or sync
+    /// failed (a background step poisoned the store), then returns
+    /// `Poisoned`; after a WAL failure it returns `Poisoned` at once.
     pub fn sync_wal(&self) -> Result<()> {
         self.core.writable()?;
         let mut w = self.core.writer();
@@ -4897,9 +4866,9 @@ impl Db {
         self.core.compact()
     }
 
-    /// Full manual compaction (slice 023; RocksDB's
-    /// `CompactRange(nullptr, nullptr)`): flushes every memtable, then moves
-    /// every table into one level D. Synchronous in every mode.
+    /// Full manual compaction (RocksDB's `CompactRange(nullptr, nullptr)`):
+    /// flushes every memtable, then moves every table into one level D.
+    /// Synchronous in every mode.
     ///
     /// D is the shallowest level, at or below the deepest non-empty one (L1
     /// if only L0 holds tables), whose target size
@@ -4917,7 +4886,7 @@ impl Db {
     /// On a store already in one level that is within its target, with an
     /// empty memtable, it writes nothing; one over its target moves down.
     ///
-    /// **Changed options (slice RPR-2).** Every table the call leaves has the
+    /// **Changed options.** Every table the call leaves has the
     /// `value_layout` and the codec of the options (`bottommost_codec`, else
     /// `codec`): if a table of the one level has another layout, or packed
     /// values with the codec off, or none with it on, the whole level is
@@ -4954,14 +4923,14 @@ impl Db {
     /// - A writer stalled on L0's stop trigger before the first step waits
     ///   for that step.
     ///
-    /// A failed step poisons the store, as any compaction does, except
-    /// (slice 059b) a step that read a corrupt input table: that table is
-    /// isolated ([`Db::bad_tables`]), the step's outputs are removed, and
-    /// the call returns `Corruption` naming the table, the store not
-    /// poisoned. A step whose inputs include an isolated table is refused
-    /// with the same error.
+    /// A failed step poisons the store, as any compaction does, except a
+    /// step that read a corrupt input table: that table is isolated
+    /// ([`Db::bad_tables`]), the step's outputs are removed, and the call
+    /// returns `Corruption` naming the table, the store not poisoned. A step
+    /// whose inputs include an isolated table is refused with the same
+    /// error.
     ///
-    /// Slice RD-1: a step whose range deletes do not fit the memory of one
+    /// A step whose range deletes do not fit the memory of one
     /// compaction is done in parts, a table at a time, which may leave the
     /// data one level deeper than its size asks for; calling it again does
     /// not add to that. If a call already ran while a [`Snapshot`] was held,
@@ -4990,12 +4959,11 @@ impl Db {
     /// poisons the store and returns its error; on a poisoned store this is
     /// `Poisoned`. For `Background::Manual`; harmless in the other modes.
     ///
-    /// Slice 059b: a compaction that read a corrupt input, or whose pick
-    /// is refused because its inputs include an isolated table, returns
-    /// `Corruption` naming the table, without poisoning. Slice RD-1: a
-    /// compaction refused for its range tombstones is not a step: the call
-    /// goes on to one that makes room for it, and returns `OverBudget` if
-    /// there is none.
+    /// A compaction that read a corrupt input, or whose pick is refused
+    /// because its inputs include an isolated table, returns `Corruption`
+    /// naming the table, without poisoning. A compaction refused for its
+    /// range tombstones is not a step: the call goes on to one that makes
+    /// room for it, and returns `OverBudget` if there is none.
     pub fn run_background_once(&self) -> Result<bool> {
         self.core.writable()?;
         // Slice 046: the step's I/O is background.
@@ -5003,18 +4971,18 @@ impl Db {
     }
 
     /// Stops and joins the background workers, then syncs the WAL if it
-    /// holds records not yet synced (slice 026, DUR-4), and closes the
-    /// store, releasing its lock. On `Ok` every acknowledged write is
-    /// durable, `sync_writes` or not.
+    /// holds records not yet synced, and closes the store, releasing its
+    /// lock. On `Ok` every acknowledged write is durable, `sync_writes` or
+    /// not.
     ///
     /// Returns the first error: that of a failed worker step if there was
     /// one, else `Poisoned` if the store is poisoned, else the WAL sync's
     /// error. Pending work is not run: its writes are in the WAL.
     ///
     /// The WAL is synced even on a poisoned store, unless a WAL write or
-    /// sync failed (slice 030, F5): a background step that failed leaves
-    /// the WAL healthy, and its acknowledged writes are made durable before
-    /// the original error is returned.
+    /// sync failed: a background step that failed leaves the WAL healthy,
+    /// and its acknowledged writes are made durable before the original
+    /// error is returned.
     ///
     /// `Drop` without `close` stops and joins the workers too, but does
     /// **not** sync the WAL: writes acknowledged without a sync may then be
@@ -5081,10 +5049,8 @@ impl Db {
         }
     }
 
-    /// Slice 059 (OPS-1): checks every byte of the store's live files
-    /// without changing one, and reports what it finds
-    /// (`the design notes` §2.1; the checks are in
-    /// [`crate::verify`]).
+    /// Checks every byte of the store's live files without changing one, and
+    /// reports what it finds (the checks are in [`crate::verify`]).
     ///
     /// It pins the current version as a long-lived reader does (its tables
     /// stay until it returns; compactions defer their deletion), and takes
@@ -5160,8 +5126,8 @@ impl Db {
         })
     }
 
-    /// Slice OPS-4: writes a consistent copy of the store to the new
-    /// directory `dir`, while the store is read and written.
+    /// Writes a consistent copy of the store to the new directory `dir`,
+    /// while the store is read and written.
     ///
     /// The copy is a store of its own: open it with [`Db::open`], also
     /// read-only. It holds every write acknowledged before the call, and all
@@ -5237,15 +5203,15 @@ impl Db {
         self.core.pin()
     }
 
-    /// The block cache's total charge in bytes (slice 012): what the memory
+    /// The block cache's total charge in bytes: what the memory
     /// budget will charge for it. 0 when `block_cache_bytes` is 0.
     pub fn cache_usage(&self) -> u64 {
         self.core.cache.as_ref().map_or(0, |c| c.usage())
     }
 
-    /// The number of blocks the block cache holds (slice 021 review): with
-    /// `cache_usage`, what an entry costs. 0 when `block_cache_bytes` is 0.
-    /// Read-only; takes each cache shard's read lock in turn.
+    /// The number of blocks the block cache holds: with `cache_usage`, what
+    /// an entry costs. 0 when `block_cache_bytes` is 0. Read-only; takes
+    /// each cache shard's read lock in turn.
     pub fn cache_entries(&self) -> u64 {
         self.core.cache.as_ref().map_or(0, |c| c.entries())
     }
@@ -5258,16 +5224,16 @@ impl Db {
         self.core.cache.as_deref()
     }
 
-    /// Slice 043: the charge of the protected pages the block cache holds
+    /// The charge of the protected pages the block cache holds
     /// (key pages with runs, within `key_page_share`). A diagnostic: takes
     /// each cache shard's read lock in turn.
     pub fn cache_protected_usage(&self) -> u64 {
         self.core.cache.as_ref().map_or(0, |c| c.protected_usage())
     }
 
-    /// Slice 043: the block cache's pages of table `number` (its file
-    /// number): `(entries, protected charge)`. A deleted table has none
-    /// once its deletion returns. A diagnostic: walks every cache slot.
+    /// The block cache's pages of table `number` (its file number):
+    /// `(entries, protected charge)`. A deleted table has none once its
+    /// deletion returns. A diagnostic: walks every cache slot.
     pub fn cache_usage_of_table(&self, number: u64) -> (u64, u64) {
         self.core
             .cache
@@ -5275,24 +5241,23 @@ impl Db {
             .map_or((0, 0), |c| c.file_usage(number))
     }
 
-    /// Live memory per share of the memory budget, and each share's limit
-    /// (slice 028). Reads atomics only; takes no lock but the block
-    /// cache's (none: its usage is an atomic per shard).
+    /// Live memory per share of the memory budget, and each share's limit.
+    /// Reads atomics only; takes no lock but the block cache's (none: its
+    /// usage is an atomic per shard).
     ///
     /// - memtables: every memtable's charge, from its first insert until
     ///   it is dropped (a flushed one a reader still holds included);
     /// - block cache: [`Db::cache_usage`];
-    /// - background: the buffers of the table builders running now (slice
-    ///   040: all a table v2 builder buffers: its open group, the large
-    ///   region, the filter hashes and the index entries), and `lost/`'s
-    ///   compare buffers at open;
-    /// - metadata: every open table's metadata (slice 040: what `Table2`
-    ///   keeps resident, its footer keys and a fixed handle overhead),
-    ///   until the table is dropped (a removed one a reader still holds
-    ///   included). The table cache
-    ///   keeps it within its share by evicting loaded tables (slice 029);
-    ///   `over` is set only while the tables it cannot evict (L0's, and
-    ///   those a read or compaction holds) pass the share.
+    /// - background: the buffers of the table builders running now
+    ///   (all a builder buffers: its open group, the large region, the
+    ///   filter hashes and the index entries), and `lost/`'s compare buffers
+    ///   at open;
+    /// - metadata: every open table's metadata (what a table keeps resident,
+    ///   its footer keys and a fixed handle overhead), until the table is
+    ///   dropped (a removed one a reader still holds included). The table
+    ///   cache keeps it within its share by evicting loaded tables; `over`
+    ///   is set only while the tables it cannot evict (L0's, and those a
+    ///   read or compaction holds) pass the share.
     pub fn memory_usage(&self) -> MemoryUsage {
         let l = &self.core.ledger;
         let (memtables, background, metadata) = l.live();
@@ -5336,9 +5301,8 @@ impl Db {
         }
     }
 
-    /// Slice 059b (§2.5): the tables the store has isolated (found corrupt
-    /// while a compaction read them as inputs), by file number. Empty at
-    /// open.
+    /// The tables the store has isolated (found corrupt while a compaction
+    /// read them as inputs), by file number. Empty at open.
     pub fn bad_tables(&self) -> Vec<BadTable> {
         self.core.state().bad.values().cloned().collect()
     }
@@ -5473,11 +5437,11 @@ impl Db {
             .is_some_and(|t| t.promote()))
     }
 
-    /// The table cache's counters: open files and evictions (slice 029),
-    /// and how the tables' metadata is held (slice 050): tables Full and
-    /// as shells now, region reads, shell loads, promotions, demotions,
-    /// shell evictions, and the index and filter pages shells read and
-    /// found cached. See [`TableCacheStats`](crate::table_cache::TableCacheStats).
+    /// The table cache's counters: open files and evictions, and how the
+    /// tables' metadata is held: tables Full and as shells now, region
+    /// reads, shell loads, promotions, demotions, shell evictions, and the
+    /// index and filter pages shells read and found cached. See
+    /// [`TableCacheStats`](crate::table_cache::TableCacheStats).
     pub fn table_cache_stats(&self) -> crate::table_cache::TableCacheStats {
         self.core.tables.stats()
     }
@@ -5521,7 +5485,8 @@ impl Db {
         }
     }
 
-    /// The newest visible value of `key`.
+    /// The newest visible value of `key`; `None` if it has none or was
+    /// deleted.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let r = match &self.core.entry {
             None => {
@@ -5538,7 +5503,8 @@ impl Db {
         r
     }
 
-    /// [`Db::get`] for every key, as one batch.
+    /// [`Db::get`] for every key, as one batch: the results are in the order of
+    /// `keys`, and all read the same state of the store.
     pub fn multi_get(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
         let (sv, seq) = self.pin();
         let r = lookup(&sv, seq, keys, self.core.cache.as_deref());
@@ -5665,34 +5631,33 @@ impl Db {
         r
     }
 
-    /// A forward iterator over live pairs, unpositioned (slice 048a; see
-    /// [`DbIter`]). It reads at `opts.snapshot`, or else at the latest
-    /// visible seq now, and nothing written after changes what it returns.
-    /// It may live across any writes, flushes and compactions, on any
-    /// thread, its own included: compactions defer the deletion of the
-    /// tables it holds, and flushes move the memtables it holds out of the
-    /// memtables share. `OverBudget`, at once and holding nothing, when the
-    /// flushed memtables readers hold are at or above the memtables share
-    /// (iterators already live keep working); `InvalidArgument` when
-    /// `lower_bound >= upper_bound`, both set.
+    /// An iterator over live pairs, unpositioned (see [`DbIter`]). It reads
+    /// at `opts.snapshot`, or else at the latest visible seq now, and
+    /// nothing written after changes what it returns. It may live across any
+    /// writes, flushes and compactions, on any thread, its own included:
+    /// compactions defer the deletion of the tables it holds, and flushes
+    /// move the memtables it holds out of the memtables share. `OverBudget`,
+    /// at once and holding nothing, when the flushed memtables readers hold
+    /// are at or above the memtables share (iterators already live keep
+    /// working); `InvalidArgument` when `lower_bound >= upper_bound`, both
+    /// set.
     pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
         let r = DbIter::new(&self.core, opts);
         self.core.count_iterator(r.is_ok());
         r
     }
 
-    /// OPT1 (design 06 §I.6): per level, what the loaded tables' footers
-    /// hold; per store, the read counters since the open ([`DbStats`]).
+    /// Per level, what the loaded tables' footers hold; per store, the read
+    /// counters since the open ([`DbStats`]).
     ///
-    /// No I/O (maintainer's ruling 1): the per-level counts come from the
-    /// footers of the tables loaded now (in memory; the same after a
-    /// reopen under other options), and a table not loaded is counted in
-    /// `tables_not_loaded` only, never loaded here. The counts that need
-    /// the key pages walked are [`crate::verify::TableReport`]'s
-    /// ([`Db::verify`]). The read counters are per reader thread, summed
-    /// here ([`ReadStats`]).
+    /// No I/O: the per-level counts come from the footers of the tables
+    /// loaded now (in memory; the same after a reopen under other options),
+    /// and a table not loaded is counted in `tables_not_loaded` only, never
+    /// loaded here. The counts that need the key pages walked are
+    /// [`crate::verify::TableReport`]'s ([`Db::verify`]). The read counters
+    /// are per reader thread, summed here ([`ReadStats`]).
     ///
-    /// Slice OPS-2: it never waits for a writer, a flush or a compaction, so
+    /// It never waits for a writer, a flush or a compaction, so
     /// it answers while the store is stalled.
     pub fn stats(&self) -> DbStats {
         use crate::table2::ReadCounter as C;
@@ -5763,7 +5728,7 @@ impl Db {
         }
     }
 
-    /// Slice OPS-2: the error that poisoned the store: the first failure of
+    /// The error that poisoned the store: the first failure of
     /// a flush or a compaction, or of a write or sync in the foreground.
     /// `None` while the store is healthy. It stays until the store is
     /// closed, and every [`Error::Poisoned`] since is a consequence of it.
@@ -5810,20 +5775,19 @@ impl Db {
             .and_then(|a| a.staging())
     }
 
-    /// Slice CD (C8, C10): the store's decoder pool counters: checkouts,
-    /// rebinds, waits and decodes ([`crate::compress::PoolStats`]) since
-    /// the store opened.
+    /// The store's decoder pool counters: checkouts, rebinds, waits and
+    /// decodes ([`crate::compress::PoolStats`]) since the store opened.
     pub fn decoder_pool_stats(&self) -> crate::compress::PoolStats {
         self.core.decoder_pool.stats()
     }
 
-    /// Slice CE (C9a, design 06 §4.7): the store's compression write mode,
-    /// fixed at open from the options alone (the minimum-budget fallback).
+    /// The store's compression write mode, fixed at open from the options
+    /// alone (the minimum-budget fallback).
     pub fn compression_mode(&self) -> crate::compress::WriteMode {
         self.core.write_mode
     }
 
-    /// Slice 046 (§6): the I/O gate's and the controller's stats.
+    /// The I/O gate's and the controller's stats.
     pub fn io_stats(&self) -> crate::fs::gate::IoStats {
         self.core.gate.stats()
     }
@@ -8414,35 +8378,6 @@ pub(crate) fn span_cursor(
     Ok((!span.is_empty()).then_some(span))
 }
 
-/// The most a point read's scratch keeps between reads (slice 040).
-const SCRATCH_KEEP: usize = 128 << 10;
-
-thread_local! {
-    /// A point read's value scratch (slice 040): `Table2::get_value`
-    /// writes the value here, and the read returns a copy of exactly its
-    /// length, so a cached hit allocates one buffer, the returned value,
-    /// whatever the value's span. Kept per thread, up to [`SCRATCH_KEEP`]
-    /// bytes, and not charged to the budget (a per-thread constant, like
-    /// a stack).
-    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with the thread's point-read scratch, or a fresh buffer if the
-/// scratch is in use.
-#[inline]
-fn with_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    SCRATCH.with(|s| match s.try_borrow_mut() {
-        Ok(mut s) => {
-            let r = f(&mut s);
-            if s.capacity() > SCRATCH_KEEP {
-                *s = Vec::new();
-            }
-            r
-        }
-        Err(_) => f(&mut Vec::new()),
-    })
-}
-
 /// Slice OPT1 (speed item 4): the value a found table version reads as,
 /// moved out of `value`, the buffer the table read it (or decoded it)
 /// into, which is left empty for the next key: `None` for a tombstone.
@@ -8450,23 +8385,6 @@ fn with_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
 fn into_result(kind: ValueKind, value: &mut Vec<u8>) -> Option<Vec<u8>> {
     let v = std::mem::take(value);
     (kind != ValueKind::Tombstone).then_some(v)
-}
-
-/// The value a found table version reads as, taken from the scratch `buf`
-/// it was read into: `None` for a tombstone; a large value, read into a
-/// buffer of its own, is moved out; any other is copied out at its length.
-#[inline]
-fn found(kind: ValueKind, buf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    match kind {
-        ValueKind::Tombstone => None,
-        ValueKind::Large => Some(std::mem::take(buf)),
-        // Slice CD fix round (finding 2): a packed value was decoded into
-        // the scratch (exactly the value, never the stored bytes), so it
-        // is copied out as a raw one is and the scratch is kept.
-        ValueKind::Inline | ValueKind::Run | ValueKind::PackedValue | ValueKind::PackedRun => {
-            Some(buf.as_slice().to_vec())
-        }
-    }
 }
 
 /// The newest visible value of `key` at `snapshot`: the single-key path of
@@ -9693,7 +9611,6 @@ mod tests {
         let tables = TableCache::new(
             Arc::clone(&fs),
             PathBuf::from("/a"),
-            None,
             Arc::clone(&ledger),
             64,
         );
@@ -9830,13 +9747,7 @@ mod tests {
         let mut chain = wal::find_chain(&fs, dir, floor).unwrap();
         assert!(chain.chain.len() >= 3, "fixture: {:?}", chain.chain);
         let mut next_file = 1 << 20;
-        let tables = TableCache::new(
-            Arc::clone(&fs),
-            dir.to_path_buf(),
-            None,
-            Arc::clone(&ledger),
-            64,
-        );
+        let tables = TableCache::new(Arc::clone(&fs), dir.to_path_buf(), Arc::clone(&ledger), 64);
         let mut replay = Replay {
             out: TableOut {
                 fs: &fs,

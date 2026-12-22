@@ -473,7 +473,6 @@ mod canary {
         LiveInsert,
         SkipStampWhenEmpty,
         PublishBeforeKill,
-        ProbeBeforeLoad,
         FillFromSnapshot,
         LinkAfterStamp,
         NoBorrow,
@@ -546,6 +545,7 @@ impl GhostLine {
         hi: [[0; 16]; 2],
     };
 
+    #[cfg(test)]
     fn lane(&self, i: usize) -> u16 {
         u16::from_le_bytes([self.lo[i / 16][i % 16], self.hi[i / 16][i % 16]])
     }
@@ -590,6 +590,7 @@ fn ghost_mask(k: &Kernels, line: &GhostLine, fp: u16) -> u32 {
 }
 
 /// The scalar oracle of [`ghost_mask`].
+#[cfg(test)]
 fn ghost_mask_scalar(line: &GhostLine, fp: u16) -> u32 {
     let mut m = 0u32;
     for i in 0..GHOST_LANES {

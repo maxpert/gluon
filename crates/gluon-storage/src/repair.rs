@@ -11,14 +11,16 @@
 //!
 //! # Decisions the red commit fixed (see the slice's test report)
 //!
-//! - **The budget.** Repair's working memory (one group per cursor, the
-//!   output writer, one large value at a time) is charged to the
+//! - **The budget.** Repair's working memory (a group window per cursor, the
+//!   salvaged range tombstones and the encoder) is checked against the
 //!   background share of [`RepairOptions::open`]
 //!   ([`crate::budget::background_reserve`]; slice OPT1: the share of the
 //!   write mode those options open in, without the dictionary terms in
 //!   no-dictionary mode): the merge is a compaction.
 //!   When the cursors' groups alone cannot fit that share, [`repair`]
-//!   returns [`Error::OverBudget`] before it writes anything.
+//!   returns [`Error::OverBudget`] before it writes anything. The one large
+//!   value being copied (up to 64 MiB) and the replayed log's operations are
+//!   not in that check, so a repair can use more than the share.
 //! - **[`KeyRange`]** bounds are both inclusive (a lost key page's keys may
 //!   include its neighbours' boundary keys, through tie runs); `None` is
 //!   unbounded. A range-delete span `[start, end)` is reported as
@@ -70,7 +72,7 @@
 //!   segment, so `Db::open` with `paranoid_checks` refuses the repaired
 //!   store while one of them with a bad header that holds a record is in
 //!   `wal/` (open's `below_damaged`). Each such segment (see
-//!   [`set_aside`]: a damaged one newer than the old tail, the floor
+//!   `set_aside`: a damaged one newer than the old tail, the floor
 //!   segment when no chain reads from it, one below the chain found on the
 //!   manifest-lost path, one below the old floor) is moved into `lost/`
 //!   before the commit, as open's `move_in` moves a file (synced, renamed,
@@ -113,7 +115,7 @@
 //!   leaves the damaged segments in `lost/` and the old store live. A rerun
 //!   counts each WAL segment in `lost/` that such a repair set aside as
 //!   still lost, whole, as the first run did, and does not move it again
-//!   ([`lost_still_lost`]): one not in `wal/` that may hold a record and is
+//!   (`lost_still_lost`): one not in `wal/` that may hold a record and is
 //!   numbered at or above the live manifest's WAL floor, or, on the
 //!   manifest-lost path, any. A segment still in `wal/` is counted from
 //!   there, and from a copy of it in `lost/` (M3's) only by how much the
@@ -131,7 +133,7 @@
 //!   the segments after the one a chain stops in, the L-4 segments below
 //!   the chain, and the `lost/` count. "No record" means read whole and
 //!   found to hold none; a segment that does not read, or that has a WAL
-//!   version 1 header, counts ([`may_hold_record`]). These reads are
+//!   version 1 header, counts (`may_hold_record`). These reads are
 //!   uncharged and bounded to one segment at a time, as the L-4 check.
 //!
 //! # Decisions of re-review 3's fixes (§15, §16)
@@ -140,7 +142,7 @@
 //!   Before the commit, repair copies the damaged tail whole into `lost/`
 //!   (M3) and then trims `wal/<tail>` to its records (the seal). A rerun
 //!   after a repair that failed or crashed after the seal and before the
-//!   commit reads a clean tail, so [`lost_still_lost`] counts, for each
+//!   commit reads a clean tail, so `lost_still_lost` counts, for each
 //!   segment number still in `wal/`, how much the longest `lost/` copy of
 //!   it is longer than `wal/n`. An untrimmed copy differs by 0, so nothing
 //!   the rerun counts from `wal/n` itself is counted twice. This replaces
@@ -164,7 +166,7 @@
 //!   numbered above every other segment, as a chain head. Open and a
 //!   rerun's `find_chain` then took it for the tail and failed ("no
 //!   predecessor"), so the rerun merged no WAL record. Now its `prev` is the
-//!   chain's last segment `T` ([`WalRead`]'s `link`), and its `prev_end` is
+//!   chain's last segment `T` (`WalRead`'s `link`), and its `prev_end` is
 //!   one of two values:
 //!   - **The chain stops before `T`:** `T`'s whole length. `T` was never
 //!     read, so this claims no end the log does not have. If anything ever
@@ -240,11 +242,11 @@
 //!
 //! **The pass.** After the commit, the old segments leave `wal/` in one
 //! pass in descending number order, moves and removals together, and the
-//! first failed rename or removal stops the pass ([`retire_old_wal`]).
+//! first failed rename or removal stops the pass (`retire_old_wal`).
 //! Re-review 6 (§21 finding 1): each of them is made durable (`wal/`
 //! synced) before the next one is issued, and one that cannot be made
 //! durable (a removal whose sync cannot run or fails, a move
-//! [`LostDir::rename_reserved`] reports [`Moved::NotDurably`]) stops the
+//! `LostDir::rename_reserved` reports `Moved::NotDurably`) stops the
 //! pass too. The repair still returns `Ok` (review 1, H1): the failed
 //! segment and every one not attempted are listed in
 //! [`RepairReport::not_moved`]. Two decisions went beyond the ruling:
@@ -256,7 +258,7 @@
 //! - **The segments that lost nothing are in the same pass**, moved, not
 //!   only the removed ones. A rerun moves the leftovers with this same pass
 //!   (`repair_review6_later.rs`, test 2). The cost: a move is one
-//!   [`LostDir::rename_reserved`] per segment, so `lost/` and `wal/` are
+//!   `LostDir::rename_reserved` per segment, so `lost/` and `wal/` are
 //!   synced once per moved segment rather than once in all, and `wal/`
 //!   once per removed segment. Repair runs offline; open's step 9 syncs
 //!   `wal/` once per segment it removes, which is none or a few on an open
@@ -271,9 +273,9 @@
 //! fixes each left a fault sequence open; re-review 7's was a failed sync
 //! of `wal/` that dropped a removal for good, fsyncgate).
 //!
-//! **The rule.** On the manifest-lost path ([`WalFloor::Lowest`]), a chain
+//! **The rule.** On the manifest-lost path (`WalFloor::Lowest`), a chain
 //! replay whose first error is at a segment boundary
-//! ([`wal::ReplayStop::Boundary`]: a successor's `prev_end` outside the
+//! (`wal::ReplayStop::Boundary`: a successor's `prev_end` outside the
 //! segment; its `first_seq` not the seq after the segment's records up to
 //! that `prev_end`; or a header that changed after the chain was found;
 //! and, since re-review 8, a link into a marked floor segment, below)
@@ -289,7 +291,7 @@
 //! records. `lost()` follows from `bytes_lost`: a discarded part with no
 //! record above the tables' max seq lost nothing a table does not hold, so
 //! it is not forced (§20 test 3 needs that). A replay that stops at a
-//! damaged record inside a segment ([`wal::ReplayStop::Record`]) keeps its
+//! damaged record inside a segment (`wal::ReplayStop::Record`) keeps its
 //! records up to that record and loses the rest of its chain, as before
 //! (§2.3, §17 H): it is never retried, since every record after it lies
 //! past a damaged record.
@@ -348,8 +350,8 @@
 //!   reads (open fails before its walk). After the commit `w` is the
 //!   manifest's floor, whose `prev` neither `find_chain` nor
 //!   `verify_chain` follows. Otherwise, see "the link open crosses" below.
-//! - **Buffering, not two passes.** [`read_wal`] gathers each replay's ops
-//!   into an arena ([`WalOps`], one per attempt), and the merge reads only
+//! - **Buffering, not two passes.** `read_wal` gathers each replay's ops
+//!   into an arena (`WalOps`, one per attempt), and the merge reads only
 //!   the last attempt's, after it returns, so no record reaches the merge
 //!   before the replay has ended. A boundary stop drops its attempt's
 //!   arena before the retry builds the next. No memory is added: one arena
@@ -367,7 +369,7 @@
 //!   store whose damage is in an obsolete segment), open's walk of the old
 //!   store starts above the stop and reaches `T`. The new floor segment `w`
 //!   then links to `T` as a rollover would: `prev_end` where `T`'s records
-//!   end, read now as open reads a tail ([`tail_end`]), and `first_seq` the
+//!   end, read now as open reads a tail (`tail_end`), and `first_seq` the
 //!   seq after them. Repair's `last_seq` is raised to that seq minus one
 //!   when below (those seqs were used, by records it lost), so `w`'s
 //!   `first_seq` stays `last_seq + 1`, as the repaired store's open needs.
@@ -384,7 +386,7 @@
 //!   synced, and `lost/` synced, after `w` (so that it never names a free
 //!   number) and before the manifest. Only repair reads it: on the
 //!   manifest-lost path a replay that reaches a link into a marked segment
-//!   stops there, as at a boundary ([`replay_attempt`]), drops what it read
+//!   stops there, as at a boundary (`replay_attempt`), drops what it read
 //!   and is retried from `w`. Nothing removes a marker once the commit may
 //!   have happened. Re-review 9 (§27): every error after the marker's
 //!   creation and before the commit removes it (best effort): an error in
@@ -396,7 +398,7 @@
 //!   `log_number` below `w`: a committed repair leaves the floor at `w` or
 //!   above, so that repair never committed. `lost/` is the place
 //!   because nothing there is deleted (§1), and the name parses as no
-//!   store file, so open, verify and [`lost_still_lost`] pass over it.
+//!   store file, so open, verify and `lost_still_lost` pass over it.
 //!   New numbers lie above every marked one. Rejected: a flag in `w`'s
 //!   header (its reserved field must be 0, or open refuses the header, a
 //!   format change), and keeping the extra byte with open learning to
@@ -548,11 +550,11 @@
 //!
 //! # Whose log it is (slice FMT-W)
 //!
-//! The log's checksums are keyed by the store ([`StoreKey`]). The key comes
+//! The log's checksums are keyed by the store (`StoreKey`). The key comes
 //! from the manifest whenever one reads, `rebuild_manifest` or not, and
 //! then so does the identity of the rebuilt store; else from the tables and
-//! the segments ([`rebuilt_identity`]); a store of which nothing names a
-//! key gets a new one ([`LogKey`]). Every segment of another store is left
+//! the segments (`rebuilt_identity`); a store of which nothing names a
+//! key gets a new one (`LogKey`). Every segment of another store is left
 //! out: moved to `lost/` after the commit with the old segments, named in
 //! [`RepairReport::left_out`], and no loss of this store. Its name in
 //! `lost/` is reserved with the tables', so a dry run reports the same one.
@@ -562,15 +564,15 @@
 //! - **Files of several stores** and nothing to say which one the directory
 //!   is: `InvalidArgument` that names the keys and their files, before
 //!   anything is written. Without a manifest, that is a tie: as many files,
-//!   and as many tables, of two keys ([`rebuilt_identity`]). With one, it
+//!   and as many tables, of two keys (`rebuilt_identity`). With one, it
 //!   is a manifest whose key no table and no segment carries, beside files
-//!   of another ([`refuse_strays`]). A repair by the manifest still goes on
+//!   of another (`refuse_strays`). A repair by the manifest still goes on
 //!   when a file that the manifest needs is too damaged to say whose it is:
 //!   it salvages that file or reports it lost. With `rebuild_manifest` it
 //!   is refused, and the error points to the repair by the manifest.
 //! - **A log segment that lost its header**, and holds no record of the
 //!   store, may be the store's own: it is lost, never "another store's"
-//!   ([`Whose::Unknown`]). It is counted in [`WalRepair::bytes_lost`],
+//!   (`Whose::Unknown`). It is counted in [`WalRepair::bytes_lost`],
 //!   copied into `lost/` before the commit as every segment that lost bytes,
 //!   and named in [`RepairReport::left_out`].
 //! - **A footer that fails to read** (an I/O error, not a damaged one) fails
@@ -615,8 +617,8 @@ use crate::wal::{self, ReplayEvent, StoreKey, WalWriter};
 #[non_exhaustive]
 pub struct RepairOptions {
     /// The options the repaired store will be opened with: the memory
-    /// budget (its background share bounds repair's working memory), the
-    /// output cut (`table_bytes`), the value layout and the codec of the
+    /// budget (its background share bounds repair's working memory, except
+    /// the value being copied and the replayed log), the output cut (`table_bytes`), the value layout and the codec of the
     /// repaired tables (`compression.bottommost_codec`, else
     /// `compression.codec`), whatever the old ones had, and the C/O cutoffs
     /// to use when neither a footer nor the manifest says otherwise.
@@ -648,7 +650,9 @@ impl Default for RepairOptions {
 /// A range of user keys. Both bounds are inclusive; `None` is unbounded.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct KeyRange {
+    /// The first key; `None` is unbounded.
     pub lower: Option<Vec<u8>>,
+    /// The last key; `None` is unbounded.
     pub upper: Option<Vec<u8>>,
 }
 
@@ -672,21 +676,20 @@ pub struct TableRepair {
     /// value verified.
     pub entries_recovered: u64,
     /// Entries whose key and seq verified but whose value did not (a run
-    /// page or a large extent; slice CC: a packed value that did not
-    /// decode, or whose dictionary failed F14 or went with the footer).
-    /// Each became a point tombstone at its seq.
+    /// page or a large extent; a packed value that did not decode, or whose
+    /// dictionary failed its check or went with the footer). Each became a
+    /// point tombstone at its seq.
     pub values_lost: u64,
     /// Key ranges whose entries were lost with their key page, one per
     /// lost key page (or run of adjacent lost key pages), bounded by the
-    /// neighbouring key pages or index level 0; slice CC: also each run of
+    /// neighbouring key pages or index level 0; also each run of
     /// adjacent packed entries whose values were lost, from its first key
     /// to its last.
     pub lost_ranges: Vec<KeyRange>,
     /// Whether any of the table's range tombstones were lost.
     pub range_dels_lost: bool,
-    /// IL10 (design 06 §I.5.3): on an ILV table, the bytes of the value
-    /// pages no surviving key page covers (slice CC: exactly; see the
-    /// module docs): never a page a surviving key page covers, never a
+    /// On an ILV table, the bytes of the value pages no surviving key page
+    /// covers, exactly: never a page a surviving key page covers, never a
     /// damaged key page. 0 on a runs table.
     pub unreferenced_value_bytes: u64,
     /// The file name under `<dir>/lost/` the original was moved to (in a
@@ -701,12 +704,11 @@ pub struct WalRepair {
     /// WAL records merged into the output.
     pub records_merged: u64,
     /// Bytes of the WAL chain from the first bad record to its end, and
-    /// (review 1, H2) every byte of a segment newer than the chain's tail
-    /// whose header is bad although a record in it proves it was synced
-    /// (its records are not salvaged). Slice RPR-2: and every byte of a
-    /// segment longer than its header whose header does not verify and
-    /// which holds no record of this store; it is in
-    /// [`RepairReport::left_out`] too.
+    /// every byte of a segment newer than the chain's tail whose header is
+    /// bad although a record in it proves it was synced (its records are not
+    /// salvaged). And every byte of a segment longer than its header whose
+    /// header does not verify and which holds no record of this store; it is
+    /// in [`RepairReport::left_out`] too.
     pub bytes_lost: u64,
 }
 
@@ -714,23 +716,23 @@ pub struct WalRepair {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftOutReason {
     /// It is another store's: a table whose footer names another store
-    /// UUID, or (slice FMT-W) a WAL segment whose header names another
-    /// store's key and which holds no record of this store.
+    /// UUID, or a WAL segment whose header names another store's key and
+    /// which holds no record of this store.
     ForeignStore,
     /// Its identity could not be read: a table whose footer does not parse,
-    /// or (slice RPR-2) a WAL segment with bytes after a header that does
-    /// not verify, none of them a record of this store.
+    /// or a WAL segment with bytes after a header that does not verify, none
+    /// of them a record of this store.
     UnreadableIdentity,
 }
 
 /// A file left out of the repair: a table (manifest-lost path), or a WAL
-/// segment of another store (slice FMT-W) or of nobody knows which (slice
-/// RPR-2), on any path.
+/// segment of another store or of nobody knows which, on any path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOutTable {
     /// Its file name in the store directory; `wal/{n:016x}.log` for a WAL
     /// segment.
     pub name: String,
+    /// Why it was left out.
     pub reason: LeftOutReason,
     /// The file name under `<dir>/lost/` it was moved to (would be, in a
     /// dry run); `None` when it was left where it was.
@@ -747,6 +749,7 @@ pub struct RepairReport {
     pub dry_run: bool,
     /// One per input table, ascending by number.
     pub tables: Vec<TableRepair>,
+    /// What was merged from the log, and what was lost of it.
     pub wal: WalRepair,
     /// The tables and WAL segments that were left out.
     pub left_out: Vec<LeftOutTable>,
@@ -754,21 +757,20 @@ pub struct RepairReport {
     /// were lost: older versions may show through there.
     pub possible_resurrection: Vec<KeyRange>,
     /// True whenever `manifest_rebuilt`: an obsolete compaction input left
-    /// on disk could bring deleted keys back (slice 059d closes this).
+    /// on disk could bring deleted keys back.
     pub leftover_risk: bool,
     /// The output tables' file numbers, ascending.
     pub output_tables: Vec<u64>,
     /// The highest seq seen anywhere: the new manifest's `last_seq`.
     pub last_seq: u64,
-    /// Review 1 (H1): the originals repair could not move to `lost/` after
-    /// the commit point, as paths relative to the store directory (a table
+    /// The originals repair could not move to `lost/` after the commit
+    /// point, as paths relative to the store directory (a table
     /// `{n:016x}.gtb`, a WAL segment `wal/{n:016x}.log`, a manifest
-    /// `MANIFEST-…`), ascending. A failed move does not fail the repair:
-    /// the file stays where it was (the next `Db::open` moves an
-    /// unreferenced table to `lost/`, and deletes an old segment or
-    /// manifest, whose bytes repair merged or copied into `lost/` before
-    /// the commit), and [`RepairReport::lost`] is true. A table so listed
-    /// has no `lost_name`.
+    /// `MANIFEST-…`), ascending. A failed move does not fail the repair: the
+    /// file stays where it was (the next `Db::open` moves an unreferenced
+    /// table to `lost/`, and deletes an old segment or manifest, whose bytes
+    /// repair merged or copied into `lost/` before the commit), and
+    /// [`RepairReport::lost`] is true. A table so listed has no `lost_name`.
     ///
     /// Also listed: a file whose rename into `lost/` (or, for one copied
     /// there before the commit, whose removal) returned but whose directory
@@ -935,44 +937,42 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
     s.push(']');
 }
 
-/// Repairs the closed store in `dir` (see the module docs and the slice
-/// spec §2). `Err` only when repair cannot run: the store is open
-/// ([`Error::Busy`]), no table or WAL can be identified, the files are of
-/// several stores and nothing says which one is meant
-/// ([`Error::InvalidArgument`], slice RPR-2), the merge cannot fit the budget ([`Error::OverBudget`]), or an I/O error. A failed repair
-/// leaves the old store as it was. Slice FMT-A: a store in which a newer
-/// build wrote anything is [`Error::UnsupportedVersion`], before the first
-/// write ([`refuse_newer`]).
+/// Repairs the closed store in `dir` (see the module docs). `Err` only when
+/// repair cannot run: the store is open ([`Error::Busy`]), no table or WAL
+/// can be identified, the files are of several stores and nothing says which
+/// one is meant ([`Error::InvalidArgument`]), the merge cannot fit the
+/// budget ([`Error::OverBudget`]), or an I/O error. A failed repair leaves
+/// the old store as it was. A store in which a newer build wrote anything is
+/// [`Error::UnsupportedVersion`], before the first write (`refuse_newer`).
 ///
 /// The steps, on the caller's thread, in a fixed order (the crash tests
 /// cut it at each of its file-system operations):
 ///
 /// 1. The store lock, as `Db::open` takes it (a dry run only tries an
 ///    existing `LOCK`, and creates nothing).
-/// 2. The inputs (spec §2.2): the manifest's version, or every table's
-///    footer. Each table's footer and range-tombstone section are read
-///    first ([`probe`]): the merge needs every range tombstone before its
-///    first key. Then the WAL, from the manifest's floor (or the lowest
-///    segment present), as open replays it.
+/// 2. The inputs: the manifest's version, or every table's footer. Each
+///    table's footer and range-tombstone section are read first (`probe`):
+///    the merge needs every range tombstone before its first key. Then the
+///    WAL, from the manifest's floor (or the lowest segment present), as
+///    open replays it.
 /// 3. The budget: the cursors' group windows, the salvaged range
 ///    tombstones and the encoder against the background share;
 ///    `OverBudget` before anything is written.
-/// 4. The merge ([`merge`]): one streaming pass over every table's group
+/// 4. The merge (`merge`): one streaming pass over every table's group
 ///    region, salvaged page by page, and the WAL, writing the newest
 ///    visible version of each key into output tables of one level (in a
 ///    dry run, only counting them).
-/// 5. The install (§2.6): outputs synced, `sync_dir`; `lost/` created and
+/// 5. The install: outputs synced, `sync_dir`; `lost/` created and
 ///    its entry synced, every file to be moved synced, and the old
-///    manifests and every WAL segment that lost bytes copied into `lost/`
-///    (review 1, H1 and M3); the old WAL tail sealed (`wal::seal_recovered`,
-///    L2); the new WAL floor segment and the new manifest synced,
-///    `sync_dir`; `CURRENT` switched, `sync_dir` (the commit); then every
-///    input table, the old WAL segments and the old manifests are moved to
-///    `lost/` (those copied there are removed instead). Nothing after the
-///    commit fails the repair: a file not moved is reported in
-///    [`RepairReport::not_moved`]. Re-review M-A: before the seal, the WAL
-///    segments open would refuse once the new floor is above them (a bad
-///    header, a record in them) are moved into `lost/`, not copied.
+///    manifests and every WAL segment that lost bytes copied into `lost/`;
+///    the old WAL tail sealed (`wal::seal_recovered`); the new WAL floor
+///    segment and the new manifest synced, `sync_dir`; `CURRENT` switched,
+///    `sync_dir` (the commit); then every input table, the old WAL segments
+///    and the old manifests are moved to `lost/` (those copied there are
+///    removed instead). Nothing after the commit fails the repair: a file
+///    not moved is reported in [`RepairReport::not_moved`]. Before the seal,
+///    the WAL segments open would refuse once the new floor is above them (a
+///    bad header, a record in them) are moved into `lost/`, not copied.
 ///
 /// One exception to "a failed repair leaves the old store": a failed
 /// `sync_dir` inside `ManifestWriter::create`, after its rename onto

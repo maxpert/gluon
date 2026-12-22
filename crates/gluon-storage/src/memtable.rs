@@ -28,9 +28,9 @@
 //!   so `get` and the iterators seek with a stack-held `(key, seq)` probe.
 //! - **Iterators stream.** [`Memtable::range`] and [`Memtable::iter`] hold
 //!   an `Arc` of the map and refill a small bounded buffer (at most
-//!   [`REFILL`] entries, and [`REFILL_BYTES`] before the last of them) by
+//!   `REFILL` entries, and `REFILL_BYTES` before the last of them) by
 //!   seeking strictly past the last entry they read. A flush's cursor
-//!   ([`Memtable::flush_range`]) does not copy large values.
+//!   (`Memtable::flush_range`) does not copy large values.
 //!   A step is amortised O(1); nothing copies the map.
 //! - **Accounting.** `approximate_bytes` and `max_seq` are atomics.
 
@@ -221,7 +221,7 @@ fn cmp_prefixed(ap: u64, a: &[u8], aseq: Seq, bp: u64, b: &[u8], bseq: Seq) -> O
 }
 
 /// Owned map key: the inline prefix, a user key and the version's sequence
-/// number, ordered by [`cmp_prefixed`] (user key ascending, then seq
+/// number, ordered by `cmp_prefixed` (user key ascending, then seq
 /// descending).
 ///
 /// The prefix comes first so that a seek's compare reads it from the
@@ -1261,7 +1261,7 @@ fn reserve_mean(buf: &mut Vec<u8>, len: usize, copied: usize, left: usize) {
 /// Iterator returned by [`Memtable::range`].
 ///
 /// Besides `Iterator`, which copies each entry out, it is a lending cursor
-/// for the scan merge (slice 019): [`MemRange::advance`] steps, and the
+/// for the scan merge: `MemRange::advance` steps, and the
 /// accessors borrow the current entry from the cursor's buffer until the
 /// next step.
 #[derive(Debug)]

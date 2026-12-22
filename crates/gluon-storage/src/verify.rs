@@ -2,19 +2,19 @@
 //! See `the design notes`.
 //!
 //! [`crate::Db::verify`] pins the current version and the live WAL chain,
-//! then [`run`] checks, without writing a byte or touching the block
+//! then `run` checks, without writing a byte or touching the block
 //! cache, and with every read through the store's `Fs` as
 //! [`IoClass::Background`]:
 //!
 //! 1. **Each table of the version, by name:** that the file exists
 //!    (`Missing`) and is the manifest's length (`Mismatch`); then every
-//!    byte of it, re-read ([`crate::table2::verify_table`]): the footer
+//!    byte of it, re-read (`crate::table2::verify_table`): the footer
 //!    (bound to the manifest's identity: a footer that verifies only under
 //!    its own identity is `Mismatch`), the filter, the range-tombstone
 //!    section and the index tree (the checks `Table2::open` runs), every
 //!    key page against index level 0 and its neighbour (the read path's
 //!    checks), every run page against its `rhash`, and every large extent
-//!    the key pages name ([`crate::page::check_large`]). A page whose
+//!    the key pages name (`crate::page::check_large`). A page whose
 //!    checksum fails is `Checksum`; any other rule `Structure`, or `Order`
 //!    for keys out of order across key pages.
 //! 2. **Against the manifest:** the table's entry count, sequence range,
@@ -23,7 +23,7 @@
 //! 3. **Levels:** L1 and deeper sorted and disjoint on the tables' real
 //!    (extended) bounds (`LevelOverlap`).
 //! 4. **WAL:** every live segment up to the synced end at the start
-//!    ([`crate::wal::verify_chain`]), record by record as recovery reads it
+//!    (`crate::wal::verify_chain`), record by record as recovery reads it
 //!    (`Wal`).
 //! 5. **Files:** the names in `lost/`, and the table and WAL names in the
 //!    store that neither the pinned version nor the live chain names
@@ -106,10 +106,10 @@
 //!   `padded_bytes` 0.
 
 /// The most problems a [`VerifyReport`] lists; [`VerifyReport::problems_total`]
-/// counts every one (spec §2.1).
+/// counts every one.
 pub const MAX_PROBLEMS: usize = 1_000;
 
-/// What a verify found wrong (spec §2.1, "What it checks").
+/// What a verify found wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProblemKind {
@@ -130,9 +130,9 @@ pub enum ProblemKind {
     /// Two tables of L1 or deeper are unsorted or overlap.
     LevelOverlap,
     /// A damaged WAL record before the synced end, or a live segment that
-    /// is damaged or another store's (slice FMT-W).
+    /// is damaged or another store's.
     Wal,
-    /// Slice FMT-A: a newer build wrote the file: bytes that verify hold a
+    /// A newer build wrote the file: bytes that verify hold a
     /// version, flag, codec, kind or op this build does not know. Not
     /// damage: nothing is lost, and a newer build reads it. Reported once
     /// per file; the rest of the file is not checked.
@@ -144,68 +144,115 @@ pub enum ProblemKind {
 pub struct Problem {
     /// The file, by its name in the store.
     pub file: String,
+    /// What is wrong.
     pub kind: ProblemKind,
     /// The byte offset in `file` where the problem is, when there is one.
     pub offset: Option<u64>,
+    /// What is wrong, in words.
     pub detail: String,
-    /// Slices IL9+IL10 (design 06 §I.5.1 item 7): on an ILV table, the
-    /// first failing rule of design 06 §I.2 (I-, M- or P-number) and where
-    /// it failed; `None` for every other problem.
+    /// On an ILV table, the first failing format rule and where it failed;
+    /// `None` for every other problem.
     pub rule: Option<RuleFault>,
 }
 
-/// Slices IL9+IL10: a rule of design 06 §I.2: I1–I8 (key pages and the
-/// value stream, §I.2.3), M1–M7 (the get map, §I.2.4), P1–P5 (the footer,
-/// §I.2.5).
+/// A rule of the table format ([`RuleFault`] says where it failed).
+///
+/// `I` rules are about key pages and the value stream of an interleaved table,
+/// `M` rules about its get map, `P` rules about its footer. `F` rules are about
+/// compressed values and are reported on every table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rule {
+    /// A key page has the interleaved flag exactly when its table's footer says
+    /// the table is interleaved; an index page never has it.
     I1,
+    /// The head of a key page's value range is well formed: its start, its
+    /// reserved bytes and its page counts agree.
     I2,
+    /// A key page has one page hash per value page it covers, and its sections
+    /// are where its header says.
     I3,
+    /// Every value page a key page covers lies inside the table's group region.
     I4,
+    /// A value page matches the hash its key pages hold for it.
     I5,
+    /// Each key page's value range starts where the range before it ended.
     I6,
+    /// The bytes after the last range in a value page are zero.
     I7,
+    /// Key pages that share a value page hold the same hash for it.
     I8,
+    /// A get map page's trailer and checksum verify.
     M1,
+    /// A get map page's used length is in range, and the rest of the page is
+    /// zero.
     M2,
+    /// A get map page holds whole records only.
     M3,
+    /// The get map holds exactly one record per key page.
     M4,
+    /// A get map record is well formed and agrees with the index entry of its
+    /// key page.
     M5,
+    /// A get map record's distance to its carried page agrees with the index.
     M6,
+    /// The get map is the one its key pages give, record by record and page by
+    /// page.
     M7,
+    /// The footer sets no unknown flag bit.
     P1,
+    /// The footer's entry count and get map size agree with the kind of table.
     P2,
+    /// The table's sections follow each other without a gap, up to the footer.
     P3,
+    /// Every other bound of the footer holds: magic, version, identity, counts,
+    /// sizes and key order.
     P4,
+    /// The footer's reserved bytes are zero.
     P5,
-    /// Slice CC (C6, design 06 §3.2 F1-F9 and §3.3 F10-F17): the codec
-    /// rules, reported on every table (runs or ILV). `codec_mask`
-    /// exactness (bit 1 set exactly when some key page has codec 1) is F1;
-    /// `packed_raw_bytes` exactness is F16; a dictionary that fails its
-    /// load check is F14 and names its slot ([`RuleFault::slot`]); a packed
-    /// value that fails its decode is F6, F7 or F9 at its key page.
+    /// A key page's codec is known, and the footer names it. The footer names a
+    /// codec exactly when some key page uses it.
     F1,
+    /// A key page names a codec exactly when it holds a compressed value.
     F2,
+    /// No unused entry slot is marked as a compressed value.
     F3,
+    /// A key page's dictionary slot exists, and the page names that
+    /// dictionary's id.
     F4,
+    /// A compressed value's stored length is in range.
     F5,
+    /// A compressed value's raw length is well formed, in range and above its
+    /// stored length.
     F6,
+    /// A compressed value decodes to exactly its raw length.
     F7,
+    /// Where a value is stored agrees with its stored length.
     F8,
+    /// A compressed value's block ends exactly where the entry does.
     F9,
+    /// The footer names only known codecs, and a table without a codec has no
+    /// codec fields.
     F10,
+    /// The footer's dictionary count and page count are in range and agree.
     F11,
+    /// The dictionaries follow the large values, and the filter follows the
+    /// dictionaries.
     F12,
+    /// The dictionary directory covers its pages in order, without a gap,
+    /// and no id repeats.
     F13,
+    /// A dictionary's bytes match its id, and the rest of its last page is
+    /// zero. The fault names the slot ([`RuleFault::slot`]).
     F14,
+    /// The footer's value totals count stored bytes.
     F15,
+    /// The footer's raw size of the compressed values is in range and exact.
     F16,
+    /// The footer of a table without entries has no codec fields.
     F17,
 }
 
-/// Slices IL9+IL10 (design 06 §I.5.1 item 7 and "Report order for a value
-/// page"): which rule failed on an ILV table, and where. Page numbers are
+/// Which rule failed on an ILV table, and where. Page numbers are
 /// the table's logical pages (page `p` is bytes `[p × 4,096, (p + 1) ×
 /// 4,096)` of the file).
 ///
@@ -222,22 +269,25 @@ pub enum Rule {
 /// | P1–P5 | `None` | `None` | the footer page | `None` |
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleFault {
+    /// The rule that failed.
     pub rule: Rule,
+    /// The key page the fault concerns, if there is one.
     pub key_page: Option<u32>,
+    /// The second key page of two that disagree.
     pub other_key_page: Option<u32>,
+    /// The page the fault is in.
     pub page: Option<u32>,
+    /// How many key pages the fault concerns (I5 only).
     pub count: Option<u32>,
-    /// Slice CC (C6): the dictionary slot (`1..=8`) the fault concerns: an
-    /// F14 fault's slot, and the slot of a packed value whose decode
-    /// failed (0 for a value encoded with no dictionary); `None` for every
-    /// other rule.
+    /// The dictionary slot (`1..=8`) the fault concerns: an F14 fault's
+    /// slot, and the slot of a packed value whose decode failed (0 for a
+    /// value encoded with no dictionary); `None` for every other rule.
     pub slot: Option<u16>,
 }
 
-/// Slices IL9+IL10 (design 06 §I.5.1 item 7): the counts of one table the
-/// verify checked. On a runs table only `file`, `ilv` (false),
-/// `key_pages` and the entry counts (`packed_values` and slice OPT1's
-/// fields) are meaningful, and `map_pages` is 0.
+/// The counts of one table the verify checked. On a runs table only `file`,
+/// `ilv` (false), `key_pages` and the entry counts (`packed_values` and the
+/// fields after it) are meaningful, and `map_pages` is 0.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableReport {
     /// The file, by its name in the store.
@@ -255,25 +305,24 @@ pub struct TableReport {
     pub padded_bytes: u64,
     /// Pages of the get map (`ilv_map_pages`).
     pub map_pages: u64,
-    /// Slice CC (C6): packed entries (kinds 2 and 5) whose value the
-    /// verify decoded; 0 on a codec-0 table.
+    /// Packed entries (kinds 2 and 5) whose value the verify decoded; 0 on a
+    /// codec-0 table.
     pub packed_values: u64,
-    /// Slice OPT1 (§I.6, moved here from `Db::stats` by the maintainer's
-    /// ruling: the count needs the key-page walk): entries whose value is
-    /// in their key page (kinds 0 and 2), on a runs or an ILV table.
+    /// Entries whose value is in their key page (kinds 0 and 2), on a runs
+    /// or an ILV table.
     pub inline_values: u64,
-    /// Slice OPT1: entries whose value is out of line (kinds 3, 4 and 5),
+    /// Entries whose value is out of line (kinds 3, 4 and 5),
     /// on a runs or an ILV table.
     pub out_of_line_values: u64,
-    /// Slice OPT1: raw `Value` entries (kinds 0 and 4) of a table with
-    /// codec 1, above the open options' `compression.min_value_bytes` and
-    /// at most 65,536 B: candidates the writer stored raw.
+    /// Raw `Value` entries (kinds 0 and 4) of a table with codec 1, above
+    /// the open options' `compression.min_value_bytes` and at most 65,536 B:
+    /// candidates the writer stored raw.
     pub raw_fallback_values: u64,
-    /// Slice OPT1: the stored bytes of the packed values (kinds 2 and 5).
+    /// The stored bytes of the packed values (kinds 2 and 5).
     pub packed_stored_bytes: u64,
 }
 
-/// What [`crate::Db::verify`] found (spec §2.1).
+/// What [`crate::Db::verify`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyReport {
     /// Tables checked.
@@ -295,11 +344,9 @@ pub struct VerifyReport {
     pub problems: Vec<Problem>,
     /// Every problem found, listed or not.
     pub problems_total: u64,
-    /// Slice 059b (§2.5): the tables the store has isolated
-    /// (`Db::bad_tables`), by file name.
+    /// The tables the store has isolated (`Db::bad_tables`), by file name.
     pub bad: Vec<String>,
-    /// Slices IL9+IL10 (design 06 §I.5.1 item 7): one per table whose
-    /// footer verified, in the order checked.
+    /// One per table whose footer verified, in the order checked.
     pub table_reports: Vec<TableReport>,
 }
 
@@ -455,7 +502,7 @@ use crate::manifest::TableMeta;
 use crate::page::{ObjectIdentity, PAGE_SIZE};
 use crate::table2::{self, TableFacts, VerifySink};
 
-/// The streaming scratch's size: 1 MiB (spec §2.1).
+/// The streaming scratch's size: 1 MiB.
 pub const SCRATCH_BYTES: u64 = table2::VERIFY_CHUNK_PAGES as u64 * PAGE_SIZE as u64;
 
 /// What [`run`] needs of the store: the pinned version and live chain, and
@@ -466,18 +513,17 @@ pub(crate) struct Inputs<'a> {
     pub fs: &'a Arc<dyn Fs>,
     pub dir: &'a Path,
     pub ledger: &'a Arc<Ledger>,
-    /// Slice CC (C6, C7): the store's decoder pool, through which every
-    /// packed value is decoded (charged by its fixed term).
+    /// The store's decoder pool, through which every packed value is decoded
+    /// (charged by its fixed term).
     pub pool: &'a crate::compress::DecoderPool,
-    /// Slice OPT1 (ruling 1): the open options'
-    /// `compression.min_value_bytes`, the floor
+    /// The open options' `compression.min_value_bytes`, the floor
     /// [`TableReport::raw_fallback_values`] is counted against.
     pub min_value_bytes: usize,
     /// The pinned version's tables, per level (L0 newest first).
     pub levels: Vec<Vec<TableMeta>>,
     /// The live WAL segments at the start, ascending.
     pub wal_segments: Vec<u64>,
-    /// The store's key, which its log is sealed with (slice FMT-W).
+    /// The store's key, which its log is sealed with.
     pub wal_key: crate::wal::StoreKey,
     /// The synced end of the last of them at the start.
     pub wal_tail_end: u64,

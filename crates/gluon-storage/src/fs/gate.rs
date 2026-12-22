@@ -871,7 +871,7 @@ impl GatedFs {
     /// `n` user ops finished on this thread (§15: the `g` climb counts
     /// foreground ops per clock ns). Counted only in adaptive mode and in
     /// the foreground class. Slice 047 (G): batched per thread, so the
-    /// controller sees them at most [`OPS_BATCH`] ops late per thread: at
+    /// controller sees them at most `OPS_BATCH` ops late per thread: at
     /// the thread's next sample, at `OPS_BATCH` ops, when the thread turns
     /// to another gate, or at its exit.
     pub fn op_done(&self, n: u64) {

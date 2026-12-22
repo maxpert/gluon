@@ -209,16 +209,19 @@ pub struct BuilderConfig {
     pub value_layout: ValueLayout,
 }
 
-/// IL3 (design 06 §I.6): the value layout a builder writes.
+/// The value layout of the tables a store writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ValueLayout {
-    /// Values above `inline_value_max` go to their group's run (today's
-    /// layout).
+    /// Values above `inline_value_max` go to their group's own run of pages.
     #[default]
     Runs,
-    /// Values above `inline_value_max` go to the table's value stream
-    /// (§I.2); `max_back` in `1..=ILV_BACK_MAX`.
-    Interleaved { max_back: u8 },
+    /// Values above `inline_value_max` go to the table's value stream, packed
+    /// without gaps across key pages.
+    Interleaved {
+        /// How many pages before its key page a value may start:
+        /// `1..=ILV_BACK_MAX` (16).
+        max_back: u8,
+    },
 }
 
 /// IL3 (design 06 §I.2.2): the format bound on `max_back`.
@@ -461,13 +464,6 @@ pub const CODEC_MASK_SIMDLZ: u8 = 1 << 1;
 /// Slice CB (design 06 §3.3): the most dictionaries a table's directory
 /// holds.
 pub const MAX_DICTS: usize = 8;
-
-/// Slice CB (design 06 §3.1, F2): whether a `kinds` byte's code is a packed
-/// kind (2 or 5).
-#[inline(always)]
-pub(crate) fn kinds_packed(kb: u8) -> bool {
-    (0x24u8 >> (kb & 0x07)) & 1 != 0
-}
 
 /// A large reference (§1.5), its bounds checked by the parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -111,6 +111,7 @@ impl FilterBuilder {
     }
 
     /// Hashes added so far.
+    #[cfg(test)]
     pub(crate) fn added(&self) -> usize {
         self.added
     }
@@ -147,11 +148,13 @@ impl HashChunks {
         self.len += 1;
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
     /// Bytes of memory the chunks hold.
+    #[cfg(test)]
     pub(crate) fn memory_bytes(&self) -> usize {
         self.chunks.len() * HASH_CHUNK * size_of::<u64>()
             + self.chunks.capacity() * size_of::<Vec<u64>>()

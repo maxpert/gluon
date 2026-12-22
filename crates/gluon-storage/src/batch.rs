@@ -16,7 +16,7 @@
 //! `MAX_KEY_LEN`) are `InvalidArgument`, as the key and value limits are.
 //! `end = Some(b"")` has no encoding of its own (`end_len = 0` is no upper
 //! bound): [`WriteBatch::delete_range`] records it, and
-//! [`WriteBatch::validate`] refuses the batch (slice 049a's decision).
+//! `WriteBatch::validate` refuses the batch.
 //!
 //! Operation `i` of a batch committed at sequence number `s` gets `s + i`, so
 //! two operations on the same key in one batch have a defined order: the
@@ -32,7 +32,9 @@ const OP_DELETE: u8 = 2;
 /// Slice 049a: a range delete (design 05 §2.1).
 const OP_RANGE: u8 = 3;
 
-/// An atomic group of writes.
+/// An atomic group of writes, committed with [`Db::write`](crate::Db::write).
+/// Recovery applies all of it or none. Of two operations on one key, the later
+/// one wins.
 #[derive(Debug, Clone)]
 pub struct WriteBatch {
     body: Vec<u8>,
@@ -82,12 +84,11 @@ impl WriteBatch {
         self
     }
 
-    /// Deletes every key in `[start, end)`; `None` is no upper bound
-    /// (design 05 §1.5). `Db::write` refuses a batch holding one until
-    /// slice 049d.
+    /// Deletes every key in `[start, end)`; `None` is no upper bound.
+    /// See [`Db::delete_range`](crate::Db::delete_range) for the limits.
     ///
-    /// `end = Some(b"")` is refused by `validate` (and so by `Db::write`)
-    /// with `InvalidArgument`: nothing sorts below the empty key.
+    /// `Db::write` refuses a batch with `end = Some(b"")`, with
+    /// `InvalidArgument`: nothing sorts below the empty key.
     pub fn delete_range(&mut self, start: &[u8], end: Option<&[u8]>) -> &mut Self {
         if end.is_some_and(<[u8]>::is_empty) {
             self.empty_end = true;

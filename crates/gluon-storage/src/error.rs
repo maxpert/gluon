@@ -23,17 +23,17 @@ pub enum Error {
     Poisoned,
     /// Another open `Db` (in this process or another) holds the store's lock.
     Busy(String),
-    /// Slice 032 (DUR-5): the file system is full (`io::ErrorKind::StorageFull`,
+    /// The file system is full (`io::ErrorKind::StorageFull`,
     /// ENOSPC). Poisons the store as any write failure does.
     NoSpace(io::Error),
-    /// Slice 032: the call would write, and the store was opened with
+    /// The call would write, and the store was opened with
     /// `Options::read_only`.
     ReadOnly,
-    /// Slice 048a: the request would pin more reader-held memory than the
+    /// The request would pin more reader-held memory than the
     /// budget allows (e.g. `Db::iter` once reader-held bytes reach the
     /// memtables share).
     OverBudget(String),
-    /// Slice FMT-A: a file holds a format version, feature bit, kind or op
+    /// A file holds a format version, feature bit, kind or op
     /// this build does not know, in bytes whose magic and checksums verify:
     /// a newer build wrote it. The store is not damaged, and nothing on
     /// disk was changed: open it with a newer build.

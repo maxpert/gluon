@@ -1624,13 +1624,6 @@ impl CarryCharge {
         self.bg_bytes.saturating_add(self.meta_bytes)
     }
 
-    /// (d): the most the carry borrows from the metadata share. Per carry,
-    /// which is the whole borrow: one compaction runs at a time (`Core`'s
-    /// `compacting`).
-    fn borrow_cap(&self) -> u64 {
-        self.borrow_cap
-    }
-
     /// The most the metadata share's counter may hold with the borrow in
     /// it: its limit less what the memtables borrowed from it already
     /// (their bytes over their own share, `Ledger::memtables_headroom`).
@@ -1666,7 +1659,7 @@ impl CarryCharge {
     }
 
     /// Grows the charge to `total` only if it fits (b): borrowed first, up
-    /// to [`CarryCharge::borrow_cap`] (c: evicting idle residents), the
+    /// to `borrow_cap` (c: evicting idle residents), the
     /// rest from the background share within its limit less the builder's
     /// reserve and the flush term's range tombstone part. If not, nothing
     /// is charged. A charge at or above `total` is

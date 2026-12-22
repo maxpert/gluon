@@ -40,7 +40,7 @@
 //! under the same number, whole and synced, and nothing is appended to it
 //! after, so its old inode's bytes cannot come back inside it.
 //!
-//! K is the store's key (slice FMT-W, [`StoreKey`]): one random draw per
+//! K is the store's key (`StoreKey`): one random draw per
 //! store, which the manifest and every table footer record too. It binds
 //! each record to its store: a value that holds a copy of another store's
 //! log, or a record made from this file's constants, holds nothing that
@@ -49,11 +49,11 @@
 //! names another K is another store's: that segment is never part of the
 //! chain, and records of this store under it are damaged, not foreign. The
 //! header's own checksum is not keyed, so that a repair which has neither a
-//! manifest nor a table can learn K from it ([`segment_key`]). The
+//! manifest nor a table can learn K from it (`segment_key`). The
 //! functions that take no key read and write a log of no store, K = 0; only
 //! tests call them.
 //!
-//! `synced_end` is [`HEADER_LEN`] for a record appended before the segment's
+//! `synced_end` is `HEADER_LEN` for a record appended before the segment's
 //! first completed sync, and after each successful [`WalWriter::sync`] the
 //! segment's length when that sync started. It never decreases within a
 //! segment and is never past the record's own offset, so it is a u32: a
@@ -89,7 +89,7 @@
 //!   them. It is given the end recovery reported and fails, writing nothing,
 //!   if the tail no longer reads to that end. The sealed tail is never
 //!   appended to again: its records keep the `synced_end` they were written
-//!   with, and the next segment starts again at [`HEADER_LEN`].
+//!   with, and the next segment starts again at `HEADER_LEN`.
 //!
 //! # Newer versions (slice FMT-A)
 //!
@@ -130,7 +130,7 @@
 //! at least one op within the limits, its seq continues the segment (the
 //! first record has the header's `first_seq`, each later one the seq after
 //! the previous record's last op, and no op is above `MAX_SEQ`), and its
-//! `synced_end` is at least [`HEADER_LEN`], at most its own offset, and at
+//! `synced_end` is at least `HEADER_LEN`, at most its own offset, and at
 //! least the previous record's. A successor's `first_seq` is the seq after
 //! its predecessor's last record before `prev_end`. A recovered segment is
 //! never appended to: the engine opens a new segment whose `prev_end` is the
@@ -1100,9 +1100,6 @@ struct ReadEnd {
     at: usize,
     /// The seq after the last valid record (`first_seq` if there is none).
     next_seq: Seq,
-    /// The link of the last valid record (the header checksum if there is
-    /// none): the link seed of the record at `at`.
-    link: u64,
     /// Why reading stopped before the limit, if it did.
     why: Option<&'static str>,
     /// The checksum of the record at `at` verifies (see [`Bad::sound`]).
@@ -1138,7 +1135,6 @@ fn read_records(
                 return Ok(ReadEnd {
                     at,
                     next_seq,
-                    link,
                     why: Some(bad.why),
                     sound: bad.sound,
                     newer: bad.newer,
@@ -1149,7 +1145,6 @@ fn read_records(
     Ok(ReadEnd {
         at,
         next_seq,
-        link,
         why: None,
         sound: false,
         newer: None,
@@ -1469,14 +1464,14 @@ fn scan_segment(seg: Vec<u8>, number: u64, key: StoreKey) -> Result<Scan> {
 }
 
 /// Slice 030 (F2, ruling 1): whether WAL segment `n` of the store in `dir`
-/// holds at least one record (see [`scan_segment`]). Reads the
+/// holds at least one record (see `scan_segment`). Reads the
 /// whole file, and tells `held` the bytes it holds while it does (then 0),
 /// so that the caller can charge them as it charges the replay's segment
 /// (review round 1); a read error is returned, and a WAL version 1 header
 /// is `InvalidArgument` (slice 033). A segment whose header, or a record in
 /// it, a newer build wrote is `UnsupportedVersion` (slice FMT-A).
 ///
-/// For a log of no store (K = 0); the engine calls [`holds_record_keyed`].
+/// For a log of no store (K = 0); the engine calls `holds_record_keyed`.
 pub fn holds_record(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1620,7 +1615,7 @@ pub(crate) fn refuse_newer_segment(
 /// of the store in `dir` has a valid header. Reads the header only; a read
 /// error is returned, and a WAL version 1 header is `InvalidArgument`
 /// (slice 033). For a log of no store (K = 0); the engine calls
-/// [`header_valid_keyed`].
+/// `header_valid_keyed`.
 pub fn header_valid(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
     header_valid_keyed(fs, dir, n, StoreKey::NONE)
 }
@@ -1797,7 +1792,7 @@ pub struct ChainEnd {
 /// Finds the chain of the log in `dir` from segment `floor` (the
 /// manifest's `log_number`) onwards, reading headers only. See
 /// [`recover`]. For a log of no store (K = 0); the engine calls
-/// [`find_chain_keyed`].
+/// `find_chain_keyed`.
 pub fn find_chain(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Chain> {
     find_chain_keyed(fs, dir, floor, StoreKey::NONE, &mut |_| {})
 }
@@ -2157,7 +2152,7 @@ impl Chain {
 /// `dir` is the store directory. Segments below `floor` are neither read nor
 /// reported. Damage on the chain before the tail is `Error::Corruption`; a
 /// bad record in the tail ends the log there. The engine streams instead
-/// ([`find_chain_keyed`], [`Chain::replay`]); this is their composition, for
+/// (`find_chain_keyed`, [`Chain::replay`]); this is their composition, for
 /// a log of no store (K = 0).
 pub fn recover(fs: &Arc<dyn Fs>, dir: &Path, floor: u64) -> Result<Recovered> {
     let mut chain = find_chain_inner(fs, dir, floor, StoreKey::NONE, true, &mut |_| {})?;
@@ -2483,7 +2478,6 @@ fn stream_records(
                 return Ok(ReadEnd {
                     at,
                     next_seq,
-                    link,
                     why: Some(bad.why),
                     sound: bad.sound,
                     newer: bad.newer,
@@ -2494,7 +2488,6 @@ fn stream_records(
     Ok(ReadEnd {
         at,
         next_seq,
-        link,
         why: None,
         sound: false,
         newer: None,
@@ -2574,7 +2567,7 @@ impl From<u64> for SealTarget {
 /// on the tail yet, so recovering it again is safe. The cost is one rewrite
 /// of one segment per open.
 ///
-/// For a log of no store (K = 0); the engine calls [`seal_recovered_keyed`].
+/// For a log of no store (K = 0); the engine calls `seal_recovered_keyed`.
 pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>) -> Result<u64> {
     seal_recovered_charged(fs, dir, tail, &mut |_| {})
 }

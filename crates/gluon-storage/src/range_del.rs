@@ -29,7 +29,7 @@
 //!   `newest` (`n`), then, above 32 fragments, the end heads (`n`: the
 //!   first 8 bytes of each end past `cp`, so `cover`'s step 3 reads
 //!   neither offsets nor key bytes unless the key's head ties the end's;
-//!   [`ENDS_ABOVE`] says why not at 32 or fewer), then `seqs`.
+//!   `ENDS_ABOVE` says why not at 32 or fewer), then `seqs`.
 //! - `offs: Vec<u32>`: per fragment `start_off[i]`, `seq_off[i]`,
 //!   `end_off[i]`, then `start_off[n]`, `seq_off[n]`: `3n + 2`, as the
 //!   three columns held. One fragment's offsets sit together, so `cover`'s
@@ -54,7 +54,7 @@
 //! first 8 bytes of `start(i)[cp..]`, big-endian, zero-padded: keys like
 //! the bench's `k000…` share their first 8 bytes, and heads taken from
 //! byte 0 would all tie. The `heads` column is a static 16-ary tree
-//! ([`build_levels`]): the `n` heads, then for each level above, the last
+//! (`build_levels`): the `n` heads, then for each level above, the last
 //! head of every 16 below, up to a root of at most 16, padded to 16 lanes
 //! (a list of 1 to 16 fragments is just its 16 padded lanes). The upper
 //! levels add about `n / 15` lanes; all of it is part of the block (and

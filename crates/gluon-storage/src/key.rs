@@ -30,6 +30,7 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The kind stored as `b`; `None` for any other byte.
     pub fn from_u8(b: u8) -> Option<Kind> {
         match b {
             0 => Some(Kind::Value),

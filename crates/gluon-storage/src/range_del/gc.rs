@@ -517,7 +517,7 @@ mod tests {
             background: 1 << 30,
             metadata: 1 << 30,
         }));
-        let cache = TableCache::new(fs, "/bench".into(), None, ledger, 1 << 10);
+        let cache = TableCache::new(fs, "/bench".into(), ledger, 1 << 10);
         let frags = bench_list(4_096, keys, false);
         let rounds = bench_env("GLUON_GC_BENCH_BENEATH_ROUNDS", 256);
         for t in [1u64, 16, 256] {

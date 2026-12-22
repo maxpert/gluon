@@ -90,7 +90,7 @@
 //! [`Error::UnsupportedVersion`]: another header version, a bit of 0x0C, a
 //! record type other than 1, a tag above 8, and a `CURRENT` of another form
 //! whose last line is still the hash of everything before it (ruling 2). A
-//! bit of 0x20 is no error; [`recover_all`] reports it. The version is
+//! bit of 0x20 is no error; `recover_all` reports it. The version is
 //! judged first, then the features, then every other rule.
 //!
 //! Where the replay finds damage, the records after it are read for a newer
@@ -120,7 +120,7 @@
 //!     offset after P is scanned for a frame that verifies with the nonce
 //!     and has an index above the expected one (ruling 12: its payload is
 //!     not checked). One is `Corruption` (damage before an acknowledged
-//!     record); none means P is the torn tail. See [`later_frame_after`].
+//!     record); none means P is the torn tail. See `later_frame_after`.
 //! - Accepted limitation (ruling 11): damage that leaves no authentic record
 //!   after the first damaged one (a zeroed tail, destroyed frames of the
 //!   last records, a cut at a record boundary) reads as a torn tail, and the
@@ -129,7 +129,7 @@
 //! - The snapshot record must be intact: a manifest with no valid record is
 //!   `Corruption` (`create` never installs one).
 //! - Replay starts from `VersionState::default()`; each edit is validated
-//!   against the current state, then applied in place (see [`validate`]).
+//!   against the current state, then applied in place (see `validate`).
 //!   Slice 039: record 0 must start with `Identity`; a second `Identity`
 //!   (the same, or with another uuid or shard), tag 4, and a `NextFile`
 //!   below the one before it are `Corruption` naming the rule.
@@ -250,7 +250,7 @@ impl Identity {
 ///
 /// Slice 039 (tag 7 `AddTable2`): `size` is recorded as whole 4 KiB pages
 /// (`u32`); the engine's `size` is always the file's length rounded up to
-/// whole pages ([`page_rounded`]), for a new table as for a recovered one.
+/// whole pages (`page_rounded`), for a new table as for a recovered one.
 /// The table carries its `nonce` (from `Fs::nonce` when the
 /// table was created) and the `store_uuid` and `origin_shard` of the store
 /// that wrote it, which seed its pages (design 03 §1.2).

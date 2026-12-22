@@ -107,9 +107,9 @@ use crate::table_cache::{LoadedTable, MetaCharge};
 /// docs).
 const CHECK_EVERY: u32 = 64;
 
-/// A forward, bounded, snapshot-consistent iterator over a [`Db`]
-/// (slice 048a). `Send`, not `Sync`. Borrows the `Db`, so `close` cannot
-/// run while it lives. See the module docs.
+/// A bounded, snapshot-consistent iterator, forward and backward, over a
+/// [`Db`]. `Send`, not `Sync`. Borrows the `Db`, so `close` cannot run while
+/// it lives. See the module docs.
 ///
 /// [`Db`]: super::Db
 pub struct DbIter<'db> {
@@ -325,8 +325,8 @@ impl<'db> DbIter<'db> {
         r
     }
 
-    /// Slice 048b: positions at the last live key `< upper_bound` and
-    /// `>= lower_bound` (invalid if there is none).
+    /// Positions at the last live key `< upper_bound` and `>= lower_bound`
+    /// (invalid if there is none).
     pub fn seek_to_last(&mut self) -> Result<()> {
         if let Some(e) = self.sticky() {
             return Err(e);
@@ -337,8 +337,7 @@ impl<'db> DbIter<'db> {
         r
     }
 
-    /// Slice 048b: the last live key `<= key`, `< upper_bound` and
-    /// `>= lower_bound`.
+    /// The last live key `<= key`, `< upper_bound` and `>= lower_bound`.
     pub fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
         if let Some(e) = self.sticky() {
             return Err(e);
@@ -348,7 +347,7 @@ impl<'db> DbIter<'db> {
         r
     }
 
-    /// Slice 048b: the previous live key. On an unpositioned or exhausted
+    /// The previous live key. On an unpositioned or exhausted
     /// iterator: Ok, still invalid.
     pub fn prev(&mut self) -> Result<()> {
         if let Some(e) = self.sticky() {
@@ -382,18 +381,20 @@ impl<'db> DbIter<'db> {
         self.state.valid
     }
 
-    /// `None` when not valid. Lent until the next `&mut self` call.
+    /// The key the iterator is on; `None` when not valid. Lent until the next
+    /// `&mut self` call.
     pub fn key(&self) -> Option<&[u8]> {
         self.state.key()
     }
 
-    /// `None` when not valid. Lent until the next `&mut self` call.
+    /// The value the iterator is on; `None` when not valid. Lent until the
+    /// next `&mut self` call.
     ///
-    /// Slice CD fix round (review finding 1): a packed value is decoded on
-    /// the first call for the current entry (later calls lend the same
-    /// bytes). If the decode fails this is `None` and the iterator records
-    /// a sticky `Corruption`, which the next `next`, `prev` or `seek*`
-    /// returns, leaving the iterator invalid. A wrong byte is never lent.
+    /// A compressed value is decoded on the first call for the current entry
+    /// (later calls lend the same bytes). If the decode fails this is `None`
+    /// and the iterator records a sticky `Corruption`, which the next
+    /// `next`, `prev` or `seek*` returns, leaving the iterator invalid. A
+    /// wrong byte is never lent.
     pub fn value(&self) -> Option<&[u8]> {
         self.state.value()
     }

@@ -6,7 +6,7 @@
 //! a table v2, a `table2::CachedPage`, keyed by (table file number,
 //! logical page, class): the second key word is `page << 2 | class`, class
 //! 0 a key page, 1 a run page, and (slice 050) 2 an index page and 3 a
-//! filter page ([`Pages`], [`CacheRef`]). Each entry is
+//! filter page ([`Pages`], `CacheRef`). Each entry is
 //! charged [`PAGE_CHARGE`] (the page's one allocation: its bytes, the
 //! layout its verification derived and the `Arc` counts) plus
 //! [`ENTRY_OVERHEAD`]; charging, S3-FIFO and sharding are as below. A hit
@@ -80,7 +80,7 @@
 //!   Only readers insert (point reads and user scans fill the cache; flush
 //!   and compaction do not), so the map and ring growth that `insert` may
 //!   allocate under the lock never happens on the writer's path.
-//! - **The ghost** ([`Ghost`]) is a FIFO ring of 64-bit key fingerprints
+//! - **The ghost** (`Ghost`) is a FIFO ring of 64-bit key fingerprints
 //!   with an open-addressed index of ring positions: lookup, removal from
 //!   the middle and eviction of the oldest are O(1), about 16 bytes a key.
 //!   It holds at most main's target bytes over the charge of the entry

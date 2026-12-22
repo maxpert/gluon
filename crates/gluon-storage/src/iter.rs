@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 use gluon_simd::Kernels;
 
+#[cfg(test)]
 use crate::block::Entry;
 use crate::bounds::handle_bounds;
 use crate::cache::{CacheRef, Pages};
@@ -1808,12 +1809,6 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         Ok(())
     }
 
-    /// Whether the merge runs in reverse.
-    #[inline]
-    pub(crate) fn is_rev(&self) -> bool {
-        self.rev
-    }
-
     /// Slice 048b (R5, ruling R6): every table source's next read starts
     /// again at one group (a `DbIter`'s direction switch, before it
     /// re-seeks).
@@ -1825,6 +1820,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
 
     /// The next entry in internal order, copied out, or `None` at the end.
     /// For compaction, which writes every entry it keeps.
+    #[cfg(test)]
     pub(crate) fn next(&mut self) -> Result<Option<Entry>> {
         let Some(w) = self.winner else {
             return Ok(None);
@@ -1850,6 +1846,7 @@ fn not_reversed() -> Error {
 /// Live pairs with `start <= key < end` (no upper bound if `end` is `None`)
 /// as of `snapshot`, in key order, at most `limit` of them: for each user
 /// key the newest version with `seq <= snapshot`, skipped if a tombstone.
+#[cfg(test)]
 pub(crate) fn scan(
     sources: Vec<Source<'_>>,
     snapshot: Seq,

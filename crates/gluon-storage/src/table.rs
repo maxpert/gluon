@@ -23,7 +23,7 @@
 use std::cmp::Ordering;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock};
 
 use gluon_simd::Kernels;
@@ -32,15 +32,15 @@ use gluon_sys::SharedBuf;
 use crate::block::{
     BLOCK_MAX_ENTRIES, BlockBuilder, BlockLayout, BlockReader, DEFAULT_BLOCK_BYTES, Entry,
 };
-use crate::budget::{self, Charge, Ledger};
+use crate::budget::Ledger;
 use crate::cache::BlockCache;
 use crate::coding::{Reader, SEED_FILE, get_u32, get_u64, put_varint, xxh3, xxh3_parts};
 use crate::error::{Error, Result};
 use crate::fence::{FenceIndex, FenceKeys};
-use crate::filter::{DEFAULT_MILLIBITS_PER_KEY, FilterBuilder, FilterReader, HashChunks};
+use crate::filter::{DEFAULT_MILLIBITS_PER_KEY, FilterReader, HashChunks};
 use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, MAX_VALUE_LEN, Seq, cmp_internal, key_hash};
-use crate::table_cache::{FileSlot, MetaCharge, OpenFile, TableCache};
+use crate::table_cache::{FileSlot, MetaCharge, OpenFile};
 
 const MAGIC: &[u8; 8] = b"GLUONTBL";
 const VERSION: u32 = 1;
@@ -143,13 +143,8 @@ pub struct TableBuilder {
     /// Index payload, built as blocks are cut.
     index: Vec<u8>,
     /// `key_hash` of each distinct user key, for the filter, in fixed
-    /// chunks (slice 028); empty if the caller hands the hashes to
-    /// [`TableBuilder::finish_with_key_hashes`] instead.
+    /// chunks.
     hashes: HashChunks,
-    /// Whether `add` keeps the filter hashes.
-    keep_hashes: bool,
-    /// Distinct user keys added.
-    keys: u64,
     last_key: Vec<u8>,
     last_seq: Seq,
     last_hash: u64,
@@ -159,19 +154,7 @@ pub struct TableBuilder {
     entries: u64,
     /// A write failed; the file is unusable.
     failed: bool,
-    /// The builder's working buffers (blocks, filter hashes, keys),
-    /// charged to the background share, and the table's metadata in
-    /// construction (the index and the filter), charged to the metadata
-    /// share (slice 028). Released when the builder is finished or
-    /// dropped, before the table is opened and charged as metadata. In a
-    /// store, the metadata charge makes room in the table cache before it
-    /// grows (slice 029).
-    charge: Option<(Charge, MetaCharge)>,
 }
-
-/// Bytes of a block builder's per-entry columns when full: 256 entries of
-/// key end, value end and seq (8 bytes each), kind and tag (1 each).
-const BLOCK_COLUMNS_BYTES: usize = 256 * 26;
 
 impl TableBuilder {
     /// Creates the file at `path`.
@@ -192,8 +175,6 @@ impl TableBuilder {
             offset: 0,
             index: Vec::new(),
             hashes: HashChunks::default(),
-            keep_hashes: true,
-            keys: 0,
             last_key: Vec::new(),
             last_seq: 0,
             last_hash: 0,
@@ -202,68 +183,7 @@ impl TableBuilder {
             max_seq: 0,
             entries: 0,
             failed: false,
-            charge: None,
         })
-    }
-
-    /// Charges the builder's buffers to `ledger` as they grow (slice 028):
-    /// its working buffers to the background share, the index and filter
-    /// it builds to the metadata share.
-    pub(crate) fn charged(mut self, ledger: &Arc<Ledger>) -> Self {
-        self.charge = Some((
-            Charge::new(ledger, budget::Kind::Background, 0),
-            MetaCharge::new(ledger, None),
-        ));
-        self.recharge(0);
-        self
-    }
-
-    /// As [`TableBuilder::charged`], to the ledger of a store's table
-    /// cache, whose metadata charge evicts loaded tables before it grows
-    /// past the share (slice 029).
-    pub(crate) fn charged_in(mut self, tables: &Arc<TableCache>) -> Self {
-        self.charge = Some((
-            Charge::new(tables.ledger(), budget::Kind::Background, 0),
-            MetaCharge::in_cache(tables),
-        ));
-        self.recharge(0);
-        self
-    }
-
-    /// Distinct user keys added so far.
-    pub(crate) fn keys(&self) -> u64 {
-        self.keys
-    }
-
-    /// `add` does not keep filter hashes: the caller hands them to
-    /// [`TableBuilder::finish_with_key_hashes`] (slice 028: a flush
-    /// re-reads them from its memtable rather than hold 8 bytes a key).
-    pub(crate) fn without_hashes(mut self) -> Self {
-        self.keep_hashes = false;
-        self
-    }
-
-    /// Bytes the builder's working buffers hold: the filter hashes, the
-    /// encode buffer, the block builder (counted as its full columns plus
-    /// the encode buffer's size again: its heaps hold about one block,
-    /// which is what the encode buffer grew to) and the key buffers.
-    fn working_bytes(&self) -> usize {
-        self.hashes.memory_bytes()
-            + 2 * self.scratch.capacity()
-            + BLOCK_COLUMNS_BYTES
-            + self.last_key.capacity()
-            + self.smallest.capacity()
-    }
-
-    /// Updates the charges; `filter` is the filter buffer's size, once
-    /// built.
-    fn recharge(&mut self, filter: usize) {
-        let working = self.working_bytes() as u64;
-        let metadata = (self.index.capacity() + filter) as u64;
-        if let Some((w, m)) = &mut self.charge {
-            w.set(working);
-            m.set(metadata);
-        }
     }
 
     /// Appends an entry. Entries must arrive in internal order.
@@ -296,10 +216,7 @@ impl TableBuilder {
         self.block.add_hashed(key, hash, seq, kind, value);
 
         if !same {
-            if self.keep_hashes {
-                self.hashes.push(hash);
-            }
-            self.keys += 1;
+            self.hashes.push(hash);
             self.last_key.clear();
             self.last_key.extend_from_slice(key);
         }
@@ -347,7 +264,6 @@ impl TableBuilder {
         self.index.extend_from_slice(&self.last_seq.to_le_bytes());
         self.index.extend_from_slice(&off.to_le_bytes());
         self.index.extend_from_slice(&len.to_le_bytes());
-        self.recharge(0);
         Ok(())
     }
 
@@ -355,20 +271,7 @@ impl TableBuilder {
     /// the directory.
     ///
     /// A table with no entries is `InvalidArgument` (maintainer decision 5).
-    pub fn finish(self) -> Result<TableMeta> {
-        self.finish_with_key_hashes(|_| {})
-    }
-
-    /// As [`TableBuilder::finish`], for a builder made
-    /// [`TableBuilder::without_hashes`]: `each` must pass `key_hash` of
-    /// every distinct user key added, once each, to the function it is
-    /// given. A count that differs from the keys added is
-    /// `InvalidArgument`. With a builder that kept its hashes, `each` is
-    /// not called.
-    pub(crate) fn finish_with_key_hashes(
-        mut self,
-        each: impl FnOnce(&mut dyn FnMut(u64)),
-    ) -> Result<TableMeta> {
+    pub fn finish(mut self) -> Result<TableMeta> {
         if self.failed {
             return Err(Error::Poisoned);
         }
@@ -378,21 +281,7 @@ impl TableBuilder {
         self.flush_block()?;
 
         let m = self.opts.filter_millibits_per_key;
-        let filter = if self.keep_hashes {
-            self.hashes.build(m)
-        } else {
-            let mut f = FilterBuilder::new(self.keys as usize, m);
-            each(&mut |h| f.add(h));
-            if f.added() as u64 != self.keys {
-                return Err(Error::InvalidArgument(format!(
-                    "table filter: {} key hashes for {} keys",
-                    f.added(),
-                    self.keys
-                )));
-            }
-            f.finish()
-        };
-        self.recharge(filter.capacity());
+        let filter = self.hashes.build(m);
         let filter_off = self.write_block(BLOCK_FILTER, &filter)?;
         let filter_len = filter.len();
         drop(filter);
@@ -690,7 +579,7 @@ pub(crate) type SharedCache = Arc<BlockCache<DataBlock, CachedBlock>>;
 #[derive(Debug)]
 pub struct Table {
     /// Where data blocks are read from on a block-cache miss.
-    file: FileSrc,
+    file: Arc<dyn ReadableFile>,
     /// The file number: the first half of the block cache key.
     number: u64,
     /// The store's block cache, if it has one.
@@ -714,27 +603,10 @@ pub struct Table {
     /// table's own blocks as they are cached, so it follows the data, not
     /// the machine (slice 024, requirement 3).
     front: AtomicU32,
-    /// The table cache's reference bit (slice 029): set on access, cleared
-    /// by the CLOCK hand.
-    used: AtomicBool,
     /// The table's metadata ([`Table::metadata_bytes`]), charged to the
     /// store's metadata share while the table lives (slice 028), so a
     /// table a compaction removed counts until its last reader drops it.
     charge: Option<MetaCharge>,
-}
-
-/// Where a table's data blocks are read from (slice 029).
-#[derive(Debug)]
-enum FileSrc {
-    /// Opened with the table and kept open while it lives: a table opened
-    /// outside a store's table cache.
-    Fixed(Arc<dyn ReadableFile>),
-    /// Through the table cache, which opens and closes it within
-    /// `max_open_files`.
-    Cached {
-        slot: Arc<FileSlot>,
-        cache: Arc<TableCache>,
-    },
 }
 
 /// Bytes an open table holds besides its filter and index
@@ -804,12 +676,7 @@ impl Parts {
     /// may take at most: the filter, the framed index, and the index again
     /// as parsed, with room for its vectors' growth (slice 029: the table
     /// cache makes room for it first; the charge is set exactly after).
-    fn read(
-        file: &dyn ReadableFile,
-        path: &Path,
-        number: u64,
-        mut reserve: impl FnMut(u64),
-    ) -> Result<Parts> {
+    fn read(file: &dyn ReadableFile, path: &Path, number: u64) -> Result<Parts> {
         let size = file.len();
         let body = size
             .checked_sub(FOOTER_LEN as u64)
@@ -847,12 +714,6 @@ impl Parts {
                 "table footer: filter and index do not tile the file",
             ));
         }
-        // The blocks tile the file, so their lengths are below its size.
-        reserve(
-            filter_len
-                .saturating_add(index_len.saturating_mul(4))
-                .saturating_add(TABLE_OVERHEAD as u64),
-        );
 
         let mut filter = read_at(file, filter_off, filter_len + TRAILER_LEN as u64)?;
         let plen = check_trailer(&filter, BLOCK_FILTER)?;
@@ -879,7 +740,7 @@ impl Parts {
 
     fn into_table(
         self,
-        file: FileSrc,
+        file: Arc<dyn ReadableFile>,
         number: u64,
         kernels: &'static Kernels,
         cache: Option<SharedCache>,
@@ -896,7 +757,6 @@ impl Parts {
             handles: handles::Handles::new(self.handles),
             fence: self.fence,
             front: AtomicU32::new(0),
-            used: AtomicBool::new(false),
             charge: None,
         }
     }
@@ -942,78 +802,14 @@ impl Table {
         ledger: Option<&Arc<Ledger>>,
     ) -> Result<Arc<Table>> {
         let file = fs.open(path)?;
-        let parts = Parts::read(&*file, path, number, |_| {})?;
-        let mut table = parts.into_table(FileSrc::Fixed(file), number, kernels, cache);
+        let parts = Parts::read(&*file, path, number)?;
+        let mut table = parts.into_table(file, number, kernels, cache);
         if let Some(l) = ledger {
             let mut charge = MetaCharge::new(l, None);
             charge.set(table.metadata_bytes() as u64);
             table.charge = Some(charge);
         }
         Ok(Arc::new(table))
-    }
-
-    /// Loads table `number` into `cache` (slice 029): opens its file within
-    /// `max_open_files`, reads and verifies the footer, the filter and the
-    /// index, and charges the metadata, making room in the share before
-    /// the filter and index are read (an estimate from the footer, then
-    /// the exact bytes). The file stays open in the table's slot until the
-    /// cache closes it.
-    pub(crate) fn load(cache: &Arc<TableCache>, number: u64) -> Result<Table> {
-        let path = table_path(cache.dir(), number);
-        let slot = FileSlot::new(number);
-        let file = cache.open_file(&slot)?;
-        let mut charge = MetaCharge::in_cache(cache);
-        let parts = Parts::read(file.file(), &path, number, |est| charge.set(est));
-        drop(file);
-        // The file goes idle: wake an opener waiting for one.
-        cache.read_done();
-        let parts = parts?;
-        let mut table = parts.into_table(
-            FileSrc::Cached {
-                slot,
-                cache: Arc::clone(cache),
-            },
-            number,
-            gluon_simd::kernels(),
-            cache.block_cache(),
-        );
-        charge.set(table.metadata_bytes() as u64);
-        table.charge = Some(charge);
-        Ok(table)
-    }
-
-    /// Runs `read` on the table's file (slice 029): opened by the table
-    /// cache if it is closed, and held only for the read.
-    #[inline]
-    fn read_file<R>(
-        &self,
-        read: impl FnOnce(&dyn ReadableFile) -> std::io::Result<R>,
-    ) -> Result<R> {
-        match &self.file {
-            FileSrc::Fixed(f) => read(&**f).map_err(Error::from),
-            FileSrc::Cached { slot, cache } => slot.read(cache, read),
-        }
-    }
-
-    /// Sets the table cache's reference bit, if clear (slice 029).
-    #[inline]
-    pub(crate) fn touch(&self) {
-        if !self.used.load(AtomicOrdering::Relaxed) {
-            self.used.store(true, AtomicOrdering::Relaxed);
-        }
-    }
-
-    /// Counts the table's metadata charge as pending eviction (slice 029
-    /// review fix 1): it was evicted from its slot while held.
-    pub(crate) fn mark_pending(&self) {
-        if let Some(c) = &self.charge {
-            c.mark_pending();
-        }
-    }
-
-    /// Clears the reference bit; returns whether it was set.
-    pub(crate) fn take_used(&self) -> bool {
-        self.used.swap(false, AtomicOrdering::Relaxed)
     }
 
     fn handle_key(&self, h: &IndexKey) -> &[u8] {
@@ -1068,7 +864,7 @@ impl Table {
     /// cached block, when it enters the cache (slices 021 and 024).
     fn read_block_with(&self, h: BlockHandle, spare: Option<BlockBuf>) -> Result<DataBlock> {
         let framed = h.len as usize + TRAILER_LEN;
-        let mut buf = self.read_file(|f| f.read_block(h.offset, framed, spare))?;
+        let mut buf = self.file.read_block(h.offset, framed, spare)?;
         let plen = check_trailer(&buf, BLOCK_DATA)?;
         buf.truncate(plen);
         let layout = BlockLayout::parse(&buf)?;
@@ -1359,7 +1155,7 @@ const KEY_BUF_BYTES: usize = 128;
 /// position, as a point read probes it, so a hit reads no handle (slice
 /// 024).
 ///
-/// It is a lending cursor (slice 019): [`TableIter::advance`] decodes the
+/// It is a lending cursor: `TableIter::advance` decodes the
 /// next entry's user key into a buffer the iterator owns and reuses, and
 /// the accessors lend the current entry until the next step. The value is
 /// borrowed from the block itself. Nothing is allocated per entry once the
@@ -1421,16 +1217,6 @@ impl TableIter {
             key_block: None,
             prev_block: None,
         }
-    }
-
-    /// Points the iterator at `table`, before its first entry, keeping its
-    /// buffers (a level moving to its next table).
-    pub(crate) fn reset(&mut self, table: &Arc<Table>) {
-        self.release();
-        self.table = Arc::clone(table);
-        self.next_block = 0;
-        self.pos = 0;
-        self.valid = false;
     }
 
     /// Whether blocks this iterator reads go into the cache. Such a block
