@@ -188,7 +188,9 @@ fn a_tie_without_a_table_is_refused() {
         if !records {
             let (path, mut b) = segment(&fs);
             b.truncate(wal_records(&b)[0].1);
-            *b.last_mut().unwrap() ^= 1;
+            // In the record's body: a damaged link leaves a record that
+            // still names its store.
+            b[WAL_HEADER_LEN + WAL_RECORD_HEADER_LEN] ^= 1;
             rewrite(&fs, &path, &b);
             theirs.truncate(WAL_HEADER_LEN);
         }
@@ -207,34 +209,6 @@ fn a_tie_without_a_table_is_refused() {
         assert_eq!(wal_store_key(&uuid(&fs)), own, "{what}: the key");
         holds(&fs, if records { &all } else { &[] }, &what);
     }
-}
-
-/// One segment of each store, and no record that verifies in either: this
-/// one's only record is damaged in its body, the other holds a header only.
-#[test]
-fn a_tie_of_headers_alone_is_refused() {
-    let what = "headers alone";
-    let (fs, _) = store(1, false);
-    let own = wal_store_key(&uuid(&fs));
-    let (stray, theirs, key) = others_segment(&fs);
-    let (path, mut b) = segment(&fs);
-    b.truncate(wal_records(&b)[0].1);
-    b[WAL_HEADER_LEN + WAL_RECORD_HEADER_LEN] ^= 1;
-    rewrite(&fs, &path, &b);
-    plant(&fs, &stray, &theirs[..WAL_HEADER_LEN]);
-    lose_manifest(&fs);
-
-    for rebuild in [false, true] {
-        let text = refused(&fs, rebuild, what);
-        for k in [own, key] {
-            assert!(names_key(&text, k), "{what}: key {k:016x} not in: {text}");
-        }
-        assert!(text.contains("move"), "{what}: no way out in: {text}");
-    }
-    fs.remove(&stray).expect("remove");
-    repaired(&fs, false, what);
-    assert_eq!(wal_store_key(&uuid(&fs)), own, "{what}: the key");
-    holds(&fs, &[], what);
 }
 
 /// One table of each store: as many files, and as many tables.
