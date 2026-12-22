@@ -750,7 +750,7 @@ impl std::fmt::Debug for ValueDecoder {
 /// The bytes one pool
 /// context is charged at, fixed from its creation: a `DictDecompressor`
 /// after `reserve(CONTEXT_RESERVE)` with room for a 65,535 B dictionary
-/// (the `simdlz_smoke` figure for simdlz 59e5575). A rebind never grows a
+/// (the `simdlz_smoke` figure for simdlz 4719f1a). A rebind never grows a
 /// context past it, so the pool's charge is `N × DECODER_CONTEXT_BYTES`
 /// for its whole life.
 pub const DECODER_CONTEXT_BYTES: usize = 197_087;

@@ -1,6 +1,6 @@
 # gluon GB2 golden file, key pages with packed values.
 # Written by the test's own encoder (tests/compress_page_util) with simdlz
-# 59e5575; GLUON_BLESS=1 rewrites it. Only a commit that names the
+# 4719f1a; GLUON_BLESS=1 rewrites it. Only a commit that names the
 # format change may change it.
 case cb-inline-dict1
 cutoffs C=512 O=0

@@ -583,7 +583,7 @@ fn run4_total<S: Simd>(l: &[u8]) -> usize {
     // SAFETY: run4_count reads below its returned end + 3 <= n.
     let (mut q, i) = unsafe { S::run4_count(l.as_ptr(), n) };
     // The rest: positions i .. n - 3, as a pointer walk with a count-down (one loop counter;
-    // an index loop kept `i` and the pointer apart, one more instruction per byte).
+    // an index loop compiles to one more instruction per byte).
     let mut k = n - 3 - i;
     // SAFETY: i + 3 <= n (run4_count), so each read p[0..4] stays below l.as_ptr() + n.
     unsafe {

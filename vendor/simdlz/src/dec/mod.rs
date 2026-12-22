@@ -83,13 +83,11 @@ unsafe fn wild_copy32<S: Simd>(mut d: *mut u8, mut s: *const u8, len: usize) {
 /// rest down, a 4-instruction loop on aarch64 with post-incremented pointers; `MODE_PAD` uses
 /// `wild_copy32` as is.
 ///
-/// Measured (`simdlz-gate counters`, crate instructions per block against `wild_copy32`): on
-/// NEON `wild_copy32` compiles to a base+index loop of 8 instructions per 32 bytes in
-/// `MODE_UNINIT` (the baseline gets 5 from the same source), costing literal-heavy blocks up to
-/// 1.04x the baseline; this form cuts osdb 12% and no cell rises (NEON, scalar; x86 SSE4.2 and
-/// scalar under callgrind). `MODE_PAD` keeps `wild_copy32`: there this form moves the
-/// dictionary gates' register allocation (scalar P1/P2 up to +3.5%). `MODE_EXACT` takes it
-/// together with the held 4x bound (see `spl_impl`); on its own it cost x86 scalar 3.4%.
+/// On NEON `wild_copy32` compiles in `MODE_UNINIT` to an indexed loop of 8 instructions per
+/// 32 bytes, which is costly on literal-heavy blocks; this form is shorter. `MODE_PAD` keeps
+/// `wild_copy32`: there this form worsens register allocation when decoding with a
+/// dictionary. `MODE_EXACT` uses this form together with the precomputed 4x bound (see
+/// `spl_impl`); without that bound it is slower on x86 scalar.
 #[inline(always)]
 unsafe fn lit_copy32<S: Simd, const MODE: u8>(d: *mut u8, s: *const u8, len: usize) {
     // SAFETY: caller guarantees roundup32(max(len, 1)) bytes readable at s and writable at d.
@@ -348,9 +346,9 @@ unsafe fn seq_exact(
 /// `n` is not passed: it is `cap - ZPAD` in the pad modes and `cap` in `MODE_EXACT`, so the
 /// block end is `d_end` less the pad. Values needed only at the block end are not kept across
 /// the loops (the block start, `n`, the extras start), and the result fits in two registers.
-/// Each value kept live across the 4x batch costs a register the batch needs (measured on NEON:
-/// keeping the three to the end cost up to 12% more instructions per block on the dictionary
-/// gates, from spills and rematerialised table addresses in the escape paths).
+/// Each value kept live across the 4x batch costs a register the batch needs: on NEON,
+/// keeping those three to the end adds up to 12% more instructions per block with a
+/// dictionary, from spills and rematerialised table addresses in the escape paths.
 ///
 /// # Safety
 /// `cap` bytes writable at dst (`n + ZPAD` in the pad modes, `n` in `MODE_EXACT`; `n` is
@@ -403,11 +401,8 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         // Room for a 4x batch at d (d <= d_end always holds). MODE_PAD and MODE_EXACT compare
         // against the precomputed bound; on aarch64 MODE_UNINIT recomputes the distance each
         // batch, which keeps one value fewer live across the loop (x86 MODE_UNINIT takes the
-        // bound: see UNINIT_ROOM_BOUND). MODE_EXACT measured best with the bound plus the
-        // peeled literal copy (`lit_copy32`) on every level (P4-exact crate instructions per
-        // block against the distance form with `wild_copy32`: NEON 0.96x, aarch64 scalar 0.98x,
-        // x86 SSE4.2 0.94x and scalar 0.93x with EXACT_SEQ_IN_LOOP); the bound alone cost NEON
-        // 1.8%.
+        // bound: see UNINIT_ROOM_BOUND). MODE_EXACT is fastest with the bound together with the
+        // peeled literal copy (`lit_copy32`) on every level; the bound alone is slower on NEON.
         let room4 = |d: *mut u8| {
             if MODE != MODE_UNINIT || UNINIT_ROOM_BOUND {
                 d < d_end_safe
@@ -445,7 +440,7 @@ pub(crate) unsafe fn spl_impl<S: Simd, const DICT: bool, const OFF8: bool, const
         // offset), decoded by seq_exact after the loop, unless EXACT_SEQ_IN_LOOP (x86) decodes
         // it at the failed reserve. On aarch64 keeping that call out of the loop body keeps the
         // batch's values in registers (a call inside clobbers the caller-saved ones); on x86 the
-        // call inside measured better (see EXACT_SEQ_IN_LOOP).
+        // call inside runs fewer instructions (see EXACT_SEQ_IN_LOOP).
         let mut pend = (0usize, 0usize, 0usize);
 
         // One sequence of a 4x batch: `$k` its index (0..4), `$nrem` the sequences after it.

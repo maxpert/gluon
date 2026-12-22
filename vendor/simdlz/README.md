@@ -21,7 +21,8 @@ Consider something else if you need:
 - **Large files or streams.** Matches never cross a block boundary, and there is no streaming API.
 - **The best compression ratio.** There is no entropy coding stage; zstd compresses further.
 - **An established format.** `simdlz` has its own format, which LZ4 and zstd tools cannot read.
-- **`no_std` or big-endian targets.** Neither is supported yet.
+- **`no_std` or big-endian targets.** The crate needs the standard library, so it does not build for bare-metal
+  targets. Big-endian CPUs such as IBM s390x are untested.
 
 ## Installation
 

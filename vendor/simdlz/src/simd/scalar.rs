@@ -8,10 +8,8 @@ use crate::{Error, Isa};
 pub(crate) struct Scalar;
 
 /// The scalar level's `Simd::DEC_TOKEN_END_SAFE` and `_FAST`: on x86 `MODE_PAD` and
-/// `MODE_UNINIT`, both 4x loops; none on aarch64. Ivy Bridge, crate / baseline cycles, worst cell:
-/// P1-into-hot 1.08 -> 1.01, P2-ref 1.05 -> 1.02, P3-append-hot 1.04 -> 1.01 (with
-/// `INLINE_OVERLAP_BYTES` and `UNINIT_ROOM_BOUND`). `MODE_EXACT` keeps the count (the token
-/// end measured 1.011 -> 1.014 instructions there).
+/// `MODE_UNINIT`, both 4x loops; none on aarch64. It takes fewer cycles in those modes on
+/// x86. `MODE_EXACT` keeps the count, which is cheaper there.
 const DEC_TOKEN_END_SCALAR: u8 = if cfg!(target_arch = "x86_64") {
     0b011
 } else {

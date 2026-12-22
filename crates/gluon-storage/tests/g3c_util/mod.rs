@@ -12,7 +12,6 @@
 //!   `get` reads nothing".
 //! - A `BTreeMap` model and its checks through `get`, `multi_get`,
 //!   `scan`, `get_at` and `scan_at`; seeds; deterministic values.
-//! that includes this module compiles before they exist.
 
 #![allow(dead_code)]
 

@@ -11,11 +11,8 @@ use crate::{Error, MAX_BLOCK_SIZE, MAX_DICT_SIZE};
 const F: u32 = 16;
 /// x86: the frequency count as an index loop, and the segment scan split into a fill phase
 /// and a full-window phase that reads through a slice ending at `end + 8` and takes a new best
-/// as a (cold) branch. Same counts and choices, so the same dictionary. Measured on Ivy Bridge
-/// (P8): the original loops ran 1.05x the baseline's instructions (the `step_by` trip counter, the
-/// window-size compares and a runtime `kd` took registers: the hash multiplier was
-/// rematerialised twice per step); these run 0.83x, at 0.95x its cycles. aarch64 keeps the
-/// original loops (its code is unchanged).
+/// as a (cold) branch. Same counts and choices, so the same dictionary. The plain loops run
+/// out of registers on x86-64 and take more instructions. aarch64 keeps the plain loops.
 const SPLIT_LOOPS: bool = cfg!(target_arch = "x86_64");
 
 /// Dictionary-training parameters. Every setter validates.

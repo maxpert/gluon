@@ -1,4 +1,4 @@
-//! One compaction output, its encoder bytes pinned to simdlz `REVISION` (`59e5575`).
+//! One compaction output, its encoder bytes pinned to simdlz `REVISION` (`4719f1a`).
 //!
 //! A dictionary is trained on the candidates in the first 4 MiB of an output, its prefix. The input
 //! is built so that the samples are the same whatever exactly counts towards those 4 MiB:
@@ -47,7 +47,7 @@ use gluon_storage::table2::{MemSink, Table2Builder, Table2Options};
 use ce_util::*;
 
 /// simdlz's revision the digest was recorded at.
-const REVISION: &str = "59e5575070f2380373c8d749066de4b21b0db933";
+const REVISION: &str = "4719f1adc6d888307eb8e0dac88173fd7b0164ee";
 /// XXH3-64 of the reference table under [`FIXED`].
 const GOLDEN: u64 = 0x863c_e70a_4011_4ac8;
 /// The identity the golden digest is taken under.

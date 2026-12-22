@@ -60,40 +60,33 @@ pub(crate) type OwnRefFn =
 pub(crate) type ExactFn = unsafe fn(&mut Vec<u8>, &[u8], &mut [u8]) -> Result<(), Error>;
 pub(crate) type AppendFn = unsafe fn(&mut Vec<u8>, &[u8], usize, *mut u8) -> Result<(), Error>;
 
-/// aarch64 parse loop: one streak of four probes unrolled (same bytes as the rolled loop; the
-/// rolled one is faster on x86, where the unrolled loop spilled).
+/// aarch64 parse loop: one streak of four probes unrolled (same bytes as the rolled loop; x86
+/// keeps the rolled one, because the unrolled loop spills registers there).
 pub(crate) const UNROLL_PROBES: bool = cfg!(target_arch = "aarch64");
 /// x86 parse: each exit of the search loop (in-block candidate; dictionary tag only) enters its
 /// own copy of the candidate code, with the in-block-candidate flag a constant, and the dictionary
 /// range check (`probe_rest`) moves into that code's dictionary branch (a failed check is a
-/// miss either way: same decisions, same bytes). Measured on Ivy Bridge (P6, nci d16384,
-/// LBR): with one copy, its in-block-candidate test after the two exits merged mispredicted on
-/// ~15% of candidates (the baseline's on 0.2%: history aliasing of the two exit branches, which sit
-/// 4 bytes apart), +15% branch mispredictions per block in all. aarch64 keeps one copy.
+/// miss either way: same decisions, same bytes). With one shared copy on x86, the
+/// in-block-candidate test after the two merged exits mispredicts often. aarch64 keeps one copy.
 pub(crate) const SPLIT_EXITS: bool = cfg!(target_arch = "x86_64");
 /// aarch64 copy-out after a dictionary decode: the level's 32-byte copies; x86 keeps libc
-/// `memcpy` (`rep movsb`, measured faster on Ivy Bridge).
+/// `memcpy` (`rep movsb`, faster on Ivy Bridge).
 pub(crate) const SIMD_COPY_OUT: bool = cfg!(target_arch = "aarch64");
 /// aarch64 decode loop: the plain capacity; x86 hides it from the optimiser (with a constant
 /// capacity LLVM rewrites the cursor as base + index, one more add per update).
 pub(crate) const PLAIN_CAP: bool = cfg!(target_arch = "aarch64");
 /// x86 exact-size decode (`MODE_EXACT`): the sequence whose 4x batch reserve failed is decoded
 /// by `seq_exact` at the failed reserve, inside the batch loop; aarch64 records it and decodes
-/// it after the loop. Measured (P4-exact crate instructions per block): on x86 (callgrind) the
-/// call inside is 0.99x (SSE4.2) and 0.93x (scalar) of the call after; on aarch64 (counters)
-/// it is 1.02x (NEON) and 1.04x (scalar).
+/// it after the loop. Each choice runs fewer instructions per block on its architecture.
 pub(crate) const EXACT_SEQ_IN_LOOP: bool = cfg!(target_arch = "x86_64");
 /// x86 `MODE_UNINIT` in-output offsets 2..=31: the byte-by-byte copy is inlined as a cold loop
 /// instead of called. On x86-64 a value live across a call needs one of the six callee-saved
-/// registers, and the batch keeps more than six live: with the 17 call sites in the loop the
-/// batch spilled the offsets word, the offset cursor and the sequence count. Measured on Ivy
-/// Bridge (`simdlz-gate counters`, P3-append-hot geomean crate / baseline instructions): SSE4.2
-/// 1.057 -> 1.040, scalar 1.061 -> 1.017. aarch64 (ten callee-saved registers) keeps the call.
+/// registers, and the batch keeps more than six live: with calls in the loop it spills the
+/// offsets word, the offset cursor and the sequence count. aarch64 (ten callee-saved registers) keeps the call.
 pub(crate) const INLINE_OVERLAP_BYTES: bool = cfg!(target_arch = "x86_64");
 /// x86 `MODE_UNINIT`: the 4x batch room test compares against the precomputed bound, as the
-/// other modes do, instead of recomputing the distance (aarch64 keeps the distance form, one
-/// value fewer live). On top of `INLINE_OVERLAP_BYTES`, on Ivy Bridge (P3-append-hot geomean
-/// crate / baseline): SSE4.2 instructions 1.040 -> 1.011, cycles 1.046 -> 1.024.
+/// other modes do, instead of recomputing the distance, which costs more instructions and
+/// cycles there (aarch64 keeps the distance form, one value fewer live).
 pub(crate) const UNINIT_ROOM_BOUND: bool = cfg!(target_arch = "x86_64");
 
 impl Kernels {
@@ -154,8 +147,8 @@ pub(crate) trait Simd: Copy + 'static {
     /// Decode loop shape (x86 tuning; the aarch64 levels keep the defaults): bit `1 << MODE`
     /// (`dec::MODE_*`) set bounds that mode's SAFE 4x batch loop (offsets checked) by the token
     /// end pointer instead of a sequence count, which frees the count's register (or its stack
-    /// slot and the reload) across the batch. Same bytes, same checks. Per level and mode
-    /// because Ivy Bridge measured it both ways (see the level impls).
+    /// slot and the reload) across the batch. Same bytes, same checks. Set per level and mode,
+    /// because it speeds up some and slows down others.
     const DEC_TOKEN_END_SAFE: u8 = 0;
     /// As `DEC_TOKEN_END_SAFE`, for the FAST 4x loop (offsets past the floor check).
     const DEC_TOKEN_END_FAST: u8 = 0;

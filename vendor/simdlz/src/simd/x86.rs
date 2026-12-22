@@ -41,20 +41,13 @@ pub(crate) static AVX2: Kernels = kernels_of!(Isa::Avx2, avx2);
 
 impl Simd for Sse42 {
     const CMP_W: usize = 16;
-    // DEC_OFF_LOADS: one load per sequence instead of the batch's offsets word. The word cost
-    // a register across the batch: in MODE_UNINIT it was spilled (stored and reloaded every
-    // batch, reloaded in the escape paths), and extracting offsets 1..3 took 2-3 instructions
-    // each against one load. Measured on Ivy Bridge (`simdlz-gate counters`, crate / baseline,
-    // worst-cell cycles, median of 3 runs): P1-into-hot 1.019 -> 0.993, P2-ref 1.031 -> 0.995,
-    // P3-append-hot 1.028 -> 0.993, P4-into-hot 1.029 -> 0.992; instructions per block
-    // -3.5% (MODE_PAD) and -3.7% (MODE_UNINIT, callgrind). Also loading each token byte on its
-    // own cut instructions 5% more but not cycles (worst cells 1.00-1.01): not taken.
+    // DEC_OFF_LOADS: one load per sequence instead of the batch's offsets word. The word costs
+    // a register across the batch (in MODE_UNINIT it is spilled), and extracting offsets 1..3
+    // takes 2-3 instructions each against one load.
     const DEC_OFF_LOADS: bool = true;
-    // DEC_TOKEN_END_SAFE / _FAST: none. Measured on Ivy Bridge (crate / baseline cycles): in
-    // MODE_UNINIT the token end cost 3% (P3-append-hot geomean 1.02 -> 1.05); in MODE_PAD's FAST
-    // loop 1-3% on the 64 KiB dictionary cells; in MODE_PAD's SAFE loop alone it moved single
-    // cells by +-2% between builds with no net gain (P1-into-hot / P2-ref geomean 0.99 / 0.99
-    // either way). AVX2 takes the SSE4.2 choice (no AVX2 machine measured).
+    // DEC_TOKEN_END_SAFE / _FAST: none. Bounding the loops by the token end instead of the
+    // sequence count is slower or no faster with SSE4.2. AVX2 uses the SSE4.2 choice and its
+    // speed has not been measured.
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {
         // SAFETY: the caller guarantees 16 readable bytes at a and b; loadu has no alignment
@@ -188,7 +181,7 @@ impl Simd for Sse42 {
 
 impl Simd for Avx2 {
     const CMP_W: usize = 32;
-    // The SSE4.2 choice (no AVX2 machine measured).
+    // AVX2 uses the SSE4.2 choice and its speed has not been measured.
     const DEC_OFF_LOADS: bool = true;
     #[inline(always)]
     unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize {

@@ -37,7 +37,7 @@
 //! Packed values are real: `varint raw_len` then one simdlz block v1, written with simdlz directly
 //! ([`pack`]) and the fixed dictionary [`dict_bytes`]. The encoder is deterministic per pinned
 //! simdlz revision, so goldens that hold packed bytes are tied to `vendor/simdlz/REVISION`
-//! (`59e5575`).
+//! (`4719f1a`).
 
 #![allow(dead_code, unused_imports)]
 
