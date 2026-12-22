@@ -298,7 +298,7 @@ db.close().unwrap();
 ## Limits and known gaps
 
 - A value can be at most `64 MiB`. Values above `65_536` bytes are not compressed.
-- The on-disk format is not frozen. No release has been made, and older development builds cannot read interleaved or compressed tables.
+- The on-disk format is frozen as described in [FORMAT.md](FORMAT.md), but no release has been made. Development builds from before the freeze may not read these tables.
 - The only codec is `Simdlz`. There is no stronger codec for the bottom level.
 - Only one corpus, `gh-all`, at 1M keys, on one machine with NEON, backs the size figure and the defaults [CE, i15]. Other corpora, 10M keys and x86 are [not measured]. The AVX2 code has never run.
 - Reverse scans, a full scan through one iterator and a mixed point-and-scan workload have not been timed on the layout [not measured].
