@@ -2,7 +2,8 @@
 //! supports (iterated inside each test), `validate_key_page` (K4 at page
 //! level) and `KeyPageView::parse_with_kernels` (the in-place reader)
 //! accept exactly the key pages G1's `parse_key_page` accepts, and reject
-//! the others with `Error::Corruption`, never a panic, allocating at most
+//! the others with `Error::Corruption` (for a newer build's page
+//! `UnsupportedVersion`, slice FMT-A), never a panic, allocating at most
 //! [`ALLOC_MAX`] bytes per call. When all accept, the view reads the same
 //! entries as G1.
 //!
@@ -153,12 +154,9 @@ fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &dyn Fn() -> St
                     assert_eq!(&view.entry(i), e, "{}: level {lv}: entry {i}", what());
                 }
             }
-            (Err(_), Err(_)) => assert!(
-                is_corruption(&w),
-                "{}: level {lv}: view: {:?}",
-                what(),
-                w.as_ref().map(|_| ())
-            ),
+            (Err(e), Err(_)) => {
+                fmta_util::check_refusal(e, newer, &format!("{}: level {lv}: view", what()));
+            }
             _ => panic!(
                 "{}: level {lv}: the view says {:?}, G1 says {:?}",
                 what(),

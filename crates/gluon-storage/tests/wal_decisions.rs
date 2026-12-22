@@ -257,11 +257,19 @@ fn expect_unsupported(r: gluon_storage::Result<Recovered>, n: u64, ctx: &str) {
 }
 
 /// Slice FMT-A: the variants of [`bad_headers`] and [`bad_records`] that are
-/// another build's: an unknown version, kind, flag or op.
+/// another build's: an unknown version, kind, flag or op and, by ruling 5, a
+/// non-zero reserved field or a keyspace other than 0.
 fn unsupported(what: &str) -> bool {
-    ["flags", "record flags", "version", "unknown op"]
-        .iter()
-        .any(|p| what.starts_with(p))
+    [
+        "flags",
+        "record flags",
+        "version",
+        "unknown op",
+        "reserved",
+        "keyspace",
+    ]
+    .iter()
+    .any(|p| what.starts_with(p))
 }
 
 fn expect_corruption(r: gluon_storage::Result<Recovered>, ctx: &str) {

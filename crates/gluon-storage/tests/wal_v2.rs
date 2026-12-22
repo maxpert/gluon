@@ -2201,9 +2201,11 @@ fn malformed_or_oversized_op3_is_refused_and_a_bad_record() {
     }
     w.append(1, &batch(&[range(b"a", Some(b"b"))]))
         .unwrap_or_else(|e| panic!("control: a well-formed op 3: {e}"));
-    // Slice FMT-A: an unknown op in an authentic record is another build's,
-    // not a bad record (`wal_decisions.rs`, "unknown op").
-    for (what, body) in cases.into_iter().filter(|(what, _)| *what != "op 4") {
+    // Slice FMT-A: an unknown op or (ruling 5) a keyspace other than 0 in an
+    // authentic record is another build's, not a bad record
+    // (`wal_decisions.rs`, "unknown op" and "keyspace 1").
+    let newer = ["op 4", "keyspace 1"];
+    for (what, body) in cases.into_iter().filter(|(what, _)| !newer.contains(what)) {
         bad_at_recovery(what, body, true);
     }
 }

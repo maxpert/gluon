@@ -515,7 +515,10 @@ pub fn judge_index(
             }
         }
         (Ok(_), Err(Error::Corruption(_))) if !children => {}
-        (Err(_), Err(Error::Corruption(_))) => {}
+        (Err(_), Err(_)) => {
+            let newer = fmta_util::newer_page(page, page_no, ictx.object_id, ictx.seed, 2);
+            want_refusal(&got, newer, &at);
+        }
         _ => panic!(
             "{}: got {:?}, the reference says {:?} (children {children})",
             at(),

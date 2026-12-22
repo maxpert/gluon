@@ -1045,9 +1045,10 @@ fn zeroed_record_before_the_tail_is_corruption() {
 }
 
 /// A final record whose `hcheck` verifies is never a torn tail when its
-/// frame is wrong (maintainer reading 1 on the round-1 red): a bad type,
-/// non-zero reserved bytes or an unexpected index there is corruption, even
-/// when the payload is cut short.
+/// frame is wrong (maintainer reading 1 on the round-1 red): non-zero
+/// reserved bytes or an unexpected index there is corruption, and a type
+/// other than 1 is another build's (slice FMT-A, ruling 5), even when the
+/// payload is cut short: `hcheck` covers the type.
 #[test]
 fn final_record_with_authentic_but_bad_frame_is_corruption() {
     let (base, _) = manifest(9, &[base_snapshot()]);
@@ -1065,7 +1066,12 @@ fn final_record_with_authentic_but_bad_frame_is_corruption() {
         for cut in [0, 1] {
             let mut b = base.clone();
             b.extend_from_slice(&r[..r.len() - cut]);
-            expect_corruption_untouched(&build_store(9, &b), &format!("{what}, cut {cut}"));
+            let refused = if ["type 2", "type 0"].contains(&what) {
+                expect_unsupported_untouched
+            } else {
+                expect_corruption_untouched
+            };
+            refused(&build_store(9, &b), &format!("{what}, cut {cut}"));
         }
     }
     // Control: the right frame recovers, and cut short it is a torn tail.

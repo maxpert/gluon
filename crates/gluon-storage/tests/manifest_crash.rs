@@ -2112,8 +2112,10 @@ fn header_with_valid_checksum_but_bad_magic_or_version_is_refused() {
     }
 }
 
+/// Slice FMT-A (ruling 5): an authentic record of another type is another
+/// build's.
 #[test]
-fn record_type_other_than_1_is_corruption() {
+fn record_type_other_than_1_is_unsupported() {
     let snap = golden_snapshot();
     for rtype in [0u8, 2, 0xFF] {
         let payloads = vec![
@@ -2122,7 +2124,7 @@ fn record_type_other_than_1_is_corruption() {
             (1, payload(&[LogNumber(11)])),
         ];
         let m = manifest_raw(9, &payloads);
-        expect_corruption_untouched(&build_store(9, &m.bytes), &format!("record type {rtype}"));
+        expect_unsupported_untouched(&build_store(9, &m.bytes), &format!("record type {rtype}"));
     }
 }
 
