@@ -914,8 +914,8 @@ fn l0_of_deletes(db: &Db, n: u64, seed: u64, every: u64, ctx: &str) {
 /// - flush - compaction`, 0 at the defaults; whatever the carry needs
 /// beyond it is borrowed). Then the flush runs beside it on another thread
 /// (`run_background_once`); sampled at its table's create, appends and
-/// sync, and at the compaction's, the background share stays within its
-/// limit and the total within the budget.
+///   sync, and at the compaction's, the background share stays within its
+///   limit and the total within the budget.
 ///
 /// That the share stays within its limit is a guard only: the builders'
 /// actual use at these sizes stays far below their terms (each term counts

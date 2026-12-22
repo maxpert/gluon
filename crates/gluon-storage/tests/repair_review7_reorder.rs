@@ -22,9 +22,9 @@
 //!    the post-commit pass of `retire_old_wal`.
 //! 2.
 //!    [`g3_reordered_open_step9_wal_removals_then_rebuild_matches_the_reference`]:
-//!    `Db::open`'s removal of segments below its floor, on a store whose
-//!    committed repair stopped its pass on an EIO, for the EIO on each segment
-//!    of `j..=T` in turn.
+//!       `Db::open`'s removal of segments below its floor, on a store whose
+//!       committed repair stopped its pass on an EIO, for the EIO on each segment
+//!       of `j..=T` in turn.
 //!
 //! **The sweep** (both tests). The run (the repair, or the open) is first
 //! recorded through a `HookFs` on a fork. Every event that removes or
@@ -58,8 +58,8 @@
 //!   + 1` (it was issued, the next event fails), for every post-commit removal
 //!   or rename away of a `wal/` file, not only those of `j..=T`: the moves of
 //!   the segments below `j` are part of the pass too. Event indices come from
-//!   a recorded run of the same code; each cut checks it hit the recorded
-//!   event.
+//!     a recorded run of the same code; each cut checks it hit the recorded
+//!     event.
 //! - **Which operations vary:** only the pending `wal/` operations (a rename
 //!   out of `wal/` is one, although `SimFs` logs it against its target
 //!   directory). Every other pending operation is kept. Prefixes are included

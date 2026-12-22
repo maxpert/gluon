@@ -9,15 +9,15 @@
 //! - [`gb2_against_gb1_build_and_parse_bound`] (a bound):
 //!   `GB2` build and parse at every level against `GB1`, interleaved A/B,
 //!   judged by the median of per-round ratios at the best level. Fails,
-//! naming the cells, when a cell is over 1.0.
+//!   naming the cells, when a cell is over 1.0.
 //! - [`page_stage_ns_per_level`] (a report): ns per page for the full
 //!   validation (`validate_key_page`) and the view's parse, and ns per search
 //!   for the page seek (`seek`) and the point search (`get`), each level
 //!   against scalar. The kernel-only report is `gluon-simd/tests/g2_bench.rs`.
 //! - [`t1_tie_min_fill_search_cost`] (a report): ns per cached `get` and per
 //!   seek on shape 3 at 16, 32 and 64 keys per entity,
-//! `tie_min_fill` 0, 75 and 100, per level. It says whether seeks at 75 cost
-//! over 1.5× those at 0 and never fails on it.
+//!   `tie_min_fill` 0, 75 and 100, per level. It says whether seeks at 75 cost
+//!   over 1.5× those at 0 and never fails on it.
 //! - [`runvalue_fast_path_question`] (a report): on key-only pages at `C` = 0,
 //!   ns per point search with its value location through the view (`get` +
 //!   `value`), and a model of the step a fast path would change, with and

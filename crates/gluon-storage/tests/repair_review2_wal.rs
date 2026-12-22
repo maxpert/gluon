@@ -420,7 +420,7 @@ fn manifest_lost_damaged_lowest_segment_is_lost() {
         "test bug: {ctx0}: no chain was found from a later floor (records merged 0); report \
          {r:?}"
     );
-    assert_counts(&r, &d, total, &format!("{ctx0}"));
+    assert_counts(&r, &d, total, &ctx0.to_string());
 
     per_seed(
         &seeds(4),

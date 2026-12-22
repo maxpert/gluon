@@ -21,7 +21,7 @@
 //!   their count is at most `9 + ceil(pages / 64) + tables` per source.
 //!   Without the restart, every read after the hint is spent would hold one
 //!   group (`hint_groups(_, _, 0)` = 1): one read per group.
-//! - [`a_level_hands_yielded_and_read_size_to_the_next_table`]: a
+//! - `a_level_hands_yielded_and_read_size_to_the_next_table`: a
 //!   level of 64 KiB tables, dense (8-byte values) then sparse (400-byte
 //!   values); a scan of 300 entries that starts in the last groups of a
 //!   table spans several. The reads on every table it touches are the

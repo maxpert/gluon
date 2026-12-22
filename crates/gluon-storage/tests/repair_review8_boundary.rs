@@ -19,7 +19,7 @@
 //!    - [`rv8_repair_native_syncdir_eio_then_open_then_power_loss`], the
 //!      `SimFs`-native `SyncDir` fault after the first post-commit removal in
 //!      repair's pass, then a strict open, then a power loss;
-//!    - [`rv8_open_step9_native_syncdir_eio_then_reopen_then_power_loss`]: a
+//!    - `rv8_open_step9_native_syncdir_eio_then_reopen_then_power_loss`: a
 //!      committed repair whose pass stopped on an EIO removing `T`, an open
 //!      whose first sync of `wal/` after it removes an old segment fails
 //!      natively, a reopen, then a power loss.

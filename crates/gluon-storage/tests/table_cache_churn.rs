@@ -19,8 +19,8 @@
 //!   for one boundary `s` with `lb <= s <= ub`: no error, no stale read (a
 //!   state before `lb`), no wrong data. Scans use large limits, so one scan
 //!   walks many tables of an old version while compactions delete them:
-//! a reader that still holds a deleted table reads on through the `Arc` it
-//! holds, with no error and no wrong data.
+//!   a reader that still holds a deleted table reads on through the `Arc` it
+//!   holds, with no error and no wrong data.
 //! - **Snapshots.** A reader holds a snapshot across many later writes,
 //!   flushes and compactions; every `get_at` and `scan_at` at it must
 //!   equal `state(seq)` exactly.

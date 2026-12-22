@@ -32,7 +32,7 @@
 //! - [`staged_point_misses_return_the_same_bytes`]: a page read through
 //!   `read_frame` has the bytes of the file.
 //! - [`staged_grows_by_one_per_single_page_miss`]: `staged` grows on misses.
-//! - [`with_every_slot_held_reads_go_direct_and_count_staging_full`]: with
+//! - `with_every_slot_held_reads_go_direct_and_count_staging_full`: with
 //!   every slot held, the read still succeeds, through the direct path, and
 //!   `staging_full` counts it.
 //! - [`a_failed_read_recycles_the_frame_and_frees_the_slot`]: a failed read

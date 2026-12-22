@@ -11,10 +11,10 @@
 //!
 //! 1.
 //!    [`open_cut_at_each_leftover_removal_then_rebuild_matches_the_reference`]:
-//!    a strict `Db::open` removes them as segments below its floor. If it
-//!    removed them in ascending order, `j` first, a cut after it would leave
-//!    `w → T → … → j + 1`, a chain that a `rebuild_manifest` repair would take
-//!    from floor `j + 1`.
+//!       a strict `Db::open` removes them as segments below its floor. If it
+//!       removed them in ascending order, `j` first, a cut after it would leave
+//!       `w → T → … → j + 1`, a chain that a `rebuild_manifest` repair would take
+//!       from floor `j + 1`.
 //! 2. [`rerun_cut_at_each_leftover_move_then_rebuild_matches_the_reference`]:
 //!    a rerun of the repair (manifest path) moves them into `lost/` after its
 //!    own commit, and must not go in ascending order either.

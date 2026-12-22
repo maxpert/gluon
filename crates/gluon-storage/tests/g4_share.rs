@@ -1,7 +1,7 @@
 //! **`Options::key_page_share`** (percent, default 50, valid `0..=100`).
 //!
 //! - **Default and validation:** `Options::default().key_page_share` is
-//! 50; an open with 101, 150 or 255 is
+//!   50; an open with 101, 150 or 255 is
 //!   `InvalidArgument`; 0, 1, 50, 99 and 100 open.
 //! - **At 0% nothing is protected:** no protected charge, and the
 //!   workload of `g4_priority.rs` (key pages of 20% of the cache, then a

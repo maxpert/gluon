@@ -14,8 +14,8 @@
 //!    whose sync of `wal/` right after that removal fails with EIO.
 //! 2.
 //!    [`a_sync_that_cannot_run_after_a_removal_reports_it_and_stops_the_pass`].
-//!    A repair whose post-commit sync of `lost/` fails before the first
-//!    removal from `wal/` (no source directory is synced after that).
+//!       A repair whose post-commit sync of `lost/` fails before the first
+//!       removal from `wal/` (no source directory is synced after that).
 //!
 //! The check, for the removal `r` of `wal/<x>` whose sync failed or did
 //! not run:

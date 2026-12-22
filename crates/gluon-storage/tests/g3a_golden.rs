@@ -6,13 +6,13 @@
 //!
 //! 1. every SIMD level builds the same bytes, equal to the reference writer;
 //! 2. the group and large regions equal the checked-in page-level golden page hashes
-//!   (`tests/golden/gb2/<case>.txt`), so the table wraps exactly the pages
-//!   those files pin;
+//!    (`tests/golden/gb2/<case>.txt`), so the table wraps exactly the pages
+//!    those files pin;
 //! 3. the table reads back as the input;
 //! 4. the bytes equal the checked-in golden file:
-//!   `tests/golden/gtb2/<case>.gtb`, the whole object, for most cases;
-//!   `tests/golden/gtb2/<case>.txt`, a per-page XXH3-64 list (seed 0) with the
-//!   section of each page, for the two big ones, G-cap and G-large.
+//!    `tests/golden/gtb2/<case>.gtb`, the whole object, for most cases;
+//!    `tests/golden/gtb2/<case>.txt`, a per-page XXH3-64 list (seed 0) with the
+//!    section of each page, for the two big ones, G-cap and G-large.
 //!
 //! A reader test opens each checked-in `.gtb` and compares every entry with
 //! the input, so a file written on one architecture is read on the other.

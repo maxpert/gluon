@@ -1634,11 +1634,11 @@ fn r1_then_unsynced_d() -> (Vec<u8>, (usize, usize)) {
 /// A record is proof that earlier bytes were synced only if its seq is greater
 /// than the last good seq (`candidate_at`'s `seq < min_seq.max(1)`): R1 (seq
 /// 1) is synced, D (seq 2) is torn, and after D lies a record V whose
-/// `head_check` and checksum verify, whose `synced_end` is its own offset
-/// (past D), but whose seq is not greater than the last good seq (1, or 0). V
-/// is no proof: D is a tear. D is torn in its body (its header intact: the
-/// scan starts at D's end) or in its header (zeroed: the scan starts after D's
-/// first byte).
+///    `head_check` and checksum verify, whose `synced_end` is its own offset
+///    (past D), but whose seq is not greater than the last good seq (1, or 0). V
+///    is no proof: D is a tear. D is torn in its body (its header intact: the
+///    scan starts at D's end) or in its header (zeroed: the scan starts after D's
+///    first byte).
 ///
 /// V carries this segment's seeds, or seeds bound to no segment. The control,
 /// last: the same V with seq 2 (the seq D should have had) and this segment's

@@ -12,12 +12,12 @@
 //!   rounds of one get of each hot page followed by 5 pages never seen again.
 //!   Limits: at most the model's 12,000 (the one-hit pages alone, compulsory)
 //!   + 1% (12,120), and at most 0.90 × CLOCK's 14,365 (12,928). This case
-//!   exists for the canary: on the YCSB C trace, removing promotion out of the
-//!   small FIFO (`S3fifoNeverPromotes`) costs nothing measurable (the model
-//!   gives 267,843 misses, within 0.1% of `s3fifo`), because hot pages reach
-//!   main through the ghost anyway. Here a hot page's reuse distance (288
-//!   gets) is beyond the ghost's memory (about 109 keys), so only promotion
-//!   keeps the hot set: the model without it misses 13,350.
+//!     exists for the canary: on the YCSB C trace, removing promotion out of the
+//!     small FIFO (`S3fifoNeverPromotes`) costs nothing measurable (the model
+//!     gives 267,843 misses, within 0.1% of `s3fifo`), because hot pages reach
+//!     main through the ghost anyway. Here a hot page's reuse distance (288
+//!     gets) is beyond the ghost's memory (about 109 keys), so only promotion
+//!     keeps the hot set: the model without it misses 13,350.
 //!
 //! The ghost's charge shrinks each shard's data room; the model does not
 //! charge it. At 120 pages a shard (one page less) the `s3fifo` model misses

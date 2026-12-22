@@ -8,7 +8,7 @@
 //! - **Cache off** ([`cache_off_simfs`], [`cache_off_stdfs_uncached`]): the same.
 //! - **While the cache fills** ([`while_the_cache_fills_a_miss_allocates_at_most_2_per_page_admitted`]):
 //!   at most 2 allocations per page admitted besides the value (a guard:
-//! the bound for coalesced reads too).
+//!   the bound for coalesced reads too).
 //! - **Live heap** ([`live_heap_after_10000_gets_grows_by_at_most_spare_pages_frames`]):
 //!   after 10,000 `get`s (cache full, and cache off) the live heap has
 //!   grown by at most `SPARE_PAGES` frames of `PAGE_CHARGE` bytes (a
