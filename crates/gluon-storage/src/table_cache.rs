@@ -1261,7 +1261,7 @@ impl TableCache {
     /// holders (the `Arc`'s count, as [`TableCache::make_room`]'s steps
     /// read it): a resident counts once its last reader lets go, with no
     /// demotion or eviction needed first. The walk is over the metadata
-    /// ring under the cache lock (a leaf); `Core::refusal_holds` takes it
+    /// ring under the cache lock (a leaf); `Core::room_is_back` takes it
     /// only while a carry refusal is recorded and the counters alone show
     /// too little room.
     pub(crate) fn idle_bytes(&self, enough: u64) -> u64 {
@@ -3044,6 +3044,12 @@ impl TableHandle {
         // Loaded as `table` loads (no promotion: a compaction's input or a
         // scan's level source takes only the list).
         Ok(self.table()?.table.range_dels().cloned())
+    }
+
+    /// Slice RD-1: the metadata bytes the table holds while its handle
+    /// lives: its charge if it is pinned, else 0 (it can be evicted).
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        self.pin.get().map_or(0, |t| t.charged())
     }
 
     /// [`LoadedTable::get`] through [`TableHandle::with`].

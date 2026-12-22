@@ -216,6 +216,7 @@ assert!(copy.verify()?.is_clean());
 | `stalls.*.time_ns` grows | Writes were stopped for that long in all. `count` says how often. | See the causes below. |
 | `compaction_backlog_bytes` keeps growing | Compaction does not keep up with the writes. An L0 stall follows. | Write more slowly. |
 | `retention.oldest_snapshot_behind` keeps growing | A `Snapshot` is held too long. Every version it can read stays on disk, so space and compaction work grow. | Drop the snapshot. |
+| Every write returns `OverBudget`, naming the range tombstones of L0 | The range deletes in L0 (or in one deeper table) are more than one compaction can hold in memory, and moving tables down did not help. Nothing is lost and reads work. It takes a small `memory_budget` or `metadata_limit`, very long keys, or overlapping range deletes with a `Snapshot` held. | Drop old snapshots and any long-lived iterators, then write again or call `compact_all`. If it stays, open the store with a larger `memory_budget`. |
 | `retention.obsolete_table_bytes` stays above 0 | An iterator is held too long. It keeps files that a compaction has already replaced. | Drop the iterator. |
 | `Db::bad_tables()` is not empty | A compaction found these tables damaged and set them aside. | Run `gluon-fsck --repair`. |
 | `background.newer_tables` is above 0 | A newer version of Gluon wrote these tables. They are not damaged, but this version cannot compact them. | Open the store with the newer version. |

@@ -208,6 +208,58 @@ pub(crate) fn pick_level(v: &Version, level: usize) -> Option<Pick> {
     })
 }
 
+/// `table` of `level` (at least 1) and the tables of `level + 1` it overlaps.
+pub(crate) fn pick_table(v: &Version, level: usize, table: &Arc<TableHandle>) -> Pick {
+    let range = handle_bounds(table);
+    let lower = v
+        .levels
+        .get(level + 1)
+        .map(|l| overlapping(l, range.smallest, range.query_end()))
+        .unwrap_or_default();
+    Pick {
+        level,
+        upper: vec![Arc::clone(table)],
+        lower,
+    }
+}
+
+/// Slice RD-1: the tables whose move one level down can let `pick`, refused
+/// at the range tombstone carry, fit later, in the order to try them.
+///
+/// - Its lower inputs that hold fragments: `pick` then meets fewer.
+/// - For a pick of a whole level below L0 (`split`), its upper inputs
+///   instead, those with fragments first: moved one at a time they do the
+///   pick's work. L0's tables overlap, so they only move together.
+///
+/// None when they are in the deepest level.
+pub(crate) fn relief_picks<'a>(
+    v: &'a Version,
+    pick: &'a Pick,
+    split: bool,
+) -> impl Iterator<Item = Pick> + 'a {
+    let split = split && pick.level > 0;
+    let (level, tables) = if split {
+        (pick.level, &pick.upper)
+    } else {
+        (pick.level + 1, &pick.lower)
+    };
+    let with = |rd: bool| tables.iter().filter(move |t| t.meta.rd.is_some() == rd);
+    with(true)
+        .chain(with(false).filter(move |_| split))
+        .filter(move |_| level + 1 < MAX_LEVELS)
+        .map(move |t| pick_table(v, level, t))
+}
+
+/// Slice RD-1: the range tombstone fragments of `pick`'s inputs, by their
+/// manifest records.
+pub(crate) fn fragments(pick: &Pick) -> u64 {
+    pick.upper
+        .iter()
+        .chain(&pick.lower)
+        .filter_map(|t| t.meta.rd)
+        .fold(0, |n, rd| n.saturating_add(u64::from(rd.fragments)))
+}
+
 /// The compaction a trigger asks for, if any: L0 by count first, then the
 /// shallowest level over its target size. `pointers[n]` is the bounds of
 /// the last table compacted out of level n (`None` if none was); the next
@@ -245,19 +297,7 @@ pub(crate) fn pick_triggered(
             _ => 0,
         };
         for k in 0..tables.len() {
-            let i = (first + k) % tables.len();
-            let upper = vec![Arc::clone(&tables[i])];
-            let range = handle_bounds(&tables[i]);
-            let lower = v
-                .levels
-                .get(level + 1)
-                .map(|l| overlapping(l, range.smallest, range.query_end()))
-                .unwrap_or_default();
-            let p = Pick {
-                level,
-                upper,
-                lower,
-            };
+            let p = pick_table(v, level, &tables[(first + k) % tables.len()]);
             if !refused(&p) {
                 return Some(p);
             }
@@ -790,8 +830,9 @@ pub(crate) struct Refused {
     /// borrowable plus fallback, its own charge included), measured after
     /// the borrow evicted what it could.
     pub room: u64,
-    /// The most room a carry can ever have: the borrow cap within the
-    /// metadata share's limit, plus the fallback ([`carry_most`]).
+    /// The most room this carry can ever have: the borrow cap within the
+    /// metadata share's limit, plus the fallback ([`carry_most`]), less
+    /// (slice RD-1) what the pick's own pinned tables keep of it.
     pub most: u64,
 }
 
@@ -873,7 +914,12 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         .collect();
     lists_of(&lower, &mut lists).map_err(|(e, n)| input_error(pick, e, Some(n)))?;
     // The carry first: a refusal must come before any output exists.
-    let mut carry = match gather(job, lists)? {
+    let own = pick
+        .upper
+        .iter()
+        .chain(&pick.lower)
+        .fold(0u64, |n, t| n.saturating_add(t.pinned_bytes()));
+    let mut carry = match gather(job, lists, own)? {
         Ok(c) => c,
         Err(refused) => return Ok(Ran::Refused(refused)),
     };
@@ -1901,10 +1947,13 @@ fn skips(job: &Job<'_>, pick: &Pick, uppers: &[Arc<FragList>]) -> Vec<bool> {
 ///
 /// `lists` are the inputs' non-empty lists: the upper inputs', then those
 /// of the lower inputs not skipped (slice 049e §2.4: a skipped input's
-/// list is not in `M`).
+/// list is not in `M`). `own`: the metadata bytes the pick's own pinned
+/// tables hold (slice RD-1): no one else can give them back, so a carry that
+/// needs them is not short of room others hold.
 fn gather(
     job: &Job<'_>,
     lists: Vec<Arc<FragList>>,
+    own: u64,
 ) -> Result<std::result::Result<Option<Carry>, Refused>> {
     if lists.is_empty() {
         return Ok(Ok(None));
@@ -1917,7 +1966,10 @@ fn gather(
     let (keep, cap) = carry_terms(limit, builder, rd);
     let mut charge = CarryCharge::new(ledger, Some(job.tables), keep, cap);
     let borrow = charge.borrow_cap();
-    let most = carry_most(ledger, builder, rd);
+    let kept = cap
+        .min(meta_limit)
+        .saturating_sub(cap.min(meta_limit.saturating_sub(own)));
+    let most = carry_most(ledger, builder, rd).saturating_sub(kept);
     let mut held = 0u64;
     // Narrow re-review, M1: a refusal records the carry's whole charge at
     // the step refused (`need`) and the room it had then (`room`, its own

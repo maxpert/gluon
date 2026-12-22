@@ -134,6 +134,7 @@
 //! [`Error::ReadOnly`].
 
 pub use crate::page::ValueLayout;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -1384,12 +1385,11 @@ struct BgState {
     shutdown: bool,
     /// The first error of a worker thread, for [`Db::close`].
     error: Option<Error>,
-    /// Slice 049d (decision 3): the last compaction refused at the range
-    /// tombstone carry. A triggered pick is not retried while it holds
-    /// ([`Core::refusal_holds`]): the version is the one it was picked
-    /// from, `compaction_oldest()` has not risen, and (narrow re-review,
-    /// M1) the carry's room is still below its need.
-    refused: Option<Refusal>,
+    /// Slice 049d (decision 3), slice RD-1: the compactions refused at the
+    /// range tombstone carry, at most one per pick ([`Refusal::same`]).
+    /// While one stands [`Core::next_step`] moves tables down in its place.
+    /// Emptied when L0's compaction installs. In memory only.
+    refused: Vec<Refusal>,
     /// Slice 059b (§2.2): the tables a compaction found corrupt while it
     /// read them as inputs, by file number: isolated (kept as they are,
     /// reported, kept out of compaction). In memory only, empty at open;
@@ -1410,21 +1410,72 @@ struct BgState {
     bad_counted: Option<std::sync::Weak<Version>>,
 }
 
-/// Slice 049d (decision 3): a compaction refused at the carry: the version
-/// it was picked from (weak: it holds none of the tables), the `oldest` it
-/// ran with, and (narrow re-review, M1) what the carry was short of.
+/// Slice 049d (decision 3): a compaction refused at the carry: what it was,
+/// the `oldest` it ran with, and (narrow re-review, M1) what the carry was
+/// short of.
 #[derive(Debug)]
 struct Refusal {
-    version: std::sync::Weak<Version>,
+    /// The level of its upper inputs.
+    level: usize,
+    /// Its one upper table, or `None` for a pick of the whole level (L0's
+    /// always, and `Want::Level`).
+    table: Option<u64>,
+    /// The file numbers of its inputs, upper then lower.
+    inputs: Vec<u64>,
+    /// The fragments of its inputs.
+    fragments: u64,
+    /// The newest seq in its inputs: an `oldest` that rises above it
+    /// changes nothing for them.
+    newest: Seq,
     oldest: Seq,
     /// The carry's whole charge at the step refused (`u64::MAX`: no room
     /// can do).
     need: u64,
     /// The room it had at the refusal (borrowable plus fallback).
     room: u64,
-    /// Whether `need` is within the most room a carry can have: the
+    /// Whether `need` is within the most room this carry can have: the
     /// shortage was others' (`compaction::Refused::transient`).
     transient: bool,
+}
+
+impl Refusal {
+    /// `job`, not refused yet.
+    fn of(job: &CompactionJob) -> Refusal {
+        let inputs = || job.pick.upper.iter().chain(&job.pick.lower);
+        Refusal {
+            level: job.pick.level,
+            table: job.table,
+            inputs: inputs().map(|t| t.meta.number).collect(),
+            fragments: compaction::fragments(&job.pick),
+            newest: inputs()
+                .map(|t| t.meta.max_seq.max(t.meta.rd.map_or(0, |rd| rd.max_seq)))
+                .max()
+                .unwrap_or(0),
+            oldest: 0,
+            need: 0,
+            room: 0,
+            transient: false,
+        }
+    }
+
+    /// Whether this is about the pick of `table` (`None`: all) of `level`.
+    fn same(&self, level: usize, table: Option<u64>) -> bool {
+        self.level == level && self.table == table
+    }
+
+    /// Whether `pick` has other inputs than the ones refused.
+    fn changed(&self, pick: &Pick) -> bool {
+        let now = pick.upper.iter().chain(&pick.lower).map(|t| t.meta.number);
+        !now.eq(self.inputs.iter().copied())
+    }
+
+    /// Slice RD-1: what the carry of `pick`, the refused pick as it is now,
+    /// needs, by its share of the fragments refused. An estimate: the retry
+    /// is admitted by its real charge.
+    fn need_now(&self, pick: &Pick) -> u64 {
+        let n = u128::from(self.need) * u128::from(compaction::fragments(pick));
+        u64::try_from(n / u128::from(self.fragments.max(1))).unwrap_or(u64::MAX)
+    }
 }
 
 impl BgState {
@@ -1445,9 +1496,12 @@ impl BgState {
 #[derive(Debug)]
 struct CompactionJob {
     pick: Pick,
-    /// The version the pick was made from (slice 049d: a refusal records
-    /// it; weak, so the job holds no table beyond its inputs).
-    version: std::sync::Weak<Version>,
+    /// Slice RD-1: the pick's one upper table, or `None` for a pick of the
+    /// whole level ([`Refusal::table`]).
+    table: Option<u64>,
+    /// Slice RD-1: this is the compaction that was wanted, not a table
+    /// moved down to make room for it ([`Core::next_step`]).
+    asked: bool,
     /// No level below the output holds data (see `compaction::Job`). Only
     /// compactions change the levels below L0, and one runs at a time, so
     /// this stays true until the job commits.
@@ -4616,7 +4670,7 @@ impl Db {
                 flushed: 0,
                 shutdown: false,
                 error: None,
-                refused: None,
+                refused: Vec::new(),
                 bad: BTreeMap::new(),
                 newer: BTreeMap::new(),
                 bad_counted: None,
@@ -4774,6 +4828,19 @@ impl Db {
     /// with `start >= e` (`Some(b"")` included), or a bound longer than
     /// 1,024 bytes. Nothing is written then, and the store is not
     /// poisoned.
+    ///
+    /// **How many a store holds (slice RD-1).** There is no limit on the
+    /// total: when a compaction cannot take in the range deletes of its
+    /// inputs at once, the engine first moves tables further down, one at a
+    /// time, and writes wait for that as for any compaction. What must fit
+    /// the memory of one compaction is the range deletes of L0, or of one
+    /// deeper table. With the default options and short bounds, deletes that
+    /// do not overlap fit (500,000 measured with a [`Snapshot`] held). With
+    /// a small `memory_budget` or `metadata_limit`, very long bounds, or
+    /// many deletes that overlap while a snapshot is held, they may not: in
+    /// `Threads` and `Manual` modes every write then returns `OverBudget`
+    /// once L0 is at `l0_stop_trigger`, nothing is lost, and reads go on.
+    /// Drop old snapshots, or open the store with a larger budget.
     pub fn delete_range(&self, start: &[u8], end: Option<&[u8]>) -> Result<Seq> {
         let mut b = WriteBatch::new();
         b.delete_range(start, end);
@@ -4889,6 +4956,11 @@ impl Db {
     /// the call returns `Corruption` naming the table, the store not
     /// poisoned. A step whose inputs include an isolated table is refused
     /// with the same error.
+    ///
+    /// Slice RD-1: a step whose range deletes do not fit the memory of one
+    /// compaction is done in parts, a table at a time, which may leave the
+    /// data a level deeper than its size asks for. `OverBudget` only if a
+    /// part does not fit either (see [`Db::delete_range`]).
     pub fn compact_all(&self) -> Result<()> {
         self.core.writable()?;
         self.core.compact_all()
@@ -4903,7 +4975,10 @@ impl Db {
     ///
     /// Slice 059b: a compaction that read a corrupt input, or whose pick
     /// is refused because its inputs include an isolated table, returns
-    /// `Corruption` naming the table, without poisoning.
+    /// `Corruption` naming the table, without poisoning. Slice RD-1: a
+    /// compaction refused for its range tombstones is not a step: the call
+    /// goes on to one that makes room for it, and returns `OverBudget` if
+    /// there is none.
     pub fn run_background_once(&self) -> Result<bool> {
         self.core.writable()?;
         // Slice 046: the step's I/O is background.
@@ -5458,6 +5533,12 @@ impl Db {
     }
 
     /// A snapshot at the current visible seq.
+    ///
+    /// While it is held, the store keeps every version it can read and
+    /// every range delete written after it, so these pile up on disk and
+    /// compactions have more to carry (see [`Db::delete_range`]). Drop it
+    /// when it is no longer needed; later compactions then remove what only
+    /// it kept.
     //
     // Reading `visible` and registering the seq happen together under the
     // snapshot list's lock (ruling 3). That makes them atomic with respect
@@ -6521,24 +6602,25 @@ impl Core {
         while self.l0_tables() >= stop {
             self.check()?;
             // Slice 049d (decision 3): writes never hang behind a refused
-            // pick. While the refusal holds, no compaction will free L0:
-            // the write is refused. A refusal that no longer holds (the
-            // version changed or `oldest` rose) asks the worker to try
-            // the pick again.
+            // pick: once nothing can free L0, the write is refused. Slice
+            // RD-1: until then the write waits, as the steps that make room
+            // for L0's compaction are compactions like any other.
             //
-            // Narrow re-review, M1: a refusal also ends when the carry's
-            // room is back (readers dropped the residents it could not
-            // evict). It is then cleared here, under the state lock, so the
-            // worker's pick cannot decide otherwise: the worker retries the
-            // pick (or, in `Manual` mode, `run_background_once` does), and
-            // its end (installed or refused again) signals `progress`.
-            if let Some(r) = &st.refused {
+            // Narrow re-review, M1: the step found here may be a refused
+            // pick whose room is back. Its refusal is dropped under the
+            // state lock, so the worker cannot decide otherwise: it runs a
+            // step (or, in `Manual` mode, `run_background_once` does),
+            // whose end signals `progress`.
+            if !st.refused.is_empty() && !st.compacting {
                 let version = Arc::clone(&self.current().version);
-                if self.refusal_holds(&st, &version) {
-                    return Err(self.l0_refused(r.transient));
+                let l0 = compaction::pick_l0(&version).filter(|p| st.first_unreadable(p).is_none());
+                if let Some(l0) = l0 {
+                    let Some((pick, table)) = self.next_step(&st, &version, l0, None) else {
+                        return Err(self.l0_refused(st.refused.iter().any(|r| r.transient)));
+                    };
+                    st.refused.retain(|r| !r.same(pick.level, table));
+                    self.work.notify_all();
                 }
-                st.refused = None;
-                self.work.notify_all();
             }
             // Slice 059b (§2.4): nor behind an L0 pick refused because its
             // inputs include an isolated table. Only a compaction of L0
@@ -6961,6 +7043,15 @@ impl Core {
     ///    the floor rules out while the call runs; kept as a guard).
     ///    Otherwise done.
     ///
+    /// Slice RD-1: a step refused at the range tombstone carry is done in
+    /// parts ([`Core::next_step`]), the loop staying at L: L0's step after
+    /// moving L1's tables down, a deeper one a table of L at a time, until
+    /// what is left fits or L is empty. The floor is L − 1 meanwhile, so
+    /// that no other compaction adds to L. Parts leave alone the tables of
+    /// L+1 that they do not overlap: if L+1 is D and one still holds a
+    /// fragment that could go, step 4 extends D once more (into an empty
+    /// level, where parts rewrite everything).
+    ///
     /// D is decided from the merged bytes in step 4, not from the bytes of
     /// the inputs before the call: those count every shadowed version and
     /// droppable tombstone, and would move a store whose merged data fits a
@@ -6991,12 +7082,19 @@ impl Core {
         let _floor = floor;
         self.flush_until(target, !threads)?;
 
+        let mut first = true;
         let mut deepest: Option<usize> = None;
-        let mut level = 0;
+        let mut level = 0usize;
+        // The refusal of this level's step, while it is done in parts, and
+        // whether the next level held a table when that began.
+        let mut parts: Option<(Error, bool)> = None;
+        // The level whose tables the last step may not all have rewritten.
+        let mut partial: Option<usize> = None;
         loop {
             let mut st = self.state();
-            if st.manual_floor != Some(level) {
-                st.manual_floor = Some(level);
+            let floor = level.saturating_sub(usize::from(parts.is_some()));
+            if st.manual_floor != Some(floor) {
+                st.manual_floor = Some(floor);
                 // The worker may have declined a pick the new floor allows.
                 self.work.notify_all();
             }
@@ -7005,6 +7103,11 @@ impl Core {
                 st = wait(&self.progress, st);
             }
             self.check()?;
+            // An explicit call tries again what was refused before, by the
+            // step just waited for too.
+            if std::mem::take(&mut first) {
+                st.refused.clear();
+            }
             let d = match deepest {
                 Some(d) => d,
                 None => {
@@ -7016,7 +7119,8 @@ impl Core {
                 }
             };
             if level >= d {
-                if !self.must_move_down(d) {
+                let left = partial == Some(d) && self.floors_left(d);
+                if !left && !self.must_move_down(d) {
                     // IL4 review round 1 (ruling 6): the tables are
                     // loaded and checked with the state lock released; a
                     // load's error is returned. The lock is taken again
@@ -7034,9 +7138,26 @@ impl Core {
             }
             match self.begin_compaction(&mut st, Want::Level(level)) {
                 Some(Ok(job)) => {
+                    let asked = job.asked;
                     drop(st);
-                    if let Some(refused) = self.run_compaction(job)? {
-                        return Err(refused);
+                    match self.run_compaction(job)? {
+                        None if asked => {}
+                        // A part is done: the same level again.
+                        None => continue,
+                        Some(e @ Error::OverBudget(_)) => {
+                            if asked {
+                                let below = parts.map_or_else(
+                                    || {
+                                        let v = Arc::clone(&self.current().version);
+                                        v.levels.get(level + 1).is_some_and(|l| !l.is_empty())
+                                    },
+                                    |(_, below)| below,
+                                );
+                                parts = Some((e, below));
+                            }
+                            continue;
+                        }
+                        Some(e) => return Err(e),
                     }
                 }
                 // Slice 059b: the step's inputs include an isolated table.
@@ -7044,8 +7165,20 @@ impl Core {
                     drop(st);
                     return Err(e);
                 }
-                None => {}
+                None => {
+                    let v = Arc::clone(&self.current().version);
+                    drop(st);
+                    self.check()?;
+                    if let Some((e, below)) = parts.take() {
+                        if v.levels.get(level).is_some_and(|l| !l.is_empty()) {
+                            // Nothing can move: the refusal stands.
+                            return Err(e);
+                        }
+                        partial = below.then_some(level + 1);
+                    }
+                }
             }
+            parts = None;
             level += 1;
         }
     }
@@ -7066,6 +7199,19 @@ impl Core {
         let target =
             compaction::level_target(self.opts.level_base_bytes, self.opts.level_multiplier, d);
         below || bytes > target
+    }
+
+    /// Slice RD-1: whether a table of level `d`, with nothing below it,
+    /// holds a range tombstone that a compaction one level down would drop.
+    /// State lock held.
+    fn floors_left(&self, d: usize) -> bool {
+        let version = Arc::clone(&self.current().version);
+        let oldest = self.compaction_oldest();
+        d + 1 < MAX_LEVELS
+            && version.levels.get(d).is_some_and(|l| {
+                l.iter()
+                    .any(|t| t.meta.rd.is_some_and(|rd| rd.min_seq <= oldest))
+            })
     }
 
     /// IL4 (design 06 §I.2.7): the tables `compact_all` checks for one of
@@ -7157,31 +7303,60 @@ impl Core {
     fn compact_sync(&self, l0_first: bool) -> Result<()> {
         let mut st = self.state();
         let mut l0 = l0_first;
-        for _ in 0..MAX_COMPACTIONS_PER_CALL {
+        let mut first = l0_first;
+        // The refusal of L0's pick, while tables are moved out of its way.
+        let mut why = None;
+        let mut steps = 0;
+        // The steps of `Db::compact`'s L0 pick are not counted: they end by
+        // themselves (see `Core::next_step`).
+        while l0 || steps < MAX_COMPACTIONS_PER_CALL {
             while st.compacting || st.manual_floor.is_some() {
                 self.check()?;
                 st = wait(&self.progress, st);
             }
             self.check()?;
-            let manual = std::mem::take(&mut l0);
-            let want = if manual { Want::L0 } else { Want::Triggered };
+            // An explicit call tries again what was refused before, by the
+            // step just waited for too.
+            if std::mem::take(&mut first) {
+                st.refused.clear();
+            }
+            steps += usize::from(!l0);
+            let want = if l0 { Want::L0 } else { Want::Triggered };
             match self.begin_compaction(&mut st, want) {
                 Some(Ok(job)) => {
+                    let asked = job.asked;
                     drop(st);
-                    if let Some(refused) = self.run_compaction(job)? {
-                        // Slice 049d (decision 3): `Db::compact`'s L0 pick
-                        // returns the refusal; a triggered one (after a
-                        // flush, or a write's room in `Inline`) ends the
-                        // steps: it is not retried until the version
-                        // changes or `oldest` rises. Slice 059b: the same
-                        // for a job that isolated a corrupt input.
-                        return if manual { Err(refused) } else { Ok(()) };
+                    match self.run_compaction(job)? {
+                        None => l0 &= !asked,
+                        // Slice 049d (decision 3), slice RD-1: refused at
+                        // the carry; the next step makes room, if one can.
+                        Some(e @ Error::OverBudget(_)) => {
+                            if asked {
+                                why = Some(e);
+                            }
+                        }
+                        // Slice 059b: the job isolated a corrupt input.
+                        // `Db::compact`'s L0 pick returns the error; a
+                        // triggered one (after a flush, or a write's room
+                        // in `Inline`) ends the steps.
+                        Some(e) => return if l0 { Err(e) } else { Ok(()) },
                     }
                     st = self.state();
                 }
                 // Slice 059b: refused for an isolated table, as above.
-                Some(Err(e)) => return if manual { Err(e) } else { Ok(()) },
-                None if manual => {}
+                Some(Err(e)) => return if l0 { Err(e) } else { Ok(()) },
+                None if l0 => {
+                    self.check()?;
+                    l0 = false;
+                    // The refusal stands, unless another thread's step
+                    // emptied L0.
+                    if let Some(e) = why.take()
+                        && self.l0_tables() > 0
+                    {
+                        return Err(e);
+                    }
+                }
+                // Nothing to do, or a refusal nothing can lift now.
                 None => return Ok(()),
             }
         }
@@ -7249,16 +7424,21 @@ impl Core {
             }
         }
         let pick = pick?;
+        let whole = pick.level == 0 || matches!(want, Want::Level(_));
+        let table = if whole {
+            None
+        } else {
+            pick.upper.first().map(|t| t.meta.number)
+        };
+        let wanted = (pick.level, table);
+        // Slice 049d (decision 3), slice RD-1: a pick refused at the carry
+        // is not retried while its refusal stands; tables below it move
+        // down instead.
+        let (pick, table) = self.next_step(st, &version, pick, table)?;
+        let asked = (pick.level, table) == wanted;
         if !matches!(want, Want::Level(_))
             && st.manual_floor.is_some_and(|f| pick.output_level() > f)
         {
-            return None;
-        }
-        // Slice 049d (decision 3): a triggered pick refused at the carry is
-        // not retried until the version changes or `oldest` rises, or
-        // (narrow re-review, M1) the carry's room is back: re-evaluated on
-        // every pick, from the ledger's counters.
-        if want == Want::Triggered && self.refusal_holds(st, &version) {
             return None;
         }
         let bottom = version.is_bottom(pick.output_level());
@@ -7271,7 +7451,8 @@ impl Core {
         st.compacting_l0 = pick.level == 0;
         Some(Ok(CompactionJob {
             pick,
-            version: Arc::downgrade(&version),
+            table,
+            asked,
             bottom,
             deeper,
         }))
@@ -7345,15 +7526,83 @@ impl Core {
         ))
     }
 
-    /// Slice 049d (decision 3): whether the last carry refusal still
-    /// holds for `version` (the current one): it was picked from it,
-    /// `compaction_oldest()` has not risen since, and (narrow re-review,
-    /// M1) the room a carry has now is still below its need. State lock
-    /// held.
+    /// Slice RD-1: the compaction to run for `pick`, the pick of `table`
+    /// (`None`: of the whole level), with its own `table`. `pick` itself if
+    /// no refusal of it is recorded or a retry can do better; else the
+    /// first step that makes room for it: one of
+    /// [`compaction::relief_picks`], or, if that is refused too, what makes
+    /// room for that one, a level further down. `None`: the refusal stands.
+    /// State lock held.
+    ///
+    /// A refused pick is run again when
+    /// - its inputs hold few enough fragments now to fit, by estimate, or
+    /// - the room it lacked is back ([`Core::room_is_back`]), or
+    /// - nothing can move, and its inputs changed or a snapshot that held
+    ///   its fragments dropped (`compaction_oldest()` rose, counted only up
+    ///   to its newest seq: writes raise it too).
+    ///
+    /// **This ends, and each step makes progress**, in every mode, with and
+    /// without a snapshot (one decides whether a step drops fragments, not
+    /// whether it moves them):
+    /// - A step that installs takes a table out of a level `k` and adds
+    ///   tables only to `k + 1`, so the levels' table counts, compared from
+    ///   L1 down, fall with every step, and there are `MAX_LEVELS` of them.
+    ///   Only compactions of L0 add to L1, and that is what the steps are
+    ///   for.
+    /// - A step that is refused is recorded, and with nothing moved, freed
+    ///   or released it is not run again: between two installs each table
+    ///   is tried at most once.
+    ///
+    /// So L0's compaction runs in the end with no fragment in L1 to take,
+    /// or the refusal stands and is reported.
+    fn next_step(
+        &self,
+        st: &BgState,
+        version: &Version,
+        pick: Pick,
+        table: Option<u64>,
+    ) -> Option<(Pick, Option<u64>)> {
+        self.step_for(st, version, pick, table, &OnceCell::new())
+    }
+
+    /// [`Core::next_step`]; `room` keeps [`Core::carry_room_evicting`] for
+    /// the call. The level rises with each call within, except the first
+    /// for a whole level's pick, so the depth is at most `MAX_LEVELS`.
+    fn step_for(
+        &self,
+        st: &BgState,
+        version: &Version,
+        pick: Pick,
+        table: Option<u64>,
+        room: &OnceCell<u64>,
+    ) -> Option<(Pick, Option<u64>)> {
+        let Some(r) = st.refused.iter().find(|r| r.same(pick.level, table)) else {
+            return Some((pick, table));
+        };
+        let fewer = compaction::fragments(&pick) < r.fragments;
+        if (fewer && r.need_now(&pick) <= r.room.max(self.carry_room()))
+            || self.room_is_back(r, room)
+        {
+            return Some((pick, table));
+        }
+        for p in compaction::relief_picks(version, &pick, table.is_none()) {
+            let n = p.upper.first().map(|t| t.meta.number);
+            // Never an isolated table (slice 059b).
+            if st.first_unreadable(&p).is_none()
+                && let Some(step) = self.step_for(st, version, p, n, room)
+            {
+                return Some(step);
+            }
+        }
+        let released = r.oldest.min(r.newest) < self.compaction_oldest().min(r.newest);
+        (released || r.changed(&pick)).then_some((pick, table))
+    }
+
+    /// Narrow re-review, M1: whether the room a carry has now reaches what
+    /// the refused one needed. State lock held.
     ///
     /// The room is read from the ledger's atomic counters
-    /// (`compaction::carry_room`): no lock beyond the snapshot list's that
-    /// `compaction_oldest` takes already, no list rebuilt. A retry also
+    /// (`compaction::carry_room`): no lock, no list rebuilt. A retry also
     /// needs the room to have grown past what the refusal had: if the room
     /// the counters show was enough at the refusal (an estimate a race can
     /// skew), the same pick is not retried until something frees more, so
@@ -7362,24 +7611,19 @@ impl Core {
     /// The counters do not tell idle table-cache residents (which the
     /// carry's borrow evicts) from held ones. Slice 049e §5.6, limit 2:
     /// when the counters alone show too little room, the residents nobody
-    /// holds are counted as room too (`TableCache::idle_bytes`, up to what
-    /// the retry needs): a resident a reader held at the refusal, never
+    /// holds are counted as room too (`TableCache::idle_bytes`): a resident
+    /// a reader held at the refusal, never
     /// demoted, counts once the reader drops it. Residents that were
     /// demoted or evicted while held are counted by the ledger (their
     /// pending bytes leave the share when the reader drops them), as is
     /// anything a flush, the memtables or the block cache release.
-    fn refusal_holds(&self, st: &BgState, version: &Arc<Version>) -> bool {
-        st.refused.as_ref().is_some_and(|r| {
-            let want = r.need.max(r.room.saturating_add(1));
-            r.version
-                .upgrade()
-                .is_some_and(|v| Arc::ptr_eq(&v, version))
-                && r.oldest >= self.compaction_oldest()
-                && self.carry_room() < want
-                // A refusal past the most room a carry can have (not
-                // transient) holds whatever is idle: no walk.
-                && (!r.transient || self.carry_room_evicting(want) < want)
-        })
+    fn room_is_back(&self, r: &Refusal, room: &OnceCell<u64>) -> bool {
+        let want = r.need.max(r.room.saturating_add(1));
+        self.carry_room() >= want
+            // A refusal past the most room its carry can have (not
+            // transient) holds whatever is idle: no walk.
+            || (r.transient
+                && *room.get_or_init(|| self.carry_room_evicting(u64::MAX)) >= want)
     }
 
     /// Slice 049e §5.6, limit 2: [`Core::carry_room`] with the table-cache
@@ -7421,25 +7665,30 @@ impl Core {
     /// inputs' merged set whole before GC drops any (slice 049e, option B).
     /// Narrow re-review, M1: a `transient` refusal (the carry needs no more
     /// than the most room a carry can have) is named as a shortage of
-    /// room others hold, which the write after it frees retries.
+    /// room others hold, which the write after it frees retries. Slice
+    /// RD-1: what the pick's own L0 tables hold is not others' room, and a
+    /// held snapshot is named in either case.
     fn l0_refused(&self, transient: bool) -> Error {
         let snapshots = lock(&self.snapshots.live).len();
         let cause = if transient {
-            "do not fit the room the background share and the metadata share's unused bytes \
-             have now, though they fit the most a carry can have: a transient shortage (others \
-             hold the room: table-cache residents that readers hold, the memtables' borrow, a \
-             flush); the compaction is retried on a later write once the room is back"
-                .to_string()
+            let held = self.snapshots_held();
+            format!(
+                "do not fit the room the background share and the metadata share's unused bytes \
+                 have now, though they fit the most a carry can have: a transient shortage (others \
+                 hold the room: table-cache residents that readers hold, the memtables' borrow, a \
+                 flush); the compaction is retried on a later write once the room is back{held}"
+            )
         } else if snapshots > 0 {
             format!(
                 "do not fit the background share and the metadata share's unused bytes while \
-                 {snapshots} snapshot(s) hold them (release old snapshots)"
+                 {snapshots} snapshot(s) hold them (release old snapshots), and no table below \
+                 L0 can move down to make room"
             )
         } else {
             "do not fit the background share and the metadata share's unused bytes, with no \
              snapshot held: the pick's inputs hold more range tombstone fragments than one \
-             compaction can merge, and GC drops them only in a compaction that admits them \
-             whole"
+             compaction can merge, GC drops them only in a compaction that admits them \
+             whole, and no table below L0 can move down to make room"
                 .to_string()
         };
         Error::OverBudget(format!(
@@ -7447,6 +7696,17 @@ impl Core {
              range tombstones it carries {cause}",
             self.l0_tables()
         ))
+    }
+
+    /// Slice RD-1: names the live snapshots at the end of a refusal's text;
+    /// empty with none.
+    fn snapshots_held(&self) -> String {
+        match lock(&self.snapshots.live).len() {
+            0 => String::new(),
+            n => format!(
+                "; {n} snapshot(s) are held and keep range tombstones (release old snapshots)"
+            ),
+        }
     }
 
     /// Runs a claimed compaction, then releases the claim; an error or a
@@ -7468,9 +7728,19 @@ impl Core {
             core: self,
             kind: StepKind::Compaction,
         };
-        let version = job.version.clone();
+        let mut record = Refusal::of(&job);
         match self.compaction_body(job) {
             Ok(None) => {
+                let mut st = self.state();
+                if record.level == 0 {
+                    st.refused.clear();
+                } else {
+                    let gone = |t: u64| record.inputs.contains(&t);
+                    st.refused.retain(|r| {
+                        !r.same(record.level, record.table) && !r.table.is_some_and(gone)
+                    });
+                }
+                drop(st);
                 guard.release(None);
                 Ok(None)
             }
@@ -7488,16 +7758,18 @@ impl Core {
                 Ok(Some(e))
             }
             Ok(Some(Stopped::Carry(refused, oldest))) => {
-                self.state().refused = Some(Refusal {
-                    version,
-                    oldest,
-                    need: refused.need,
-                    room: refused.room,
-                    transient: refused.transient(),
-                });
+                record.oldest = oldest;
+                record.need = refused.need;
+                record.room = refused.room;
+                record.transient = refused.transient();
+                let mut st = self.state();
+                st.refused.retain(|r| !r.same(record.level, record.table));
+                st.refused.push(record);
+                drop(st);
                 self.carry_refusals.fetch_add(1, Ordering::Relaxed);
                 guard.release(None);
-                Ok(Some(Error::OverBudget(refused.why)))
+                let held = self.snapshots_held();
+                Ok(Some(Error::OverBudget(refused.why + &held)))
             }
             Err(e) => {
                 guard.release(Some(&e));
@@ -7919,17 +8191,28 @@ impl Core {
             self.run_flush(job)?;
             return Ok(true);
         }
-        let job = self.begin_compaction(&mut self.state(), Want::Triggered);
-        match job {
-            Some(Ok(job)) => {
-                if let Some(refused) = self.run_compaction(job)? {
-                    return Err(refused);
+        let mut why = None;
+        loop {
+            let job = self.begin_compaction(&mut self.state(), Want::Triggered);
+            match job {
+                Some(Ok(job)) => {
+                    let asked = job.asked;
+                    match self.run_compaction(job)? {
+                        None => return Ok(true),
+                        // Slice RD-1: refused at the carry: this call runs
+                        // the step that makes room, if one can.
+                        Some(e @ Error::OverBudget(_)) => {
+                            if asked {
+                                why = Some(e);
+                            }
+                        }
+                        Some(e) => return Err(e),
+                    }
                 }
-                Ok(true)
+                // Slice 059b (ruling 8): refused for an isolated table.
+                Some(Err(e)) => return Err(e),
+                None => return why.map_or(Ok(false), Err),
             }
-            // Slice 059b (ruling 8): refused for an isolated table.
-            Some(Err(e)) => Err(e),
-            None => Ok(false),
         }
     }
 }
