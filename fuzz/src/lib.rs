@@ -8,6 +8,7 @@ pub use gluon_storage::fs::SimRng;
 use gluon_storage::key::{key_hash, tag};
 use gluon_storage::page::{ObjectIdentity, PAGE_SIZE, PageBuf};
 
+pub mod store;
 pub mod table;
 
 /// The identity every target seals its pages under.
@@ -56,7 +57,7 @@ impl Tally {
     pub fn count(&self, ok: bool) {
         let ok = self.ok.fetch_add(u64::from(ok), Relaxed) + u64::from(ok);
         let all = self.all.fetch_add(1, Relaxed) + 1;
-        if all >= 1 << 14 && all.is_power_of_two() {
+        if all >= 1 << 12 && all.is_power_of_two() {
             eprintln!("tally: {ok} of {all} inputs {}", self.what);
         }
     }
