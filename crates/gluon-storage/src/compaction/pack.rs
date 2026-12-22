@@ -11,7 +11,7 @@
 //!    [`compress::HELD_OUT_BYTES`] more: the held-out entries. The buffer
 //!    is bounded by the sum: an entry that would pass it ends the buffer
 //!    before it. No group is written before the decision. A large value a
-//!    compaction leaves in its input counts whole, though only its reference
+//!    compaction leaves in its input, or a flush in its memtable, counts whole, though only its reference
 //!    is buffered ([`Prefix::larges`], slice MEM-2).
 //! 2. **Decision.** The samples are the prefix's candidates (`Value`
 //!    entries above `min_value_bytes` raw and at most 65,536 B: slice CE
@@ -70,7 +70,7 @@ use crate::compress::{
 };
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
-use crate::page::LargeInput;
+use crate::page::LargeSource;
 use crate::table2::{FileSink, Table2Builder};
 
 use super::ENTRY_OVERHEAD;
@@ -277,22 +277,22 @@ fn estimate(enc: &mut Option<ValueEncoder>, min: usize, e: &Ent<'_>) -> Result<u
     Ok((HDR + e.key.len() + len) as u64)
 }
 
-/// Slice MEM-2: a large value of a compaction's input among the buffered
-/// entries. Never a candidate, so only [`Packer::decide`]'s feed needs it.
+/// Slice MEM-2: a large value left where it is ([`LargeSource`]) among the
+/// buffered entries. Never a candidate, so only [`Packer::decide`]'s feed needs it.
 struct BufferedLarge {
     /// Its place: before the arena's entry at this offset.
     at: usize,
     key: Vec<u8>,
     seq: Seq,
     original: Seq,
-    value: LargeInput,
+    value: LargeSource,
 }
 
 /// The prefix buffer (§4.3).
 struct Prefix {
     /// Entries as [`put_entry`] writes them; at most [`CAP`] bytes.
     arena: Vec<u8>,
-    /// Slice MEM-2: the large values left in the inputs, in entry order.
+    /// Slice MEM-2: the large values left where they are, in entry order.
     larges: Vec<BufferedLarge>,
     /// `16 + key + value` of each of `larges`: what they would take of the
     /// arena. Every decision counts it ([`Prefix::raw`]), so a table's bytes
@@ -323,7 +323,11 @@ impl Prefix {
     fn held(&self) -> usize {
         self.arena.capacity()
             + self.larges.capacity() * size_of::<BufferedLarge>()
-            + self.larges.iter().map(|l| l.key.capacity()).sum::<usize>()
+            + self
+                .larges
+                .iter()
+                .map(|l| l.key.capacity() + l.value.held())
+                .sum::<usize>()
     }
 }
 
@@ -604,14 +608,14 @@ impl Packer {
     }
 
     /// Slice MEM-2: [`Packer::push`] of a large value left in a
-    /// compaction's input: the same decisions, from its length alone.
+    /// compaction's input or a flush's memtable: the same decisions, from its length alone.
     pub(crate) fn push_large(
         &mut self,
         b: &mut Table2Builder<FileSink>,
         key: &[u8],
         seq: Seq,
         original: Seq,
-        value: &LargeInput,
+        value: &LargeSource,
     ) -> Result<()> {
         if let Some(p) = self.prefix.as_mut() {
             let m = HDR + key.len() + value.len();
@@ -636,7 +640,7 @@ impl Packer {
         self.feed_large(b, key, seq, original, value)
     }
 
-    /// [`Packer::feed`] of a large value left in an input: the entries in
+    /// [`Packer::feed`] of a large value left where it is: the entries in
     /// the window are committed first, then it.
     fn feed_large(
         &mut self,
@@ -644,7 +648,7 @@ impl Packer {
         key: &[u8],
         seq: Seq,
         original: Seq,
-        value: &LargeInput,
+        value: &LargeSource,
     ) -> Result<()> {
         self.drain(b)?;
         b.add_large_original(key, seq, original, value)?;

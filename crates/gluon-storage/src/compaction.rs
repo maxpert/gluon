@@ -79,8 +79,8 @@
 //!
 //! A value over 64 KiB is not read by the merge. The output takes its
 //! length and `check` from the input's reference and keeps a
-//! [`LargeInput`], which holds the input's file (not its `Table2`, so the
-//! table cache can still evict the metadata). [`Output::finish_attributed`]
+//! [`LargeInput`](crate::page::LargeInput), which holds the input's file
+//! (not its `Table2`, so the table cache can still evict the metadata). [`Output::finish_attributed`]
 //! then reads, checks and writes each value, at most 1 MiB at a time. So:
 //!
 //! - an output holds the files of only the inputs it took a large value
@@ -108,7 +108,7 @@ use crate::fs::Fs;
 use crate::iter::{Fault, MergingIter, ReadSet};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
-use crate::page::{BuildError, Canary, LargeInput, PAYLOAD_END, planted};
+use crate::page::{BuildError, Canary, LargeSource, PAYLOAD_END, planted};
 use crate::range_del::{self, FragError, FragList};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
@@ -340,9 +340,9 @@ impl DropRule {
 /// A table builder's charge to the background share (slice 040): what
 /// `Table2Builder` buffers (its open group, the large values it owns, the
 /// filter hashes and the index entries), released when the builder finishes
-/// or is dropped (decision "G3 scope"). A compaction's builder owns no
-/// large value (slice MEM-2): it leaves them in the inputs until its
-/// `finish`, which charges the 1 MiB buffer it copies them through.
+/// or is dropped (decision "G3 scope"). A compaction's or a flush's
+/// builder owns no large value (slice MEM-2): it leaves them in the inputs
+/// or the memtable until its `finish`, which charges the 1 MiB buffer it copies them through.
 #[derive(Debug)]
 struct Background(Charge);
 
@@ -496,14 +496,14 @@ impl Output {
     }
 
     /// Slice MEM-2: [`Output::add_stored`] of a large value of a
-    /// compaction's input, left there until [`Output::finish_attributed`]
-    /// copies it.
+    /// compaction's input or a flush's memtable, left there until the
+    /// output's `finish` copies it.
     pub(crate) fn add_large(
         &mut self,
         key: &[u8],
         seq: Seq,
         original: Seq,
-        large: &LargeInput,
+        large: &LargeSource,
         new_key: bool,
     ) -> Result<()> {
         match self.packer.as_mut() {
@@ -1031,7 +1031,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             // Slice MEM-2: a large value stays in its table until the
             // output's `finish` copies it.
             let of_input = |e| input_error(pick, e, fault_table(pick, s.fault(wi)));
-            let large = s.large_input().map_err(of_input)?;
+            let large = s.large_input().map_err(of_input)?.map(LargeSource::Input);
             let value = match large {
                 Some(_) => &[],
                 None => s.value().map_err(of_input)?,

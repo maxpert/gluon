@@ -4,13 +4,15 @@
 //! An extent is one of:
 //!
 //! - **Owned:** the value's bytes, laid out in pages and held in pieces of
-//!   at most [`PIECE_PAGES`] pages (a flush, a repair);
-//! - **Input:** a reference to the same extent in an input table of a
-//!   compaction ([`LargeInput`]). Nothing of the value is read before
-//!   [`LargeRegion::write`], which reads it, checks it and writes it one
-//!   piece at a time through one buffer.
+//!   at most [`PIECE_PAGES`] pages (a repair);
+//! - **Left** where it is ([`LargeSource`]), and copied by
+//!   [`LargeRegion::write`] one piece at a time through one buffer:
+//!   - in an input table of a compaction ([`LargeInput`]): nothing of the
+//!     value is read before, and it is checked as it is read;
+//!   - in the memtable of a flush ([`MemLarge`]): the value was hashed in
+//!     place, and is looked up again for each piece.
 //!
-//! Both give the same bytes: an extent's segments, their hashes and the
+//! All give the same bytes: an extent's segments, their hashes and the
 //! reference's `check` do not depend on the table that holds them; only a
 //! directory page's trailer does, and it is sealed as it is written.
 
@@ -19,9 +21,10 @@ use std::sync::Arc;
 use gluon_simd::Kernels;
 use gluon_sys::AlignedBuf;
 
-use crate::coding::{SEED_FILE, xxh3};
+use crate::coding::{SEED_FILE, xxh3, xxh3_parts};
 use crate::error::{Error, Result};
 use crate::fs::{BlockBuf, ReadableFile};
+use crate::memtable::MemValue;
 
 use super::layout::{seal, wr64};
 use super::parse::{check_large_dir_page, check_large_directory, check_large_segment};
@@ -163,6 +166,127 @@ impl LargeInput {
     }
 }
 
+/// Slice MEM-2: a large value left in the memtable a flush writes: where it
+/// is, and its directory. Cheap to clone.
+#[derive(Debug, Clone)]
+pub(crate) struct MemLarge(Arc<MemLargeBody>);
+
+#[derive(Debug)]
+struct MemLargeBody {
+    value: MemValue,
+    /// The segments' hashes, 8 bytes each, as the directory holds them.
+    dir: Vec<u8>,
+    check: u64,
+}
+
+impl MemLarge {
+    /// Hashes `value` (a large one) where it is, at most 1 MiB under one
+    /// epoch guard.
+    pub(crate) fn new(value: MemValue, k: &Kernels) -> Result<MemLarge> {
+        let segments = Shape::of(value.len()).segments;
+        let mut dir = Vec::with_capacity(8 * segments);
+        for j0 in (0..segments).step_by(PIECE_SEGMENTS) {
+            value.read(|v| {
+                for seg in v.chunks(SEGMENT_SIZE).skip(j0).take(PIECE_SEGMENTS) {
+                    dir.extend_from_slice(&padded_hash(seg, k).to_le_bytes());
+                }
+            })?;
+        }
+        let check = xxh3(&dir, SEED_FILE);
+        Ok(MemLarge(Arc::new(MemLargeBody { value, dir, check })))
+    }
+
+    /// Lays the extent out in `buf` piece by piece, each copied under its
+    /// own epoch guard, and hands each on with no guard held.
+    fn copy(
+        &self,
+        to: &Target<'_>,
+        rel: u32,
+        buf: &mut Vec<PageBuf>,
+        sink: &mut dyn FnMut(&[PageBuf]) -> Result<()>,
+    ) -> Result<()> {
+        let MemLargeBody { value, dir, .. } = &*self.0;
+        let shape = Shape::of(value.len());
+        let mut j0 = 0;
+        while j0 < shape.segments {
+            let j1 = shape.piece_end(j0);
+            buf.clear();
+            value.read(|v| shape.lay_out(v, j0, j1, buf))?;
+            if j0 == 0 {
+                put_directory(buf, dir);
+                for (d, b) in buf.iter_mut().take(shape.dir_pages).enumerate() {
+                    to.seal_dir(b, rel + d as u32);
+                }
+            }
+            sink(buf)?;
+            j0 = j1;
+        }
+        Ok(())
+    }
+}
+
+/// The hash of a segment of a value, zero-padded to whole pages.
+fn padded_hash(seg: &[u8], k: &Kernels) -> u64 {
+    const ZEROS: PageBuf = [0u8; PAGE_SIZE];
+    match seg.as_chunks::<PAGE_SIZE>() {
+        ([one], []) => k.xxh3_4096(one, SEED_FILE),
+        ([], tail) => {
+            let mut page = ZEROS;
+            page[..tail.len()].copy_from_slice(tail);
+            k.xxh3_4096(&page, SEED_FILE)
+        }
+        (_, []) => xxh3(seg, SEED_FILE),
+        (_, tail) => xxh3_parts(&[seg, &ZEROS[tail.len()..]], SEED_FILE),
+    }
+}
+
+/// Puts the segments' hashes `dir` into the directory pages, which lead
+/// `pages`.
+fn put_directory(pages: &mut [PageBuf], dir: &[u8]) {
+    let hashes = dir.as_chunks::<8>().0;
+    for (b, hs) in pages.iter_mut().zip(hashes.chunks(DIR_ENTRIES)) {
+        for (i, h) in hs.iter().enumerate() {
+            wr64(b, 8 * i, u64::from_le_bytes(*h));
+        }
+    }
+}
+
+/// A large value left where it is until the table is finished.
+#[derive(Debug, Clone)]
+pub(crate) enum LargeSource {
+    Input(LargeInput),
+    Memtable(MemLarge),
+}
+
+impl LargeSource {
+    /// The value's length.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            LargeSource::Input(v) => v.len(),
+            LargeSource::Memtable(v) => v.0.value.len(),
+        }
+    }
+
+    /// The reference's `check`.
+    pub(super) fn check(&self) -> u64 {
+        match self {
+            LargeSource::Input(v) => v.check(),
+            LargeSource::Memtable(v) => v.0.check,
+        }
+    }
+
+    /// Bytes held besides the struct.
+    pub(crate) fn held(&self) -> usize {
+        match self {
+            LargeSource::Input(_) => INPUT_HELD,
+            LargeSource::Memtable(v) => {
+                size_of::<MemLargeBody>() + v.0.dir.capacity() + v.0.value.held()
+            }
+        }
+    }
+}
+
 /// Why a table could not be finished: `input` is the number of the input
 /// table when reading or checking one of its large values failed; `None`
 /// for every other error, one of the output's own file included.
@@ -213,6 +337,23 @@ impl Shape {
         (lo, hi)
     }
 
+    /// Appends to `to` the pages of segments `j0..j1` of `value` (of this
+    /// shape's length), zero-padded; from segment 0, after the directory
+    /// pages, left zero.
+    fn lay_out(&self, value: &[u8], j0: usize, j1: usize, to: &mut Vec<PageBuf>) {
+        if j0 == 0 {
+            to.resize(to.len() + self.dir_pages, [0u8; PAGE_SIZE]);
+        }
+        let bytes = &value[j0 * SEGMENT_SIZE..(j1 * SEGMENT_SIZE).min(value.len())];
+        let (whole, tail) = bytes.as_chunks::<PAGE_SIZE>();
+        to.extend_from_slice(whole);
+        if !tail.is_empty() {
+            let mut last = [0u8; PAGE_SIZE];
+            last[..tail.len()].copy_from_slice(tail);
+            to.push(last);
+        }
+    }
+
     /// The longest piece, in pages.
     fn longest_piece(&self) -> usize {
         let mut most = 0;
@@ -260,7 +401,7 @@ enum Extent {
         pieces: Vec<Vec<PageBuf>>,
         dir_pages: usize,
     },
-    Input(LargeInput),
+    Left(LargeSource),
 }
 
 /// The large region so far (module docs).
@@ -295,18 +436,8 @@ impl LargeRegion {
             let j1 = shape.piece_end(j0);
             let (lo, hi) = shape.pages(j0, j1);
             let mut p: Vec<PageBuf> = Vec::with_capacity(hi - lo);
-            if j0 == 0 {
-                p.resize(shape.dir_pages, [0u8; PAGE_SIZE]);
-            }
-            let data = p.len();
-            let bytes = &value[j0 * SEGMENT_SIZE..(j1 * SEGMENT_SIZE).min(value.len())];
-            let (whole, tail) = bytes.as_chunks::<PAGE_SIZE>();
-            p.extend_from_slice(whole);
-            if !tail.is_empty() {
-                let mut last = [0u8; PAGE_SIZE];
-                last[..tail.len()].copy_from_slice(tail);
-                p.push(last);
-            }
+            shape.lay_out(value, j0, j1, &mut p);
+            let data = if j0 == 0 { shape.dir_pages } else { 0 };
             for seg in p[data..].chunks(SEGMENT_PAGES) {
                 // A segment of one page is K1's 4,096-byte shape; a longer
                 // one is one XXH3 over the padded segment.
@@ -322,12 +453,7 @@ impl LargeRegion {
         }
         // The directory pages lead the first piece.
         if let Some(first) = pieces.first_mut() {
-            let hashes = entries.as_chunks::<8>().0;
-            for (b, hs) in first.iter_mut().zip(hashes.chunks(DIR_ENTRIES)) {
-                for (i, h) in hs.iter().enumerate() {
-                    wr64(b, 8 * i, u64::from_le_bytes(*h));
-                }
-            }
+            put_directory(first, &entries);
         }
         self.held += pieces.capacity() * size_of::<Vec<PageBuf>>();
         self.pages += shape.dir_pages + shape.data_pages;
@@ -338,22 +464,39 @@ impl LargeRegion {
         xxh3(&entries, SEED_FILE)
     }
 
-    /// Adds the input's extent as the region's next one, unread.
-    pub(super) fn push_input(&mut self, v: &LargeInput) {
+    /// Adds a value as the region's next extent, left where it is.
+    pub(super) fn push_left(&mut self, v: &LargeSource) {
         let shape = Shape::of(v.len());
         self.pages += shape.dir_pages + shape.data_pages;
-        self.held += INPUT_HELD;
-        self.extents.push(Extent::Input(v.clone()));
+        self.held += v.held();
+        self.extents.push(Extent::Left(v.clone()));
     }
 
-    /// The bytes [`LargeRegion::write`] allocates: its read buffer, at most
-    /// 1 MiB; 0 with no input extent.
+    /// The bytes [`LargeRegion::write`] allocates: its copy buffer, at most
+    /// 1 MiB; 0 with no extent left elsewhere. (A table's extents are all
+    /// in input tables or all in one memtable; one with both would take a
+    /// buffer for each.)
     pub(crate) fn copy_buffer_bytes(&self) -> usize {
-        let pages = self.extents.iter().map(|e| match e {
-            Extent::Owned { .. } => 0,
-            Extent::Input(v) => Shape::of(v.len()).longest_piece(),
-        });
-        pages.max().unwrap_or(0) * PAGE_SIZE
+        let (input, mem) = self.copy_pages();
+        (input + mem) * PAGE_SIZE
+    }
+
+    /// The longest piece copied out of an input table, and out of a
+    /// memtable, in pages.
+    fn copy_pages(&self) -> (usize, usize) {
+        let (mut input, mut mem) = (0, 0);
+        for e in &self.extents {
+            match e {
+                Extent::Owned { .. } => {}
+                Extent::Left(v @ LargeSource::Input(_)) => {
+                    input = input.max(Shape::of(v.len()).longest_piece());
+                }
+                Extent::Left(v @ LargeSource::Memtable(_)) => {
+                    mem = mem.max(Shape::of(v.len()).longest_piece());
+                }
+            }
+        }
+        (input, mem)
     }
 
     /// Hands the region to `sink` in order, in runs of at most 1 MiB; its
@@ -373,7 +516,9 @@ impl LargeRegion {
             seed,
             kernels,
         };
-        let mut spare = match self.copy_buffer_bytes() {
+        let (input_pages, mem_pages) = self.copy_pages();
+        let mut pages: Vec<PageBuf> = Vec::with_capacity(mem_pages);
+        let mut spare = match input_pages * PAGE_SIZE {
             0 => None,
             n => {
                 let buf = AlignedBuf::zeroed(n, PAGE_SIZE).map_err(Error::from)?;
@@ -397,8 +542,11 @@ impl LargeRegion {
                         rel += p.len() as u32;
                     }
                 }
-                Extent::Input(v) => {
-                    v.copy(&to, rel, &mut spare, sink)?;
+                Extent::Left(v) => {
+                    match &v {
+                        LargeSource::Input(v) => v.copy(&to, rel, &mut spare, sink)?,
+                        LargeSource::Memtable(v) => v.copy(&to, rel, &mut pages, sink)?,
+                    }
                     let shape = Shape::of(v.len());
                     rel += (shape.dir_pages + shape.data_pages) as u32;
                 }
@@ -411,7 +559,57 @@ impl LargeRegion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key::Kind;
+    use crate::memtable::Memtable;
     use crate::page::LARGE_VALUE_MAX;
+
+    /// A value left in a memtable gives the check and the bytes it gives
+    /// when it is owned (the oracle: hashed over its padded pages), at the
+    /// edges of a page, a segment, a piece and a directory page.
+    #[test]
+    fn a_memtable_extent_has_the_bytes_of_an_owned_one() {
+        const S: usize = SEGMENT_SIZE;
+        let k = gluon_simd::kernels();
+        let lens = [
+            S + 1,
+            S + PAGE_SIZE,
+            S + PAGE_SIZE + 1,
+            2 * S - 1,
+            15 * S,
+            15 * S + 1,
+            31 * S + 5000,
+            DIR_ENTRIES * S + 1,
+        ];
+        let mem = Memtable::new();
+        let mut owned = LargeRegion::default();
+        for (seq, len) in (1..).zip(lens) {
+            let v: Vec<u8> = (0..len).map(|i| (i * 31 + i / 251 + seq) as u8).collect();
+            mem.insert(b"k", seq as u64, Kind::Value, &v);
+        }
+        let mut left = LargeRegion::default();
+        let mut it = mem.flush_range();
+        while it.advance() {
+            let v = MemLarge::new(it.left_value().expect("a large value"), k).unwrap();
+            let v = LargeSource::Memtable(v);
+            let (_, _, bytes) = mem.get(b"k", it.seq()).expect("present");
+            assert_eq!(v.check(), owned.push_owned(&bytes, k), "{} B", v.len());
+            left.push_left(&v);
+        }
+        assert_eq!(left.pages(), owned.pages());
+        assert!(left.memory_bytes() < 64 << 10, "{} B", left.memory_bytes());
+        assert_eq!(left.copy_buffer_bytes(), PIECE_PAGES * PAGE_SIZE);
+        let bytes = |r: LargeRegion| {
+            let mut out: Vec<PageBuf> = Vec::new();
+            r.write(77, 5, 9, k, &mut |p| {
+                assert!(p.len() <= PIECE_PAGES);
+                out.extend_from_slice(p);
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        assert!(bytes(left) == bytes(owned), "the regions differ");
+    }
 
     /// The pieces of an extent tile it, hold at most 1 MiB each and never
     /// split a segment; `longest_piece` is their longest.

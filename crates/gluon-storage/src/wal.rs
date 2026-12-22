@@ -203,6 +203,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::batch::{unknown_op, validate_body};
+use crate::budget::Ledger;
 use crate::coding::{
     SEED_WAL, SEED_WAL_HEAD, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, xxh3, xxh3_parts,
 };
@@ -524,6 +525,49 @@ fn create_segment(
     Ok((file, checksum))
 }
 
+/// Slice MEM-2: the most a writer's record buffer holds between records: a
+/// longer one is freed once its record is written.
+const KEPT_BUFFER: usize = 1 << 20;
+
+/// Records up to this long are not charged: a write of small values does
+/// not touch the ledger for its record. [`KEPT_BUFFER`] bounds what they
+/// leave uncounted.
+const UNCHARGED_RECORD: usize = 64 << 10;
+
+/// Slice MEM-2: the record buffer's charge to the memtables share, for one
+/// [`WalWriter::append`]; released on drop.
+///
+/// It can neither fail nor stall a write, whatever it takes the share to:
+/// what decides on a write (`Core::write`: `memtables_over`,
+/// `wait_for_memtables`) reads the count under the writer mutex, which the
+/// caller of `append` holds, so it never sees this. For the same reason no
+/// writer waits for its release, which wakes no one.
+///
+/// It is released before the batch's point entries are charged, and is less
+/// than their charge (a record adds fewer bytes to an op than a memtable
+/// does), so a batch of them that fits the share still does while its
+/// record is written, and a compaction's carry, which reads the count too,
+/// finds no less room than right after the write.
+struct BufferCharge<'a> {
+    ledger: &'a Ledger,
+    bytes: u64,
+}
+
+impl<'a> BufferCharge<'a> {
+    fn of(ledger: Option<&'a Ledger>, record: usize) -> Option<BufferCharge<'a>> {
+        let ledger = ledger.filter(|_| record > UNCHARGED_RECORD)?;
+        let bytes = record as u64;
+        ledger.charge_memtable(bytes);
+        Some(BufferCharge { ledger, bytes })
+    }
+}
+
+impl Drop for BufferCharge<'_> {
+    fn drop(&mut self) {
+        self.ledger.release_unwaited(self.bytes);
+    }
+}
+
 /// Writes records into one segment at a time.
 pub struct WalWriter {
     fs: Arc<dyn Fs>,
@@ -546,7 +590,10 @@ pub struct WalWriter {
     /// each record carries as its `synced_end`.
     synced_end: u64,
     /// Reused for every record, so that each one is a single `append`.
+    /// Between records it holds at most [`KEPT_BUFFER`] bytes.
     buf: Vec<u8>,
+    /// Slice MEM-2: the store's ledger, for [`BufferCharge`].
+    ledger: Option<Arc<Ledger>>,
     poisoned: bool,
 }
 
@@ -608,8 +655,16 @@ impl WalWriter {
             next_seq: first_seq,
             synced_end: HEADER_LEN as u64,
             buf: Vec::new(),
+            ledger: None,
             poisoned: false,
         })
+    }
+
+    /// Slice MEM-2: charges the record buffer to `ledger`'s memtables share
+    /// while a record is in it ([`BufferCharge`]).
+    pub(crate) fn charged(mut self, ledger: Arc<Ledger>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Appends one record and hands it to the OS in one write before
@@ -638,9 +693,11 @@ impl WalWriter {
                 ))
             })?;
 
+        let record = RECORD_HEADER_LEN + body.len() + LINK_LEN;
+        let charge = BufferCharge::of(self.ledger.as_deref(), record);
         let buf = &mut self.buf;
         buf.clear();
-        buf.reserve(RECORD_HEADER_LEN + body.len() + LINK_LEN);
+        buf.reserve(record);
         put_u32(buf, body_len);
         buf.push(RECORD_VERSION);
         buf.push(KIND_BATCH);
@@ -659,11 +716,17 @@ impl WalWriter {
 
         // One append and one flush: the record reaches the OS in one write
         // before this returns, so a process crash keeps it (slice 014).
-        if let Err(e) = self.file.append(buf).and_then(|()| self.file.flush()) {
+        let r = self.file.append(buf).and_then(|()| self.file.flush());
+        let written = buf.len() as u64;
+        if buf.capacity() > KEPT_BUFFER {
+            *buf = Vec::new();
+        }
+        drop(charge);
+        if let Err(e) = r {
             self.poisoned = true;
             return Err(e.into());
         }
-        self.len += buf.len() as u64;
+        self.len += written;
         self.link = link;
         self.next_seq = last_seq + 1;
         Ok(())

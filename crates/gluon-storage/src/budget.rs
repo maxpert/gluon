@@ -11,7 +11,7 @@
 //!
 //! | Share | Limit | Live bytes | Bounded by |
 //! |---|---|---|---|
-//! | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until its flush installs (slice 048a: the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
+//! | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until its flush installs (slice 048a: the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; slice MEM-2: the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
 //! | block cache | `block_cache_bytes` | the cache's own charge | the cache |
 //! | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
 //! | decoder pool (slice CC, C7) | `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), taken from the metadata share's remainder (review round 3, m5) | the same, from the open: the pool is created whole at every open, codec or not | the pool never grows |
@@ -142,9 +142,15 @@ const WRITE_BUFFER: u64 = MIB;
 
 /// Per job, besides its blocks: the block builder's full per-entry
 /// columns (256 entries × 26 bytes), the filter-hash chunk being filled
-/// ([`crate::filter::HASH_CHUNK`] × 8 bytes), the flush's memtable cursor
-/// (64 entries), the merge's current entry, and the manifest edit and the
-/// version copy an install makes.
+/// ([`crate::filter::HASH_CHUNK`] × 8 bytes), the flush's memtable cursor,
+/// the merge's current entry, and the manifest edit and the version copy an
+/// install makes.
+///
+/// Slice MEM-2: the cursor holds at most 64 entries, none of whose values
+/// is over 64 KiB, and stops once it has copied 256 KiB, so under 321 KiB.
+/// Its value buffer may have grown to 512 KiB: it is freed before the
+/// builder's `finish`, whose copy buffer for large values (at most 1 MiB)
+/// takes its place.
 const JOB_FIXED: u64 = 512 << 10;
 
 /// Bytes one data block costs a job: the block builder's key and value
@@ -366,14 +372,18 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// flush and a compaction of tiny entries at the defaults against the
 /// terms, and `tests/memory_budget_review.rs` a compaction of 3-byte keys.
 ///
-/// Large values (over 64 KiB). A compaction holds none (slice MEM-2): they
-/// stay in its inputs until an output is finished, which copies them through
-/// one 1 MiB buffer inside its term.
+/// Large values (over 64 KiB; slice MEM-2). Neither job holds any: they
+/// stay in a compaction's inputs or a flush's memtable until the table is
+/// finished, which copies them through one 1 MiB buffer inside the job's
+/// term.
 ///
-/// Accepted limit: a flush, and a repair. A flush keeps the large values of
-/// its table until it is finished, up to a memtable's worth beyond its term,
-/// and copies each out of the memtable first. A repair keeps an output's,
-/// and one more while it reads it.
+/// Accepted limits:
+///
+/// - what the builder keeps per large value until then is charged but has no
+///   term of its own: 8 bytes per 64 KiB and, for a flush, its key and
+///   about 150 bytes, so under 2% of the values even with 1 KiB keys;
+/// - a repair keeps an output's large values, and one more while it reads
+///   it.
 pub fn background_reserve(o: &Options) -> u64 {
     let (flush, compaction) = reserve_terms(o);
     flush.saturating_add(compaction)
@@ -666,6 +676,13 @@ impl Ledger {
     pub(crate) fn release_memtable(&self, bytes: u64) {
         self.memtables.fetch_sub(bytes, Ordering::AcqRel);
         self.wake();
+    }
+
+    /// Slice MEM-2: releases a memtables charge taken and released under
+    /// the writer mutex (the WAL record buffer's). A waiting writer holds
+    /// that mutex, so there is none to wake.
+    pub(crate) fn release_unwaited(&self, bytes: u64) {
+        self.memtables.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     /// Wakes every writer waiting for room (a memtable dropped, or the

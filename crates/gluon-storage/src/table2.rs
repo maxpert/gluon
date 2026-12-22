@@ -40,10 +40,10 @@
 //! (its memory does not grow with the group region). The large values, the
 //! filter hashes and the index entries are buffered and charged to the
 //! caller's [`BuildCharge`]; `finish` appends the large region, filter,
-//! index and footer, then calls [`PageSink::finish`]. A compaction's large
-//! values are not buffered (slice MEM-2): the builder keeps a reference to
-//! each, and `finish` copies them from the input tables, at most 1 MiB at
-//! a time.
+//! index and footer, then calls [`PageSink::finish`]. A compaction's and a
+//! flush's large values are not buffered (slice MEM-2): the builder keeps a
+//! reference to each, and `finish` copies them from the input tables or the
+//! memtable, at most 1 MiB at a time.
 //!
 //! # Reading
 //!
@@ -141,8 +141,8 @@ use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 use crate::page::index::IndexContext;
 use crate::page::{
     BuildError, Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView,
-    KeyRef, LARGE_VALUE_MAX, LargeInput, MAX_DICTS, MAX_ENTRIES, MAX_RUN_PAGES, PageEntry,
-    RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta, count_check, planted, read_large,
+    KeyRef, LARGE_VALUE_MAX, LargeInput, LargeSource, MAX_DICTS, MAX_ENTRIES, MAX_RUN_PAGES,
+    PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta, count_check, planted, read_large,
 };
 use crate::pipeline::point::{
     DEFAULT_READ_GAP_PAGES, FrameArena, MAX_READ_GAP_PAGES, MAX_READ_PAGES, MAX_VALUE_PAGES, Point,
@@ -2121,8 +2121,8 @@ impl PageSink for FileSink {
 
 /// The caller's budget for what a builder buffers (decision "G3 scope":
 /// large values given as bytes are buffered and charged to the background
-/// share; slice MEM-2: those a compaction leaves in its inputs are not). The
-/// builder calls `set` with its buffered bytes whenever they change, and
+/// share; slice MEM-2: those a compaction leaves in its inputs, or a flush in
+/// its memtable, are not). The builder calls `set` with its buffered bytes whenever they change, and
 /// `set(0)` when it is finished or dropped.
 pub trait BuildCharge: Send + std::fmt::Debug {
     fn set(&mut self, bytes: u64);
@@ -2560,13 +2560,14 @@ impl<S: PageSink> Table2Builder<S> {
     }
 
     /// Slice MEM-2: [`Table2Builder::add_original`] of a large value of a
-    /// compaction's input, which stays there until `finish` copies it.
+    /// compaction's input or a flush's memtable, which stays there until
+    /// `finish` copies it.
     pub(crate) fn add_large_original(
         &mut self,
         key: &[u8],
         seq: Seq,
         original: Seq,
-        large: &LargeInput,
+        large: &LargeSource,
     ) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -2743,7 +2744,7 @@ impl<S: PageSink> Table2Builder<S> {
 
         // The last groups, then the large region: owned values from their
         // own pieces (the charge still holds both), those left in an input
-        // table through one buffer, charged before it exists.
+        // table or a memtable through one buffer, charged before it exists.
         let (region, large, ilv_map) = groups.finish_split()?;
         sink.append_pages(&region.pages)?;
         let with_buffer = self.charged + large.copy_buffer_bytes() as u64;

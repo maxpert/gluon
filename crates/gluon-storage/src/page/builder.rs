@@ -27,7 +27,7 @@ use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 
 use super::canary::Canary;
 use super::index::{KIND_INDEX_PAGE, PAGE_TYPE_INDEX};
-use super::large::{LargeInput, LargeRegion};
+use super::large::{LargeRegion, LargeSource};
 use super::layout::*;
 /// Slice CB (F5): a packed value's stored length, `2..=65,535`.
 const PACKED_MIN: usize = gluon_simd::page::PACKED_MIN as usize;
@@ -114,7 +114,7 @@ pub struct GroupBuilder {
     last_seq: Option<Seq>,
 
     /// The large region: owned bytes, or references into a compaction's
-    /// inputs, unread until `finish` (slice MEM-2). Its directory pages are
+    /// inputs or a flush's memtable, copied by `finish` (slice MEM-2). Its directory pages are
     /// sealed as they are written: their trailers name the final logical
     /// page, known at `finish`.
     large: LargeRegion,
@@ -549,10 +549,10 @@ impl GroupBuilder {
         }
     }
 
-    /// Slice MEM-2: [`GroupBuilder::add`] of the large value `large`, taken
-    /// from a compaction's input: `finish` reads it. Its length and `check`
+    /// Slice MEM-2: [`GroupBuilder::add`] of the large value `large`, left
+    /// in a compaction's input or a flush's memtable: `finish` copies it. Its length and `check`
     /// give the reference, so the pages are those `add` writes of its bytes.
-    pub(crate) fn add_large(&mut self, key: &[u8], seq: Seq, large: &LargeInput) -> Result<()> {
+    pub(crate) fn add_large(&mut self, key: &[u8], seq: Seq, large: &LargeSource) -> Result<()> {
         if self.ilv.is_some() {
             self.add_as::<true, false>(key, seq, Kind::Value, &[], Some(large))
         } else {
@@ -571,13 +571,13 @@ impl GroupBuilder {
         seq: Seq,
         kind: Kind,
         value: &[u8],
-        input: Option<&LargeInput>,
+        input: Option<&LargeSource>,
     ) -> Result<()> {
         if ILV && self.ilv.as_deref().is_some_and(|i| i.broken) {
             return Err(Error::Poisoned);
         }
         // Every check runs before any state changes (§1.4).
-        let len = input.map_or(value.len(), LargeInput::len);
+        let len = input.map_or(value.len(), LargeSource::len);
         if key.len() > MAX_KEY_LEN {
             return Err(invalid(format!(
                 "group builder: key of {} bytes is above {MAX_KEY_LEN}",
@@ -637,8 +637,8 @@ impl GroupBuilder {
             return Err(invalid("group builder: an inline value above 2,048 bytes"));
         }
         if input.is_some() && vk != ValueKind::Large {
-            // Unreachable: a class follows the length, and an input's large
-            // value has one only `Large` holds.
+            // Unreachable: a class follows the length, and a value left
+            // elsewhere has one only `Large` holds.
             return Err(invalid("group builder: a large reference to a short value"));
         }
         // Bytes this entry adds to the value heap and to the run.
@@ -985,13 +985,13 @@ impl GroupBuilder {
     }
 
     /// Adds one large extent (§1.5) to the large region: `value`'s bytes, or
-    /// a compaction input's extent as it is. Returns the 16-byte reference.
+    /// a value left elsewhere (`input`). Returns the 16-byte reference.
     /// `add` checked that the region stays below 2^32 pages.
-    fn append_large(&mut self, value: &[u8], input: Option<&LargeInput>) -> [u8; LARGE_REF_LEN] {
+    fn append_large(&mut self, value: &[u8], input: Option<&LargeSource>) -> [u8; LARGE_REF_LEN] {
         let first_page = self.large.pages() as u32;
         let (len, check) = match input {
             Some(v) => {
-                self.large.push_input(v);
+                self.large.push_left(v);
                 (v.len(), v.check())
             }
             None => (value.len(), self.large.push_owned(value, self.kernels)),
