@@ -94,9 +94,8 @@ use std::cell::{Cell, OnceCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use super::{Core, IterOptions, SuperVersion};
+use super::{Core, IterOptions, SuperVersion, seam};
 use crate::error::{Error, Result};
 use crate::iter::{Lazy, MergingIter, PackedRef, ReadSet, Source};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
@@ -242,9 +241,10 @@ impl<'db> DbIter<'db> {
         };
         // The version first, then the seq (`Core::pin`).
         let sv = core.current.load_full();
+        seam::seam(seam::Point::PinLoads);
         let seq = match o.snapshot {
             Some(s) => s.seq(),
-            None => core.visible.load(Ordering::Acquire),
+            None => core.visible.load(),
         };
         Ok(DbIter {
             core,

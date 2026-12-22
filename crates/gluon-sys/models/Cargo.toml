@@ -1,0 +1,18 @@
+# Interleaving models (slice TST-3), run under loom. Not a member of the main workspace, so loom
+# stays out of its lock file. README.md has the command.
+[workspace]
+
+[package]
+name = "gluon-sys-models"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dev-dependencies]
+loom = "0.7"

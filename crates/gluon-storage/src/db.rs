@@ -175,11 +175,15 @@ mod db_iter;
 #[path = "db/stats.rs"]
 mod db_stats;
 mod open_fs;
+mod seam;
+#[cfg(test)]
+mod seam_tests;
 
 pub use db_iter::DbIter;
 pub use db_stats::{BackgroundStats, OpStats, RetentionStats, StallCount, StallStats, WorkStats};
 use db_stats::{Counters, StallCause, WriteCount};
 use open_fs::OpenFs;
+use seam::Published;
 
 const CURRENT: &str = "CURRENT";
 const CURRENT_TMP: &str = "CURRENT.tmp";
@@ -1680,8 +1684,8 @@ struct Core {
     current: ArcSwap<SuperVersion>,
     /// The newest seq readers may see. Stored (`Release`) only under the
     /// writer mutex, after the memtable inserts of every seq up to it;
-    /// loaded with `Acquire`.
-    visible: AtomicU64,
+    /// loaded with `Acquire`: the only orderings [`Published`] offers.
+    visible: Published,
     /// The next file number (`alloc_shared`).
     next_file: AtomicU64,
     /// The store's identity, the origin of every table it writes (slice
@@ -4603,7 +4607,7 @@ impl Db {
             work: Condvar::new(),
             progress: Condvar::new(),
             current: ArcSwap::from_pointee(sv),
-            visible: AtomicU64::new(last_seq),
+            visible: Published::new(last_seq),
             next_file: AtomicU64::new(next_file),
             identity,
             poisoned: AtomicBool::new(false),
@@ -5459,7 +5463,8 @@ impl Db {
         let snapshots = &self.core.snapshots;
         let seq = {
             let mut live = lock(&snapshots.live);
-            let seq = self.core.visible.load(Ordering::Acquire);
+            let seq = self.core.visible.load();
+            seam::seam(seam::Point::SnapshotLoaded);
             *live.entry(seq).or_insert(0) += 1;
             seq
         };
@@ -5507,7 +5512,7 @@ impl Db {
         drop(sv);
         if planted(Canary::FillFromSnapshot) {
             // The canary: a fill that takes the latest seq for its own.
-            let latest = self.core.visible.load(Ordering::Acquire);
+            let latest = self.core.visible.load();
             self.core.fill(ec, hash, key, ans.as_deref(), latest, vseq);
         }
         Ok(ans)
@@ -5959,7 +5964,7 @@ impl Core {
             (
                 live.values().map(|&n| n as u64).sum(),
                 live.keys().next().copied(),
-                self.visible.load(Ordering::Acquire),
+                self.visible.load(),
             )
         };
         RetentionStats {
@@ -6053,7 +6058,8 @@ impl Core {
     /// version meanwhile pays the guard's reference for it and never waits.
     fn pin(&self) -> (Guard<Arc<SuperVersion>>, Seq) {
         let sv = self.current.load();
-        (sv, self.visible.load(Ordering::Acquire))
+        seam::seam(seam::Point::PinLoads);
+        (sv, self.visible.load())
     }
 
     /// `Db::get` with the entry cache on (slice 025, design 04 §4.3-§4.5):
@@ -6095,7 +6101,8 @@ impl Core {
             if entry_cache::canary::stops_at_pin() {
                 ec.hook(Point::CanaryPinned);
             }
-            let seq = self.visible.load(Ordering::Acquire);
+            seam::seam(seam::Point::PinLoads);
+            let seq = self.visible.load();
             if entry_cache::canary::stops_at_pin() {
                 ec.hook(Point::CanarySeqLoaded);
             }
@@ -6442,7 +6449,7 @@ impl Core {
         w.last_seq = last;
         // Before the publish: whoever sees the write sees it counted.
         self.counters.wrote(count);
-        self.visible.store(last, Ordering::Release);
+        self.visible.publish(last);
         if epoch_late && let (Some(ec), Some(r)) = (&self.entry, epoch) {
             // The canary: the epoch stored after the publish.
             #[cfg(gluon_canary)]
@@ -7307,7 +7314,7 @@ impl Core {
             Error::Corruption(m) => m.clone(),
             e => e.to_string(),
         };
-        let first_seen = self.visible.load(Ordering::Acquire);
+        let first_seen = self.visible.load();
         self.state().bad.entry(number).or_insert_with(|| BadTable {
             number,
             level,
@@ -7511,7 +7518,7 @@ impl Core {
     // are; they are in memtables anyway, not in the inputs.
     fn compaction_oldest(&self) -> Seq {
         let live = lock(&self.snapshots.live);
-        let visible = self.visible.load(Ordering::Acquire);
+        let visible = self.visible.load();
         live.keys().next().map_or(visible, |&s| s.min(visible))
     }
 

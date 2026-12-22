@@ -49,10 +49,19 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+mod free_list;
 pub mod staging;
+
+/// The atomics `free_list.rs` names: `models/` compiles that file with
+/// loom's in their place (slice TST-3).
+mod sync {
+    pub(crate) use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+}
+
+use free_list::FreeList;
 pub use staging::{SlotGuard, StagingSlots};
 
 // Other unix targets have no call here yet.
@@ -1284,9 +1293,8 @@ struct ArenaInner {
     frames: usize,
     /// Asked to wire, on macOS.
     wire: bool,
-    /// The free list's head: `tag << 32 | (slot + 1)`, 0 in the low half
-    /// for empty.
-    head: AtomicU64,
+    /// The free slots, linked through their slabs' side tables.
+    free: FreeList,
     /// Each slab's allocation (its head), by slab number; null until the
     /// slab is opened. Stored once, under `grow`.
     slabs: Box<[AtomicPtr<u8>]>,
@@ -1318,18 +1326,6 @@ struct ArenaInner {
 unsafe impl Send for ArenaInner {}
 // SAFETY: as above; `&ArenaInner` touches only atomics and the mutex.
 unsafe impl Sync for ArenaInner {}
-
-/// The low half of a free-list head: the top slot plus one, 0 for empty.
-#[inline]
-fn head_slot(h: u64) -> u32 {
-    h as u32
-}
-
-/// A head after `h` with top `slot_plus_1`: the tag bumped.
-#[inline]
-fn head_with(h: u64, slot_plus_1: u32) -> u64 {
-    ((h >> 32).wrapping_add(1) << 32) | u64::from(slot_plus_1)
-}
 
 /// The start of the slab the frame at `frame` lies in (with the frame's
 /// provenance, which covers the slab's allocation), and its head.
@@ -1393,58 +1389,12 @@ impl ArenaInner {
         Some(unsafe { base.add((slot % SLAB_FRAMES) * ARENA_FRAME) })
     }
 
-    /// Pops a free slot.
-    fn pop(&self) -> Option<usize> {
-        let mut h = self.head.load(Ordering::Acquire);
-        loop {
-            let top = head_slot(h);
-            let slot = top.checked_sub(1)? as usize;
-            // A stale read when another thread popped `slot` meanwhile: the
-            // tag has changed, so the compare-exchange below fails. The
-            // slot's slab stays open while the arena lives.
-            let next = self.link(slot).map_or(0, |n| n.load(Ordering::Relaxed));
-            match self.head.compare_exchange_weak(
-                h,
-                head_with(h, next),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(slot),
-                Err(now) => h = now,
-            }
-        }
-    }
-
-    /// Pushes `slot` onto the free list.
-    fn push(&self, slot: usize) {
-        let Some(link) = self.link(slot) else {
-            return;
-        };
-        // `slot < frames <= u32::MAX - 1` (checked at `new`).
-        let me = slot as u32 + 1;
-        let mut h = self.head.load(Ordering::Relaxed);
-        loop {
-            link.store(head_slot(h), Ordering::Relaxed);
-            // Release: the frame's bytes, and `link`, are seen by the next
-            // taker of `slot`, whose pop acquires this head.
-            match self.head.compare_exchange_weak(
-                h,
-                head_with(h, me),
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(now) => h = now,
-            }
-        }
-    }
-
     /// A slot to hand out: a free one, else a fresh one (opening its slab
     /// first if needed); `None` when the arena is exhausted or the slab
     /// could not be opened. `me` is `Arc::as_ptr` of this arena.
     fn take_slot(&self, me: *const ArenaInner) -> Option<usize> {
         loop {
-            if let Some(s) = self.pop() {
+            if let Some(s) = self.free.pop(|s| self.link(s)) {
                 return Some(s);
             }
             let f = self.fresh.load(Ordering::Acquire);
@@ -1534,10 +1484,10 @@ impl ArenaInner {
 
     /// Takes `slot` back from a frame.
     fn give(&self, slot: usize) {
-        self.push(slot);
+        self.free.push(slot, |s| self.link(s));
         #[cfg(gluon_canary)]
         if self.double.load(Ordering::Relaxed) {
-            self.push(slot);
+            self.free.push(slot, |s| self.link(s));
         }
         self.out.fetch_sub(1, Ordering::Relaxed);
     }
@@ -1704,7 +1654,7 @@ impl WiredFrames {
         let inner = Arc::new(ArenaInner {
             frames,
             wire,
-            head: AtomicU64::new(0),
+            free: FreeList::new(),
             slabs: (0..frames.div_ceil(SLAB_FRAMES))
                 .map(|_| AtomicPtr::new(std::ptr::null_mut()))
                 .collect(),
