@@ -3827,10 +3827,16 @@ pub(crate) enum ReadCounter {
     FillCkEmpty,
     /// Holes a scan read on their own (one page each).
     HolesFilled,
+    /// Slice OPS-2 (`Options::count_reads`): keys a point get found.
+    GetFound,
+    /// Slice OPS-2: keys a point get did not find.
+    GetMissed,
+    /// Slice OPS-2: iterators opened, and scans.
+    Iterators,
 }
 
 /// The number of [`ReadCounter`]s.
-pub(crate) const READ_COUNTERS: usize = 10;
+pub(crate) const READ_COUNTERS: usize = 13;
 
 /// Shards of a [`ReadCounters`]: each reader thread writes one of its own
 /// (round robin), so no line is shared by readers up to this many.
@@ -3841,11 +3847,16 @@ const READ_SHARDS: usize = 16;
 #[derive(Debug, Default)]
 struct ReadShard([std::sync::atomic::AtomicU64; READ_COUNTERS]);
 
+const _: () = assert!(std::mem::size_of::<ReadShard>() == 128);
+
 /// Slice OPT1 (design 06 §I.6: "the real ones are per-thread or sampled,
 /// never shared atomics on the get path"): a store's read counters since
 /// its open, one shard per reader thread (relaxed adds on a line only that
 /// thread writes), summed by `Db::stats`. Touched only off the hot paths:
-/// a cold get on an ILV table, and a scan's ILV page events.
+/// a cold get on an ILV table, and a scan's ILV page events; slice OPS-2:
+/// every get, iterator and scan too, but only with `Options::count_reads`.
+///
+/// Memory: 2 KiB (16 shards of 128 B), fixed, not charged to the budget.
 #[derive(Debug)]
 pub(crate) struct ReadCounters {
     shards: Box<[ReadShard]>,

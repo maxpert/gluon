@@ -180,7 +180,7 @@ When to change them:
 - When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, or the store may open without compression dictionaries or not at all.
 - Leave the layout settings alone unless a measurement on your own data and device says otherwise.
 
-Flushes and compactions run on background threads by default (`background`: `Background::Threads`). A write waits only while L0 holds `l0_stop_trigger` tables (default 20) or the memtables are full. If a background step fails, later writes return `Poisoned` and `Db::close` returns the error itself; dropping the `Db` without `close` reports nothing. `Background::Inline` runs the work inside the write that triggers it.
+Flushes and compactions run on background threads by default (`background`: `Background::Threads`). A write waits only while L0 holds `l0_stop_trigger` tables (default 20) or the memtables are full. If a background step fails, later writes return `Poisoned`, and `Db::background_error` and `Db::close` return the error itself; dropping the `Db` without `close` reports nothing. `Background::Inline` runs the work inside the write that triggers it.
 
 Of the performance tables above, those marked "Uncompressed" were measured with no compression on either engine. The one marked "Compressed" was measured with compression on in both.
 
@@ -204,6 +204,35 @@ assert!(copy.verify()?.is_clean());
 - On the same file system the tables are hard links, so the call is quick and takes little space. Linked files share their bytes on disk with the store: such a checkpoint protects against mistakes, not against a failing disk. On another file system the tables are copied.
 - A checkpoint does not check the tables it links or copies. `Db::verify` on the copy does.
 - Restore a checkpoint as a whole. Do not mix its files with those of the store it came from.
+
+## Monitoring
+
+`Db::stats` says what the store has done since it was opened and what it holds now. It does no I/O and answers while writes are stalled, so you can poll it. Counts start at 0 at every open. Times are in nanoseconds.
+
+| Watch | What it means | What to do |
+|---|---|---|
+| `Db::background_error()` is `Some` | The store is poisoned: a write, flush or compaction failed. Reads work; every write returns `Poisoned`. The value is the first failure, for example `NoSpace`. | Fix the cause, then close and reopen the store. |
+| `stalls.*.waiting` stays 1 | A writer is stopped now, and all others queue behind it. | See the causes below. |
+| `stalls.*.time_ns` grows | Writes were stopped for that long in all. `count` says how often. | See the causes below. |
+| `compaction_backlog_bytes` keeps growing | Compaction does not keep up with the writes. An L0 stall follows. | Write more slowly. |
+| `retention.oldest_snapshot_behind` keeps growing | A `Snapshot` is held too long. Every version it can read stays on disk, so space and compaction work grow. | Drop the snapshot. |
+| `retention.obsolete_table_bytes` stays above 0 | An iterator is held too long. It keeps files that a compaction has already replaced. | Drop the iterator. |
+| `Db::bad_tables()` is not empty | A compaction found these tables damaged and set them aside. | Run `gluon-fsck --repair`. |
+| `background.newer_tables` is above 0 | A newer version of Gluon wrote these tables. They are not damaged, but this version cannot compact them. | Open the store with the newer version. |
+| `write_amplification()` | Bytes written to the log and the tables for each byte you wrote. Read it over a long run. | |
+
+The stall causes:
+
+- `l0_stop`: L0 holds `l0_stop_trigger` tables. Compaction is behind.
+- `sealed_memtables`: `max_imms` memtables wait for their flush. Flushes are behind.
+- `memtable_bytes`: the write does not fit the memtables' share of the memory budget until a flush ends.
+- `inline_work`: with `Background::Inline` only, a write that ran a flush or a compaction itself.
+
+The writers that queue behind the stopped one are not counted.
+
+`ops` counts puts, deletes, range deletes, batches and the bytes you wrote. Gets and iterators are counted only with `Options::count_reads`, and are `None` without it. It is off by default because it is not free: with one reader and every get served from the cache, a get of a skewed key set went from 353 to 357 ns (1.2%). In the other three cells measured (uniform keys, or 8 readers) the cost was 0.5% or less.
+
+`background` has the count, bytes and time of flushes, and of compactions by output level; `levels` has the tables and bytes of each level. Two more calls: `Db::memory_usage` for the memory budget, and `Db::io_stats` for the I/O.
 
 ## Durability compared with RocksDB
 

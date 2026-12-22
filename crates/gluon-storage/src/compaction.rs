@@ -249,6 +249,21 @@ pub(crate) fn pick_triggered(
     None
 }
 
+/// Slice OPS-2 (`DbStats::compaction_backlog_bytes`): the bytes that
+/// [`pick_triggered`]'s triggers ask to move down now, by the same rules: all
+/// of L0 at its trigger, and each deeper level's bytes above its target.
+pub(crate) fn backlog(v: &Version, l0_trigger: usize, base: u64, multiplier: u64) -> u64 {
+    let l0 = match v.levels.first() {
+        Some(l0) if l0.len() >= l0_trigger => level_bytes(l0),
+        _ => 0,
+    };
+    (1..v.levels.len().min(MAX_LEVELS - 1)).fold(l0, |acc, level| {
+        let over =
+            level_bytes(&v.levels[level]).saturating_sub(level_target(base, multiplier, level));
+        acc.saturating_add(over)
+    })
+}
+
 /// Slice 059b: the first table of `pick`'s inputs (upper, then lower)
 /// that `bad` holds, by file number.
 pub(crate) fn first_bad<V>(pick: &Pick, bad: &std::collections::BTreeMap<u64, V>) -> Option<u64> {
@@ -586,6 +601,8 @@ pub(crate) struct GcDropped {
     pub floors: u64,
     /// Lower inputs skipped, never loaded or read (§2.4).
     pub skipped: u64,
+    /// Slice OPS-2: the size of their files.
+    pub skipped_bytes: u64,
 }
 
 /// What [`run`] did (slice 049d, decision 3).
@@ -784,18 +801,22 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     // (§2.4): each is a version GC drops, counted as §2.1 counts the
     // merged ones (`entries`, its manifest field), so the counter does not
     // depend on whether the input was merged or skipped.
-    let (skipped, skipped_versions) = pick
-        .lower
-        .iter()
-        .zip(&skip)
-        .filter(|&(_, &s)| s)
-        .fold((0u64, 0u64), |(n, v), (t, _)| {
-            (n + 1, v.saturating_add(t.meta.entries))
-        });
+    let (skipped, skipped_versions, skipped_bytes) =
+        pick.lower.iter().zip(&skip).filter(|&(_, &s)| s).fold(
+            (0u64, 0u64, 0u64),
+            |(n, v, b), (t, _)| {
+                (
+                    n + 1,
+                    v.saturating_add(t.meta.entries),
+                    b.saturating_add(t.meta.size),
+                )
+            },
+        );
     let mut dropped = GcDropped {
         versions: skipped_versions,
         floors: carry.as_ref().map_or(0, |c| c.floors),
         skipped,
+        skipped_bytes,
     };
     // Slice 040: the inputs are read straight from their files (read
     // ahead, every group verified when reached), never through the block

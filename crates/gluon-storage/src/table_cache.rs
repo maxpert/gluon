@@ -1513,6 +1513,8 @@ impl TableCache {
 #[derive(Debug)]
 struct Deferred {
     numbers: Vec<u64>,
+    /// Slice OPS-2: the size of their files.
+    bytes: u64,
     handles: Vec<Weak<TableHandle>>,
 }
 
@@ -1528,16 +1530,30 @@ pub(crate) struct DeferredTables {
 }
 
 impl DeferredTables {
-    /// Defers one compaction's inputs: `numbers` and their handles.
-    pub(crate) fn push(&self, numbers: Vec<u64>, handles: Vec<Weak<TableHandle>>) {
+    /// Defers one compaction's inputs: `numbers`, the size of their files
+    /// and their handles.
+    pub(crate) fn push(&self, numbers: Vec<u64>, bytes: u64, handles: Vec<Weak<TableHandle>>) {
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        l.push(Deferred { numbers, handles });
+        l.push(Deferred {
+            numbers,
+            bytes,
+            handles,
+        });
         self.len.store(l.len() as u64, Ordering::Release);
     }
 
     /// Whether no deletion is deferred.
     pub(crate) fn is_empty(&self) -> bool {
         self.len.load(Ordering::Acquire) == 0
+    }
+
+    /// Slice OPS-2: the size of the files whose deletion is deferred.
+    pub(crate) fn bytes(&self) -> u64 {
+        if self.is_empty() {
+            return 0;
+        }
+        let l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        l.iter().fold(0, |a: u64, d| a.saturating_add(d.bytes))
     }
 
     /// Takes out every entry none of whose handles is alive and returns

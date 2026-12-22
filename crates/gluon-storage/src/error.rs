@@ -19,6 +19,7 @@ pub enum Error {
     InvalidArgument(String),
     /// An earlier write or sync failed, so the engine can no longer promise
     /// durability. Every later write returns this until the store is reopened.
+    /// The failure itself is [`Db::background_error`](crate::Db::background_error).
     Poisoned,
     /// Another open `Db` (in this process or another) holds the store's lock.
     Busy(String),
@@ -52,6 +53,37 @@ pub enum Error {
 impl Error {
     pub(crate) fn corruption(msg: impl Into<String>) -> Error {
         Error::Corruption(msg.into())
+    }
+
+    /// Slice OPS-2: a copy with the same variant, text and `io::ErrorKind`,
+    /// for an error that goes to one caller and is kept for another. An
+    /// `io::Error` that wraps another error keeps only its text.
+    pub(crate) fn copy(&self) -> Error {
+        let io = |e: &io::Error| match e.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(e.kind(), e.to_string()),
+        };
+        match self {
+            Error::Io(e) => Error::Io(io(e)),
+            Error::Corruption(m) => Error::Corruption(m.clone()),
+            Error::InvalidArgument(m) => Error::InvalidArgument(m.clone()),
+            Error::Poisoned => Error::Poisoned,
+            Error::Busy(m) => Error::Busy(m.clone()),
+            Error::NoSpace(e) => Error::NoSpace(io(e)),
+            Error::ReadOnly => Error::ReadOnly,
+            Error::OverBudget(m) => Error::OverBudget(m.clone()),
+            Error::UnsupportedVersion {
+                path,
+                what,
+                found,
+                supported,
+            } => Error::UnsupportedVersion {
+                path: path.clone(),
+                what,
+                found: *found,
+                supported: *supported,
+            },
+        }
     }
 
     /// Slice FMT-A: an [`Error::UnsupportedVersion`] raised where the file
@@ -116,7 +148,11 @@ impl fmt::Display for Error {
             Error::Corruption(m) => write!(f, "corruption: {m}"),
             Error::OverBudget(m) => write!(f, "over memory budget: {m}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
-            Error::Poisoned => write!(f, "store poisoned by an earlier write failure; reopen it"),
+            Error::Poisoned => write!(
+                f,
+                "store poisoned by an earlier failure, which Db::background_error returns; \
+                 reopen the store"
+            ),
             Error::Busy(m) => write!(f, "store busy: {m}"),
             Error::NoSpace(e) => write!(f, "no space left on the device: {e}"),
             Error::ReadOnly => write!(f, "the store was opened read-only"),
@@ -152,6 +188,42 @@ impl From<io::Error> for Error {
             Error::NoSpace(e)
         } else {
             Error::Io(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Slice OPS-2: a copy has the original's text and variant, and an I/O
+    /// error's kind and OS code.
+    #[test]
+    fn a_copy_keeps_variant_text_and_kind() {
+        let full = || io::Error::new(io::ErrorKind::StorageFull, "full");
+        for e in [
+            Error::Io(io::Error::from_raw_os_error(13)),
+            Error::Io(io::Error::other("o")),
+            Error::Corruption("c".into()),
+            Error::InvalidArgument("i".into()),
+            Error::Poisoned,
+            Error::Busy("b".into()),
+            Error::NoSpace(full()),
+            Error::ReadOnly,
+            Error::OverBudget("m".into()),
+            Unknown {
+                what: "w",
+                found: 2,
+                supported: 1,
+            }
+            .at(PathBuf::from("/p")),
+        ] {
+            let c = e.copy();
+            assert_eq!(c.to_string(), e.to_string());
+            assert_eq!(std::mem::discriminant(&c), std::mem::discriminant(&e));
+            if let (Error::Io(a) | Error::NoSpace(a), Error::Io(b) | Error::NoSpace(b)) = (&c, &e) {
+                assert_eq!((a.kind(), a.raw_os_error()), (b.kind(), b.raw_os_error()));
+            }
         }
     }
 }

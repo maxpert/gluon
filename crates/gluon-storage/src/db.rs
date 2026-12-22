@@ -52,7 +52,8 @@
 //!
 //! **Lock order:** `Core::manual` (held only by `Db::compact_all`, across
 //! the whole call), then the writer mutex, then the state lock, then the
-//! snapshot list's lock (a leaf; nothing is taken under it). Background
+//! snapshot list's lock (a leaf; nothing is taken under it). The lock of the
+//! rare counters (slice OPS-2, `db/stats.rs`) is a leaf too. Background
 //! work never takes `Core::manual` or the writer mutex. In `Threads` and
 //! `Manual` modes no thread holds both the writer mutex and the state lock
 //! across I/O: the writer takes the state lock only to install the
@@ -113,7 +114,8 @@
 //!
 //! Any I/O error on the write, flush or compaction path, in the foreground
 //! or on a worker thread, poisons the store: every later write, flush,
-//! compaction, background step or `sync_wal` returns [`Error::Poisoned`],
+//! compaction, background step or `sync_wal` returns [`Error::Poisoned`]
+//! ([`Db::background_error`] has the cause),
 //! writers stalled on background work wake with it, and [`Db::close`]
 //! returns it. Reads keep working. Slice 032: an error of kind
 //! `StorageFull` is [`Error::NoSpace`] for the call that hit it, and
@@ -132,7 +134,7 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use arc_swap::{ArcSwap, Guard};
@@ -163,9 +165,13 @@ use crate::wal::{self, StoreKey, WalWriter};
 mod checkpoint;
 #[path = "db/iter.rs"]
 mod db_iter;
+#[path = "db/stats.rs"]
+mod db_stats;
 mod open_fs;
 
 pub use db_iter::DbIter;
+pub use db_stats::{BackgroundStats, OpStats, RetentionStats, StallCount, StallStats, WorkStats};
+use db_stats::{Counters, StallCause, WriteCount};
 use open_fs::OpenFs;
 
 const CURRENT: &str = "CURRENT";
@@ -269,8 +275,9 @@ pub struct Options {
     /// [`Background::Threads`] (slice DEF1; `Inline` before it).
     ///
     /// Under `Threads` a flush or compaction that fails poisons the store:
-    /// later writes and `flush` return `Poisoned`, [`Db::close`] the error
-    /// itself. `Drop` reports nothing, so end with `close`.
+    /// later writes and `flush` return `Poisoned`, [`Db::background_error`]
+    /// and [`Db::close`] the error itself. `Drop` reports nothing, so end
+    /// with `close`.
     pub background: Background,
     /// A write that must seal the memtable while this many sealed
     /// memtables await their flush waits (slice 018; RocksDB's
@@ -473,6 +480,12 @@ pub struct Options {
     /// whatever the codec, as a fixed term taken from the metadata share's
     /// remainder ([`MemoryUsage::decoder_pool`](crate::budget::MemoryUsage)).
     pub compression: crate::compress::CompressionOptions,
+    /// Slice OPS-2: count the reads ([`OpStats::gets`],
+    /// [`OpStats::gets_found`] and [`OpStats::iterators`], which are `None`
+    /// without it). Off by default: with one reader and every get served
+    /// from the cache, counting made a get 1.2% slower (353 to 357 ns).
+    /// Everything else in [`Db::stats`] is always counted.
+    pub count_reads: bool,
 }
 
 /// Slice 054 (test hook, [`Db::frame_stats`]): the store's frame arena.
@@ -506,7 +519,15 @@ pub struct FrameStats {
 }
 
 /// OPT1 (design 06 §I.6 "`Db::stats`"): what the store's tables hold, per
-/// level, and what its reads did since the open ([`Db::stats`]).
+/// level, and what its reads did since the open ([`Db::stats`]). Slice
+/// OPS-2: also its writes, stalls and background work since the open, and
+/// what holds old data back now.
+///
+/// Counts are kept in memory only, so they start at 0 at every open. The
+/// parts are read one after the other, not at one instant. Related numbers
+/// that have a call of their own: [`Db::memory_usage`] (the memory budget),
+/// [`Db::io_stats`] (I/O operations, bytes and waits), [`Db::bad_tables`]
+/// (damaged tables) and [`Db::background_error`].
 ///
 /// Red-commit interface (the field names are the test-author's reading of
 /// §I.6's list; the slice file names none).
@@ -518,6 +539,19 @@ pub struct DbStats {
     pub levels: Vec<LevelStats>,
     /// The store's read counters since the open.
     pub reads: ReadStats,
+    /// Slice OPS-2: the operations since the open.
+    pub ops: OpStats,
+    /// Slice OPS-2: the writer stalls since the open, and the one going on.
+    pub stalls: StallStats,
+    /// Slice OPS-2: flushes, compactions and the log since the open.
+    pub background: BackgroundStats,
+    /// Slice OPS-2: what holds old data back now.
+    pub retention: RetentionStats,
+    /// Slice OPS-2: the bytes that are due to move down a level now: all of
+    /// L0 once it holds `l0_compaction_trigger` tables, and what each deeper
+    /// level holds above its target size. An estimate of the work waiting,
+    /// without the tables below that a compaction rewrites with them.
+    pub compaction_backlog_bytes: u64,
 }
 
 /// OPT1 (§I.6): one level's loaded tables, from what their footers hold
@@ -546,6 +580,10 @@ pub struct LevelStats {
     /// The level's tables not loaded when [`Db::stats`] ran: left out of
     /// every count above (stats loads no table).
     pub tables_not_loaded: u64,
+    /// Slice OPS-2: the level's tables, loaded or not.
+    pub tables: u64,
+    /// Slice OPS-2: the size of their files.
+    pub bytes: u64,
 }
 
 /// OPT1 (§I.6): the store's read counters since the open, summed over its
@@ -745,6 +783,7 @@ impl Options {
             value_layout: ValueLayout::Runs,
             interleave_get_pages: 8,
             compression: crate::compress::CompressionOptions::off(),
+            count_reads: false,
         }
     }
 }
@@ -1276,10 +1315,7 @@ impl Writer {
 /// A copy of a `NoSpace` error (slice 032: kept for [`Db::close`], which
 /// returns it after the caller that hit it got the original).
 fn no_space_copy(e: &Error) -> Option<Error> {
-    match e {
-        Error::NoSpace(io) => Some(Error::NoSpace(io::Error::new(io.kind(), io.to_string()))),
-        _ => None,
-    }
+    matches!(e, Error::NoSpace(_)).then(|| e.copy())
 }
 
 /// A sealed memtable waiting for its flush.
@@ -1555,7 +1591,7 @@ impl ClaimGuard<'_> {
     fn release(self, error: Option<&Error>) {
         let this = std::mem::ManuallyDrop::new(self);
         this.core
-            .finish_step(this.kind, error.is_some(), error.and_then(no_space_copy));
+            .finish_step(this.kind, error, error.and_then(no_space_copy));
     }
 }
 
@@ -1569,7 +1605,7 @@ impl Drop for ClaimGuard<'_> {
         let e = Error::Io(io::Error::other(format!(
             "a background {what} step panicked"
         )));
-        self.core.finish_step(self.kind, true, Some(e));
+        self.core.finish_step(self.kind, Some(&e), Some(e.copy()));
     }
 }
 
@@ -1644,6 +1680,12 @@ struct Core {
     /// Set under the state lock or followed by taking it, then both
     /// condition variables are notified, so no waiter misses it.
     poisoned: AtomicBool,
+    /// Slice OPS-2: the error that poisoned the store first
+    /// ([`Db::background_error`]). Set before `poisoned`, so whoever sees a
+    /// poisoned store finds it here.
+    cause: OnceLock<Error>,
+    /// Slice OPS-2: the counters of [`Db::stats`] but the readers'.
+    counters: Counters,
     /// Set (with `BgState::shutdown`) when the workers must stop, then the
     /// table cache's waiters are woken: a compaction waiting for readers of
     /// its inputs checks it under the cache lock, where the state lock may
@@ -4430,6 +4472,7 @@ impl Db {
         } else {
             None
         };
+        let counters = Counters::new(fs.io_clock());
         let core = Arc::new(Core {
             fs,
             gate,
@@ -4470,6 +4513,8 @@ impl Db {
             next_file: AtomicU64::new(next_file),
             identity,
             poisoned: AtomicBool::new(false),
+            cause: OnceLock::new(),
+            counters,
             stopping: AtomicBool::new(false),
             long_pins: AtomicU64::new(0),
             compaction_waits: AtomicBool::new(false),
@@ -4520,7 +4565,7 @@ impl Db {
                 #[cfg(gluon_canary)]
                 crate::page::canary::plant(planted);
                 if catch_unwind(AssertUnwindSafe(|| f(&core))).is_err() {
-                    core.poison();
+                    core.poison(&Error::Io(io::Error::other("a background thread panicked")));
                 }
             })?;
         self.workers.push(h);
@@ -5266,6 +5311,9 @@ impl Db {
         };
         // Slice 046 §15: one user op for the `g` climb.
         self.core.gate.op_done(1);
+        if self.core.opts.count_reads {
+            self.core.count_get(&r);
+        }
         r
     }
 
@@ -5274,6 +5322,9 @@ impl Db {
         let (sv, seq) = self.pin();
         let r = lookup(&sv, seq, keys, self.core.cache.as_deref());
         self.core.gate.op_done(keys.len() as u64);
+        if self.core.opts.count_reads {
+            self.core.count_multi_get(&r);
+        }
         r
     }
 
@@ -5322,6 +5373,15 @@ impl Db {
     // Slice 025: with the entry cache on, an entry usable at the snapshot's
     // seq serves it (design 04 §4.3); a snapshot read never fills (§4.5).
     pub fn get_at(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let r = self.get_at_snapshot(snap, key);
+        if self.core.opts.count_reads {
+            self.core.count_get(&r);
+        }
+        r
+    }
+
+    #[inline]
+    fn get_at_snapshot(&self, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
         // Slice 046 §15: one user op (counted as it starts; it has several
         // returns).
         self.core.gate.op_done(1);
@@ -5357,6 +5417,7 @@ impl Db {
         let (sv, seq) = self.pin();
         let r = scan_sv(&sv, seq, self.core.cache.as_deref(), start, end, limit);
         self.core.gate.op_done(1);
+        self.core.count_iterator(r.is_ok());
         r
     }
 
@@ -5371,6 +5432,7 @@ impl Db {
         let sv = self.pin().0;
         let r = scan_sv(&sv, snap.seq, self.core.cache.as_deref(), start, end, limit);
         self.core.gate.op_done(1);
+        self.core.count_iterator(r.is_ok());
         r
     }
 
@@ -5385,7 +5447,9 @@ impl Db {
     /// (iterators already live keep working); `InvalidArgument` when
     /// `lower_bound >= upper_bound`, both set.
     pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
-        DbIter::new(&self.core, opts)
+        let r = DbIter::new(&self.core, opts);
+        self.core.count_iterator(r.is_ok());
+        r
     }
 
     /// OPT1 (design 06 §I.6): per level, what the loaded tables' footers
@@ -5398,12 +5462,19 @@ impl Db {
     /// the key pages walked are [`crate::verify::TableReport`]'s
     /// ([`Db::verify`]). The read counters are per reader thread, summed
     /// here ([`ReadStats`]).
+    ///
+    /// Slice OPS-2: it never waits for a writer, a flush or a compaction, so
+    /// it answers while the store is stalled.
     pub fn stats(&self) -> DbStats {
         use crate::table2::ReadCounter as C;
         let sv = self.core.current.load();
         let mut levels = Vec::with_capacity(sv.version.levels.len());
         for tables in &sv.version.levels {
-            let mut s = LevelStats::default();
+            let mut s = LevelStats {
+                tables: tables.len() as u64,
+                bytes: compaction::level_bytes(tables),
+                ..LevelStats::default()
+            };
             for t in tables {
                 let Some(lt) = t.loaded() else {
                     s.tables_not_loaded += 1;
@@ -5428,7 +5499,25 @@ impl Db {
         }
         let r = self.core.tables.read_stats().totals();
         let at = |c: C| r[c as usize];
+        let opts = &self.core.opts;
+        let mut ops = self.core.counters.ops();
+        if opts.count_reads {
+            ops.gets = Some(at(C::GetFound).saturating_add(at(C::GetMissed)));
+            ops.gets_found = Some(at(C::GetFound));
+            ops.iterators = Some(at(C::Iterators));
+        }
+        let (stalls, background) = self.core.counters.stalls_and_background();
         DbStats {
+            ops,
+            stalls,
+            background,
+            retention: self.core.retention(),
+            compaction_backlog_bytes: compaction::backlog(
+                &sv.version,
+                opts.l0_compaction_trigger,
+                opts.level_base_bytes,
+                opts.level_multiplier,
+            ),
             levels,
             reads: ReadStats {
                 cold_gets_key_page: at(C::ColdKeyPage),
@@ -5443,6 +5532,19 @@ impl Db {
                 holes_filled: at(C::HolesFilled),
             },
         }
+    }
+
+    /// Slice OPS-2: the error that poisoned the store: the first failure of
+    /// a flush or a compaction, or of a write or sync in the foreground.
+    /// `None` while the store is healthy. It stays until the store is
+    /// closed, and every [`Error::Poisoned`] since is a consequence of it.
+    ///
+    /// The error is a copy with the original's variant, text and
+    /// `io::ErrorKind`, so a full disk is still [`Error::NoSpace`]. A damaged
+    /// table that a compaction set aside poisons nothing and is not here:
+    /// see [`Db::bad_tables`].
+    pub fn background_error(&self) -> Option<Error> {
+        self.core.cause.get().map(Error::copy)
     }
 
     /// Slice 054 (test hook, read-only): the frame arena's state and the
@@ -5650,7 +5752,7 @@ impl Core {
             Ok(w) => w,
             Err(e) => {
                 let w = e.into_inner();
-                self.poison();
+                self.poison(&Error::Io(io::Error::other("a write panicked")));
                 w
             }
         }
@@ -5676,8 +5778,9 @@ impl Core {
     /// Poisons the store and wakes every waiter. The flag is set under the
     /// state lock, so a waiter that checked it under the lock is waiting by
     /// the time the notification comes. Never called with the state lock
-    /// held.
-    fn poison(&self) {
+    /// held. Slice OPS-2: `cause` is kept if it is the first.
+    fn poison(&self, cause: &Error) {
+        self.keep_cause(cause);
         let st = self.state();
         self.poisoned.store(true, Ordering::Release);
         drop(st);
@@ -5688,13 +5791,76 @@ impl Core {
         self.tables.wake_waiters();
     }
 
+    /// Slice OPS-2: keeps the first cause for [`Db::background_error`].
+    /// Called before `poisoned` is set. `Poisoned` is never a cause: it says
+    /// that there was one before.
+    fn keep_cause(&self, e: &Error) {
+        if !matches!(e, Error::Poisoned) {
+            self.cause.get_or_init(|| e.copy());
+        }
+    }
+
+    /// Slice OPS-2 (`Options::count_reads`): one point get's result, as one
+    /// count in the reader thread's shard. Out of line: the default is off.
+    #[inline(never)]
+    fn count_get(&self, r: &Result<Option<Vec<u8>>>) {
+        use crate::table2::ReadCounter as C;
+        if let Ok(v) = r {
+            let c = if v.is_some() {
+                C::GetFound
+            } else {
+                C::GetMissed
+            };
+            self.tables.read_stats().add(c, 1);
+        }
+    }
+
+    /// [`Core::count_get`] for every key of a `multi_get`.
+    #[inline(never)]
+    fn count_multi_get(&self, r: &Result<Vec<Option<Vec<u8>>>>) {
+        use crate::table2::ReadCounter as C;
+        if let Ok(v) = r {
+            let found = v.iter().filter(|v| v.is_some()).count();
+            let s = self.tables.read_stats();
+            s.add(C::GetFound, found as u64);
+            s.add(C::GetMissed, (v.len() - found) as u64);
+        }
+    }
+
+    /// Slice OPS-2 (`Options::count_reads`): an iterator or a scan.
+    fn count_iterator(&self, ok: bool) {
+        if self.opts.count_reads && ok {
+            let s = self.tables.read_stats();
+            s.add(crate::table2::ReadCounter::Iterators, 1);
+        }
+    }
+
+    /// Slice OPS-2: [`DbStats::retention`]. `visible` is read under the
+    /// snapshot list's lock, so it is at or above every snapshot there.
+    fn retention(&self) -> RetentionStats {
+        let (snapshots, oldest, visible) = {
+            let live = lock(&self.snapshots.live);
+            (
+                live.values().map(|&n| n as u64).sum(),
+                live.keys().next().copied(),
+                self.visible.load(Ordering::Acquire),
+            )
+        };
+        RetentionStats {
+            snapshots,
+            oldest_snapshot: oldest,
+            oldest_snapshot_behind: oldest.map_or(0, |s| visible.saturating_sub(s)),
+            obsolete_table_bytes: self.deferred.bytes(),
+        }
+    }
+
     /// Poisons the store on any error. Callers check their arguments
     /// before the first fallible step, so an error here comes from I/O or
     /// from state that may now be half changed (a rolled WAL, a sealed
     /// memtable), and nothing may build on it.
     fn guard<T>(&self, r: Result<T>) -> Result<T> {
         if let Err(e) = &r {
-            self.poison();
+            self.poison(e);
             // Slice 032: `close` reports a full disk as `NoSpace`.
             if let Some(c) = no_space_copy(e) {
                 self.record(c);
@@ -5927,16 +6093,25 @@ impl Core {
         // built (below, before the WAL append).
         let mut charge = 0u64;
         let mut ranges = 0u32;
+        let mut count = WriteCount::default();
         for op in BatchIter::new(batch.body())? {
             let (klen, vlen) = match op? {
                 BatchOp::Point { kind, key, value } => {
-                    (key.len(), if kind == Kind::Value { value.len() } else { 0 })
+                    if kind == Kind::Value {
+                        count.puts += 1;
+                        (key.len(), value.len())
+                    } else {
+                        count.deletes += 1;
+                        (key.len(), 0)
+                    }
                 }
                 BatchOp::Range { start, end } => {
                     ranges += 1;
+                    count.range_deletes += 1;
                     (start.len(), end.map_or(0, <[u8]>::len))
                 }
             };
+            count.user_bytes += (klen + vlen) as u64;
             charge = charge.saturating_add(memtable::entry_charge(klen, vlen) as u64);
         }
         // A batch may borrow the metadata share's unused bytes, as a
@@ -6030,6 +6205,7 @@ impl Core {
                 // with the writer mutex held. Slice 046: background I/O,
                 // promoted, as the writer waits on it.
                 let _stall = Stall::raise(&self.gate);
+                let _timer = self.counters.stall(StallCause::InlineWork);
                 with_class(IoClass::Background, || {
                     self.seal(&mut w, false)?;
                     let target = self.state().sealed;
@@ -6093,8 +6269,12 @@ impl Core {
         // Set before the append: whatever happens to it, the segment may now
         // hold bytes no sync covered.
         w.unsynced = true;
-        let appended = w.wal().and_then(|wal| wal.append(first, batch.body()));
-        self.guard(appended)?;
+        let appended = w.wal().and_then(|wal| {
+            let before = wal.len();
+            wal.append(first, batch.body())?;
+            Ok(wal.len() - before)
+        });
+        self.counters.logged(self.guard(appended)?);
         if sync {
             let synced = w.wal().and_then(WalWriter::sync);
             self.guard(synced)?;
@@ -6144,6 +6324,8 @@ impl Core {
             }
         }
         w.last_seq = last;
+        // Before the publish: whoever sees the write sees it counted.
+        self.counters.wrote(count);
         self.visible.store(last, Ordering::Release);
         if epoch_late && let (Some(ec), Some(r)) = (&self.entry, epoch) {
             // The canary: the epoch stored after the publish.
@@ -6193,6 +6375,8 @@ impl Core {
             return Ok(());
         }
         let _stall = Stall::raise(&self.gate);
+        // Slice OPS-2: counted once it waits; a write refused below is not.
+        let mut timer = None;
         let mut st = self.state();
         while self.l0_tables() >= stop {
             self.check()?;
@@ -6228,6 +6412,7 @@ impl Core {
             if let Some(e) = self.l0_bad_refusal(&st) {
                 return Err(e);
             }
+            timer.get_or_insert_with(|| self.counters.stall(StallCause::L0Stop));
             st = wait(&self.progress, st);
         }
         drop(st);
@@ -6280,6 +6465,7 @@ impl Core {
             return Ok(());
         }
         let _stall = Stall::raise(&self.gate);
+        let _timer = self.counters.stall(StallCause::MemtableBytes);
         self.ledger
             .wait_for_memtables(bytes, || self.is_poisoned())?;
         self.check()
@@ -6295,9 +6481,11 @@ impl Core {
             return Ok(());
         }
         let _stall = Stall::raise(&self.gate);
+        let mut timer = None;
         let mut st = self.state();
         while full(self) {
             self.check()?;
+            timer.get_or_insert_with(|| self.counters.stall(StallCause::SealedMemtables));
             st = wait(&self.progress, st);
         }
         drop(st);
@@ -6430,6 +6618,7 @@ impl Core {
     /// holds it ([`Memtable::retire`]): its charge leaves the memtables
     /// share, so writers never wait on a reader that holds it.
     fn flush_body(&self, job: &Sealed) -> Result<()> {
+        let started = self.counters.now();
         let handle = self.build_l0(&job.mem)?;
         let old: Vec<u64> = {
             let mut st = self.state();
@@ -6455,6 +6644,8 @@ impl Core {
                     Arc::new(version.indexed()),
                 )
             });
+            // Slice OPS-2: the edit is durable and the table in use.
+            self.counters.flushed(handle.meta.size, started);
             let front = st.pending.pop_front();
             debug_assert!(
                 front
@@ -6553,8 +6744,13 @@ impl Core {
 
     /// Releases a step's claim, poisons on failure (keeping `error` for
     /// [`Db::close`] if it is the first), and wakes the workers and every
-    /// waiter. Never called with the state lock held.
-    fn finish_step(&self, kind: StepKind, failed: bool, error: Option<Error>) {
+    /// waiter. Never called with the state lock held. Slice OPS-2: `failed`
+    /// is the step's own error, kept for [`Db::background_error`].
+    fn finish_step(&self, kind: StepKind, failed: Option<&Error>, error: Option<Error>) {
+        if let Some(e) = failed {
+            self.keep_cause(e);
+        }
+        let failed = failed.is_some();
         let mut st = self.state();
         match kind {
             StepKind::Flush => st.flushing = false,
@@ -6950,7 +7146,9 @@ impl Core {
                 found,
                 supported,
             };
-            self.state().newer.insert(number, u);
+            if self.state().newer.insert(number, u).is_none() {
+                self.counters.found_newer();
+            }
             return u.at(table_path(&self.dir, number));
         }
         let why = match &error {
@@ -7198,6 +7396,7 @@ impl Core {
             deeper,
             ..
         } = job;
+        let started = self.counters.now();
         let out_level = pick.output_level();
         let out_level_u8 = u8::try_from(out_level)
             .ok()
@@ -7277,6 +7476,14 @@ impl Core {
             .chain(&pick.lower)
             .map(|t| t.meta.number)
             .collect();
+        let sizes: Vec<u64> = pick
+            .upper
+            .iter()
+            .chain(&pick.lower)
+            .map(|t| t.meta.size)
+            .collect();
+        let input_bytes = sizes.iter().fold(0, |a: u64, &n| a.saturating_add(n));
+        let output_bytes = compaction::level_bytes(&handles);
         // Slice 036: until their removal is durable, every manifest roll
         // carries the inputs' proof.
         let awaiting: Vec<(u8, TableMeta)> = pick
@@ -7329,8 +7536,8 @@ impl Core {
         let early = planted_page(PageCanary::DeferBeforeEditSynced) && self.long_pins_live();
         if early {
             self.install(&mut self.state(), compacted);
-            for (n, w) in gone.iter().zip(&inputs) {
-                self.deferred.push(vec![*n], vec![w.clone()]);
+            for ((n, size), w) in gone.iter().zip(&sizes).zip(&inputs) {
+                self.deferred.push(vec![*n], *size, vec![w.clone()]);
             }
             self.purge(false)?;
         }
@@ -7349,6 +7556,12 @@ impl Core {
             if !early {
                 self.install(&mut st, compacted);
             }
+            self.counters.compacted(
+                out_level,
+                input_bytes.saturating_sub(gc.skipped_bytes),
+                output_bytes,
+                started,
+            );
             if let Some(last) = pointer {
                 if st.compact_pointers.len() <= pick_level {
                     st.compact_pointers.resize(pick_level + 1, None);
@@ -7397,7 +7610,7 @@ impl Core {
             // pin that stopped the wait may already be gone, and deferring
             // is always safe; the purge deletes them once no handle lives,
             // here at once if none does.
-            self.deferred.push(gone, inputs);
+            self.deferred.push(gone, input_bytes, inputs);
             return self.purge(false).map(|()| None);
         }
         // Slice 043: the inputs' cached pages go with them, their charges
@@ -9217,5 +9430,34 @@ mod tests {
             [Moved::NotDurably]
         );
         assert!(sim.exists(&dir.join(LOST_DIR).join("c")));
+    }
+
+    /// Slice OPS-2: a table a newer build wrote is counted once, however
+    /// often a compaction finds it, and a damaged one is not counted there.
+    #[test]
+    fn a_newer_table_is_counted_once() {
+        let db = open(&SimFs::new(), small()).unwrap();
+        let find = |number, error| {
+            db.core.isolate(compaction::CorruptInput {
+                number,
+                level: 1,
+                error,
+            })
+        };
+        let newer = || {
+            Unknown {
+                what: "table version",
+                found: 9,
+                supported: 2,
+            }
+            .error()
+        };
+        find(7, newer());
+        find(7, newer());
+        assert_eq!(db.stats().background.newer_tables, 1);
+        find(8, newer());
+        find(9, Error::corruption("damaged"));
+        assert_eq!(db.stats().background.newer_tables, 2);
+        assert_eq!(db.bad_tables().len(), 1);
     }
 }

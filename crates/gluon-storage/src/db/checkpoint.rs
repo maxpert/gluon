@@ -124,6 +124,12 @@ impl Core {
             core: self,
             version: None,
         };
+        // The version and `last_seq` must be read in one hold of the state
+        // lock: a flush changes both in one hold (see "The state it copies").
+        // Read apart, with a flush between them, `last_seq` could count
+        // writes that no table of the version holds, and the copy would lose
+        // them silently, or tables could hold writes above `last_seq`, whose
+        // numbers the copy would give out again.
         let (version, last_seq, next_file) = {
             let mut st = self.state();
             let version = pin.version.insert(Arc::clone(&self.current.load().version));
