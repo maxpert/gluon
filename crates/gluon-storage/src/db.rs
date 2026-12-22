@@ -1418,7 +1418,8 @@ struct Refusal {
     /// The level of its upper inputs.
     level: usize,
     /// Its one upper table, or `None` for a pick of the whole level (L0's
-    /// always, and `Want::Level`).
+    /// always, and `Want::Level`). For a table rewritten in place, that
+    /// table, and `level` is the one above it.
     table: Option<u64>,
     /// The file numbers of its inputs, upper then lower.
     inputs: Vec<u64>,
@@ -1526,6 +1527,9 @@ enum Want {
     /// non-empty (one step of `Db::compact_all`, the only caller, so
     /// `BgState::manual_floor` never declines it).
     Level(usize),
+    /// Slice RD-1: this table of this level (at least 1), rewritten in its
+    /// own level (`compact_all` too, so never declined either).
+    InPlace(usize, u64),
 }
 
 /// Why a compaction step ended without its edit, the store not poisoned.
@@ -4959,8 +4963,13 @@ impl Db {
     ///
     /// Slice RD-1: a step whose range deletes do not fit the memory of one
     /// compaction is done in parts, a table at a time, which may leave the
-    /// data a level deeper than its size asks for. `OverBudget` only if a
-    /// part does not fit either (see [`Db::delete_range`]).
+    /// data deeper than its size asks for, usually by one level; calling it
+    /// again does not add to that. `OverBudget` only if a part does not fit
+    /// either (see
+    /// [`Db::delete_range`]). If a call already ran while a [`Snapshot`] was
+    /// held, the store may be in one level, which the next call leaves as it
+    /// is: to remove what the snapshot kept, drop it, write a key and call
+    /// again.
     pub fn compact_all(&self) -> Result<()> {
         self.core.writable()?;
         self.core.compact_all()
@@ -5538,7 +5547,8 @@ impl Db {
     /// every range delete written after it, so these pile up on disk and
     /// compactions have more to carry (see [`Db::delete_range`]). Drop it
     /// when it is no longer needed; later compactions then remove what only
-    /// it kept.
+    /// it kept. If [`Db::compact_all`] already ran while it was held, write a
+    /// key before calling it again.
     //
     // Reading `visible` and registering the seq happen together under the
     // snapshot list's lock (ruling 3). That makes them atomic with respect
@@ -6601,26 +6611,8 @@ impl Core {
         let mut st = self.state();
         while self.l0_tables() >= stop {
             self.check()?;
-            // Slice 049d (decision 3): writes never hang behind a refused
-            // pick: once nothing can free L0, the write is refused. Slice
-            // RD-1: until then the write waits, as the steps that make room
-            // for L0's compaction are compactions like any other.
-            //
-            // Narrow re-review, M1: the step found here may be a refused
-            // pick whose room is back. Its refusal is dropped under the
-            // state lock, so the worker cannot decide otherwise: it runs a
-            // step (or, in `Manual` mode, `run_background_once` does),
-            // whose end signals `progress`.
-            if !st.refused.is_empty() && !st.compacting {
-                let version = Arc::clone(&self.current().version);
-                let l0 = compaction::pick_l0(&version).filter(|p| st.first_unreadable(p).is_none());
-                if let Some(l0) = l0 {
-                    let Some((pick, table)) = self.next_step(&st, &version, l0, None) else {
-                        return Err(self.l0_refused(st.refused.iter().any(|r| r.transient)));
-                    };
-                    st.refused.retain(|r| !r.same(pick.level, table));
-                    self.work.notify_all();
-                }
+            if let Some(e) = self.l0_stuck(&mut st) {
+                return Err(e);
             }
             // Slice 059b (§2.4): nor behind an L0 pick refused because its
             // inputs include an isolated table. Only a compaction of L0
@@ -6639,6 +6631,33 @@ impl Core {
         }
         drop(st);
         self.check()
+    }
+
+    /// Slice 049d (decision 3): writes never hang behind a refused pick:
+    /// once nothing can free L0, this is the error a write waiting for L0
+    /// returns. Slice RD-1: until then it waits, as the steps that make room
+    /// for L0's compaction are compactions like any other. State lock held.
+    ///
+    /// Narrow re-review, M1: the step found here may be a refused pick whose
+    /// room is back. Its refusal is dropped under the state lock, so the
+    /// worker cannot decide otherwise: it runs a step (or, in `Manual` mode,
+    /// `run_background_once` does), whose end signals `progress`.
+    ///
+    /// While a `compact_all` runs the write waits: the refusals recorded are
+    /// what that call works by, and it signals `progress` when it ends.
+    fn l0_stuck(&self, st: &mut BgState) -> Option<Error> {
+        if st.refused.is_empty() || st.compacting || st.manual_floor.is_some() {
+            return None;
+        }
+        let version = Arc::clone(&self.current().version);
+        let l0 = compaction::pick_l0(&version).filter(|p| st.first_unreadable(p).is_none())?;
+        let Some((pick, table)) = self.next_step(st, &version, l0, None) else {
+            let l0 = st.refused.iter().find(|r| r.same(0, None));
+            return Some(self.l0_refused(l0.is_some_and(|r| r.transient)));
+        };
+        st.refused.retain(|r| !r.same(pick.level, table));
+        self.work.notify_all();
+        None
     }
 
     /// Slice 059b review 1, M1: the `Inline` writer's stop trigger. With L0
@@ -7048,9 +7067,11 @@ impl Core {
     /// moving L1's tables down, a deeper one a table of L at a time, until
     /// what is left fits or L is empty. The floor is L − 1 meanwhile, so
     /// that no other compaction adds to L. Parts leave alone the tables of
-    /// L+1 that they do not overlap: if L+1 is D and one still holds a
-    /// fragment that could go, step 4 extends D once more (into an empty
-    /// level, where parts rewrite everything).
+    /// L+1 that they do not overlap: if L+1 is D, those that still hold a
+    /// fragment that could go are rewritten in place, one at a time, before
+    /// the call ends ([`Core::floors_left`]). So the call goes below D only
+    /// for step 4's reasons: the bytes, or a table that a part had to move
+    /// below D because it did not fit beside a single table of D.
     ///
     /// D is decided from the merged bytes in step 4, not from the bytes of
     /// the inputs before the call: those count every shadowed version and
@@ -7090,7 +7111,10 @@ impl Core {
         let mut parts: Option<(Error, bool)> = None;
         // The level whose tables the last step may not all have rewritten.
         let mut partial: Option<usize> = None;
+        // Tables of D still to rewrite in place.
+        let mut in_place: Vec<u64> = Vec::new();
         loop {
+            seam::seam(seam::Point::CompactAllStep);
             let mut st = self.state();
             let floor = level.saturating_sub(usize::from(parts.is_some()));
             if st.manual_floor != Some(floor) {
@@ -7119,8 +7143,20 @@ impl Core {
                 }
             };
             if level >= d {
-                let left = partial == Some(d) && self.floors_left(d);
-                if !left && !self.must_move_down(d) {
+                if !self.must_move_down(d) {
+                    if partial.take() == Some(d) {
+                        in_place = self.floors_left(d);
+                    }
+                    if let Some(n) = in_place.pop() {
+                        let job = self.begin_compaction(&mut st, Want::InPlace(d, n));
+                        drop(st);
+                        if let Some(job) = job
+                            && let Some(e) = self.run_compaction(job?)?
+                        {
+                            return Err(e);
+                        }
+                        continue;
+                    }
                     // IL4 review round 1 (ruling 6): the tables are
                     // loaded and checked with the state lock released; a
                     // load's error is returned. The lock is taken again
@@ -7201,17 +7237,19 @@ impl Core {
         below || bytes > target
     }
 
-    /// Slice RD-1: whether a table of level `d`, with nothing below it,
-    /// holds a range tombstone that a compaction one level down would drop.
-    /// State lock held.
-    fn floors_left(&self, d: usize) -> bool {
+    /// Slice RD-1: the tables of level `d`, the deepest that holds any, with
+    /// a range tombstone that no reader needs: one at or below `oldest`, with
+    /// nothing below it. Rewriting the table in place drops it. State lock
+    /// held.
+    fn floors_left(&self, d: usize) -> Vec<u64> {
         let version = Arc::clone(&self.current().version);
         let oldest = self.compaction_oldest();
-        d + 1 < MAX_LEVELS
-            && version.levels.get(d).is_some_and(|l| {
-                l.iter()
-                    .any(|t| t.meta.rd.is_some_and(|rd| rd.min_seq <= oldest))
-            })
+        version.levels.get(d).map_or_else(Vec::new, |l| {
+            l.iter()
+                .filter(|t| t.meta.rd.is_some_and(|rd| rd.min_seq <= oldest))
+                .map(|t| t.meta.number)
+                .collect()
+        })
     }
 
     /// IL4 (design 06 §I.2.7): the tables `compact_all` checks for one of
@@ -7405,6 +7443,12 @@ impl Core {
             match want {
                 Want::L0 => compaction::pick_l0(&version).filter(|p| !skip(p)),
                 Want::Level(level) => compaction::pick_level(&version, level).filter(|p| !skip(p)),
+                Want::InPlace(level, n) => version
+                    .levels
+                    .get(level)
+                    .and_then(|l| l.iter().find(|t| t.meta.number == n))
+                    .map(|t| compaction::pick_in_place(level, t))
+                    .filter(|p| !skip(p)),
                 Want::Triggered => compaction::pick_triggered(
                     &version,
                     self.opts.l0_compaction_trigger,
@@ -7424,20 +7468,27 @@ impl Core {
             }
         }
         let pick = pick?;
-        let whole = pick.level == 0 || matches!(want, Want::Level(_));
-        let table = if whole {
-            None
-        } else {
-            pick.upper.first().map(|t| t.meta.number)
+        let table = match want {
+            Want::InPlace(_, n) => Some(n),
+            Want::Level(_) => None,
+            Want::Triggered | Want::L0 if pick.level == 0 => None,
+            Want::Triggered | Want::L0 => pick.upper.first().map(|t| t.meta.number),
         };
         let wanted = (pick.level, table);
         // Slice 049d (decision 3), slice RD-1: a pick refused at the carry
         // is not retried while its refusal stands; tables below it move
-        // down instead.
-        let (pick, table) = self.next_step(st, &version, pick, table)?;
+        // down, or are cut, instead.
+        let (pick, table) = if pick.in_place() {
+            (pick, table)
+        } else {
+            self.next_step(st, &version, pick, table)?
+        };
         let asked = (pick.level, table) == wanted;
-        if !matches!(want, Want::Level(_))
-            && st.manual_floor.is_some_and(|f| pick.output_level() > f)
+        // One below the level its upper inputs come from; a table rewritten
+        // in place counts as an upper input of its own level.
+        let below = pick.output_level() + usize::from(pick.in_place());
+        if !matches!(want, Want::Level(_) | Want::InPlace(..))
+            && st.manual_floor.is_some_and(|f| below > f)
         {
             return None;
         }
@@ -7448,7 +7499,7 @@ impl Core {
             deeper_tables(&version, &pick)
         };
         st.compacting = true;
-        st.compacting_l0 = pick.level == 0;
+        st.compacting_l0 = pick.level == 0 && !pick.in_place();
         Some(Ok(CompactionJob {
             pick,
             table,
@@ -7529,10 +7580,15 @@ impl Core {
     /// Slice RD-1: the compaction to run for `pick`, the pick of `table`
     /// (`None`: of the whole level), with its own `table`. `pick` itself if
     /// no refusal of it is recorded or a retry can do better; else the
-    /// first step that makes room for it: one of
-    /// [`compaction::relief_picks`], or, if that is refused too, what makes
-    /// room for that one, a level further down. `None`: the refusal stands.
-    /// State lock held.
+    /// first step that makes room for it. `None`: the refusal stands. State
+    /// lock held. The steps:
+    /// - One table that overlaps several of the next level is first rewritten
+    ///   in its own level, cut so that each part overlaps fewer
+    ///   ([`compaction::split_in_place`]). Without it the tables below would
+    ///   have to make way, and a wide table with few range deletes would
+    ///   push a whole level down, one more on every call.
+    /// - Else one of [`compaction::relief_picks`], or, if that is refused
+    ///   too, what makes room for that one, a level further down.
     ///
     /// A refused pick is run again when
     /// - its inputs hold few enough fragments now to fit, by estimate, or
@@ -7544,11 +7600,14 @@ impl Core {
     /// **This ends, and each step makes progress**, in every mode, with and
     /// without a snapshot (one decides whether a step drops fragments, not
     /// whether it moves them):
-    /// - A step that installs takes a table out of a level `k` and adds
-    ///   tables only to `k + 1`, so the levels' table counts, compared from
-    ///   L1 down, fall with every step, and there are `MAX_LEVELS` of them.
-    ///   Only compactions of L0 add to L1, and that is what the steps are
-    ///   for.
+    /// - Tables end only at keys the store holds (of an entry or a range
+    ///   delete, or just past an entry), and these cut each level's data into
+    ///   finitely many pieces. A move takes pieces out of a level `k` and
+    ///   adds them only to `k + 1`, so the levels' piece counts, compared
+    ///   from L1 down, fall. A cut leaves them as they are (or drops some)
+    ///   and leaves a level with more tables, of at least one piece each, so
+    ///   only finitely many cuts come between two moves. Only compactions of
+    ///   L0 add to L1, and that is what the steps are for.
     /// - A step that is refused is recorded, and with nothing moved, freed
     ///   or released it is not run again: between two installs each table
     ///   is tried at most once.
@@ -7584,6 +7643,20 @@ impl Core {
             || self.room_is_back(r, room)
         {
             return Some((pick, table));
+        }
+        if table.is_some() {
+            // Each part gets about half the room, by its share of the
+            // fragments refused.
+            let have = *room.get_or_init(|| self.carry_room_evicting(u64::MAX));
+            let part = u128::from(r.fragments) * u128::from(r.room.max(have) / 2)
+                / u128::from(r.need.max(1));
+            let part = u64::try_from(part).unwrap_or(u64::MAX);
+            if let Some(cut) = compaction::split_in_place(&pick, part) {
+                let refused = |s: &Refusal| s.same(cut.level, table) && !self.room_is_back(s, room);
+                if !st.refused.iter().any(refused) {
+                    return Some((cut, table));
+                }
+            }
         }
         for p in compaction::relief_picks(version, &pick, table.is_none()) {
             let n = p.upper.first().map(|t| t.meta.number);
@@ -7729,10 +7802,11 @@ impl Core {
             kind: StepKind::Compaction,
         };
         let mut record = Refusal::of(&job);
+        let l0 = job.pick.level == 0 && !job.pick.in_place();
         match self.compaction_body(job) {
             Ok(None) => {
                 let mut st = self.state();
-                if record.level == 0 {
+                if l0 {
                     st.refused.clear();
                 } else {
                     let gone = |t: u64| record.inputs.contains(&t);

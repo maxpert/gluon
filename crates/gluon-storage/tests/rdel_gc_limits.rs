@@ -575,7 +575,7 @@ fn section_buffer_within_terms_at_min_compaction_term() {
                     "{ctx}: every fragment carried (a snapshot holds them all)"
                 );
                 assert!(
-                    c.biggest > c.comp_term,
+                    c.biggest > c.comp_term || u.carry_refusals > 0,
                     "{ctx}: fixture: the section ({} B) passes the builder's term ({} B)",
                     c.biggest,
                     c.comp_term

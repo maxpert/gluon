@@ -25,6 +25,11 @@
 //!   compaction runs one such pick per level, from L0 down to the deepest
 //!   non-empty level, and on down while the level it reached is over its
 //!   target.
+//! - In place (slice RD-1): one table of level n (at least 1), rewritten in
+//!   level n, cut so that each part overlaps fewer tables of level n+1
+//!   ([`split_in_place`]), or to drop range tombstones at the bottom
+//!   ([`pick_in_place`]). Only in a store where a compaction was refused for
+//!   its range tombstones.
 //!
 //! Slice 059b: a pick whose inputs include a table the store has isolated
 //! as corrupt is refused ([`pick_triggered`] passes over it to the next
@@ -135,12 +140,21 @@ pub(crate) struct Pick {
     pub upper: Vec<Arc<TableHandle>>,
     /// Inputs from `level + 1` that overlap the upper inputs, sorted.
     pub lower: Vec<Arc<TableHandle>>,
+    /// Slice RD-1: keys, ascending, at which an output must end
+    /// ([`split_in_place`]); none for every other pick.
+    pub cuts: Vec<Vec<u8>>,
 }
 
 impl Pick {
     /// The output level.
     pub(crate) fn output_level(&self) -> usize {
         self.level + 1
+    }
+
+    /// Slice RD-1: whether the pick rewrites tables of `output_level` in
+    /// place: it takes nothing from `level`.
+    pub(crate) fn in_place(&self) -> bool {
+        self.upper.is_empty()
     }
 }
 
@@ -185,6 +199,7 @@ pub(crate) fn pick_l0(v: &Version) -> Option<Pick> {
         level: 0,
         upper,
         lower,
+        cuts: Vec::new(),
     })
 }
 
@@ -205,6 +220,7 @@ pub(crate) fn pick_level(v: &Version, level: usize) -> Option<Pick> {
         level,
         upper,
         lower,
+        cuts: Vec::new(),
     })
 }
 
@@ -220,7 +236,54 @@ pub(crate) fn pick_table(v: &Version, level: usize, table: &Arc<TableHandle>) ->
         level,
         upper: vec![Arc::clone(table)],
         lower,
+        cuts: Vec::new(),
     }
+}
+
+/// Slice RD-1: `table` of `level` (at least 1) rewritten in its own level.
+/// With nothing below the level, that drops the range tombstones no reader
+/// needs.
+pub(crate) fn pick_in_place(level: usize, table: &Arc<TableHandle>) -> Pick {
+    Pick {
+        level: level.saturating_sub(1),
+        upper: Vec::new(),
+        lower: vec![Arc::clone(table)],
+        cuts: Vec::new(),
+    }
+}
+
+/// Slice RD-1: the one upper table of `pick` rewritten in its own level, cut
+/// into tables that each overlap fewer of `pick.lower`: groups of about
+/// `most` range tombstone fragments, at least two groups. `None` if there is
+/// one lower table or none.
+///
+/// The upper table meets the first and the last lower table, and every cut
+/// is the start of a lower table other than the first, so there is something
+/// of it on both sides of each cut.
+pub(crate) fn split_in_place(pick: &Pick, most: u64) -> Option<Pick> {
+    let [table] = pick.upper.as_slice() else {
+        return None;
+    };
+    if pick.level == 0 || pick.lower.len() < 2 {
+        return None;
+    }
+    let mut cuts = Vec::new();
+    let mut group = 0u64;
+    for (i, t) in pick.lower.iter().enumerate() {
+        let n = t.meta.rd.map_or(0, |rd| u64::from(rd.fragments));
+        if i > 0 && group.saturating_add(n) > most {
+            cuts.push(t.meta.smallest.clone());
+            group = 0;
+        }
+        group = group.saturating_add(n);
+    }
+    if cuts.is_empty() {
+        cuts.push(pick.lower[pick.lower.len() / 2].meta.smallest.clone());
+    }
+    Some(Pick {
+        cuts,
+        ..pick_in_place(pick.level, table)
+    })
 }
 
 /// Slice RD-1: the tables whose move one level down can let `pick`, refused
@@ -885,6 +948,7 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
         outputs: Vec::new(),
         out: None,
         sections: None,
+        planned: 0,
     };
     match merge(job, pick, &mut w) {
         Ok(ran) => Ok(ran),
@@ -902,8 +966,22 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     // skip is decided from them and the lower inputs' manifest fields,
     // before any lower list is loaded. A skipped input is neither loaded
     // nor read; the caller's edit removes it with the others.
+    //
+    // Slice RD-1: inputs that cannot fit are refused before their lists are
+    // loaded ([`CarryFloor`]).
+    let own = pick
+        .upper
+        .iter()
+        .chain(&pick.lower)
+        .fold(0u64, |n, t| n.saturating_add(t.pinned_bytes()));
+    let mut floor = CarryFloor::new(pick.level == 0);
     let mut lists = Vec::new();
-    lists_of(&pick.upper, &mut lists).map_err(|(e, n)| input_error(pick, e, Some(n)))?;
+    if let Some(refused) = floor
+        .load(job, own, &pick.upper, true, &mut lists)
+        .map_err(|(e, n)| input_error(pick, e, Some(n)))?
+    {
+        return Ok(Ran::Refused(refused));
+    }
     let skip = skips(job, pick, &lists);
     let lower: Vec<Arc<TableHandle>> = pick
         .lower
@@ -912,13 +990,13 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         .filter(|&(_, &s)| !s)
         .map(|(t, _)| Arc::clone(t))
         .collect();
-    lists_of(&lower, &mut lists).map_err(|(e, n)| input_error(pick, e, Some(n)))?;
+    if let Some(refused) = floor
+        .load(job, own, &lower, false, &mut lists)
+        .map_err(|(e, n)| input_error(pick, e, Some(n)))?
+    {
+        return Ok(Ran::Refused(refused));
+    }
     // The carry first: a refusal must come before any output exists.
-    let own = pick
-        .upper
-        .iter()
-        .chain(&pick.lower)
-        .fold(0u64, |n, t| n.saturating_add(t.pinned_bytes()));
     let mut carry = match gather(job, lists, own)? {
         Ok(c) => c,
         Err(refused) => return Ok(Ran::Refused(refused)),
@@ -969,7 +1047,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             set.table(t)
                 .map_err(|e| input_error(pick, e, Some(t.meta.number)))?;
         }
-    } else {
+    } else if !pick.in_place() {
         set.level(&pick.upper);
     }
     if !lower.is_empty() {
@@ -1015,6 +1093,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         .as_deref()
         .map(|l| range_del::GcCursor::new(l, job.oldest, false));
     let key_limit = budget::output_key_limit(job.table_bytes);
+    let cuts = !pick.cuts.is_empty();
     while let Some(wi) = it.current() {
         let s = it.source(wi);
         let (key, seq, kind) = (s.key(), s.seq(), s.kind());
@@ -1023,6 +1102,9 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             // may be cut. The section cap first (it may cut before `key`),
             // then the size rule, which counts the pending section bytes.
             let last = started.then_some(cur_key.as_slice());
+            if cuts {
+                w.planned_cuts(last, Some(key))?;
+            }
             let pending = w.section_cap(last, Some(key))?;
             let cut = match w.out.as_mut() {
                 None => false,
@@ -1106,6 +1188,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         }
     }
     let last = started.then_some(cur_key.as_slice());
+    w.planned_cuts(last, None)?;
     w.section_cap(last, None)?;
     w.cut(None)?;
     Ok(Ran::Outputs(std::mem::take(&mut w.outputs), dropped))
@@ -1157,6 +1240,8 @@ struct Writer<'j, 'a> {
     out: Option<(Output, u64)>,
     /// The carried fragments, if any input had some.
     sections: Option<Sections>,
+    /// Slice RD-1: how many of `pick.cuts` were made.
+    planned: usize,
 }
 
 impl Writer<'_, '_> {
@@ -1239,6 +1324,26 @@ impl Writer<'_, '_> {
                 None => Fail::Other(error),
             })?;
         self.outputs.push(meta);
+        Ok(())
+    }
+
+    /// Slice RD-1: ends an output at each of `pick.cuts` up to `next`, the
+    /// key about to be read (`None`: at all that are left), as the size rule
+    /// cuts at `next`. `last` as in [`Writer::section_cap`]; the cuts up to
+    /// it were made before it was written, so each is above it.
+    fn planned_cuts(
+        &mut self,
+        last: Option<&[u8]>,
+        next: Option<&[u8]>,
+    ) -> std::result::Result<(), Fail> {
+        let pick = self.pick;
+        while let Some(c) = pick.cuts.get(self.planned)
+            && next.is_none_or(|k| c.as_slice() <= k)
+        {
+            self.planned += 1;
+            self.section_cap(last, Some(c))?;
+            self.cut(Some(c))?;
+        }
         Ok(())
     }
 
@@ -1860,21 +1965,159 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
     })
 }
 
-/// Pushes the non-empty range tombstone lists of `tables`, loading each
-/// table that is not loaded. An error comes with the number of the table
-/// that raised it (slice 059b).
-fn lists_of(
-    tables: &[Arc<TableHandle>],
-    into: &mut Vec<Arc<FragList>>,
-) -> std::result::Result<(), (Error, u64)> {
-    for t in tables {
-        if let Some(l) = t.range_dels().map_err(|e| (e, t.meta.number))?
-            && !l.is_empty()
-        {
-            into.push(l);
+/// Totals over the range tombstones of one side of a pick (its upper or its
+/// lower inputs).
+#[derive(Debug, Default, Clone, Copy)]
+struct SideTotals {
+    /// Fragments: a loaded list's own, else the manifest's count.
+    frags: u64,
+    /// The sequences that every prune keeps: at least one per fragment.
+    seqs: u64,
+    /// The key bytes of the loaded lists.
+    keys: u64,
+    /// The fragments of the loaded lists.
+    loaded: u64,
+}
+
+/// Slice RD-1: a lower bound on what a merge's carry is charged, from the
+/// inputs' manifest records and the lists loaded so far. While lists load
+/// nothing is charged for them (a list the cache evicted lives on in its
+/// `Arc`), so loading stops as soon as the bound passes the most room a
+/// carry can have: such a merge is refused whatever is freed.
+///
+/// **Why it is a lower bound.** [`gather`] charges [`list_bound`] of the
+/// merged list's totals, and `list_bound` is monotone, so a lower bound on
+/// each total is enough. Take one side whose tables are disjoint, as those of
+/// any level below L0 are:
+/// - Its fragments start at distinct keys, and end at distinct keys. The
+///   merge splits at every boundary of every input, so an output fragment
+///   starts at each of those starts and one ends at each of those ends. The
+///   output has at least the side's fragments and their key bytes.
+/// - The output fragment that starts at an input fragment's start holds the
+///   input's sequences. The prune before the merge drops no fragment and
+///   only sequences at or below `oldest`, all but the newest. So the output
+///   has at least one sequence per fragment, and all of a list's if they are
+///   all above `oldest`.
+///
+/// Other inputs only add to the output, so each side bounds it alone. The
+/// two sides may hold the same ranges, which then merge into one fragment
+/// each: the bound takes the larger side, never the sum. L0's tables
+/// overlap one another, so its side is not counted (L0 cannot be split
+/// either). Lower inputs that [`skips`] leaves out are not in the merge and
+/// not counted, which is why the upper side comes first.
+struct CarryFloor {
+    upper: SideTotals,
+    lower: SideTotals,
+    /// The upper inputs are L0's.
+    l0: bool,
+}
+
+impl CarryFloor {
+    fn new(l0: bool) -> CarryFloor {
+        CarryFloor {
+            upper: SideTotals::default(),
+            lower: SideTotals::default(),
+            l0,
         }
     }
-    Ok(())
+
+    fn bytes(&self) -> u64 {
+        let (mut a, b) = (self.upper, self.lower);
+        if self.l0 {
+            a = SideTotals::default();
+        }
+        list_bound(a.frags.max(b.frags), a.seqs.max(b.seqs), a.keys.max(b.keys))
+    }
+
+    /// What the merge likely needs: both sides added, and the bounds of the
+    /// lists not loaded as long as those of the loaded ones. For a refusal's
+    /// `need`, which decides when the pick is tried again.
+    fn likely(&self) -> u64 {
+        let (a, b) = (self.upper, self.lower);
+        let frags = a.frags.saturating_add(b.frags);
+        let loaded = a.loaded.saturating_add(b.loaded).max(1);
+        let keys =
+            u128::from(a.keys.saturating_add(b.keys)) * u128::from(frags) / u128::from(loaded);
+        list_bound(
+            frags,
+            a.seqs.saturating_add(b.seqs),
+            u64::try_from(keys).unwrap_or(u64::MAX),
+        )
+    }
+
+    /// Pushes the non-empty lists of `tables`, one side of the pick, loading
+    /// each table that is not loaded. `Some`: the merge cannot fit, found
+    /// before the first load or after any. An error comes with the number of
+    /// the table that raised it (slice 059b). `own`: see [`gather`].
+    fn load(
+        &mut self,
+        job: &Job<'_>,
+        own: u64,
+        tables: &[Arc<TableHandle>],
+        upper: bool,
+        into: &mut Vec<Arc<FragList>>,
+    ) -> std::result::Result<Option<Refused>, (Error, u64)> {
+        let count = |t: &TableHandle| t.meta.rd.map_or(0, |rd| u64::from(rd.fragments));
+        let all = tables.iter().fold(0u64, |n, t| n.saturating_add(count(t)));
+        let side = if upper {
+            &mut self.upper
+        } else {
+            &mut self.lower
+        };
+        (side.frags, side.seqs) = (all, all);
+        if let Some(r) = self.refusal(job, own) {
+            return Ok(Some(r));
+        }
+        for t in tables {
+            let Some(l) = t.range_dels().map_err(|e| (e, t.meta.number))? else {
+                continue;
+            };
+            if l.is_empty() {
+                continue;
+            }
+            let n = l.len() as u64;
+            let kept = if l.min_seq() > job.oldest {
+                l.seq_count()
+            } else {
+                n
+            };
+            let side = if upper {
+                &mut self.upper
+            } else {
+                &mut self.lower
+            };
+            side.frags = side.frags.saturating_sub(count(t)).saturating_add(n);
+            side.seqs = side.seqs.saturating_sub(count(t)).saturating_add(kept);
+            side.keys = side.keys.saturating_add(l.key_bytes());
+            side.loaded = side.loaded.saturating_add(n);
+            into.push(l);
+            if let Some(r) = self.refusal(job, own) {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    fn refusal(&self, job: &Job<'_>, own: u64) -> Option<Refused> {
+        let ledger = job.tables.ledger();
+        let bytes = self.bytes();
+        if bytes <= carry_most(ledger, job.builder_reserve, job.flush_rd_part) {
+            return None;
+        }
+        let what = format!(
+            "at least the merge of its inputs' lists ({} and {} fragments in the two levels)",
+            self.upper.frags, self.lower.frags
+        );
+        let room = carry_room(ledger, job.builder_reserve, job.flush_rd_part);
+        Some(refused(
+            job,
+            own,
+            room,
+            &what,
+            bytes,
+            bytes.max(self.likely()),
+        ))
+    }
 }
 
 /// Slice 049e §2.4 (design 05 §6.5, invariant I3): per lower input of
@@ -1932,6 +2175,71 @@ fn skips(job: &Job<'_>, pick: &Pick, uppers: &[Arc<FragList>]) -> Vec<bool> {
     skip
 }
 
+/// Narrow re-review, M1: the refusal of a carry that needed `bytes` for
+/// `what`. It records the carry's whole charge (`need`) and the room it had
+/// then (`room`, its own charge included, measured after the failed
+/// growth's borrow evicted what it could), so the store can retry once the
+/// room is back. `own`: see [`gather`].
+fn refused(job: &Job<'_>, own: u64, room: u64, what: &str, bytes: u64, need: u64) -> Refused {
+    let ledger = job.tables.ledger();
+    let limit = ledger.limits.background;
+    let meta_limit = ledger.limits.metadata;
+    let builder = job.builder_reserve;
+    let rd = job.flush_rd_part;
+    let (_, borrow) = carry_terms(limit, builder, rd);
+    let kept = borrow
+        .min(meta_limit)
+        .saturating_sub(borrow.min(meta_limit.saturating_sub(own)));
+    let most = carry_most(ledger, builder, rd).saturating_sub(kept);
+    let short = if need <= most {
+        format!(
+            "; a transient shortage: {room} B of room at the refusal, of the {most} B a \
+             carry can have, the rest held by others (table-cache residents readers hold, \
+             the memtables' borrow, a flush), so the pick is retried once the room is back"
+        )
+    } else {
+        String::new()
+    };
+    Refused {
+        why: format!(
+            "the compaction's range tombstone carry needs {bytes} B for {what}, more than \
+             the metadata share can lend ({meta_limit} B share, idle table-cache \
+             residents evicted; at most {borrow} B borrowed) with what the background \
+             share ({limit} B, less the output builder's reserve of {builder} B and the \
+             flush term's range tombstone part of {rd} B) has free{short}; the job ends \
+             before any output (the inputs' merged fragments are admitted whole, before GC \
+             drops any of them)"
+        ),
+        need,
+        room,
+        most,
+    }
+}
+
+/// Slice RD-1: a lower bound on what [`gather`] is charged at its merge,
+/// with `held` bytes of pruned lists built, `pruned` the inputs taken so far
+/// and `rest` the others: the lists still to prune, which stay until the
+/// merge is built, and the merge. A prune with no floor dropped keeps every
+/// fragment, its bounds and at least one of its sequences.
+fn merge_floor(held: u64, pruned: &[Arc<FragList>], rest: &[&FragList], oldest: Seq) -> u64 {
+    let more = rest
+        .iter()
+        .filter(|l| needs_prune(l, oldest))
+        .map(|l| FragList::column_bytes(l.len() as u64, l.len() as u64, l.key_bytes()))
+        .fold(held, u64::saturating_add);
+    let all: Vec<&FragList> = pruned
+        .iter()
+        .map(|a| &**a)
+        .chain(rest.iter().copied())
+        .collect();
+    let t = range_del::merged_totals(&all);
+    more.saturating_add(list_bound(
+        t.frags as u64,
+        t.frags as u64,
+        t.key_bytes as u64,
+    ))
+}
+
 /// The carry (design 05 §6.2 step 1, §6.3; slice 049d §1 steps 1 and 2;
 /// slice 049e §2.2): every input's list, pruned against `oldest` (with no
 /// floor dropped: every reader reads at `S >= oldest`), merged and pruned
@@ -1959,47 +2267,15 @@ fn gather(
         return Ok(Ok(None));
     }
     let ledger = job.tables.ledger();
-    let limit = ledger.limits.background;
-    let meta_limit = ledger.limits.metadata;
-    let builder = job.builder_reserve;
-    let rd = job.flush_rd_part;
-    let (keep, cap) = carry_terms(limit, builder, rd);
+    let (keep, cap) = carry_terms(
+        ledger.limits.background,
+        job.builder_reserve,
+        job.flush_rd_part,
+    );
     let mut charge = CarryCharge::new(ledger, Some(job.tables), keep, cap);
-    let borrow = charge.borrow_cap();
-    let kept = cap
-        .min(meta_limit)
-        .saturating_sub(cap.min(meta_limit.saturating_sub(own)));
-    let most = carry_most(ledger, builder, rd).saturating_sub(kept);
     let mut held = 0u64;
-    // Narrow re-review, M1: a refusal records the carry's whole charge at
-    // the step refused (`need`) and the room it had then (`room`, its own
-    // charge included, measured after the failed growth's borrow evicted
-    // what it could), so the store can retry once the room is back.
-    let refuse = |charge: &CarryCharge, what: &str, bytes: u64, need: u64| -> Refused {
-        let room = charge.room();
-        let short = if need <= most {
-            format!(
-                "; a transient shortage: {room} B of room at the refusal, of the {most} B a \
-                 carry can have, the rest held by others (table-cache residents readers hold, \
-                 the memtables' borrow, a flush), so the pick is retried once the room is back"
-            )
-        } else {
-            String::new()
-        };
-        Refused {
-            why: format!(
-                "the compaction's range tombstone carry needs {bytes} B for {what}, more than \
-                 the metadata share can lend ({meta_limit} B share, idle table-cache \
-                 residents evicted; at most {borrow} B borrowed) with what the background \
-                 share ({limit} B, less the output builder's reserve of {builder} B and the \
-                 flush term's range tombstone part of {rd} B) has free{short}; the job ends \
-                 before any output (the inputs' merged fragments are admitted whole, before GC \
-                 drops any of them)"
-            ),
-            need,
-            room,
-            most,
-        }
+    let refuse = |charge: &CarryCharge, what: &str, bytes: u64, need: u64| {
+        refused(job, own, charge.room(), what, bytes, need)
     };
     // Re-review, L-D: settles the charge at a list's exact bytes once it
     // is built: a shrink from its bound; a growth only if it fits.
@@ -2013,14 +2289,23 @@ fn gather(
     // 1. Each input pruned against `oldest`.
     let oldest = job.oldest;
     let mut inputs: Vec<Arc<FragList>> = Vec::with_capacity(lists.len());
-    for l in lists {
+    let mut lists = lists.into_iter();
+    while let Some(l) = lists.next() {
         if !needs_prune(&l, oldest) {
             inputs.push(l);
             continue;
         }
         let est = prune_bound(l.len() as u64, l.seq_count(), l.key_bytes());
         if !charge.try_grow(held.saturating_add(est)) {
-            let need = held.saturating_add(est);
+            // Not only this list's part, or the pick would be tried again
+            // after every small change of its inputs.
+            let rest: Vec<&FragList> = std::iter::once(&l)
+                .chain(lists.as_slice())
+                .map(|a| &**a)
+                .collect();
+            let need = held
+                .saturating_add(est)
+                .max(merge_floor(held, &inputs, &rest, oldest));
             return Ok(Err(refuse(&charge, "an input's pruned list", est, need)));
         }
         let p = range_del::prune(&l, oldest, |_, _| false);

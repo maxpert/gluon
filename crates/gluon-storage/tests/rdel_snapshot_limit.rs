@@ -14,6 +14,9 @@
 //! - `compact_all_beside_the_workers_refusal`: the call and the worker try
 //!   the same compaction.
 //! - `own_l0_tables_are_not_a_transient_shortage`: the refusal's text.
+//! - `a_refused_merge_is_not_retried_after_every_move`: refusals per level.
+//! - `the_depth_does_not_rise_*`: `compact_all`, called again and again under
+//!   a snapshot, leaves the data where it is.
 //!
 //! Run: `scripts/heavy cargo test -p gluon-storage --release --test rdel_snapshot_limit`.
 
@@ -336,4 +339,118 @@ fn own_l0_tables_are_not_a_transient_shortage() {
         assert!(!msg.contains("transient"), "{ctx}: {msg}");
         assert!(msg.contains("1 snapshot(s)"), "{ctx}: {msg}");
     });
+}
+
+/// Review, M1: a merge that cannot fit is not tried again after every small
+/// move. The same ranges are deleted three times under a snapshot, so every
+/// level overlaps the next.
+#[test]
+fn a_refused_merge_is_not_retried_after_every_move() {
+    let name = "the same ranges three times";
+    watch(name, Duration::from_secs(120), move |step| {
+        const N: u64 = 4_000;
+        const LEN: usize = 1_000;
+        let ctx = name;
+        let db = open_ok(&SimFs::new(), &small_opts(Background::Inline), ctx);
+        puts(&db, N, LEN);
+        let snap = db.snapshot();
+        for round in 0..3 {
+            step.at(format!("deletes, round {round}"));
+            for &i in &shuffled(N, SEED + round) {
+                delete(&db, i, LEN).unwrap_or_else(|e| panic!("{ctx}: round {round}: {e}"));
+            }
+        }
+        db.flush().unwrap();
+        drop(snap);
+        step.at("compact_all");
+        let (shape, before) = (db.shape(), db.memory_usage().carry_refusals);
+        db.compact_all().unwrap();
+        let refused = db.memory_usage().carry_refusals - before;
+        let levels = shape.tables.len().max(db.shape().tables.len()) as u64;
+        eprintln!(
+            "{ctx}: {before} carries refused by the writes, {refused} by compact_all: {shape:?} \
+             to {:?}",
+            db.shape()
+        );
+        // Once per level for each step of the carry that can be the one that
+        // does not fit: the pruned inputs, the merge, its pruned list, the
+        // output list.
+        let allowed = 4 * levels;
+        assert!(
+            refused <= allowed,
+            "{ctx}: {refused} refused, {allowed} allowed"
+        );
+        clean(&db, N, LEN, ctx);
+    });
+}
+
+/// Review, m1: the deepest level after each of ten rounds of a few new deletes
+/// and a `compact_all`, over many deletes made first: each round's one table
+/// overlaps more of the deepest level than a compaction can hold. `rolling`: each round's snapshot replaces the last
+/// one's, so the fragments of earlier rounds can go; and each round deletes
+/// many ranges beside the last round's, so that its tables leave some of the
+/// deepest level's alone.
+fn depth_case(name: &'static str, rolling: bool) {
+    watch(name, Duration::from_secs(120), move |step| {
+        const ROUNDS: usize = 10;
+        const FIRST: usize = 4_000;
+        const LEN: usize = 1_000;
+        let ctx = name;
+        let per = if rolling { 800 } else { 30 };
+        let n = (FIRST + ROUNDS * per) as u64;
+        let fs = SimFs::new();
+        let db = open_ok(&fs, &small_opts(Background::Inline), ctx);
+        puts(&db, n, LEN);
+        let mut snap = db.snapshot();
+        let mut depths = Vec::new();
+        let order = if rolling {
+            (0..n).collect()
+        } else {
+            shuffled(n, SEED)
+        };
+        let (first, rest) = order.split_at(FIRST);
+        for (round, ids) in std::iter::once(first).chain(rest.chunks(per)).enumerate() {
+            step.at(format!("round {round}"));
+            if rolling {
+                snap = db.snapshot();
+            }
+            for &i in ids {
+                delete(&db, i, LEN).unwrap_or_else(|e| panic!("{ctx}: round {round}: {e}"));
+            }
+            db.compact_all().unwrap();
+            let shape = db.shape();
+            eprintln!(
+                "{ctx}: round {round}: {:?}; {} fragments; {} carries refused",
+                shape.tables,
+                fragments(&db),
+                db.memory_usage().carry_refusals
+            );
+            depths.push(shape.tables.iter().rposition(|&t| t > 0).unwrap_or(0));
+        }
+        reads(&db, n, LEN, (!rolling).then_some(&snap), ctx);
+        drop(snap);
+        // The targets ask for L1; one more level makes room for L0's merge.
+        assert!(
+            depths.iter().all(|&d| d <= 3),
+            "{ctx}: it sinks: {depths:?}"
+        );
+        db.put(b"again", b"v").unwrap();
+        db.close().unwrap();
+        step.at("reopened");
+        let db = open_ok(&fs, &small_opts(Background::Inline), ctx);
+        assert!(db.verify().unwrap().is_clean(), "{ctx}");
+        reads(&db, n, LEN, None, ctx);
+        db.compact_all().unwrap();
+        clean(&db, n, LEN, ctx);
+    });
+}
+
+#[test]
+fn the_depth_does_not_rise_with_the_calls() {
+    depth_case("ten rounds, one snapshot", false);
+}
+
+#[test]
+fn the_depth_does_not_rise_with_rolling_snapshots() {
+    depth_case("ten rounds, rolling snapshots", true);
 }

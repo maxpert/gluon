@@ -44,6 +44,9 @@ pub(super) enum Point {
     SnapshotLoaded,
     /// Before the store of `visible`.
     BeforePublish,
+    /// Before each step of `Db::compact_all`, no lock held but
+    /// `Core::manual` (and, but in `Threads` mode, the writer mutex).
+    CompactAllStep,
 }
 
 /// Runs the step a unit test armed at `point`. Nothing outside unit tests.
