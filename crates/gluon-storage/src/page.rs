@@ -30,6 +30,7 @@
 
 mod builder;
 pub mod index;
+mod large;
 mod layout;
 mod parse;
 mod view;
@@ -38,6 +39,7 @@ pub(crate) use layout::{is_newer, newer_error};
 
 pub use builder::GroupBuilder;
 pub(crate) use canary::Canary;
+pub(crate) use large::{BuildError, LargeInput};
 pub use parse::{KeyPage, parse_key_page, read_large};
 pub(crate) use parse::{LargePages, check_large};
 #[doc(hidden)]

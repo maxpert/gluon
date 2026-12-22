@@ -366,11 +366,14 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// flush and a compaction of tiny entries at the defaults against the
 /// terms, and `tests/memory_budget_review.rs` a compaction of 3-byte keys.
 ///
-/// Accepted limit: an entry larger than a block. A block holds at least
-/// one entry, so a large value costs a job about three times its size
-/// (the merge head's block, the block builder, the encode buffer), beyond
-/// the reserve. This stays until the format track's large-value extents
-/// stream such values instead of buffering them in blocks.
+/// Large values (over 64 KiB). A compaction holds none (slice MEM-2): they
+/// stay in its inputs until an output is finished, which copies them through
+/// one 1 MiB buffer inside its term.
+///
+/// Accepted limit: a flush, and a repair. A flush keeps the large values of
+/// its table until it is finished, up to a memtable's worth beyond its term,
+/// and copies each out of the memtable first. A repair keeps an output's,
+/// and one more while it reads it.
 pub fn background_reserve(o: &Options) -> u64 {
     let (flush, compaction) = reserve_terms(o);
     flush.saturating_add(compaction)

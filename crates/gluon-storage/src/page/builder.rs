@@ -21,12 +21,13 @@ use std::cmp::Ordering;
 
 use gluon_simd::Kernels;
 
-use crate::coding::{SEED_FILE, xxh3};
+use crate::coding::SEED_FILE;
 use crate::error::{Error, Result};
 use crate::key::{Kind, MAX_KEY_LEN, MAX_SEQ, Seq, key_hash, tag};
 
 use super::canary::Canary;
 use super::index::{KIND_INDEX_PAGE, PAGE_TYPE_INDEX};
+use super::large::{LargeInput, LargeRegion};
 use super::layout::*;
 /// Slice CB (F5): a packed value's stored length, `2..=65,535`.
 const PACKED_MIN: usize = gluon_simd::page::PACKED_MIN as usize;
@@ -34,8 +35,8 @@ const PACKED_RUN_MAX: usize = gluon_simd::page::PACKED_RUN_MAX as usize;
 
 use super::{
     BuilderConfig, Cutoffs, DIR_ENTRIES, GroupRef, GroupRegion, LARGE_VALUE_MAX, MAX_ENTRIES,
-    MAX_RUN_BYTES, ObjectIdentity, PAGE_SIZE, PAGE_TYPE_DATA, PAGE_TYPE_LARGE_DIR, PAYLOAD_END,
-    PageBuf, SEGMENT_SIZE, ValueKind, ValueLayout, invalid, planted,
+    MAX_RUN_BYTES, ObjectIdentity, PAGE_SIZE, PAGE_TYPE_DATA, PAYLOAD_END, PageBuf, SEGMENT_SIZE,
+    ValueKind, ValueLayout, invalid, planted,
 };
 
 /// One entry of the open key page.
@@ -112,10 +113,11 @@ pub struct GroupBuilder {
     last_key: Vec<u8>,
     last_seq: Option<Seq>,
 
-    /// The large region, and which of its pages are directory pages (their
-    /// trailers name the final logical page, known at `finish`).
-    large: Vec<PageBuf>,
-    large_dirs: Vec<usize>,
+    /// The large region: owned bytes, or references into a compaction's
+    /// inputs, unread until `finish` (slice MEM-2). Its directory pages are
+    /// sealed as they are written: their trailers name the final logical
+    /// page, known at `finish`.
+    large: LargeRegion,
 
     /// Slice 038, streaming: pages already handed out by
     /// [`GroupBuilder::drain_closed`]; `pages[0]` is logical page `base`.
@@ -259,8 +261,7 @@ impl GroupBuilder {
             max_run_value: 0,
             last_key: Vec::new(),
             last_seq: None,
-            large: Vec::new(),
-            large_dirs: Vec::new(),
+            large: LargeRegion::default(),
             base: 0,
             closed_total: 0,
             mode: Mode::Key,
@@ -387,10 +388,10 @@ impl GroupBuilder {
 
     /// Slice 038: the bytes the builder holds now (the open group's key
     /// page slot, its run pages and staging page, its keys, values and
-    /// entries; the large region; pages closed and not drained), by
+    /// entries; what the large region holds; pages closed and not drained), by
     /// capacity: what the builder's buffers hold, used or not (ruling 6).
     pub(crate) fn buffered_bytes(&self) -> u64 {
-        let pages = (self.pages.capacity() + self.large.capacity() + 1) as u64 * PAGE_SIZE as u64;
+        let pages = (self.pages.capacity() + 1) as u64 * PAGE_SIZE as u64;
         let ref_keys: usize = self.refs.iter().map(|r| r.last_key.capacity()).sum();
         pages
             + (self.keys.capacity()
@@ -399,7 +400,7 @@ impl GroupBuilder {
                 + self.open.capacity() * size_of::<Pending>()
                 + self.refs.capacity() * size_of::<GroupRef>()
                 + ref_keys
-                + self.large_dirs.capacity() * size_of::<usize>()
+                + self.large.memory_bytes()
                 + self.ilv.as_deref().map_or(0, |i| {
                     i.map.capacity() + i.pending.capacity() * size_of::<(usize, usize)>()
                 })) as u64
@@ -454,9 +455,9 @@ impl GroupBuilder {
             return Err(invalid("group builder: a packed value on an index page"));
         }
         if self.ilv.is_some() {
-            self.add_as::<true, true>(key, seq, Kind::Value, stored)
+            self.add_as::<true, true>(key, seq, Kind::Value, stored, None)
         } else {
-            self.add_as::<false, true>(key, seq, Kind::Value, stored)
+            self.add_as::<false, true>(key, seq, Kind::Value, stored, None)
         }
     }
 
@@ -542,15 +543,27 @@ impl GroupBuilder {
         // IL3: one branch on the layout; each body is compiled apart, so
         // the runs path is the code it was.
         if self.ilv.is_some() {
-            self.add_as::<true, false>(key, seq, kind, value)
+            self.add_as::<true, false>(key, seq, kind, value, None)
         } else {
-            self.add_as::<false, false>(key, seq, kind, value)
+            self.add_as::<false, false>(key, seq, kind, value, None)
+        }
+    }
+
+    /// Slice MEM-2: [`GroupBuilder::add`] of the large value `large`, taken
+    /// from a compaction's input: `finish` reads it. Its length and `check`
+    /// give the reference, so the pages are those `add` writes of its bytes.
+    pub(crate) fn add_large(&mut self, key: &[u8], seq: Seq, large: &LargeInput) -> Result<()> {
+        if self.ilv.is_some() {
+            self.add_as::<true, false>(key, seq, Kind::Value, &[], Some(large))
+        } else {
+            self.add_as::<false, false>(key, seq, Kind::Value, &[], Some(large))
         }
     }
 
     /// [`GroupBuilder::add`] under `Interleaved` (`ILV`) or `Runs`; with
     /// `PACKED`, [`GroupBuilder::add_packed`] (`value` is the stored bytes,
-    /// `kind` is `Value`, its length checked).
+    /// `kind` is `Value`, its length checked); with `input`,
+    /// [`GroupBuilder::add_large`] (`value` is empty).
     #[inline(always)]
     fn add_as<const ILV: bool, const PACKED: bool>(
         &mut self,
@@ -558,21 +571,22 @@ impl GroupBuilder {
         seq: Seq,
         kind: Kind,
         value: &[u8],
+        input: Option<&LargeInput>,
     ) -> Result<()> {
         if ILV && self.ilv.as_deref().is_some_and(|i| i.broken) {
             return Err(Error::Poisoned);
         }
         // Every check runs before any state changes (§1.4).
+        let len = input.map_or(value.len(), LargeInput::len);
         if key.len() > MAX_KEY_LEN {
             return Err(invalid(format!(
                 "group builder: key of {} bytes is above {MAX_KEY_LEN}",
                 key.len()
             )));
         }
-        if value.len() > LARGE_VALUE_MAX {
+        if len > LARGE_VALUE_MAX {
             return Err(invalid(format!(
-                "group builder: value of {} bytes is above {LARGE_VALUE_MAX}",
-                value.len()
+                "group builder: value of {len} bytes is above {LARGE_VALUE_MAX}"
             )));
         }
         if kind == Kind::Tombstone && !value.is_empty() {
@@ -615,12 +629,17 @@ impl GroupBuilder {
             // Canary: an old version classed by `C`, not `O`.
             (Mode::Key, Kind::Value) => self
                 .cutoffs
-                .class(value.len(), same_key && !planted(Canary::OldVersionInline))?,
+                .class(len, same_key && !planted(Canary::OldVersionInline))?,
         };
         if vk == ValueKind::Inline && value.len() > super::INLINE_LIMIT {
             // Only an index entry can get here (a class is never inline
             // past `C ≤ 2,048`); its value is 0 or 2 bytes.
             return Err(invalid("group builder: an inline value above 2,048 bytes"));
+        }
+        if input.is_some() && vk != ValueKind::Large {
+            // Unreachable: a class follows the length, and an input's large
+            // value has one only `Large` holds.
+            return Err(invalid("group builder: a large reference to a short value"));
         }
         // Bytes this entry adds to the value heap and to the run.
         let (vheap_add, run_add) = match vk {
@@ -637,8 +656,8 @@ impl GroupBuilder {
         // region must stay addressable (unreachable in memory, but checked
         // before any change).
         let large_add = if vk == ValueKind::Large {
-            let segments = value.len().div_ceil(SEGMENT_SIZE);
-            segments.div_ceil(DIR_ENTRIES) + value.len().div_ceil(PAGE_SIZE)
+            let segments = len.div_ceil(SEGMENT_SIZE);
+            segments.div_ceil(DIR_ENTRIES) + len.div_ceil(PAGE_SIZE)
         } else {
             0
         };
@@ -646,7 +665,7 @@ impl GroupBuilder {
         // Pages of closed groups, those handed out included: the open
         // group's slot and run pages are the room's `2 × (1 + 64)` margin.
         let closed = self.base + self.slot.unwrap_or(self.pages.len()) as u64;
-        if closed > room || (self.large.len() + large_add) as u64 > room - closed {
+        if closed > room || (self.large.pages() + large_add) as u64 > room - closed {
             return Err(invalid("group builder: the table passes 2^32 pages"));
         }
         // §1.4: any single entry fits a fresh group. Unreachable for
@@ -667,8 +686,7 @@ impl GroupBuilder {
             )));
         }
 
-        if !self.open.is_empty()
-            && self.closes_before::<ILV>(key, seq, vk, value.len(), vheap_add, run_add)
+        if !self.open.is_empty() && self.closes_before::<ILV>(key, seq, vk, len, vheap_add, run_add)
         {
             self.close_page::<ILV>(same_key)?;
         }
@@ -698,7 +716,7 @@ impl GroupBuilder {
                 self.max_run_value = self.max_run_value.max(value.len());
             }
             ValueKind::Large => {
-                let r = self.append_large(value);
+                let r = self.append_large(value, input);
                 self.vheap.extend_from_slice(&r);
             }
             ValueKind::Tombstone => {}
@@ -966,43 +984,22 @@ impl GroupBuilder {
         payload || run || count
     }
 
-    /// Builds one large extent (§1.5): directory pages, then each 64 KiB
-    /// segment zero-padded to whole pages. Returns the 16-byte reference.
+    /// Adds one large extent (§1.5) to the large region: `value`'s bytes, or
+    /// a compaction input's extent as it is. Returns the 16-byte reference.
     /// `add` checked that the region stays below 2^32 pages.
-    fn append_large(&mut self, value: &[u8]) -> [u8; LARGE_REF_LEN] {
-        let first_page = self.large.len() as u32;
-        let segments = value.len().div_ceil(SEGMENT_SIZE);
-        let dir_pages = segments.div_ceil(DIR_ENTRIES);
-        let dir_start = self.large.len();
-        for d in 0..dir_pages {
-            self.large.push([0u8; PAGE_SIZE]);
-            self.large_dirs.push(dir_start + d);
-        }
-        let mut entries = Vec::with_capacity(8 * segments);
-        for (j, seg) in value.chunks(SEGMENT_SIZE).enumerate() {
-            let start = self.large.len();
-            for chunk in seg.chunks(PAGE_SIZE) {
-                let mut p = [0u8; PAGE_SIZE];
-                p[..chunk.len()].copy_from_slice(chunk);
-                self.large.push(p);
+    fn append_large(&mut self, value: &[u8], input: Option<&LargeInput>) -> [u8; LARGE_REF_LEN] {
+        let first_page = self.large.pages() as u32;
+        let (len, check) = match input {
+            Some(v) => {
+                self.large.push_input(v);
+                (v.len(), v.check())
             }
-            // A segment of one page is K1's 4,096-byte shape; a longer one
-            // is one XXH3 over the padded segment.
-            let h = match &self.large[start..] {
-                [one] => self.kernels.xxh3_4096(one, SEED_FILE),
-                many => xxh3(many.as_flattened(), SEED_FILE),
-            };
-            entries.extend_from_slice(&h.to_le_bytes());
-            wr64(
-                &mut self.large[dir_start + j / DIR_ENTRIES],
-                8 * (j % DIR_ENTRIES),
-                h,
-            );
-        }
+            None => (value.len(), self.large.push_owned(value, self.kernels)),
+        };
         let mut r = [0u8; LARGE_REF_LEN];
         r[0..4].copy_from_slice(&first_page.to_le_bytes());
-        r[4..8].copy_from_slice(&(value.len() as u32).to_le_bytes());
-        r[8..16].copy_from_slice(&xxh3(&entries, SEED_FILE).to_le_bytes());
+        r[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        r[8..16].copy_from_slice(&check.to_le_bytes());
         r
     }
 
@@ -1607,20 +1604,28 @@ impl GroupBuilder {
     /// groups, then the large region) and `refs` only those not drained;
     /// the counts are the whole region's.
     pub fn finish(self) -> Result<GroupRegion> {
-        let (mut region, mut large, _) = self.finish_split()?;
-        region.pages.append(&mut large);
+        let (id, seed, k) = (self.object_id, self.seed, self.kernels);
+        let (mut region, large, _) = self.finish_split()?;
+        region.pages.reserve_exact(region.large_pages as usize);
+        large
+            .write(region.group_pages, id, seed, k, &mut |p| {
+                region.pages.extend_from_slice(p);
+                Ok(())
+            })
+            .map_err(|e| e.error)?;
         Ok(region)
     }
 
     /// As [`GroupBuilder::finish`], with the large region returned apart:
     /// the region's `pages` are the group region's only. A streaming caller
-    /// hands both to its sink without first copying them into one buffer
-    /// (slice 038, ruling 6: no uncharged copy of the large region).
+    /// hands both to its sink ([`LargeRegion::write`]) without first copying
+    /// them into one buffer (slice 038, ruling 6: no uncharged copy of the
+    /// large region).
     ///
     /// IL3: under `Interleaved`, the stream's last page is zero-padded and
     /// the key pages waiting for it sealed (§I.4.1 step 6), and the get
     /// map's records are returned (empty under `Runs`).
-    pub(crate) fn finish_split(mut self) -> Result<(GroupRegion, Vec<PageBuf>, Vec<u8>)> {
+    pub(crate) fn finish_split(mut self) -> Result<(GroupRegion, LargeRegion, Vec<u8>)> {
         if self.open.is_empty() {
             return Err(invalid("group builder: finish with no entries"));
         }
@@ -1644,18 +1649,7 @@ impl GroupBuilder {
         }
         // `add` keeps both regions below 2^32 pages together.
         let group_pages = (self.base + self.pages.len() as u64) as u32;
-        let large_pages = self.large.len() as u32;
-        for &d in &self.large_dirs {
-            let page_no = group_pages + d as u32;
-            seal(
-                &mut self.large[d],
-                self.object_id,
-                page_no,
-                PAGE_TYPE_LARGE_DIR,
-                self.seed,
-                self.kernels,
-            );
-        }
+        let large_pages = self.large.pages() as u32;
         let key_pages = self.closed_total as u32;
         Ok((
             GroupRegion {

@@ -74,6 +74,23 @@
 //! between two user keys, so one key's versions never span two outputs of a
 //! level (E-B4). Outputs of one compaction are therefore sorted and
 //! non-overlapping.
+//!
+//! # Large values (slice MEM-2)
+//!
+//! A value over 64 KiB is not read by the merge. The output takes its
+//! length and `check` from the input's reference and keeps a
+//! [`LargeInput`], which holds the input's file (not its `Table2`, so the
+//! table cache can still evict the metadata). [`Output::finish_attributed`]
+//! then reads, checks and writes each value, at most 1 MiB at a time. So:
+//!
+//! - an output holds the files of only the inputs it took a large value
+//!   from, until it is finished. Each is a slot of the table cache, open
+//!   only within `max_open_files` and in use only during a read, so a
+//!   compaction needs one descriptor at a time for them and the bound
+//!   holds whatever the number of inputs;
+//! - damage in a large value is found when its output is finished. The
+//!   error still names the input ([`Ran::Corrupt`]). Damage in a value the
+//!   compaction drops is not found.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,7 +108,7 @@ use crate::fs::Fs;
 use crate::iter::{Fault, MergingIter, ReadSet};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
-use crate::page::{Canary, PAYLOAD_END, planted};
+use crate::page::{BuildError, Canary, LargeInput, PAYLOAD_END, planted};
 use crate::range_del::{self, FragError, FragList};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
@@ -321,10 +338,11 @@ impl DropRule {
 }
 
 /// A table builder's charge to the background share (slice 040): what
-/// `Table2Builder` buffers (its open group, the large region, the filter
-/// hashes and the index entries), released when the builder finishes or
-/// is dropped (decision "G3 scope": the large region is buffered and
-/// charged to the background share).
+/// `Table2Builder` buffers (its open group, the large values it owns, the
+/// filter hashes and the index entries), released when the builder finishes
+/// or is dropped (decision "G3 scope"). A compaction's builder owns no
+/// large value (slice MEM-2): it leaves them in the inputs until its
+/// `finish`, which charges the 1 MiB buffer it copies them through.
 #[derive(Debug)]
 struct Background(Charge);
 
@@ -477,6 +495,25 @@ impl Output {
         Ok(())
     }
 
+    /// Slice MEM-2: [`Output::add_stored`] of a large value of a
+    /// compaction's input, left there until [`Output::finish_attributed`]
+    /// copies it.
+    pub(crate) fn add_large(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        large: &LargeInput,
+        new_key: bool,
+    ) -> Result<()> {
+        match self.packer.as_mut() {
+            Some(p) => p.push_large(&mut self.builder, key, seq, original, large)?,
+            None => self.builder.add_large_original(key, seq, original, large)?,
+        }
+        self.keys += u64::from(new_key);
+        Ok(())
+    }
+
     /// Distinct user keys added.
     pub(crate) fn keys(&self) -> u64 {
         self.keys
@@ -493,6 +530,12 @@ impl Output {
     /// Returns the table's manifest record: its size in whole pages, its
     /// key range, seqs and entries from the footer, its nonce and origin.
     pub(crate) fn finish(self) -> Result<TableMeta> {
+        self.finish_attributed().map_err(|e| e.error)
+    }
+
+    /// Slice MEM-2: [`Output::finish`], an error that came from copying a
+    /// large value out of an input table naming that table.
+    pub(crate) fn finish_attributed(self) -> std::result::Result<TableMeta, BuildError> {
         let Output {
             mut builder,
             id,
@@ -502,7 +545,7 @@ impl Output {
         if let Some(mut p) = packer {
             p.finish(&mut builder)?;
         }
-        Output::record(id, builder.finish()?)
+        Ok(Output::record(id, builder.finish_attributed()?)?)
     }
 
     /// The builder keeps no key hash (slice 040 review, change 2): the
@@ -600,7 +643,7 @@ pub(crate) struct Job<'a> {
     pub lean: bool,
     /// The store's table cache: each output's builder charges its buffers
     /// to its ledger's background share (slice 028; slice 040: everything a
-    /// table v2 builder buffers, the large region included).
+    /// table v2 builder buffers).
     pub tables: &'a Arc<TableCache>,
     /// Slice 046: the inputs' read size in pages (`P_c`, at most
     /// `READAHEAD_PAGES`), the I/O controller's when the job started.
@@ -795,7 +838,9 @@ impl Refused {
 pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
     let mut w = Writer {
         job,
+        pick,
         next_file,
+        created: Vec::new(),
         outputs: Vec::new(),
         out: None,
         sections: None,
@@ -983,19 +1028,32 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             // Slice CD fix round (design 06 §4.6): a packed value is decoded
             // here, for a kept entry only; its failure fails the input as a
             // step's would.
-            let value = match s.value() {
-                Ok(v) => v,
-                Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
+            // Slice MEM-2: a large value stays in its table until the
+            // output's `finish` copies it.
+            let of_input = |e| input_error(pick, e, fault_table(pick, s.fault(wi)));
+            let large = s.large_input().map_err(of_input)?;
+            let value = match large {
+                Some(_) => &[],
+                None => s.value().map_err(of_input)?,
             };
             let (b, size) = w.open()?;
             if b.keys() == 0 && *size == 0 {
                 new_key = true;
             }
-            b.add_stored(key, stored, original, kind, value, new_key)?;
+            let len = match &large {
+                Some(l) => {
+                    b.add_large(key, stored, original, l, new_key)?;
+                    l.len()
+                }
+                None => {
+                    b.add_stored(key, stored, original, kind, value, new_key)?;
+                    value.len()
+                }
+            };
             new_key = false;
             *size = size
                 .saturating_add(key.len() as u64)
-                .saturating_add(value.len() as u64)
+                .saturating_add(len as u64)
                 .saturating_add(ENTRY_OVERHEAD);
         }
         // Slice 059b: the step reads only the winner, `wi`.
@@ -1013,7 +1071,13 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
 /// The outputs of one [`run`] as they are written.
 struct Writer<'j, 'a> {
     job: &'j Job<'a>,
+    /// Slice MEM-2: names the input a finishing output failed to read.
+    pick: &'j Pick,
     next_file: &'j AtomicU64,
+    /// The number of every output created, finished or not: what
+    /// [`Writer::discard`] removes. An output whose `finish` failed is in
+    /// neither `out` nor `outputs`.
+    created: Vec<u64>,
     outputs: Vec<TableMeta>,
     /// The output being written and its estimated entry bytes.
     out: Option<(Output, u64)>,
@@ -1039,13 +1103,10 @@ impl Writer<'_, '_> {
     /// directory is synced. No edit named any of them, so nothing else
     /// refers to them. An error here is returned (the engine poisons).
     fn discard(&mut self) -> Result<()> {
-        let mut numbers: Vec<u64> = self.outputs.iter().map(|m| m.number).collect();
+        let numbers = std::mem::take(&mut self.created);
         self.outputs.clear();
-        if let Some((o, _)) = self.out.take() {
-            numbers.push(o.id.object_id);
-            // Closes the file (its builder and charge go with it).
-            drop(o);
-        }
+        // Closes the file (its builder and charge go with it).
+        drop(self.out.take());
         if numbers.is_empty() || planted(Canary::KeepsFailedOutputs) {
             return Ok(());
         }
@@ -1056,9 +1117,9 @@ impl Writer<'_, '_> {
         Ok(())
     }
 
-    fn create(&self) -> Result<Output> {
+    fn create(&mut self) -> Result<Output> {
         let n = alloc_shared(self.next_file)?;
-        Output::create_build(
+        let out = Output::create_build(
             self.job.fs,
             self.job.dir,
             n,
@@ -1066,7 +1127,9 @@ impl Writer<'_, '_> {
             self.job.table_opts,
             self.job.tables.ledger(),
             self.job.encode.as_ref(),
-        )
+        )?;
+        self.created.push(n);
+        Ok(out)
     }
 
     /// Ends the open output at `c` (the first key of the next output;
@@ -1074,7 +1137,11 @@ impl Writer<'_, '_> {
     /// `[lo, c)`. An output with entries is finished whatever its
     /// section; one with no entries only if its section is not empty
     /// (an entry-free table); none is written with neither.
-    fn cut(&mut self, c: Option<&[u8]>) -> Result<()> {
+    ///
+    /// Slice MEM-2: finishing reads the large values the output took from
+    /// the inputs, so a corrupt one is found here: `Fail::Input`, as if the
+    /// merge had read it.
+    fn cut(&mut self, c: Option<&[u8]>) -> std::result::Result<(), Fail> {
         let piece = match self.sections.as_mut() {
             Some(sec) => sec.take(c)?,
             None => None,
@@ -1090,7 +1157,13 @@ impl Writer<'_, '_> {
         {
             b.range_dels(p)?;
         }
-        self.outputs.push(b.finish()?);
+        let meta = b
+            .finish_attributed()
+            .map_err(|BuildError { error, input }| match input {
+                Some(_) => input_error(self.pick, error, input),
+                None => Fail::Other(error),
+            })?;
+        self.outputs.push(meta);
         Ok(())
     }
 
@@ -1108,7 +1181,11 @@ impl Writer<'_, '_> {
     /// bound strictly (a cut at a key above it, at most `next`; or the
     /// last cut, open above, at the merge's end) or returns an error. The
     /// candidates lie in a finite set above that bound, so the loop ends.
-    fn section_cap(&mut self, last: Option<&[u8]>, next: Option<&[u8]>) -> Result<u64> {
+    fn section_cap(
+        &mut self,
+        last: Option<&[u8]>,
+        next: Option<&[u8]>,
+    ) -> std::result::Result<u64, Fail> {
         loop {
             let Some(sec) = self.sections.as_mut() else {
                 return Ok(0);
