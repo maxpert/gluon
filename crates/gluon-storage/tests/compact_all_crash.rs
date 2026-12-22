@@ -31,8 +31,9 @@
 //!      0..D: the k-th output append (mid-merge), the first output sync,
 //!      the directory sync before the edit, the edit's append (before the
 //!      edit), the edit's sync, the first input removal (after the edit),
-//!      a later input removal or the directory sync after the removals
-//!      (while inputs are deleted);
+//!      a later input removal, or a directory sync after a removal: the
+//!      first, or the one after the last removal (while inputs are
+//!      deleted);
 //!    - a cut at a point of the flush phase;
 //!    - a cut after a random number of mutating operations;
 //!    - none: the call completes.
@@ -45,9 +46,12 @@
 //!
 //! Aimed cuts also check durability rule 3 from the hook's log (outputs
 //! synced, then the directory, before the edit; no input removed before
-//! the edit is synced), and once every removal of a step ran, that the
-//! removed tables are exactly the step's inputs: every table of L and
-//! every table of L+1.
+//! the edit is synced). A cut at a directory sync after a removal checks
+//! which tables are gone (slice RPR-1): the inputs go oldest data first,
+//! in groups with a directory sync after each ([`step_groups`]), so at the
+//! first sync exactly the first group is gone, and at the last sync every
+//! group, in order: exactly the step's inputs, every table of L and every
+//! table of L+1.
 //!
 //! Modes rotate by seed: `Manual`, `Inline`, `Threads`. In `Threads` the
 //! store is closed and reopened before the faulted call with level targets
@@ -249,6 +253,9 @@ struct Counters {
     flush_cuts: u64,
     ops_cuts: u64,
     none: u64,
+    /// Fired cuts at the first directory sync of a step's deletions, and
+    /// at the last.
+    delete_syncs: [u64; 2],
     /// Faults whose call had D >= 2 (two steps or more).
     multi_step: u64,
     ends: [u64; 3],
@@ -265,6 +272,9 @@ impl Counters {
         }
         for i in 0..3 {
             self.ends[i] += o.ends[i];
+        }
+        for i in 0..2 {
+            self.delete_syncs[i] += o.delete_syncs[i];
         }
         self.flush_cuts += o.flush_cuts;
         self.ops_cuts += o.ops_cuts;
@@ -291,6 +301,45 @@ enum Expect {
         level: usize,
     },
     Either,
+}
+
+/// The inputs of step `s`, in the groups they must be deleted in (slice
+/// RPR-1): the oldest data first, so L(s+1)'s tables, then L(s)'s; the
+/// tables of L0, which may overlap, one by one, the oldest first.
+///
+/// `before` is the levels when the call began. L(s) also holds what phase
+/// `s` created: the flush's table in L0, or the previous step's outputs (a
+/// step takes every table of its two levels, so none of `before`'s L(s) is
+/// left past step 0). L0 tables come from flushes only, one each, numbered
+/// in flush order: a lower number is an older table.
+fn step_groups(ph: &Phases, s: u64, before: &[Vec<u64>]) -> Vec<BTreeSet<u64>> {
+    let level = s as usize;
+    let at = |l: usize| before.get(l).cloned().unwrap_or_default();
+    let mut groups = vec![BTreeSet::from_iter(at(level + 1))];
+    let mut upper = BTreeSet::from_iter(ph.created_in(s));
+    if level == 0 {
+        upper.extend(at(0));
+        groups.extend(upper.into_iter().map(|n| BTreeSet::from([n])));
+    } else {
+        groups.push(upper);
+    }
+    groups.retain(|g| !g.is_empty());
+    groups
+}
+
+/// The tables removed during phase `e`, split at the syncs of the store
+/// directory.
+fn removed_groups(ph: &Phases, e: u64) -> Vec<BTreeSet<u64>> {
+    let mut groups = vec![BTreeSet::new()];
+    for (_, k, path) in ph.log.iter().filter(|(p, _, _)| *p == e) {
+        if *k == "remove" && bg_util::is_table(path) {
+            groups.last_mut().unwrap().insert(table_number(path));
+        } else if *k == "sync_dir" && path.as_path() == dir() {
+            groups.push(BTreeSet::new());
+        }
+    }
+    groups.retain(|g| !g.is_empty());
+    groups
 }
 
 struct Run {
@@ -671,8 +720,13 @@ impl Run {
         }
         let before = numbers_by_level(&self.raw());
         let plan = self.pick_plan(d);
+        // Every other cut at a directory sync of the deletions waits for the
+        // last one. Not drawn from `rng`, so the seeds replay as before.
+        let last_sync = matches!(plan, Plan::Step(_, Point::RemoveDirSync))
+            && (self.seed + u64::from(self.cycle)) % 2 == 1;
         self.note(format!(
-            "compact_all with {plan:?} (D {d}, {:?})",
+            "compact_all with {plan:?}{} (D {d}, {:?})",
+            if last_sync { " (the last)" } else { "" },
             shape.tables
         ));
 
@@ -685,11 +739,21 @@ impl Run {
         let fired = Arc::new(AtomicBool::new(false));
         {
             let (phases, fired, sim) = (Arc::clone(&phases), Arc::clone(&fired), self.sim.clone());
+            let before = before.clone();
             self.fs.set_hook(move |ev| {
                 if fired.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let hit = phases.lock().unwrap_or_else(|e| e.into_inner()).on(ev, aim);
+                let mut ph = phases.lock().unwrap_or_else(|e| e.into_inner());
+                let mut hit = ph.on(ev, aim);
+                if let (true, true, Some((e, _))) = (hit, last_sync, aim) {
+                    let inputs: usize = step_groups(&ph, e - 1, &before)
+                        .iter()
+                        .map(|g| g.len())
+                        .sum();
+                    hit = ph.removed_in(e + 1).len() >= inputs;
+                }
+                drop(ph);
                 if hit {
                     fired.store(true, Ordering::SeqCst);
                     sim.cut_power();
@@ -715,6 +779,9 @@ impl Run {
                 match plan {
                     Plan::Step(s, _) => {
                         self.c.fired[s.min(1) as usize][class(p)] += 1;
+                        if p == Point::RemoveDirSync {
+                            self.c.delete_syncs[usize::from(last_sync)] += 1;
+                        }
                     }
                     _ => self.c.flush_cuts += 1,
                 }
@@ -738,7 +805,7 @@ impl Run {
                 );
             }
             if let Plan::Step(s, _) = plan {
-                expect = self.check_step_log(&ph, s, e, p, fired, &before);
+                expect = self.check_step_log(&ph, s, (e, p), last_sync, fired, &before);
             }
         } else if let Plan::Ops(_) = plan {
             if self.sim.is_powered_off() {
@@ -781,8 +848,8 @@ impl Run {
         &self,
         ph: &Phases,
         s: u64,
-        e: u64,
-        p: Point,
+        (e, p): (u64, Point),
+        last_sync: bool,
         fired: bool,
         before: &[Vec<u64>],
     ) -> Expect {
@@ -795,28 +862,20 @@ impl Run {
         // began. L0 holds the flush's table (phase 0) too; a level above
         // the first step's output holds the previous step's outputs.
         let level = s as usize;
-        let at = |l: usize| -> BTreeSet<u64> {
-            before
-                .get(l)
-                .map(|v| v.iter().copied().collect())
-                .unwrap_or_default()
-        };
-        let mut inputs: BTreeSet<u64> = if level == 0 {
-            let mut i = at(0);
-            i.extend(ph.created_in(0));
-            i
-        } else {
-            ph.created_in(e - 1).into_iter().collect()
-        };
-        inputs.extend(at(level + 1));
+        let groups = step_groups(ph, s, before);
+        let inputs: BTreeSet<u64> = groups.iter().flatten().copied().collect();
         let outputs: BTreeSet<u64> = ph.created_in(e).into_iter().collect();
         if p == Point::RemoveDirSync {
-            let removed: BTreeSet<u64> = ph.removed_in(e + 1).into_iter().collect();
+            let (sync, want) = if last_sync {
+                ("last", &groups[..])
+            } else {
+                ("first", &groups[..1])
+            };
             assert_eq!(
-                removed,
-                inputs,
-                "{ctx}: the step removed other tables than its inputs (every table of L{level} \
-                 and L{})",
+                removed_groups(ph, e + 1),
+                want,
+                "{ctx}: at the {sync} directory sync of the deletions, other tables are gone than \
+                 the step's inputs (every table of L{level} and L{}) in delete order {groups:?}",
                 level + 1
             );
         }
