@@ -1,5 +1,5 @@
-//! Slice 028, implementer test: the background reserve formula
-//! (`budget::background_reserve`) against measurement.
+//! The background reserve formula (`budget::background_reserve`) against
+//! measurement.
 //!
 //! A counting global allocator measures the peak live heap of one flush
 //! and of one compaction of the measured worst case, 16-byte keys and
@@ -37,8 +37,8 @@ use gluon_storage::table2::{BuildCharge, MemSink, Table2Builder, Table2Options};
 use gluon_storage::{Db, Options, WriteBatch};
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
-/// IL3: allocations of exactly `WATCH` bytes, and reallocations from or to
-/// that size, while `WATCH` is non-zero.
+/// Allocations of exactly `WATCH` bytes, and reallocations from or to that
+/// size, while `WATCH` is non-zero.
 static WATCH: AtomicUsize = AtomicUsize::new(0);
 static WATCH_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static WATCH_REALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -144,7 +144,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(test: &str) -> Scratch {
-        let p = env::temp_dir().join(format!("gluon-028r-{}-{test}", process::id()));
+        let p = env::temp_dir().join(format!("gluon-budget-reserve-{}-{test}", process::id()));
         let _ = std::fs::remove_dir_all(&p);
         Scratch(p)
     }
@@ -197,10 +197,9 @@ fn a_flush_and_a_compaction_of_tiny_entries_fit_their_reserve_terms() {
     jobs_fit_their_terms("reserve", ValueLayout::Runs);
 }
 
-/// IL3/IL4 (design 06 §I.4.3, §I.8): the same jobs under `Interleaved {
-/// max_back: 4 }`: three flushes that write ILV tables, then a compaction
-/// that reads them and writes ILV outputs, each within its term (which
-/// now holds `ilv_held`).
+/// The same jobs under `Interleaved { max_back: 4 }`: three flushes that
+/// write ILV tables, then a compaction that reads them and writes ILV
+/// outputs, each within its term (which now holds `ilv_held`).
 #[test]
 fn ilv_jobs_of_tiny_entries_fit_their_reserve_terms() {
     jobs_fit_their_terms("reserve-ilv", ValueLayout::Interleaved { max_back: 4 });
@@ -309,9 +308,8 @@ fn assert_layout(dir: &Path, layout: ValueLayout, when: &str) {
     assert!(n > 0, "{when}: no table file in {}", dir.display());
 }
 
-/// The defaults open in every mode, and the reserve is the sum of the
-/// terms in every mode (review F3: a flush and a compaction can run at
-/// once in every mode).
+/// The defaults open in every mode, and the reserve is the sum of the terms
+/// in every mode (a flush and a compaction can run at once in every mode).
 #[test]
 fn the_reserve_is_the_sum_of_the_terms() {
     let _serial = serial();
@@ -328,12 +326,11 @@ fn the_reserve_is_the_sum_of_the_terms() {
     }
 }
 
-// ───────────────────────────── IL3: the ilv_held term ─────────────────────────────
+// ───────────────────────────── the ilv_held term ─────────────────────────────
 
-/// IL3 (design 06 §I.4.3): `ilv_held(o) = (130 + max_back) × 4,096 B` is
-/// added to the flush term and to the compaction term with `Interleaved`;
-/// with `Runs` the terms are unchanged (13.9 MiB, 14,555,312 B, at the
-/// defaults).
+/// `ilv_held(o) = (130 + max_back) × 4,096 B` is added to the flush term and
+/// to the compaction term with `Interleaved`; with `Runs` the terms are
+/// unchanged (13.9 MiB, 14,555,312 B, at the defaults).
 #[test]
 fn the_reserve_gains_ilv_held_under_interleaved() {
     let runs = Options::legacy_runs();
@@ -368,11 +365,11 @@ impl BuildCharge for Recorder {
     }
 }
 
-/// §I.4.3's entry list (out-of-line values): 15 one-page groups, a key
-/// page with a 64-page range that ends in a partial page, `m` inline-only
-/// key pages, then a 65,536-byte value that closes the last of them. One
-/// group of 16 keys per key page, by `tie_min_fill` 0 (the keys' common
-/// prefix drops by more than 4 bytes at each group).
+/// Entries that fill the page buffer (out-of-line values): 15 one-page
+/// groups, a key page with a 64-page range that ends in a partial page, `m`
+/// inline-only key pages, then a 65,536-byte value that closes the last of
+/// them. One group of 16 keys per key page, by `tie_min_fill` 0 (the keys'
+/// common prefix drops by more than 4 bytes at each group).
 fn held_list(m: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
     let big = 65_536usize;
     let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 15];
@@ -395,16 +392,15 @@ fn held_list(m: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
-/// IL3 (design 06 §I.4.3, round-2 ruling 2): the held-pages term apart.
-/// Out-of-line values laid out as §I.4.3's list, through a
-/// `Table2Builder` with a recording `BuildCharge`, at `max_back` 4 and 16.
-/// No table is read. The page buffer is one allocation of exactly `(97 +
-/// max_back) × 4,096` B, never reallocated and not freed before `finish`;
-/// its length reaches its capacity; the builder charges it from its
+/// The held-pages term apart. Out-of-line values laid out by [`held_list`],
+/// through a `Table2Builder` with a recording `BuildCharge`, at `max_back` 4
+/// and 16. No table is read. The page buffer is one allocation of exactly
+/// `(97 + max_back) × 4,096` B, never reallocated and not freed before
+/// `finish`; its length reaches its capacity; the builder charges it from its
 /// creation; and the peak it charges is at most `ilv_held(o)` plus the
-/// builder's other buffers (an allowance of 256 KiB on this list: the
-/// filter hashes, level 0, the open page's buffers, the staging page; no
-/// large region).
+/// builder's other buffers (an allowance of 256 KiB on this list: the filter
+/// hashes, level 0, the open page's buffers, the staging page; no large
+/// region).
 #[test]
 fn the_page_buffer_is_one_exact_allocation_within_ilv_held() {
     let _serial = serial();
@@ -470,7 +466,7 @@ fn the_page_buffer_is_one_exact_allocation_within_ilv_held() {
     }
 }
 
-// ──────────── IL4 review round 1 (ruling 4): ILV inputs with out-of-line values ────────────
+// ──────────── ILV inputs with out-of-line values ────────────
 
 /// L0 tables the compaction below merges into L1.
 const OOL_INPUTS: usize = 32;
@@ -615,14 +611,12 @@ fn ool_compaction(name: &str, layout: ValueLayout) -> OolJob {
     job
 }
 
-/// IL4 review round 1, ruling 4 (design 06 §I.4.3): a compaction whose
-/// inputs are ILV tables of out-of-line values, each with key pages whose
-/// ranges reach 64 pages, fits its reserve term. §I.4.3 says compaction
-/// inputs hold "the span buffer of slice 046, unchanged", charged to "the
-/// compaction reserve, unchanged", and the ILV terms are the builder's
-/// `ilv_held` and, per table iterator, the memo, hole mask, seek key and
-/// carried-page buffer (2 × 32 + 8 + 1,024 + 4,096 B). So the same job
-/// over runs tables of the same entries is measured too:
+/// A compaction whose inputs are ILV tables of out-of-line values, each with
+/// key pages whose ranges reach 64 pages, fits its reserve term. Its inputs
+/// hold the same span buffer as runs tables, under the same reserve. An ILV
+/// job adds only the builder's `ilv_held` and, per table iterator, the memo,
+/// hole mask, seek key and carried-page buffer (2 × 32 + 8 + 1,024 + 4,096
+/// B). So the same job over runs tables of the same entries is measured too:
 ///
 /// 1. (fixture) the runs job fits the runs term;
 /// 2. the ILV job fits the ILV term (`compaction_reserve`, with
@@ -668,9 +662,9 @@ fn an_ilv_compaction_of_out_of_line_values_fits_its_reserve_term() {
     );
 }
 
-// ───────────────────────────── slice CE (C9a, C9c): compressed jobs ─────────────────────────────
+// ───────────────────────────── compressed jobs ─────────────────────────────
 
-/// Slice CE: compressible JSON-ish text of `n` bytes, seeded by `id`.
+/// Compressible JSON-ish text of `n` bytes, seeded by `id`.
 fn text_value(id: u64, n: usize) -> Vec<u8> {
     const WORDS: [&str; 8] = [
         "gluon", "packed", "value", "stream", "budget", "reserve", "encode", "window",
@@ -757,19 +751,18 @@ fn assert_packed(dir: &Path, all_dict: bool, when: &str) {
     assert!(with_dict > 0, "{when}: no table kept a dictionary");
 }
 
-/// Slice CE (C9a, design 06 §4.7): with compression on, three flushes of
-/// full memtables of compressible values (each table trains and keeps a
-/// dictionary) and then the compaction of the three into L1 each fit
-/// their reserve terms, which now hold the encode terms. `Manual` mode:
-/// every encode runs on the job's thread (§4.5).
+/// With compression on, three flushes of full memtables of compressible
+/// values (each table trains and keeps a dictionary) and then the compaction
+/// of the three into L1 each fit their reserve terms, which hold the encode
+/// terms. `Manual` mode: every encode runs on the job's thread.
 #[test]
 fn compressed_jobs_fit_their_reserve_terms() {
     compressed_jobs("reserve-codec", Background::Manual, 2);
 }
 
-/// Slice CE (C9c, §4.5): the same under `Threads` with 4 encode workers:
-/// the encode-ahead window is bounded and inside the terms. The triggers
-/// are raised so no job runs beside the one measured.
+/// The same under `Threads` with 4 encode workers: the encode-ahead window is
+/// bounded and inside the terms. The triggers are raised so no job runs
+/// beside the one measured.
 #[test]
 fn compressed_jobs_with_encode_workers_fit_their_reserve_terms() {
     compressed_jobs("reserve-codec-threads", Background::Threads, 4);

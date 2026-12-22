@@ -1,9 +1,9 @@
-//! The seeded op generator of slice 049d §4.2: puts, point deletes and
-//! range deletes — bounded and unbounded, nested inside an earlier range,
-//! touching an earlier range's end, single-key (`[k, k ‖ 00)`), with an
-//! empty start — over a key universe with the empty key, short keys over
-//! a small alphabet with `00` and `FF`, keys that tie on their first 8
-//! bytes, `FF` runs and 1,024-byte keys.
+//! The seeded op generator of the range-delete tests: puts, point deletes
+//! and range deletes — bounded and unbounded, nested inside an earlier
+//! range, touching an earlier range's end, single-key (`[k, k ‖ 00)`),
+//! with an empty start — over a key universe with the empty key, short
+//! keys over a small alphabet with `00` and `FF`, keys that tie on their
+//! first 8 bytes, `FF` runs and 1,024-byte keys.
 
 use gluon_storage::fs::SimRng;
 

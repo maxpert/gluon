@@ -1,34 +1,32 @@
-//! Slices IL9+IL10, the verify half (design 06 revision 7, §I.5.1, §I.2.3
-//! I1-I8, §I.2.4 M1-M7, §I.2.5 P1-P5, §I.8 IL9): `Db::verify` on ILV
-//! tables. The fixture and the plants are `tests/ilv_verify_util`'s (read
-//! its module docs first).
+//! `Db::verify` on interleaved (ILV) tables: rules I1 to I8 (key pages and
+//! value pages), M1 to M7 (the get map) and P1 to P5 (the footer) of
+//! `gluon_storage::verify::Rule`. The fixture and the plants are
+//! `tests/ilv_verify_util`'s (read its module docs first).
 //!
-//! - **Clean:** the shared fixture verifies clean, its table report has
-//!   §I.5.1 item 7's counts, and every value page is hashed exactly once;
-//!   seeded random ILV stores (flushed, then compacted, at random
-//!   `max_back`) verify clean with the reference reader's counts; a mixed
-//!   store (a runs table and an ILV table) verifies; the IL2 twin (an ILV
-//!   table of inline values only) and an ILV table with range tombstones
-//!   verify clean (they were refused until IL9).
+//! - **Clean:** the shared fixture verifies clean, its table report has the
+//!   counts the reference reader finds, and every value page is hashed
+//!   exactly once; seeded random ILV stores (flushed, then compacted, at
+//!   random `max_back`) verify clean with the reference reader's counts; a
+//!   mixed store (a runs table and an ILV table) verifies; the twin store
+//!   (its ILV table has inline values only) and an ILV table with range
+//!   tombstones verify clean.
 //! - **One planted fault per rule**, every other checksum and hash kept
 //!   valid: reported with its rule, its table and its page, and nothing
-//!   else. I5 with I8 on a shared page is reported as I5 then I8
-//!   (§I.5.1's report order). I4's plant is in `tests/cc_ilv_minors.rs`
-//!   (slice CC, IL9+IL10 minor 1): `run_pages` 1 on the last key page, an
+//!   else. I5 with I8 on a shared page is reported as I5 then I8. I4's plant
+//!   is in `tests/cc_ilv_minors.rs`: `run_pages` 1 on the last key page, an
 //!   inline-only page (resealed), puts its group past `group_pages`, and
-//!   verify reports I4 alone. (This header said until CC that no table
-//!   could break I4 first; that was wrong.)
+//!   verify reports I4 alone.
 //! - **Shared pages:** a page shared by `max_back` + 1 = 5 key pages and
 //!   one shared by 3: damaged with agreeing entries, I5 once with the count
 //!   of covering key pages; a wrong entry in the last sharer only, I5 and
 //!   I8.
 //! - **Shell:** a damaged map page on a shell table: gets and scans still
 //!   answer (the fallback), and verify reports M1.
-//! - **Deferred from IL3+IL4 (b):** an ILV table with range tombstones
-//!   whose section, rewritten under the open store, extends its real
-//!   bounds past its manifest record's: `Bounds`.
-//! - **The ILV forms of slice 059's region tests** (the named bodies the
-//!   canaries plant `SkipsRunPages` and the rest under).
+//! - **Bounds:** an ILV table with range tombstones whose section, rewritten
+//!   under the open store, extends its real bounds past its manifest
+//!   record's: `Bounds`.
+//! - **The ILV forms of the region tests of `tests/verify_canary.rs`** (the
+//!   named bodies the canaries plant `SkipsRunPages` and the rest under).
 //! - **Corrupt bytes:** a byte flipped anywhere in the table, sealed again
 //!   or not, never makes verify panic or return `Err`; unsealed, it is
 //!   always reported.
@@ -428,8 +426,8 @@ fn footer_plant(rule: Rule, f: impl FnOnce(&mut PageBuf), what: &str) {
     only(&r, &t, &[want(rule).page(fp)], what);
 }
 
-/// Slice FMT-A: an unknown footer flag is a newer build's table, one finding
-/// that is not `Structure` (nor any other damage: `unsupported_version.rs`).
+/// P1: an unknown footer flag is a newer build's table, one finding that is
+/// not `Structure` (nor any other damage: `unsupported_version.rs`).
 #[test]
 fn p1_flag_bit_2() {
     let (r, t) = verify_planted(|pages, seed| {
@@ -483,8 +481,8 @@ fn p4_run_value_bytes_past_the_value_pages() {
     );
 }
 
-/// P5: `0xF2`, still reserved after slice CB (`0xF2..0xF4`; CB made
-/// `0xE8..0xF2` the codec fields, whose faults are F10-F13, so P4).
+/// P5: a byte at `0xF2`, which is reserved (`0xF2..0xF4`). The fields before
+/// it, `0xE8..0xF2`, are the codec fields, whose faults are F10 to F13.
 #[test]
 fn p5_reserved_byte() {
     footer_plant(
@@ -499,10 +497,9 @@ fn p5_reserved_byte() {
 
 // ───────────────────────────── the shell ─────────────────────────────
 
-/// §I.2.4, §I.5.4: the fixture compacted to L1, its map page damaged, the
-/// store opened with every table below L0 a shell: every get and scan
-/// answers (the fallback get), and verify reports M1 for the page and
-/// nothing else.
+/// The fixture compacted to L1, its map page damaged, the store opened with
+/// every table below L0 a shell: every get and scan answers (the fallback
+/// get), and verify reports M1 for the page and nothing else.
 #[test]
 fn shell_with_a_damaged_map_answers_and_verify_reports_m1() {
     let (fs, _, model) = shared();
@@ -540,9 +537,9 @@ fn shell_with_a_damaged_map_answers_and_verify_reports_m1() {
     );
 }
 
-// ─────────────────── tables IL2 refused until IL9 ───────────────────
+// ─────────────────── the twin store, and range tombstones ───────────────────
 
-/// The IL2 twin (`ilv_map_util::store`: an ILV table of inline values only
+/// The twin store (`ilv_map_util::store`: an ILV table of inline values only
 /// beside a runs table) verifies clean: no problem says "unsupported".
 #[test]
 fn ilv_twin_verifies_clean() {
@@ -552,7 +549,7 @@ fn ilv_twin_verifies_clean() {
     let db = Db::open(s.fs(), Path::new(ilv_map_util::DIR), store::options()).expect("open");
     let r = verify_util::verify(&db);
     db.close().expect("close");
-    assert!(r.is_clean(), "the IL2 twin: {}", show(&r));
+    assert!(r.is_clean(), "the twin store: {}", show(&r));
     assert_eq!(r.tables, 2, "tables checked");
 }
 
@@ -579,12 +576,10 @@ fn ilv_table_with_range_tombstones_verifies_clean() {
     assert_eq!(r.tables, 2, "tables checked");
 }
 
-/// Deferred from IL3+IL4 (b): the same store, its ILV table rewritten
-/// under the open store with its second fragment ending at `k0180`, not
-/// `k0170` (same page count, counts and sequences): the table's real
-/// extended bounds pass its manifest record's, so verify reports
-/// `Bounds` for it (until IL9 the bounds of an ILV table with range
-/// tombstones were never compared).
+/// The same store, its ILV table rewritten under the open store with its
+/// second fragment ending at `k0180`, not `k0170` (same page count, counts
+/// and sequences): the table's real extended bounds pass its manifest
+/// record's, so verify reports `Bounds` for it.
 #[test]
 fn ilv_table_with_range_tombstones_out_of_its_record_is_bounds() {
     let s = ilv_rd_util::build(rd_frags(b"k0170"));
@@ -621,7 +616,7 @@ fn ilv_table_with_range_tombstones_out_of_its_record_is_bounds() {
     );
 }
 
-// ───────────────────────────── slice 059's region tests, ILV ─────────────────────────────
+// ───────────────────────────── the region tests, ILV ─────────────────────────────
 
 #[test]
 fn ilv_run_page_flip() {

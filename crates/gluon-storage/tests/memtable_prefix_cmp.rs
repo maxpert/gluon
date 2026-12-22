@@ -1,7 +1,6 @@
-//! Slice 016, requirement 1 and acceptance 2: the memtable key carries
-//! an inline `u64` prefix (the first 8 bytes of the user key, big-endian and
-//! zero-padded) and compares it first, but the order stays exactly
-//! [`key::cmp_internal`]'s.
+//! The memtable key carries an inline `u64` prefix (the first 8 bytes of the
+//! user key, big-endian and zero-padded) and compares it first, but the order
+//! stays exactly [`key::cmp_internal`]'s.
 //!
 //! - The prefix itself: golden values, an independent byte-by-byte oracle,
 //!   and the property the comparator relies on (a prefix difference never
@@ -31,9 +30,8 @@ use gluon_storage::fs::SimRng;
 use gluon_storage::key::{Kind, MAX_SEQ, Seq, cmp_internal};
 use gluon_storage::memtable::{InternalKey, Memtable, key_prefix};
 
-/// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
-/// Written out rather than taken from `key::MAX_KEY_LEN` so that the
-/// maximum-size scenarios pin the limit.
+/// The largest key: 1 KiB, engine-wide. Written out rather than taken from
+/// `key::MAX_KEY_LEN` so that the maximum-size scenarios pin the limit.
 const MAX_KEY_LEN: usize = 1024;
 
 // ---------------------------------------------------------------------------

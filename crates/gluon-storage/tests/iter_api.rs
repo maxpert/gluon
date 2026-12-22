@@ -1,4 +1,4 @@
-//! Slice 048a, acceptance §6.2: **behaviour** of `Db::iter`, fixed cases.
+//! **Behaviour** of `Db::iter`, fixed cases.
 //!
 //! - Basics: an empty store; `seek_to_first`; `seek` to a present key,
 //!   between keys, before all and past all; `next` through the end; `next`
@@ -18,12 +18,10 @@
 //! - Types: `DbIter: Send` (compile time); an iterator moved to another
 //!   thread mid-walk continues.
 //!
-//! Before the slice every case fails at `Db::iter` (the red stub's error).
-//!
 //! Not tested here: the gate's op count (one user op per seek-family call,
-//! none per `next`, Decision 7): `IoStats::user_ops` is batched per thread
-//! and reaches the controller at its next sample, and is not counted in
-//! static mode, so no exact count is observable from a test.
+//! none per `next`): `IoStats::user_ops` is batched per thread and reaches
+//! the controller at its next sample, and is not counted in static mode, so
+//! no exact count is observable from a test.
 //!
 //! Run: `cargo test -p gluon-storage --release --test iter_api`.
 

@@ -1,6 +1,6 @@
-//! Slice 050, acceptance 1: **the cliff is gone.** When a store's metadata
-//! does not fit its share, a point get reads a few 4 KiB metadata pages
-//! through the block cache and never reloads a table's whole region.
+//! **A get reads pages, not whole tables.** When a store's metadata does
+//! not fit its share, a point get reads a few 4 KiB metadata pages through
+//! the block cache and never reloads a table's whole region.
 //!
 //! Fixture: `meta_util::big` (about 40 tables of 1 MiB in one level,
 //! `index_levels` 2). Each phase: one warm-up scan and 20K uniform gets of
@@ -21,9 +21,6 @@
 //!   is probed: one level), and nothing longer.
 //! - Absent keys, 2× warm: reads/get ≤ the reference + 0.01, and no region
 //!   read.
-//!
-//! Red on `main` through the 2× fixture: the table cache evicts whole
-//! tables and reloads `[filter_first, footer)` on a miss.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_reads`.
 
@@ -98,8 +95,9 @@ fn absent_keys_two_x_warm() {
     );
 }
 
-/// The fixture is what the slice asks for: about 40 tables, `index_levels`
-/// 2, and at 2× the metadata does not fit (so tables must page).
+/// The fixture has the shape the tests need: about 40 tables,
+/// `index_levels` 2, and at 2× the metadata does not fit (so tables must
+/// page).
 #[test]
 fn fixture_shape() {
     let s = big();

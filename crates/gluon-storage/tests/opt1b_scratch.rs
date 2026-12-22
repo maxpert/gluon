@@ -1,7 +1,7 @@
-//! Slice OPT1b (follow-up of OPT1, measured: at 8 readers the packed gets
-//! of `opt1_read_scaling` waited on the store's one lock around the free
-//! codec scratch, `take_scratch` and `give_scratch`): concurrent packed
-//! gets never wait on a scratch lock another reader holds.
+//! Concurrent packed gets never wait on a scratch lock another reader
+//! holds. (With one lock around the store's free codec scratch,
+//! `take_scratch` and `give_scratch`, the 8 readers of
+//! `opt1_read_scaling` waited on it.)
 //!
 //! Each fixture is `tests/cc_util`'s packed store with the edge values of
 //! `tests/cd_util` (key `EDGE_MAX`: 65,536 B stored in 65,535 B, kind 5,
@@ -19,13 +19,12 @@
 //! - **no busy try** of its own shard (`busy` = 0): with 8 readers (at
 //!   most 16, the shard count), no two readers share a shard's lock.
 //!
-//! And the charge (design 06 §5.5, "64 KiB per reader", rule 8): after the
-//! readers, the metadata share holds at most 8 readers' scratch (2 ×
-//! 64 KiB each, as `cc_pool`'s bound) above its level before them; the
-//! scratch stays charged while the store keeps it, and
-//! `Db::empty_table_cache` lets go of every free scratch, of every shard
-//! (the share falls by at least the main thread's own, and a second call
-//! changes nothing).
+//! And the charge: after the readers, the metadata share holds at most 8
+//! readers' scratch (2 × 64 KiB each, as `cc_pool`'s bound) above its
+//! level before them; the scratch stays charged while the store keeps it,
+//! and `Db::empty_table_cache` lets go of every free scratch, of every
+//! shard (the share falls by at least the main thread's own, and a second
+//! call changes nothing).
 //!
 //! This binary holds one test, so no other test's threads touch the
 //! process-wide thread numbering the shards are picked by.

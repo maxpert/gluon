@@ -1,19 +1,20 @@
-//! The bodies of the IL5-IL7 tests that `tests/ilv_read_canary.rs` also
-//! runs with a bug planted (cfg `gluon_canary`). Each is one test of its
-//! slice's file; the file's doc says which clause it pins.
+//! The bodies of the interleaved-table read tests that
+//! `tests/ilv_read_canary.rs` also runs with a bug planted (cfg
+//! `gluon_canary`). Each is one test of `tests/ilv_read_*.rs` or
+//! `tests/ilv_scan_*.rs`.
 
 use gluon_storage::cache::Priority;
 use gluon_storage::table2::Table2;
 
 use super::*;
 
-/// IL5 (§I.3.1 step 5, L3): a cold get of an inline key whose tag is
-/// shared with an out-of-line value of its key page (the collision group,
-/// K5 at page 18) reads the record's range `[17, 20)`, in which value
-/// pages 17 and 19 are read-through: neither admitted nor hashed. Only
-/// the key page is admitted.
+/// A cold get of an inline key whose tag is shared with an out-of-line
+/// value of its key page (the collision group, K5 at page 18) reads the
+/// record's range `[17, 20)`, in which value pages 17 and 19 are
+/// read-through: neither admitted nor hashed. Only the key page is
+/// admitted.
 pub fn read_through() {
-    let what = "IL5 read-through (a tag collision)";
+    let what = "read-through (a tag collision)";
     let fx = fx_get();
     let (_, _, b) = collision_group();
     let key = get_key(5, b);
@@ -45,14 +46,15 @@ pub fn read_through() {
     );
 }
 
-/// IL5 (§I.2.4: "a map that passes M1-M6 and is still wrong costs reads,
-/// never answers"; L1): K4's record with its two tags swapped (still
-/// M1-M6 valid) makes e09's cold get read `[6, 8)` first (the record now
-/// says "wholly in the carried page") and e00's read key page 7 alone
-/// first (the record now says "through own page 10", 11 pages > 8); every
-/// key of the store still answers the model.
+/// A get map that is well formed but names the wrong pages costs reads,
+/// never answers. K4's record has its two tags swapped (it still passes
+/// verify rules M1 to M6). So e09's cold get reads `[6, 8)` first (the
+/// record now says "wholly in the carried page"), and e00's reads key
+/// page 7 alone first (the record now says "through own page 10", 11
+/// pages, above the limit of 8). Every key of the store still answers the
+/// model.
 pub fn wrong_map() {
-    let what = "IL5 wrong but valid map";
+    let what = "wrong but valid map";
     let fx = fx_get();
     let (e00, e09) = (gkey(4, 0), gkey(4, 9));
     let (t0, t9) = (tag_of(&e00), tag_of(&e09));
@@ -94,14 +96,14 @@ pub fn wrong_map() {
     );
 }
 
-/// IL6 (§I.3.2, the memo): an uncached forward scan of the uniform
-/// fixture (30 groups) hashes each value page once per read buffer it is
-/// lent from: the sum, over the group-region reads, of the value pages
-/// each read moved. A shared page is hashed once in a buffer (the memo),
-/// and again after a buffer replacement (the memo is never used for
-/// bytes it did not see).
+/// An uncached forward scan of the uniform fixture (30 groups) hashes
+/// each value page once per read buffer it is lent from: the sum, over
+/// the group-region reads, of the value pages each read moved. A shared
+/// page is hashed once in a buffer (the scan remembers its hash), and
+/// again after a buffer replacement (a remembered hash is never used for
+/// bytes it was not computed from).
 pub fn uncached_rehash() {
-    let what = "IL6 uncached forward scan";
+    let what = "uncached forward scan";
     let fx = fx_uniform(30, false);
     let (db, log) = fx.open(|o| o.block_cache_bytes = 0);
     let h0 = hashes();
@@ -124,13 +126,15 @@ pub fn uncached_rehash() {
     );
 }
 
-/// IL6 (§I.3.2, I8): the boundary fixture with K2's `rhash[0]` (page 2,
-/// which K0, K2, K3 and K4 cover) changed and K2 resealed: a direct
-/// (uncached) table scan, forward and in reverse, holds the four groups
-/// in one buffer, so K2's entry meets the memo of page 2; the scan fails
-/// with `Corruption` and lends no wrong value.
+/// Key pages that share a value page must agree on its hash (verify rule
+/// I8), and a scan checks it: the boundary fixture with K2's `rhash[0]`
+/// (page 2, which K0, K2, K3 and K4 cover) changed and K2 resealed: a
+/// direct (uncached) table scan, forward and in reverse, holds the four
+/// groups in one buffer, so K2's entry is compared with the remembered
+/// hash of page 2; the scan fails with `Corruption` and lends no wrong
+/// value.
 pub fn disagreement() {
-    let what = "IL6 I8: K2 disagrees on page 2's hash";
+    let what = "K2 disagrees on page 2's hash";
     let (fs, model) = boundary_store();
     edit_table(&fs, |pages, seed| {
         let b = &mut pages[4];
@@ -172,15 +176,16 @@ pub fn disagreement() {
     }
 }
 
-/// IL7 (§I.3.2 `fill_ck`, `fill_holes`, L4): the holes fixture with
-/// tombstones at K1's e02-e04, K1's key page cached (a get of e00):
-/// `Db::scan(e02, None, 2)` needs e02-e04 (its 2 + 1), all tombstones, so
-/// it reads nothing at first; it then runs past its hint to e05, whose
-/// pages 4 and 5 are holes: each is read on its own (one page), hashed and
-/// admitted `Low`; the scan returns the model's e05 and e06. Pages 2 and
-/// 6 are not read.
+/// A scan that finds its key page cached reads only the value pages it
+/// needs, and fills a missing page (a hole) when it reaches it: the holes
+/// fixture with tombstones at K1's e02-e04, K1's key page cached (a get
+/// of e00): `Db::scan(e02, None, 2)` needs e02-e04 (its 2 + 1), all
+/// tombstones, so it reads nothing at first; it then runs past its hint
+/// to e05, whose pages 4 and 5 are holes: each is read on its own (one
+/// page), hashed and admitted `Low`; the scan returns the model's e05 and
+/// e06. Pages 2 and 6 are not read.
 pub fn holes_past_hint() {
-    let what = "IL7 holes past the hint";
+    let what = "holes past the hint";
     let fx = fx_holes(true);
     let (db, log) = fx.open(|_| {});
     fx.cold_get(&db, &log, &gkey(1, 0), what);
@@ -220,17 +225,17 @@ pub fn holes_past_hint() {
     assert_eq!(h, 2, "{what}: each filled hole is hashed once");
 }
 
-/// IL6 review round 1 (§I.3.2, the memo, in reverse): the mirror of
-/// [`uncached_rehash`]. An uncached reverse scan of the uniform fixture
-/// (30 groups) from the last key hashes each value page once per read
-/// buffer it is lent from: the sum, over the group-region reads, of the
-/// value pages each read moved. Stepping back from a group to the one
-/// before it, the earlier group's last page is the later group's first
-/// (the memo); when the later group came from the previous reverse read,
-/// that page was checked in another buffer, so it is hashed again (the
-/// generation counts every replacement of the span buffer).
+/// The mirror of [`uncached_rehash`]. An uncached reverse scan of the
+/// uniform fixture (30 groups) from the last key hashes each value page
+/// once per read buffer it is lent from: the sum, over the group-region
+/// reads, of the value pages each read moved. Stepping back from a group
+/// to the one before it, the earlier group's last page is the later
+/// group's first, so its hash is remembered; when the later group came
+/// from the previous reverse read, that page was checked in another
+/// buffer, so it is hashed again (the generation counts every replacement
+/// of the span buffer).
 pub fn uncached_rehash_rev() {
-    let what = "IL6 uncached reverse scan";
+    let what = "uncached reverse scan";
     let fx = fx_uniform(30, false);
     let (db, log) = fx.open(|o| o.block_cache_bytes = 0);
     let h0 = hashes();

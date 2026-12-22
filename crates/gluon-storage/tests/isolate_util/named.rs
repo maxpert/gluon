@@ -1,7 +1,7 @@
-//! Slice 059b §4 tests 1, 2 and 5 as named functions: the test files run
-//! each as a test, and `tests/isolate_canary.rs` plants a bug
+//! The named test bodies: the test files run each as a test, and
+//! `tests/isolate_canary.rs` plants a bug
 //! (`gluon_storage::page::canary::Canary`) under each and requires it to
-//! fail (§4 test 8).
+//! fail.
 
 use std::collections::BTreeMap;
 
@@ -18,14 +18,13 @@ use crate::verify_util::{
     PAGE, fill, fresh, in_page, key, key_page_near, open_rw, opts, rot_in, sim_tables, table_where,
 };
 
-// ───────────────────────────── test 1 ─────────────────────────────
+// ───────────────────────────── a corrupt table is isolated ─────────────────────────────
 
-/// §4 test 1, the POC as a test: one flipped key-page byte in an L1 table
-/// (at rest, before open). `compact_all` returns `Err(Corruption)` naming
-/// the table; the store is not poisoned (`put`, a `get` of an unaffected
-/// key, `flush` and `close` succeed); `bad_tables()` lists the table; a
-/// reopen starts with an empty bad set, and compacting again isolates the
-/// table again.
+/// One flipped key-page byte in an L1 table (at rest, before open).
+/// `compact_all` returns `Err(Corruption)` naming the table; the store is
+/// not poisoned (`put`, a `get` of an unaffected key, `flush` and `close`
+/// succeed); `bad_tables()` lists the table; a reopen starts with an empty
+/// bad set, and compacting again isolates the table again.
 pub fn poc_compact_all_isolates() {
     let fs = fresh();
     let ts = sim_tables(&fs);
@@ -120,7 +119,7 @@ pub fn poc_compact_all_isolates() {
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
 
-// ───────────────────────────── test 2 ─────────────────────────────
+// ───────────────────────────── the stop trigger refuses writes ─────────────────────────────
 
 /// Test 2's L0 compaction and stop triggers.
 pub const T2_TRIGGER: usize = 2;
@@ -142,8 +141,8 @@ fn t2_value(i: u64, round: u64) -> Vec<u8> {
     fill(i.wrapping_mul(7_919) ^ (round << 40), 200)
 }
 
-/// §4 test 2, `Threads`: a bad L0 table under a write load until L0
-/// reaches the stop trigger.
+/// `Threads`: a bad L0 table under a write load until L0 reaches the stop
+/// trigger.
 ///
 /// - Every write and flush before the stop trigger succeeds (the L0 pick
 ///   that includes the bad table is refused, never poisons).
@@ -155,27 +154,27 @@ fn t2_value(i: u64, round: u64) -> Vec<u8> {
 ///   stays within a bound set by the version changes (flushes).
 /// - `flush` and `close` work; a reopen holds every acknowledged write.
 pub fn threads_stop_refuses() {
-    guarded("slice 059b test 2", threads_stop_body);
+    guarded("threads_stop_refuses", threads_stop_body);
 }
 
 fn threads_stop_body() {
     let fs = SimFs::new();
     // The corrupt L0 table: one flush, below the compaction trigger.
     {
-        let db = open_with(&fs, t2_opts(Background::Inline)).expect("test 2: build open");
+        let db = open_with(&fs, t2_opts(Background::Inline)).expect("build open");
         for c in 0..T2_KEYS / 50 {
             let pairs: Vec<_> = (c * 50..c * 50 + 50)
                 .map(|i| (key(i), Some(t2_value(i, 0))))
                 .collect();
-            write_synced(&db, &pairs).expect("test 2: build write");
+            write_synced(&db, &pairs).expect("build write");
         }
-        db.flush().expect("test 2: build flush");
+        db.flush().expect("build flush");
         assert_eq!(
             db.shape().tables.first().copied(),
             Some(1),
             "test bug: one L0 table"
         );
-        db.close().expect("test 2: build close");
+        db.close().expect("build close");
     }
     let ts = sim_tables(&fs);
     assert_eq!(ts.len(), 1, "test bug: one table");
@@ -183,7 +182,7 @@ fn threads_stop_body() {
     assert_eq!(t0.level, 0, "test bug: the table is in L0");
     let p = key_page_near(&t0, 0.5);
     let rot = rot_in(&fs, &t0.path, in_page(p, 0, PAGE));
-    let ctx = format!("test 2: {rot:?}: key page {p} of L0 table {}", t0.name);
+    let ctx = format!("{rot:?}: key page {p} of L0 table {}", t0.name);
 
     let db =
         open_with(&fs, t2_opts(Background::Threads)).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
@@ -294,15 +293,14 @@ fn threads_stop_body() {
         .unwrap_or_else(|e| panic!("{ctx}: reopened: close: {e}"));
 }
 
-// ───────────────────────────── test 5 ─────────────────────────────
+// ───────────────────────────── a failed job leaves no output ─────────────────────────────
 
-/// §4 test 5, one deterministic case: a corrupt key page near 80% of the
-/// last L1 table, so `compact_all`'s step has created outputs (each about
-/// `table_bytes`) before it reads the page. After the failed job: none of
-/// its outputs remains (each removed, and the directory lists only tables
-/// the manifest names), the WAL chain is byte for byte the same, writes
-/// go on, and a reopen moves nothing to `lost/` and holds every
-/// acknowledged write.
+/// A corrupt key page near 80% of the last L1 table, so `compact_all`'s
+/// step has created outputs (each about `table_bytes`) before it reads the
+/// page. After the failed job: none of its outputs remains (each removed,
+/// and the directory lists only tables the manifest names), the WAL chain
+/// is byte for byte the same, writes go on, and a reopen moves nothing to
+/// `lost/` and holds every acknowledged write.
 pub fn failed_job_leaves_no_output() {
     let fs = fresh();
     let ts = sim_tables(&fs);
@@ -313,7 +311,7 @@ pub fn failed_job_leaves_no_output() {
         .expect("test bug: no L1+ table");
     let p = key_page_near(&t, 0.8);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("test 5: {rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
 
     let rec = Recorder::over(&fs);
     let db = rec

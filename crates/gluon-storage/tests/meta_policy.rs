@@ -1,20 +1,18 @@
-//! Slice 050, acceptance 5: **the residency policy** (F1 to F5).
+//! **The residency policy**: which tables hold their metadata in memory
+//! (Full) and which read it by page (shells).
 //!
-//! - F1: a table loads Full only when its Full charge fits the share's
-//!   free room without evicting anything; else as a shell.
-//! - F2: a promotion never evicts (`named::promotion_never_evicts`).
-//! - F5: read-only uniform gets at 2×: after warm-up, no promotion, no
+//! - A table loads Full only when its Full charge fits the share's free
+//!   room without evicting anything; else as a shell.
+//! - A promotion never evicts (`named::promotion_never_evicts`).
+//! - Read-only uniform gets at 2×: after warm-up, no promotion, no
 //!   demotion and no table load.
 //! - Flush and compaction churn: promotions ≤ demotions + tables
-//!   registered (and, F5, each at most one per table registered).
+//!   registered, and each at most one per table registered.
 //! - L0 tables are Full and pinned.
-//! - F3: every unpinned Full table is demoted before any shell is evicted.
-//! - F2: at most one promotion in flight. A held read (`LogFs::hold`)
-//!   keeps a promotion's region read in flight; a get on another shell
-//!   meanwhile reads paged and does not promote.
-//!
-//! Red on `main`: `Db::table_charges` and the hooks are stubs, and the
-//! table cache reloads whole tables (F5's `opened` moves).
+//! - Every unpinned Full table is demoted before any shell is evicted.
+//! - At most one promotion in flight. A held read (`LogFs::hold`) keeps a
+//!   promotion's region read in flight; a get on another shell meanwhile
+//!   reads paged and does not promote.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_policy`.
 
@@ -35,9 +33,9 @@ fn numbers(fs: &LogFs) -> BTreeSet<u64> {
     tables(&*fs.arc()).iter().map(|t| t.number).collect()
 }
 
-/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
-/// `SLOTS` x `SLOT_BYTES`), charged to metadata at open, before the tables
-/// load, while the cache has a frame arena (`block_cache_bytes > 0` and
+/// The page cache's packed staging slots (`StagingSlots`, `SLOTS` x
+/// `SLOT_BYTES`), charged to metadata at open, before the tables load,
+/// while the cache has a frame arena (`block_cache_bytes > 0` and
 /// `wire_frames`).
 fn staging_charge(cache: Cache) -> u64 {
     if cache.bytes() > 0 && base_options().wire_frames {
@@ -47,10 +45,10 @@ fn staging_charge(cache: Cache) -> u64 {
     }
 }
 
-/// F1: the store opens at 2× (open loads every table, in key order).
-/// Ruling (implementer's reserve rule accepted): a non-L0 table loads Full
-/// only if its Full charge fits the free room with no eviction and room
-/// left for every table not loaded yet to load as a shell. So:
+/// The store opens at 2× (open loads every table, in key order). A non-L0
+/// table loads Full only if its Full charge fits the free room with no
+/// eviction and room left for every table not loaded yet to load as a
+/// shell. So:
 ///
 /// - open makes no eviction, demotion or shell eviction;
 /// - `live <= limit` after open;
@@ -77,7 +75,7 @@ fn f1_full_only_when_it_fits_without_eviction() {
     let mut order: Vec<&TableInfo> = s.tables.iter().collect();
     order.sort_by(|a, b| a.smallest.cmp(&b.smallest));
     let n = order.len() as u64;
-    // Slice 058: the staging slots are live before the first table loads.
+    // The staging slots are live before the first table loads.
     let mut live = staging_charge(Cache::Warm);
     let (mut full, mut shell) = (0, 0);
     let mut evidence = Vec::new();
@@ -109,7 +107,7 @@ fn f1_full_only_when_it_fits_without_eviction() {
         live += c.charge;
     }
     eprintln!(
-        "F1 at 2x: {full} Full, {shell} shells\n{}",
+        "open at 2x: {full} Full, {shell} shells\n{}",
         evidence.join("\n")
     );
     assert!(full > 0 && shell > 0, "2x: {full} Full, {shell} shells");
@@ -122,8 +120,8 @@ fn a_promotion_never_evicts() {
     named::promotion_never_evicts();
 }
 
-/// F5: read-only uniform gets at 2× after warm-up: no promotion, no
-/// demotion, no load of either form.
+/// Read-only uniform gets at 2× after warm-up: no promotion, no demotion,
+/// no load of either form.
 #[test]
 fn read_only_steady_state_moves_nothing() {
     let s = big();
@@ -146,11 +144,11 @@ fn read_only_steady_state_moves_nothing() {
     );
 }
 
-/// Flush and compaction churn at 2× (`Inline`): overwrites of the fixture's
-/// keys, so compactions rewrite its tables. Promotions ≤ demotions +
-/// tables registered; and, F5, demotions and promotions each at most one
-/// per table registered. Tables registered are bounded by the new table
-/// numbers (the newest table always survives a compaction).
+/// Flush and compaction churn at 2× (`Inline`): overwrites of the
+/// fixture's keys, so compactions rewrite its tables. Promotions ≤
+/// demotions + tables registered; and demotions and promotions each at
+/// most one per table registered. Tables registered are bounded by the new
+/// table numbers (the newest table always survives a compaction).
 #[test]
 fn churn_promotions_are_bounded_by_installs() {
     let s = big();
@@ -190,7 +188,7 @@ fn churn_promotions_are_bounded_by_installs() {
     );
     assert!(
         d.demotions <= registered && d.promotions <= registered,
-        "F5: more than one demotion or promotion per table registered ({registered}); {d:?}"
+        "more than one demotion or promotion per table registered ({registered}); {d:?}"
     );
 }
 
@@ -223,9 +221,9 @@ fn l0_tables_are_full_and_pinned() {
     }
 }
 
-/// F3: as L0 tables (Full, pinned) fill the share, unpinned Full tables
-/// are demoted first; a shell is evicted only once no unpinned Full table
-/// is left.
+/// As L0 tables (Full, pinned) fill the share, unpinned Full tables are
+/// demoted first; a shell is evicted only once no unpinned Full table is
+/// left.
 #[test]
 fn full_tables_are_demoted_before_any_shell_is_evicted() {
     let s = big();
@@ -264,10 +262,10 @@ fn full_tables_are_demoted_before_any_shell_is_evicted() {
     );
 }
 
-/// F2: one promotion in flight. Three demotions make room; a get on shell
-/// B starts a promotion whose region read is held; meanwhile a get on
-/// shell C reads paged (no region read), C stays a shell, and the
-/// promotion hook on C declines. Released, B is Full: one promotion.
+/// One promotion in flight. Three demotions make room; a get on shell B
+/// starts a promotion whose region read is held; meanwhile a get on shell
+/// C reads paged (no region read), C stays a shell, and the promotion hook
+/// on C declines. Released, B is Full: one promotion.
 #[test]
 fn at_most_one_promotion_in_flight() {
     let s = big();
@@ -315,8 +313,8 @@ fn at_most_one_promotion_in_flight() {
     db.close().unwrap();
 }
 
-/// Ruling 11: a scan on shells walks their index pages and promotes
-/// nothing, even with room for a promotion.
+/// A scan on shells walks their index pages and promotes nothing, even
+/// with room for a promotion.
 #[test]
 fn a_scan_never_promotes() {
     let s = big();
@@ -345,11 +343,11 @@ fn a_scan_never_promotes() {
     assert_eq!(shells(&db), sh, "the shells changed under scans");
 }
 
-/// Ruling (slice 050 bug): `Db::open` takes the adaptive I/O controller's
-/// metadata charge (`CONTROL_CHARGE`, 4,096 B) before the tables load, so
-/// F1 and the evictions at open account for it and an idle store is never
-/// `over` after open. `adaptive_io` on; the share the staging slots (slice
-/// 058, charged at open too) plus an exact multiple of the shell charge
+/// `Db::open` takes the adaptive I/O controller's metadata charge
+/// (`CONTROL_CHARGE`, 4,096 B) before the tables load, so the rule for
+/// loading Full and the evictions at open account for it and an idle store
+/// is never `over` after open. `adaptive_io` on; the share the staging
+/// slots (charged at open too) plus an exact multiple of the shell charge
 /// (half the tables' shells), so every table loads as a shell and the
 /// staging slots and the shells alone would fill the share exactly.
 #[test]
@@ -357,8 +355,8 @@ fn open_charges_the_io_controller_before_the_tables() {
     let s = big();
     let shell = shell_charge(s);
     let n = s.tables.len() as u64;
-    // Slice 058: the staging slots are charged at open too, before the
-    // tables; the share holds them on top of the shells.
+    // The staging slots are charged at open too, before the tables; the
+    // share holds them on top of the shells.
     let staging = staging_charge(Cache::Warm);
     let limit = staging + shell * (n / 2);
     let control = gluon_storage::fs::control::CONTROL_CHARGE as u64;
@@ -382,14 +380,14 @@ fn open_charges_the_io_controller_before_the_tables() {
     );
     assert_eq!(st.demotions, 0, "{ctx}");
     assert_eq!(st.full, 0, "a table loaded Full: {ctx}");
-    // F1 needs room for the controller (and the staging slots) and as many
-    // shells as fit after them.
-    // A shell eviction counts in `evicted` too (`shell_evictions` is a
-    // subset), so `evicted` alone is every eviction.
+    // A Full load at open needs room for the controller (and the staging
+    // slots) and as many shells as fit after them. A shell eviction counts
+    // in `evicted` too (`shell_evictions` is a subset), so `evicted` alone
+    // is every eviction.
     let fit = (limit - control - staging) / shell;
     assert!(
         st.evicted <= n - fit,
-        "open evicted more than F1 needs ({} of {n}, {fit} fit): {ctx}",
+        "open evicted more than the loads need ({} of {n}, {fit} fit): {ctx}",
         st.evicted
     );
     db.close().unwrap();

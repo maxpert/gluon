@@ -1,8 +1,7 @@
-//! The entry cache under range deletes (slice 049d §4.3, design 05 §4.2):
-//! the named tests that `entry_cache_race.rs`, `entry_cache_model.rs` and
-//! `entry_cache_canary_engine.rs` run as new functions, and that
-//! `rdel_e2e_canary.rs` runs with `EpochAfterPublish` and
-//! `ProbeIgnoresEpoch` planted.
+//! The entry cache under range deletes: the named tests that
+//! `entry_cache_race.rs`, `entry_cache_model.rs` and
+//! `entry_cache_canary_engine.rs` run, and that `rdel_e2e_canary.rs` runs
+//! with `EpochAfterPublish` and `ProbeIgnoresEpoch` planted.
 //!
 //! A planted bug (`page::canary`) applies to the thread that planted it.
 //! These tests run the store on the calling thread (`Background::Inline`)
@@ -98,10 +97,10 @@ thread_local! {
     static STOP_AT_GET_SEQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Makes [`Gate`] park this thread at `Point::GetSeqLoaded` (slice 060,
-/// reached by every cached `get`). Off by default, so the schedules
-/// written before slice 060 see the points they were written for; opt in
-/// as `entry_cache::canary::stop_at_pin` opts in to `CanaryPinned`.
+/// Makes [`Gate`] park this thread at `Point::GetSeqLoaded` (reached by
+/// every cached `get`). Off by default, so a schedule that does not
+/// expect this point never stops at it; opt in as
+/// `entry_cache::canary::stop_at_pin` opts in to `CanaryPinned`.
 pub fn stop_at_get_seq(on: bool) {
     STOP_AT_GET_SEQ.with(|c| c.set(on));
 }
@@ -245,10 +244,9 @@ fn no_stale_entry(db: &Db, r: Seq, ctx: &str) {
     }
 }
 
-/// §4.3 `filler_parked_across_range_delete` (design 05 §4.2): a reader
-/// misses, resolves at `as_of`, and parks at `FillResolved`; a range
-/// delete covering the key commits; the filler resumes and its entry goes
-/// `DEAD`, never `LIVE`; every later probe at `S >= r` misses.
+/// A reader misses, resolves at `as_of`, and parks at `FillResolved`; a
+/// range delete covering the key commits; the filler resumes and its
+/// entry goes `DEAD`, never `LIVE`; every later probe at `S >= r` misses.
 ///
 /// Two schedules, with `K` in the memtable and in a table:
 /// 1. the range delete runs whole while the filler is parked;
@@ -374,11 +372,11 @@ pub fn filler_parked_across_range_delete() {
     }
 }
 
-/// §4.3 probe (design 05 §4.2): an entry filled before a range delete is
-/// refused at every `S >= r` — by `get` and by `get_at` at a snapshot at
-/// or above `r` — whether the key is inside the range or not; at `S < r`
-/// it may hit, and the answer is the value. The range op names no key, so
-/// no stamp or kill reaches the entry: only the epoch refuses it.
+/// An entry filled before a range delete is refused at every `S >= r` —
+/// by `get` and by `get_at` at a snapshot at or above `r` — whether the
+/// key is inside the range or not; at `S < r` it may hit, and the answer
+/// is the value. The range op names no key, so no stamp or kill reaches
+/// the entry: only the epoch refuses it.
 pub fn probe_refuses_entries_filled_before() {
     for in_table in [false, true] {
         let ctx = format!("K in a table: {in_table}");
@@ -431,11 +429,11 @@ pub fn probe_refuses_entries_filled_before() {
     }
 }
 
-/// §4.3 `vseq` (design 05 §4.2's table), through the entry a fill leaves
-/// (`Db::entry_cache_peek`), each row on its own key, filled at the
-/// latest sequence. An absent answer fills on its second miss (slice
-/// 051's ghost); slice 025 (review L1) records `vseq = as_of` for an
-/// absent fill, which the design allows ("stricter"), so an absent row
+/// The `vseq` of an entry (the sequence its answer dates from), through
+/// the entry a fill leaves (`Db::entry_cache_peek`), each row on its own
+/// key, filled at the latest sequence. An absent answer fills on its
+/// second miss (the first leaves a ghost). An absent fill may record
+/// `vseq = as_of`, which is stricter than needed, so an absent row
 /// accepts `vseq` from the deciding sequence up to `as_of`. Each row also
 /// checks the behaviour `vseq` controls: a snapshot below `as_of` whose
 /// answer differs must not be served by the entry.
@@ -505,13 +503,13 @@ pub fn vseq_rows() {
     );
 }
 
-/// One run of the model mix with range deletes (§4.3, "the model file"):
-/// puts, deletes, range deletes and batches; `get`s at the latest
-/// sequence, `get_at`s at snapshots, `multi_get`s, scans; flushes and
-/// compactions; and delayed fills (a reader parked at `FillResolved`
-/// while 1 to 20 more ops run, range deletes among them). Every answer
-/// equals the model at its sequence, so the answers with the cache on and
-/// off are equal. Returns the answers' digest.
+/// One run of the model mix with range deletes: puts, deletes, range
+/// deletes and batches; `get`s at the latest sequence, `get_at`s at
+/// snapshots, `multi_get`s, scans; flushes and compactions; and delayed
+/// fills (a reader parked at `FillResolved` while 1 to 20 more ops run,
+/// range deletes among them). Every answer equals the model at its
+/// sequence, so the answers with the cache on and off are equal. Returns
+/// the answers' digest.
 pub fn model_mix(seed: u64, cache_on: bool, ops_n: u64) -> u64 {
     let ctx0 = format!("seed {seed}, cache on {cache_on}");
     let mut rng = SimRng::new(seed ^ 0x049d_ec00);

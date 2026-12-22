@@ -1,6 +1,5 @@
-//! Slice MEM-2: power cuts while `finish` copies large values
-//! (acceptance 4). Green before
-//! the slice; parts A (compaction) and B (flush) both keep it green.
+//! Power cuts while `finish` copies large values, in a compaction and in a
+//! flush.
 //!
 //! `tests/g3c_crash.rs` cuts flushes and compactions of a few large values
 //! anywhere. Here the cut falls on an **append to the table being

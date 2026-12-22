@@ -1,5 +1,4 @@
-//! Slice 059b §4 test 6:
-//! reads of an isolated table. After `compact_all` isolated an L1 table
+//! Reads of an isolated table. After `compact_all` isolated an L1 table
 //! with one flipped key-page byte:
 //!
 //! - a get of a key on the bad page returns `Corruption`;
@@ -61,7 +60,7 @@ fn reads_of_an_isolated_table() {
         .collect();
     assert!(elsewhere.len() >= 2, "test bug: {elsewhere:?}");
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("test 6: {rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
 
     let db = open_rw(&fs);
     let e = db.compact_all().expect_err(&format!(

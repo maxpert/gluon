@@ -1,17 +1,14 @@
-//! Slice 050: the per-part metadata breakdown of one table at the 10M
-//! shape (the record behind ruling 8: item T, dropping the index pages
-//! from the Full form, would save 14.6% < the 15% keep rule, so T is out).
+//! The per-part metadata breakdown of one table at the 10M shape. It shows why
+//! the Full form keeps the index pages: dropping them would save only 14.6%.
 //!
-//! **The shape:** one table of 500K keys of 16 + 100 B (the 10M cell's
-//! 20 tables of about 500K keys each; 50K in debug builds), built by the
-//! engine (`compact_all` into one table) on a `SimFs`, opened with
-//! `Table2::open`.
+//! **The shape:** one table of 500K keys of 16 + 100 B (as in a 10M-key store of
+//! 20 tables; 50K in debug builds), built by the engine (`compact_all` into one
+//! table) on a `SimFs`, opened with `Table2::open`.
 //!
-//! - `per_part_breakdown` prints the filter pages, the index pages, and
-//!   the decoded part (`resident_bytes` less the pages read at open:
-//!   level 0's columns and keys, and the fence), with each share of the
-//!   Full charge. It asserts only the identity the parts come from (it
-//!   passes on `main`; the numbers go in the report).
+//! - `per_part_breakdown` prints the filter pages, the index pages, and the
+//!   decoded part (`resident_bytes` less the pages read at open: level 0's
+//!   columns and keys, and the fence), with each share of the Full charge. It
+//!   asserts only that the parts add up as defined; the numbers are printed.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_parts -- --nocapture`.
 

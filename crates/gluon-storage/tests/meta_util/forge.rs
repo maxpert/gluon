@@ -1,8 +1,8 @@
-//! Slice 050, acceptance 3: flipped bits and checksum-valid forgeries of a
-//! store's metadata pages (index, filter, footer), written into a fork of
-//! a fixture's `SimFs`. Included with `#[path]` by the files that also
-//! declare `mod g1_util; mod g2_util; mod g3a_util;` (the reference index
-//! page encoder of slice 038, `g3a_util::reference::encode_index_page`).
+//! Flipped bits and checksum-valid forgeries of a store's metadata pages
+//! (index, filter, footer), written into a fork of a fixture's `SimFs`.
+//! Included with `#[path]` by the files that also declare `mod g1_util; mod
+//! g2_util; mod g3a_util;` (the reference index page encoder,
+//! `g3a_util::reference::encode_index_page`).
 //!
 //! Every index forgery is made from the page as the engine wrote it,
 //! parsed with `page::index::parse_index_page`, changed, and re-encoded by
@@ -218,9 +218,9 @@ pub fn edit_index(t: &TableInfo, bytes: &mut [u8], no: u32, f: impl FnOnce(&mut 
     put_page(bytes, no, &encode(t, &r));
 }
 
-/// As [`edit_index`], for a forgery only a path check may catch (B3
-/// rules 1 and 2, B4): the forged page must still pass the page parser on
-/// its own, or the case would test the parser instead.
+/// As [`edit_index`], for a forgery only a path check may catch (a separator,
+/// a lower bound or the order across pages): the forged page must still pass
+/// the page parser on its own, or the case would test the parser instead.
 pub fn edit_path(t: &TableInfo, bytes: &mut [u8], no: u32, f: impl FnOnce(&mut RefIndexPage)) {
     edit_index(t, bytes, no, f);
     let p = page_of(bytes, no);
@@ -337,13 +337,13 @@ pub fn chain_link(s: &Store) -> (&TableInfo, Vec<Vec<(u32, IndexPage)>>, usize) 
 /// the one loaded before it (every get reloads its table's tail).
 pub const PAGED_LIMIT: u64 = 1;
 
-/// Acceptance 3 through a shell. The store opens on the good files; then
-/// the bad pages replace the good ones on every read (`LogFs::patch`): a
+/// The checks of a case through a shell. The store opens on the good files;
+/// then the bad pages replace the good ones on every read (`LogFs::patch`): a
 /// page that went bad on disk. The victim's `get` is `Corruption` and reads
 /// no region (the shell path); the bad page is not cached (a repeat `get`,
-/// after a good get on another table, fails again and reads a bad page
-/// from the file again); the scan, if any, is `Corruption` and reads no
-/// region either. Never a panic (the caller names the case).
+/// after a good get on another table, fails again and reads a bad page from
+/// the file again); the scan, if any, is `Corruption` and reads no region
+/// either. Never a panic (the caller names the case).
 pub fn check_paged(c: &Case) {
     let ctx = format!("{} (paged, limit {PAGED_LIMIT} B)", c.name);
     let fs = LogFs::over(Arc::new(c.store.fork()));
@@ -428,9 +428,9 @@ pub fn check_paged(c: &Case) {
     drop(db);
 }
 
-/// The same case on a Full table (an unlimited share, the bad file on
-/// disk): `Db::open` (which loads every table) or the get (or scan) is
-/// `Corruption`, as on `main`: a Full load verifies the whole region.
+/// The same case on a Full table (an unlimited share, the bad file on disk):
+/// `Db::open` (which loads every table) or the get (or scan) is `Corruption`:
+/// a Full load verifies the whole region.
 pub fn check_full(c: &Case) {
     let ctx = format!("{} (Full)", c.name);
     let fs = LogFs::over(Arc::new(c.forked()));
@@ -559,9 +559,9 @@ pub fn flips() -> Vec<Case> {
     v
 }
 
-/// B3 rule 1: a root separator that is not its child's last entry, in key
-/// (one byte longer) and in seq alone. Only the separator check catches it:
-/// the key page agrees with its level 0 entry.
+/// A root separator that is not its child's last entry, in key (one byte
+/// longer) and in seq alone. Only the separator check catches it: the key
+/// page agrees with its level 0 entry.
 pub fn forged_separators() -> Vec<Case> {
     let s = small();
     let (t, _) = target(s);
@@ -604,11 +604,11 @@ pub fn forged_separators() -> Vec<Case> {
     ]
 }
 
-/// B3 rule 2: a level 0 page's first entry not after the root's separator
-/// before it (a smaller key; the equal key and seq with `CONT_PREV`), and
-/// `CONT_PREV` set where the user keys differ (on page `j` and on the
-/// leftmost page). The victim lands on entry 2, so its key page agrees with
-/// its level 0 entry: only the bound catches it.
+/// A level 0 page's first entry not after the root's separator before it (a
+/// smaller key; the equal key and seq with `CONT_PREV`), and `CONT_PREV` set
+/// where the user keys differ (on page `j` and on the leftmost page). The
+/// victim lands on entry 2, so its key page agrees with its level 0 entry:
+/// only the bound catches it.
 pub fn forged_lower_bounds() -> Vec<Case> {
     let s = small();
     let (t, _) = target(s);
@@ -655,7 +655,8 @@ pub fn forged_lower_bounds() -> Vec<Case> {
             None,
             |b| {
                 // Re-encoded with entry 0's `SAME_KEY`, which the parser
-                // requires to agree with `CONT_PREV`: only B3 rule 2 sees it.
+                // requires to agree with `CONT_PREV`: only the lower-bound
+                // check sees it.
                 edit_path(t, b, p, |r| r.entries[0].same_key = true);
                 vec![p]
             },
@@ -668,7 +669,8 @@ pub fn forged_lower_bounds() -> Vec<Case> {
             None,
             |b| {
                 // Re-encoded with entry 0's `SAME_KEY`, which the parser
-                // requires to agree with `CONT_PREV`: only B3 rule 2 sees it.
+                // requires to agree with `CONT_PREV`: only the lower-bound
+                // check sees it.
                 edit_path(t, b, first, |r| r.entries[0].same_key = true);
                 vec![first]
             },
@@ -767,13 +769,13 @@ pub fn forged_pages() -> Vec<Case> {
     v
 }
 
-/// B4: the successor level 0 page out of order. The chain fixture's hot
-/// key continues from level 0 page `j` into page `j + 1`. A scan of the
-/// hot key walks the chain across the two pages.
+/// The successor level 0 page out of order. The chain fixture's hot key
+/// continues from level 0 page `j` into page `j + 1`. A scan of the hot key
+/// walks the chain across the two pages.
 ///
-/// - Page `j + 1`'s first entry gets a seq above page `j`'s last (same
-///   key: seqs must fall). That entry is also its key page's level 0
-///   separator, so B3 rule 4 may catch it first.
+/// - Page `j + 1`'s first entry gets a seq above page `j`'s last (same key:
+///   seqs must fall). That entry is also its key page's level 0 separator, so
+///   the check of the key page against that separator may catch it first.
 /// - Page `j + 1`'s `CONT_PREV` and entry 0's `SAME_KEY` cleared
 ///   (re-encoded, so the page parses on its own): the first entry
 ///   equals page `j`'s last key, so `CONT_PREV` must be set. Only
@@ -871,17 +873,17 @@ pub fn forged_filters() -> Vec<Case> {
         .collect()
 }
 
-/// Review T2 (slice 050): B3 rule 2 with the bound carried from a page
-/// above the parent (`Bound::Above` in the shell's descent). In the long
-/// fixture (`index_levels` ≥ 3), a level 1 page `Q` that is not the
-/// leftmost is reached through some ancestor's entry `i > 0`; its entry 0
-/// names level 0 page `P`, whose lower bound is then that ancestor's
-/// separator `i − 1`, which equals the last entry of the level 0 page
-/// before `P`. `P`'s first entry is forged to a key just before that
-/// separator (re-encoded and resealed, so `P` parses on its own; its last
-/// entry, `Q`'s separator, is unchanged, so rule 1 holds). The victim is
-/// `P`'s entry 1, whose key page agrees with its level 0 entry: only the
-/// carried bound catches it.
+/// The lower-bound check with the bound carried from a page above the parent
+/// (`Bound::Above` in the shell's descent). In the long fixture
+/// (`index_levels` ≥ 3), a level 1 page `Q` that is not the leftmost is
+/// reached through some ancestor's entry `i > 0`; its entry 0 names level 0
+/// page `P`, whose lower bound is then that ancestor's separator `i − 1`,
+/// which equals the last entry of the level 0 page before `P`. `P`'s first
+/// entry is forged to a key just before that separator (re-encoded and
+/// resealed, so `P` parses on its own; its last entry, `Q`'s separator, is
+/// unchanged, so the separator check holds). The victim is `P`'s entry 1,
+/// whose key page agrees with its level 0 entry: only the carried bound
+/// catches it.
 pub fn forged_carried_bounds() -> Vec<Case> {
     let l = long();
     let lt = &l.tables[l.tables.len() / 2];
@@ -922,13 +924,13 @@ pub fn forged_carried_bounds() -> Vec<Case> {
     )]
 }
 
-/// Review T3 (slice 050): B3 rule 4's seq part. A level 0 entry in the
-/// middle of its page (entry 1 of a plain level 0 page) is its key page's
-/// separator; only its seq is forged (re-encoded and resealed; the keys
-/// are distinct, so the page's order holds, and neither its first nor its
-/// last entry changes, so rules 1 and 2 hold). The key page's last entry
-/// then equals the separator in key but not in seq: only the key page
-/// check's seq comparison catches it.
+/// A forged seq in a level 0 separator. A level 0 entry in the middle of its
+/// page (entry 1 of a plain level 0 page) is its key page's separator; only
+/// its seq is forged (re-encoded and resealed; the keys are distinct, so the
+/// page's order holds, and neither its first nor its last entry changes, so
+/// the separator and lower-bound checks hold). The key page's last entry then
+/// equals the separator in key but not in seq: only the key page check's seq
+/// comparison catches it.
 pub fn forged_level0_seq() -> Vec<Case> {
     let s = small();
     let (t, _) = target(s);

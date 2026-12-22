@@ -1,21 +1,18 @@
-//! Slice MEM-2, **part A**: a compaction leaves large values in its inputs
-//! until `finish` copies them
-//! (design 1, 2 and 5).
+//! A compaction leaves large values in its inputs until `finish` copies them.
 //!
-//! Part A turns these green:
+//! Two tests measure its memory:
 //!
 //! - `a_compaction_of_large_values_stays_in_its_reserve`;
 //! - `values_at_the_edges_compact_within_the_reserve`.
 //!
-//! Green before the slice, and part A must keep them so (they fail on the
-//! likely ways to get it wrong):
+//! The others check what copying late could break:
 //!
 //! - `a_damaged_large_value_is_isolated`: a bit flipped in a segment or in a
 //!   directory page, in an L0 input, in the first L1 input and in the last
 //!   one, where the damage is met only after other outputs of the same
-//!   compaction are finished. The oracle is slice 059b's behaviour: the
-//!   error names that input table and no other, the outputs are removed, no
-//!   `build-` file is left, the store is not poisoned;
+//!   compaction are finished. The error names that input table and no other,
+//!   the outputs are removed, no `build-` file is left, the store is not
+//!   poisoned;
 //! - `inputs_evicted_while_finish_runs` and `inputs_pinned_by_an_iterator`:
 //!   the read side of `finish`: an input whose metadata the table cache let
 //!   go, or that an iterator holds, still serves its large values;
@@ -99,11 +96,12 @@ fn values_at_the_edges_compact_within_the_reserve() {
 const LEN: usize = 100_000;
 const EXTENT: u32 = 26;
 const KEYS: u64 = 40;
-/// Written again in round 1, so in the L0 table: the L0 table spans L1.
+/// Written again after the first compaction, so in the L0 table: the L0 table
+/// spans L1.
 const AGAIN: [u64; 3] = [0, 20, KEYS - 1];
 
-/// L1 holds round 0 of every key in several tables, L0 one table with round
-/// 1 of [`AGAIN`].
+/// L1 holds the first version of every key in several tables, L0 one table
+/// with the second version of [`AGAIN`].
 fn damage_store() -> SimFs {
     let fs = SimFs::new();
     let db = verify_util::open_rw(&fs);
@@ -153,8 +151,8 @@ enum At {
 }
 
 /// Flips a bit of a large value that the compaction keeps in `t`, compacts,
-/// and checks slice 059b's outcome. Returns how many outputs were finished
-/// (synced) before the job failed.
+/// and checks that the table is isolated and the job leaves nothing behind.
+/// Returns how many outputs were finished (synced) before the job failed.
 #[track_caller]
 fn damaged(fs: &SimFs, t: &TableInfo, at: At) -> u64 {
     // An L1 value written again in L0 is dropped, so it may never be read.
@@ -269,7 +267,7 @@ enum Forge {
 #[track_caller]
 fn forge_reference(fs: &SimFs, t: &TableInfo, j: usize, how: Forge) {
     let first = j as u32 * EXTENT;
-    // `first_page`, `len`, `check` (§1.5).
+    // `first_page`, `len`, `check` (FORMAT.md section 5.6).
     let mut head = first.to_le_bytes().to_vec();
     head.extend_from_slice(&(LEN as u32).to_le_bytes());
     let mut bytes = t.bytes.clone();

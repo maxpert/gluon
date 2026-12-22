@@ -1,5 +1,5 @@
-//! A crash-cycle harness for the crash suites' range-delete cases (slice
-//! 049d §4.8, design 05 §7), over `SimFs`.
+//! A crash-cycle harness for the crash suites' range-delete cases, over
+//! `SimFs`.
 //!
 //! **The model.** Each cycle keeps the store's live view after every
 //! write it attempts: `states[0]` is what the store held when the cycle

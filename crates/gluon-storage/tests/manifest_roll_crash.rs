@@ -1,6 +1,5 @@
-//! Slice 036 (DUR-3): crashes
-//! and failures at every step of a manifest roll. Acceptance 4 and 5, and
-//! the stale old manifest of "Failures".
+//! Crashes and failures at every step of a manifest roll, and a stale old
+//! manifest left behind by one.
 //!
 //! The steps are found by `TapFs` (`tests/manifest_roll_util`) from the
 //! files and operations the format fixes, with no engine hook: the new
@@ -31,27 +30,26 @@
 //!   to `lost/` is a table an acknowledged edit removed, and nothing at all
 //!   after a roll a flush triggered.
 //!
-//! Failures (acceptance 5): the call that hit the failure returns an error,
-//! the store is poisoned (writes, flushes and compactions return
-//! `Poisoned`), reads still serve the model, `close` fails, and the next
-//! open recovers the last acknowledged version, as above. After a failed
-//! sync the store is reopened only after a power loss (the slice 030
-//! ruling in `tests/audit_util`); after any other failure also in the same
-//! boot and after a process crash.
+//! Failures: the call that hit the failure returns an error, the store is
+//! poisoned (writes, flushes and compactions return `Poisoned`), reads still
+//! serve the model, `close` fails, and the next open recovers the last
+//! acknowledged version, as above. After a failed sync the store is reopened
+//! only after a power loss (see `tests/audit_util`); after any other failure
+//! also in the same boot and after a process crash.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (defaults per test below), `GLUON_CRASH_SEED=n`
 //! replays one. A failure names its seed and the target.
 //!
-//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`; the suites
-//! have no `GLUON_CRASH_KNOBS`): every `SimFs` gets the model knobs asked
-//! for (`tears`, `reorder`, `stale`, `evict`, `torn-sector`), and with
-//! `open-cut` each reopen is first cut at random points
-//! (`audit_util::cut_opens`). `evict` fires only where a failed sync lost
-//! writes, that is in the failure test's process images. Not honoured:
-//! `faults` (the failure test injects one fault at every roll step
-//! instead of a random one), `rot` (bit flips of the manifest are
-//! `manifest_crash`'s criterion 5) and `full` (no `NoSpace` contract of the
-//! roll's own; a full disk poisons it as any failed write does).
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`; the suites have
+//! no `GLUON_CRASH_KNOBS`): every `SimFs` gets the model knobs asked for
+//! (`tears`, `reorder`, `stale`, `evict`, `torn-sector`), and with `open-cut`
+//! each reopen is first cut at random points (`audit_util::cut_opens`).
+//! `evict` fires only where a failed sync lost writes, that is in the failure
+//! test's process images. Not honoured: `faults` (the failure test injects
+//! one fault at every roll step instead of a random one), `rot`
+//! (`manifest_crash` flips the manifest's bits) and `full` (no `NoSpace`
+//! contract of the roll's own; a full disk poisons it as any failed write
+//! does).
 
 mod audit_util;
 mod bg_util;
@@ -205,11 +203,10 @@ fn reopen_and_check(
 // ---------------------------------------------------------------------------
 // Step coverage
 
-/// Every roll runs the slice's steps in order (each durable before the
-/// next: the new manifest written, synced and its entry synced before
-/// `CURRENT.tmp`; the rename synced before the old manifest goes), for a
-/// flush-triggered and a compaction-triggered roll; `TapFs` finds nothing
-/// wrong on the way.
+/// Every roll runs its steps in order (each durable before the next: the new
+/// manifest written, synced and its entry synced before `CURRENT.tmp`; the
+/// rename synced before the old manifest goes), for a flush-triggered and a
+/// compaction-triggered roll; `TapFs` finds nothing wrong on the way.
 #[test]
 fn roll_runs_every_step_in_order() {
     let o = opts();
@@ -241,7 +238,7 @@ fn roll_runs_every_step_in_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 4: a crash at each step
+// A crash at each step
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Tally {
@@ -287,11 +284,10 @@ fn crash_trial(seed: u64, knobs: &Knobs, target: Target, end: End, t: &mut Tally
         .unwrap_or_else(|e| panic!("{ctx}: close after the reopen: {e}"));
 }
 
-/// Acceptance 4: a power cut during and right after every step of a roll,
-/// for a roll a flush triggered and one a compaction triggered, each
-/// followed by a power loss, a process crash, or a process crash then a
-/// power loss (rotating with the seed, so 3 seeds cover every combination).
-/// Default 6 seeds.
+/// A power cut during and right after every step of a roll, for a roll a
+/// flush triggered and one a compaction triggered, each followed by a power
+/// loss, a process crash, or a process crash then a power loss (rotating with
+/// the seed, so 3 seeds cover every combination). Default 6 seeds.
 #[test]
 fn crash_at_every_roll_step() {
     let knobs = Knobs::from_env();
@@ -324,10 +320,10 @@ fn crash_at_every_roll_step() {
     );
 }
 
-/// Acceptance 4, several crash and recover cycles: per seed, 4 cycles on
-/// one store, each crashing at a random step of a random roll (any, a
-/// flush's or a compaction's) with a random end, then reopening and going
-/// on from the recovered store. Default 20 seeds.
+/// Several crash and recover cycles: per seed, 4 cycles on one store, each
+/// crashing at a random step of a random roll (any, a flush's or a
+/// compaction's) with a random end, then reopening and going on from the
+/// recovered store. Default 20 seeds.
 #[test]
 fn crash_cycles_at_random_roll_steps() {
     let knobs = Knobs::from_env();
@@ -397,7 +393,7 @@ fn crash_cycles_at_random_roll_steps() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 5: a failure at each step poisons
+// A failure at each step poisons
 
 /// How the store is reopened after a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,14 +468,14 @@ fn poison_trial(seed: u64, knobs: &Knobs, class: Class, step: Step, after: After
         .unwrap_or_else(|e| panic!("{ctx}: close after the reopen: {e}"));
 }
 
-/// Acceptance 5: an injected failure of the operation of every roll step
-/// (create, write, sync and directory sync of the new manifest; create,
-/// write and sync of `CURRENT.tmp`; the rename; the directory sync after
-/// it; the old manifest's removal; the optional last directory sync), for
-/// a flush's roll and a compaction's, poisons the store, and the next open
-/// recovers the last acknowledged version: in the same boot or after a
-/// process crash (not after a failed sync), or after a power loss, rotating
-/// with the seed. Default 8 seeds.
+/// An injected failure of the operation of every roll step (create, write,
+/// sync and directory sync of the new manifest; create, write and sync of
+/// `CURRENT.tmp`; the rename; the directory sync after it; the old manifest's
+/// removal; the optional last directory sync), for a flush's roll and a
+/// compaction's, poisons the store, and the next open recovers the last
+/// acknowledged version: in the same boot or after a process crash (not after
+/// a failed sync), or after a power loss, rotating with the seed. Default 8
+/// seeds.
 #[test]
 fn failure_at_every_roll_step_poisons() {
     let knobs = Knobs::from_env();
@@ -521,12 +517,12 @@ fn failure_at_every_roll_step_poisons() {
 // ---------------------------------------------------------------------------
 // The stale old manifest
 
-/// A crash after the switch is durable but before the old manifest is
-/// removed leaves it behind, unnamed by `CURRENT`. Here it is overwritten
-/// with garbage, so reading it would fail. A read-only open neither reads
-/// it nor fails, and leaves it; a read-write open neither reads it nor
-/// fails, and deletes it, as open step 9 does today with every
-/// `MANIFEST-*` other than its own (not reported, not moved to `lost/`).
+/// A crash after the switch is durable but before the old manifest is removed
+/// leaves it behind, unnamed by `CURRENT`. Here it is overwritten with
+/// garbage, so reading it would fail. A read-only open neither reads it nor
+/// fails, and leaves it; a read-write open neither reads it nor fails, and
+/// deletes it, as open does with every `MANIFEST-*` other than its own (not
+/// reported, not moved to `lost/`).
 #[test]
 fn stale_old_manifest_is_neither_read_nor_fatal() {
     let o = opts();
@@ -595,7 +591,7 @@ fn stale_old_manifest_is_neither_read_nor_fatal() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 1, ruling 2: the `tables_deleted` window
+// The `tables_deleted` window
 
 /// A hang guard only: the passing case waits on a gate, never on time.
 const HANG: Duration = Duration::from_secs(30);
@@ -747,10 +743,9 @@ fn tables_deleted_window_trial(seed: u64, knobs: &Knobs, end: End) {
         .unwrap_or_else(|e| panic!("{ctx}: close after the reopen: {e}"));
 }
 
-/// Review round 1, ruling 2: a roll that lands after a compaction's edit
-/// but before its inputs' removal is durable keeps their proof, so
-/// `tables_deleted` must come only after the removals and their
-/// `sync_dir`.
+/// A roll that lands after a compaction's edit but before its inputs' removal
+/// is durable keeps their proof, so `tables_deleted` must come only after the
+/// removals and their `sync_dir`.
 ///
 /// `Threads`. A `HookFs` gate holds the compaction at the removal of its
 /// first input (no sleep); in that window flushes run until one rolls the
@@ -758,8 +753,7 @@ fn tables_deleted_window_trial(seed: u64, knobs: &Knobs, end: End) {
 /// finds the inputs on disk and must know them dead from the rolled
 /// manifest's carry: it deletes them, moves nothing to `lost/`, and its
 /// version is the acknowledged one. If the proof were dropped before the
-/// removals (the reviewer's mutant M9), the roll would carry nothing and
-/// the inputs would go to `lost/`.
+/// removals, the roll would carry nothing and the inputs would go to `lost/`.
 ///
 /// Ends rotate with the seed (power loss, process crash, process crash then
 /// power loss). Default 6 seeds.
@@ -776,25 +770,24 @@ fn roll_while_inputs_are_removed_keeps_their_proof() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds:
+// `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `manifest_roll_crash`: a roll whose snapshot and carry records hold engine-made tag 8 tables.
+/// A roll whose snapshot and carry records hold engine-made tag 8 tables.
 #[test]
 fn range_deletes_roll_with_tag8_tables() {
     rdel_e2e_util::crash_cases::roll_with_tag8_tables();
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049e §5.7: compaction GC (new functions only; the cases live in
+// Compactions that drop what a range delete covers (the cases live in
 // `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
 // `GLUON_CRASH_SEED=n`.
 
 #[path = "rdel_gc_util/crash_cases.rs"]
 mod rdel_gc_crash;
 
-/// Slice 049e §5.7 `manifest_roll_crash`: rolls while a job whose outputs are all empty waits to delete its inputs.
+/// Rolls while a job whose outputs are all empty waits to delete its inputs.
 #[test]
 fn range_deletes_gc_roll_while_gc_job_waits() {
     rdel_gc_crash::roll_while_gc_job_waits();

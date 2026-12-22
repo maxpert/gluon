@@ -1,7 +1,6 @@
-//! Slice IL10, implementer's test (design 06 §I.5.3, "Repair reports lost
-//! bytes of value pages that no surviving key page covers"; the
-//! ruling: `TableRepair::unreferenced_value_bytes`). On the
-//! shared fixture of `tests/ilv_verify_util` (read its module docs):
+//! Repair reports the lost bytes of value pages that no surviving key
+//! page covers (`TableRepair::unreferenced_value_bytes`). On the shared
+//! fixture of `tests/ilv_verify_util` (read its module docs):
 //!
 //! - clean: 0;
 //! - K0 (page 0) damaged: its own page 1 is covered by no surviving key

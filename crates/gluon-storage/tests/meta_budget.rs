@@ -1,4 +1,4 @@
-//! Slice 050, acceptance 4: **memory never exceeds the shares.**
+//! **Paged metadata: memory never exceeds the shares.**
 //!
 //! Through load, gets, scans, and a writer with flushes and background
 //! compactions (`Threads`), at 2× and below the shells, after every 1,000
@@ -138,9 +138,9 @@ fn check_usage(db: &Db, ctx: &str) {
     }
 }
 
-/// Acceptance 4 at `share`: loads, gets, scans and a writer with
-/// background flushes and compactions, checked every 1,000 operations and
-/// at quiescence.
+/// The shares hold at `share`: loads, gets, scans and a writer with
+/// background flushes and compactions, checked every 1,000 operations and at
+/// quiescence.
 fn shares_hold(share: Share) {
     let s = big();
     let ctx = format!("{share:?}");
@@ -217,8 +217,8 @@ fn charges_are_exact() {
     named::charges_exact_2x();
 }
 
-/// Decision 6: `metadata_limit` caps the share at `min(remainder,
-/// value)`, below the 16 MiB floor too.
+/// `metadata_limit` caps the share at `min(remainder, value)`, below the 16
+/// MiB floor too.
 #[test]
 fn metadata_limit_caps_the_share() {
     let _g = serial();
@@ -238,7 +238,7 @@ fn metadata_limit_caps_the_share() {
     assert_eq!(limit(Some(1)), 1);
 }
 
-/// Decision 5: `meta_page_share` is 50 by default, and above 100 refused.
+/// `meta_page_share` is 50 by default, and above 100 refused.
 #[test]
 fn meta_page_share_is_validated() {
     let _g = serial();

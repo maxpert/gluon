@@ -1,40 +1,37 @@
-//! Slice 049d §4.6 (flush and the carry, design 05 §6.1, §6.2 step 1,
-//! §6.4; decision 3): the named tests of `tests/rdel_e2e_carry.rs`, shared
-//! with `tests/rdel_e2e_canary.rs` (`ClipDropsPiece`,
-//! `CarryDropsFragments`, `BoundsIgnoreFragments`,
+//! Range tombstones through a flush and through a compaction, which
+//! carries them into its outputs: the named tests of
+//! `tests/rdel_e2e_carry.rs`, shared with `tests/rdel_e2e_canary.rs`
+//! (`ClipDropsPiece`, `CarryDropsFragments`, `BoundsIgnoreFragments`,
 //! `FlushPruneIgnoresSnapshot`).
 //!
-//! Included by path beside `built.rs` and 049a's utilities:
+//! Included by path beside `built.rs` and the range-delete format
+//! utilities:
 //!
 //! ```ignore
 //! #[path = "rdel_e2e_util/carry_cases.rs"]
 //! mod carry_cases;
 //! ```
 //!
-//! **The expected sections** are computed on plain data by 049b's oracle
-//! (`rdel_util::oracle`), not by `range_del`: every input fragment's
-//! every sequence is a raw tombstone; `Raw::fragments` is their canonical
-//! merge; [`prune`] keeps per fragment every sequence above `oldest` and
-//! the newest at or below it; [`canon`] joins touching equal lists; and
+//! **The expected sections** are computed on plain data by the oracle
+//! `rdel_util::oracle`, not by `range_del`: every input fragment's every
+//! sequence is a raw tombstone; `Raw::fragments` is their canonical merge;
+//! [`prune`] keeps per fragment every sequence above `oldest` and the
+//! newest at or below it; [`canon`] joins touching equal lists; and
 //! [`clip`] cuts at the outputs' cuts. Pruning composes with merging and
-//! clipping with canonical joining, so a chain of compactions that ends
-//! in one level gives the same union as one merge.
+//! clipping with canonical joining, so a chain of compactions that ends in
+//! one level gives the same union as one merge.
 //!
-//! **Slice 049e (§5.10, ruling 2).** A compaction into the bottom now
-//! drops every floor (nothing lies beneath) and every covered version
-//! (design 05 §6.2, §6.3). [`expected_bottom`] is the GC-aware list at the
-//! bottom: per fragment, only the sequences above `oldest`. The cases
-//! keep their intent: `carry_case` compares with [`expected_bottom`] (the
-//! snapshot half carries the deletes written above it);
-//! `outputs_are_tag8_with_extended_bounds` and `section_cap` hold a
-//! snapshot from the open, so every sequence is above `oldest`;
-//! `entry_free_outputs` writes its fragments through the engine above a
-//! snapshot. `no_gc` is retired (replaced by 049e's
-//! `gc_drops_covered_versions`). Decision 3's refusal store
-//! ([`refusal_fixture`]) is unchanged: under the amended ruling 1 (option
-//! B, 049d's whole-list carry and its refusal kept) its snapshot is below
-//! every delete, so GC drops nothing there and the carry is refused as in
-//! 049d.
+//! **The bottom level.** A compaction into the bottom drops every
+//! tombstone at or below `oldest` (nothing lies beneath it) and every
+//! version a tombstone covers. [`expected_bottom`] is the list that
+//! remains: per fragment, only the sequences above `oldest`. `carry_case`
+//! compares with it (its snapshot half carries the deletes written above
+//! the snapshot); `outputs_are_tag8_with_extended_bounds` and
+//! `section_cap` hold a snapshot from the open, so every sequence is above
+//! `oldest`; `entry_free_outputs` writes its fragments through the engine
+//! above a snapshot. The refusal store ([`refusal_fixture`]) has its
+//! snapshot below every delete, so nothing is dropped there and the carry
+//! is refused.
 
 #![allow(dead_code)]
 
@@ -90,7 +87,8 @@ pub fn model_tombs(m: &Model, after: Seq) -> Vec<Tomb> {
         .collect()
 }
 
-/// §3.3's prune on plain data, with no floor dropped.
+/// Prune on plain data: per fragment, every sequence above `oldest` and
+/// the newest at or below it.
 pub fn prune(frags: &[Frag], oldest: Seq) -> Vec<Frag> {
     frags
         .iter()
@@ -110,7 +108,7 @@ pub fn prune(frags: &[Frag], oldest: Seq) -> Vec<Frag> {
         .collect()
 }
 
-/// §3.3's clip on plain data.
+/// Clip on plain data: the parts of the fragments within `[lo, hi)`.
 pub fn clip(frags: &[Frag], lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<Frag> {
     frags
         .iter()
@@ -142,9 +140,9 @@ pub fn expected(tombs: &[Tomb], oldest: Seq) -> Vec<Frag> {
     canon(prune(&merged, oldest))
 }
 
-/// Slice 049e: `canonical(prune(merge(tombs), oldest))` at the bottom,
-/// where nothing lies beneath any fragment (§2.2, §2.3): per fragment,
-/// only the sequences above `oldest`; a fragment left with none goes.
+/// `canonical(prune(merge(tombs), oldest))` at the bottom, where nothing
+/// lies beneath any fragment: per fragment, only the sequences above
+/// `oldest`; a fragment left with none goes.
 pub fn expected_bottom(tombs: &[Tomb], oldest: Seq) -> Vec<Frag> {
     let mut merged = Raw::new(tombs.to_vec()).fragments();
     for f in &mut merged {
@@ -172,7 +170,7 @@ pub struct Out {
     pub frags: Vec<Frag>,
 }
 
-/// §4.6's output checks for the tables of `level` (which must hold every
+/// The output checks for the tables of `level` (which must hold every
 /// table of the store), against `want` (the canonical, pruned merge):
 ///
 /// - each output's section is `clip(want, cut[i-1], cut[i])` (the first
@@ -180,10 +178,9 @@ pub struct Out {
 ///   smallest), and an output without a section has nothing there;
 /// - the outputs' sections joined are `want` (so their `cover` equals the
 ///   inputs' at every key and every `S >= oldest`);
-/// - each output with fragments is tag 8 with §2.4's extended bounds
-///   (049a's reference `extended`), its `rd_*` fields matching its
-///   section, and `rd_covered = 0`; one without has `rd: None` and its
-///   point bounds;
+/// - each output with fragments is tag 8 with extended bounds (the
+///   reference `extended`), its `rd_*` fields matching its section, and
+///   `rd_covered = 0`; one without has `rd: None` and its point bounds;
 /// - the bounds are disjoint (an exclusive `largest = c` and the next
 ///   `smallest >= c`);
 /// - no output has neither entries nor fragments.
@@ -245,7 +242,7 @@ pub fn check_outputs(fs: &SimFs, level: usize, want: &[Frag], ctx: &str) -> Vec<
                 assert_eq!(
                     (show(&t.smallest), show(&t.largest), rd.bound_flags),
                     (show(&s), show(&l), flags),
-                    "{what}: tag 8 extended bounds (§2.4)"
+                    "{what}: tag 8 extended bounds"
                 );
                 let seqs: Vec<Seq> = o
                     .frags
@@ -263,7 +260,7 @@ pub fn check_outputs(fs: &SimFs, level: usize, want: &[Frag], ctx: &str) -> Vec<
                     *seqs.iter().max().unwrap(),
                     "{what}: rd_max_seq"
                 );
-                assert_eq!(rd.covered, 0, "{what}: rd_covered is 0 until 049f");
+                assert_eq!(rd.covered, 0, "{what}: rd_covered is 0");
             }
         }
         if let Some(next) = outs.get(i + 1) {
@@ -291,9 +288,9 @@ pub fn check_outputs(fs: &SimFs, level: usize, want: &[Frag], ctx: &str) -> Vec<
     outs
 }
 
-/// Options for the carry stores: 049a's `store::opts()` (no triggered
-/// compaction: `compact_all` moves everything into L1 in one step) with
-/// small tables, so the outputs are cut.
+/// Options for the carry stores: `store::opts()` (no triggered compaction:
+/// `compact_all` moves everything into L1 in one step) with small tables,
+/// so the outputs are cut.
 pub fn carry_opts(table_bytes: u64) -> Options {
     let mut o = store::opts();
     o.table_bytes = table_bytes;
@@ -484,11 +481,11 @@ pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bo
         tombs.extend(model_tombs(&m, last));
     }
     let oldest = snap.as_ref().map_or_else(|| m.last, |s| s.seq());
-    // The carry first (phase 1 of the order of work needs no reader): the
-    // reads come after the sections are checked.
+    // The sections are checked first; the reads come after.
     db.compact_all()
         .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
-    // Slice 049e: the bottom, nothing beneath: every floor goes.
+    // The bottom, with nothing beneath: every tombstone at or below
+    // `oldest` goes.
     let want = expected_bottom(&tombs, oldest);
     let outs = check_outputs(&fs, 1, &want, &format!("{ctx} (oldest {oldest})"));
     assert!(!outs.is_empty(), "{ctx}: no output");
@@ -512,15 +509,14 @@ pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bo
     check::full(&db, &m, At::latest(&db), &format!("{ctx}: reopened"));
 }
 
-/// §4.6 049a low 1 (`compaction_carries_fragments`): test-made tag 8
-/// tables at L0 and L1, compacted (`compact_all`, outputs cut at 4 KiB);
-/// each output section is `clip(canonical(prune(merge(inputs), oldest)),
-/// cut[i-1], cut[i])` with every floor dropped at the bottom (049e's
-/// [`expected_bottom`]), and the union equals the inputs' (structurally,
+/// Test-made tag 8 tables at L0 and L1, compacted (`compact_all`, outputs
+/// cut at 4 KiB); each output section is
+/// `clip(canonical(prune(merge(inputs), oldest)), cut[i-1], cut[i])` with
+/// every tombstone at or below `oldest` dropped at the bottom
+/// ([`expected_bottom`]), and the union equals the inputs' (structurally,
 /// hence `cover` at every key and `S >= oldest`). The fixed store, then
 /// seeded ones (`GLUON_RDEL_SEEDS`, default 20), half of them with a
-/// snapshot held and range deletes written above it. Fails on `main`:
-/// the outputs carry no section.
+/// snapshot held and range deletes written above it.
 pub fn compaction_carries_fragments() {
     let mut rng = SimRng::new(0x049d_ca00);
     let (specs, last) = fixed_specs(&mut rng);
@@ -545,18 +541,18 @@ pub fn compaction_carries_fragments() {
     );
 }
 
-/// §4.6 outputs (the `BoundsIgnoreFragments` canary's case): engine-made
-/// tables (flushes of puts and range deletes, one of them tombstone-only)
-/// compacted; every output is tag 8 with extended bounds where it has
-/// fragments, the bounds disjoint where a cut clips a fragment, and the
-/// store reopens (`check_version`).
+/// The outputs' records (the `BoundsIgnoreFragments` canary's case):
+/// engine-made tables (flushes of puts and range deletes, one of them
+/// tombstone-only) compacted; every output is tag 8 with extended bounds
+/// where it has fragments, the bounds disjoint where a cut clips a
+/// fragment, and the store reopens (`check_version`).
 pub fn outputs_are_tag8_with_extended_bounds() {
     let mut o = carry_opts(4096);
     o.memtable_bytes = 1 << 20;
     let fs = SimFs::new();
     let db = open_ok(&fs, &o, "open");
-    // Slice 049e: a snapshot from the open keeps every sequence above
-    // `oldest`, so the outputs carry every fragment.
+    // A snapshot from the open keeps every sequence above `oldest`, so the
+    // outputs carry every fragment.
     let snap = db.snapshot();
     let mut m = Model::default();
     let mut rng = SimRng::new(0x049d_0b0b);
@@ -624,14 +620,14 @@ pub fn outputs_are_tag8_with_extended_bounds() {
     check::full(&db, &m, At::latest(&db), "reopened");
 }
 
-/// §4.6 entry-free outputs: (1) when every entry is dropped (point
-/// deletes over older versions, at the bottom, below the snapshot) the
-/// one fragment left is an entry-free tag 8 output; (2) when nothing at
-/// all is left, no output is written; (3) a run of fragments between two
-/// point keys passing `table_range_del_bytes` is written as entry-free
-/// outputs. Slice 049e: the fragments of (1) and (3) are written through
-/// the engine above a snapshot taken at the open, so they stay at the
-/// bottom (a floor at or below `oldest` would go).
+/// Entry-free outputs: (1) when every entry is dropped (point deletes over
+/// older versions, at the bottom, below the snapshot) the one fragment
+/// left is an entry-free tag 8 output; (2) when nothing at all is left, no
+/// output is written; (3) a run of fragments between two point keys
+/// passing `table_range_del_bytes` is written as entry-free outputs. The
+/// fragments of (1) and (3) are written through the engine above a
+/// snapshot taken at the open, so they stay at the bottom (a tombstone at
+/// or below `oldest` would go).
 pub fn entry_free_outputs() {
     // (1)
     let mut l1 = spec(1, 10);
@@ -729,20 +725,20 @@ pub fn entry_free_outputs() {
     );
 }
 
-/// §4.6 section cap: with `table_range_del_bytes = 4 KiB`, no output
+/// The section cap: with `table_range_del_bytes = 4 KiB`, no output
 /// section's stream passes it, except one holding a single fragment whose
 /// own record does (here a fragment of two 1,024-byte bounds and 300
 /// sequences kept by a snapshot; reported, not split). The snapshot is
-/// held from the open (slice 049e: every sequence above `oldest`). `range_del_stats`
-/// reports each table's section bytes as on disk.
+/// held from the open (so every sequence is above `oldest`).
+/// `range_del_stats` reports each table's section bytes as on disk.
 pub fn section_cap() {
     let mut o = carry_opts(64 << 10);
     o.table_range_del_bytes = 4096;
     o.memtable_bytes = 1 << 20;
     let fs = SimFs::new();
     let db = open_ok(&fs, &o, "open");
-    // Slice 049e: the snapshot from the open, so every fragment stays at
-    // the bottom (a floor at or below `oldest` would go).
+    // The snapshot from the open, so every fragment stays at the bottom (a
+    // tombstone at or below `oldest` would go).
     let snap = db.snapshot();
     let mut m = Model::default();
     let mut rng = SimRng::new(0x049d_cab0);
@@ -865,12 +861,12 @@ fn check_all(
     );
 }
 
-/// §4.6 snapshots (the `FlushPruneIgnoresSnapshot` canary's case): a live
+/// Snapshots (the `FlushPruneIgnoresSnapshot` canary's case): a live
 /// snapshot below a range delete keeps the lists it needs at flush and at
-/// compaction, and reads its model before and after. `S1` sees every
-/// key; `[k00, k10) @ r1` then `[k03, k06) @ r2` (nested); `S2` sits
-/// between them, so at `S2` the keys of `[k03, k06)` are dead by `r1`,
-/// which a flush pruning to the newest sequence would lose.
+/// compaction, and reads its model before and after. `S1` sees every key;
+/// `[k00, k10) @ r1` then `[k03, k06) @ r2` (nested); `S2` sits between
+/// them, so at `S2` the keys of `[k03, k06)` are dead by `r1`, which a
+/// flush pruning to the newest sequence would lose.
 pub fn snapshots_keep_lists() {
     let mut o = small(Background::Inline);
     o.l0_compaction_trigger = 64;
@@ -915,11 +911,11 @@ pub fn snapshots_keep_lists() {
     drop(db);
 }
 
-// Slice 049e (§5.10, ruling 2): `no_gc` is retired, replaced by
-// `rdel_gc_drop::gc_drops_covered_versions` (same fixture).
+// `rdel_gc_drop::gc_drops_covered_versions` checks what a compaction drops
+// from this fixture.
 
 // ---------------------------------------------------------------------------
-// Decision 3: the carry's TooLarge
+// The carry's `TooLarge`
 
 /// The hang guard of a call that must not block.
 pub const WATCHDOG: Duration = Duration::from_secs(60);
@@ -1020,16 +1016,15 @@ fn gtb_files(fs: &SimFs) -> Vec<String> {
         .collect()
 }
 
-/// Decision 3: the carry's `TooLarge` (a merged charge that does not fit
-/// the background share) ends the job before any output, with
-/// `OverBudget`, and does not poison: `compact()` and `compact_all()`
-/// return it; no table file is written; writes and reads go on; the
-/// refusal counter (`memory_usage().carry_refusals`) counts it. The
-/// scheduler does not retry the pick while `oldest` and the version are
-/// unchanged (`run_background_once` finds nothing to do, and the counter
-/// stays), however often it is asked: no loop. Once the snapshot drops,
-/// `oldest` rises and the pick runs. `Manual`, so every step is on this
-/// thread.
+/// The carry's `TooLarge` (a merged charge that does not fit the
+/// background share) ends the job before any output, with `OverBudget`,
+/// and does not poison: `compact()` and `compact_all()` return it; no
+/// table file is written; writes and reads go on; the refusal counter
+/// (`memory_usage().carry_refusals`) counts it. The scheduler does not
+/// retry the pick while `oldest` and the version are unchanged
+/// (`run_background_once` finds nothing to do, and the counter stays),
+/// however often it is asked: no loop. Once the snapshot drops, `oldest`
+/// rises and the pick runs. `Manual`, so every step is on this thread.
 pub fn carry_refusal_does_not_poison_or_loop() {
     let ctx = "carry refusal (Manual)";
     let fs = SimFs::new();
@@ -1112,8 +1107,8 @@ pub fn carry_refusal_does_not_poison_or_loop() {
         matches!(r, Ok(true)),
         "{ctx}: the pick runs once oldest rose: {r:?}"
     );
-    // Round 1 ruling 2: the GC may leave no table at all (an empty
-    // `tables`), which also means L0 is empty.
+    // The compaction may leave no table at all (an empty `tables`), which
+    // also means L0 is empty.
     assert_eq!(
         db.shape().tables.first().copied().unwrap_or(0),
         0,
@@ -1133,11 +1128,11 @@ pub fn carry_refusal_does_not_poison_or_loop() {
     );
 }
 
-/// Decision 3, writes never hang: the refused pick is L0's, and L0 reaches
-/// its stop threshold (`l0_stop_trigger` 4); a write then returns
-/// `OverBudget` instead of waiting, in `Manual` and in `Threads` (every
-/// call under a watchdog). Reads go on; the store is not poisoned: once
-/// the snapshot drops, `compact()` succeeds and writes go in again.
+/// Writes never hang: the refused pick is L0's, and L0 reaches its stop
+/// threshold (`l0_stop_trigger` 4); a write then returns `OverBudget`
+/// instead of waiting, in `Manual` and in `Threads` (every call under a
+/// watchdog). Reads go on; the store is not poisoned: once the snapshot
+/// drops, `compact()` succeeds and writes go in again.
 pub fn refused_l0_pick_write_returns_over_budget() {
     for mode in [Background::Manual, Background::Threads] {
         let ctx = format!("refused L0 pick at the stop threshold ({mode:?})");

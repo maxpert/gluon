@@ -1,4 +1,4 @@
-//! Slice 049d §4.2's new functions in `iter_diff.rs` and `rev_diff.rs`:
+//! The range-delete workloads of `iter_diff.rs` and `rev_diff.rs`:
 //! `DbIter` against the model with range deletes in the workload.
 //!
 //! - [`parked_iterators`] (`iter_diff`): iterators opened at random
@@ -7,12 +7,12 @@
 //!   among them), flushes and compactions (whose inputs carry fragments),
 //!   and stepped between them by random positioning and stepping calls in
 //!   both directions. Every observation equals the model at the
-//!   iterator's sequence. A `Db::iter` refused with `OverBudget` (048a's
-//!   reader cap, ruling B2) drops the oldest parked iterator and retries.
+//!   iterator's sequence. A `Db::iter` refused with `OverBudget` (the cap
+//!   on what readers hold) drops the oldest parked iterator and retries.
 //! - [`reverse_walks`] (`rev_diff`): at checkpoints, whole forward and
 //!   reverse walks with random bounds at the latest sequence and at every
 //!   live snapshot, each equal to the model, and reverse equal to
-//!   reversed forward (§5.6); plus random walks with direction switches.
+//!   reversed forward; plus random walks with direction switches.
 
 use gluon_storage::db::Background;
 use gluon_storage::fs::{SimFs, SimRng};
@@ -149,8 +149,8 @@ fn rand_step(rng: &mut SimRng, pool: &[Vec<u8>]) -> Step {
     }
 }
 
-/// `iter_diff`'s new function: parked iterators across range deletes,
-/// flushes and compactions.
+/// `iter_diff`'s range-delete case: parked iterators across range
+/// deletes, flushes and compactions.
 pub fn parked_iterators(seed: u64) {
     let mut rng = SimRng::new(seed ^ 0x049d_17e0);
     let o = options(seed, &mut rng);
@@ -220,8 +220,8 @@ pub fn parked_iterators(seed: u64) {
     );
 }
 
-/// `rev_diff`'s new function: reverse equals reversed forward with range
-/// deletes, at the latest sequence and every live snapshot.
+/// `rev_diff`'s range-delete case: reverse equals reversed forward with
+/// range deletes, at the latest sequence and every live snapshot.
 pub fn reverse_walks(seed: u64) {
     let mut rng = SimRng::new(seed ^ 0x049d_4e70);
     let o = options(seed, &mut rng);

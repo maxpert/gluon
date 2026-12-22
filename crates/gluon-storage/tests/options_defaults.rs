@@ -1,17 +1,17 @@
-//! Slice FLIP1 (design 06 revision 7, §I.6, §I.8): the default flip.
+//! The default options.
 //!
-//! - **The table:** `Options::default()` equals §I.6's options table, field
-//!   by field, and every other field is what it was before the flip
-//!   (`Options::legacy_runs()`).
-//! - **The write path** (slice DEF1): `background` is `Threads`,
-//!   `l0_stop_trigger` 20 and `compression.threads` 4; a default store on
-//!   real files starts its encode workers and joins them.
+//! - **The table:** `Options::default()` has the documented value in every
+//!   layout, compression and write-path field, and every other field is that
+//!   of `Options::legacy_runs()`.
+//! - **The write path**: `background` is `Threads`, `l0_stop_trigger` 20 and
+//!   `compression.threads` 4; a default store on real files starts its
+//!   encode workers and joins them.
 //! - **The budget:** the defaults open at the default `memory_budget` (the
 //!   minimum, 256 MiB) in `WriteMode::Dictionaries`. The limits
 //!   `COMPRESSION.md` gives for that budget are exact: the largest block
 //!   cache, `compression.threads` and `compression.decoder_contexts` that
 //!   keep dictionaries, and the largest that open. Past those the open is
-//!   refused, naming `memory_budget`; a 32 MiB cache opened before the flip.
+//!   refused, naming `memory_budget`. A 32 MiB cache still opens.
 //! - **End to end:** a store opened at `Options::default()` writes
 //!   interleaved, packed tables with `C` = 1,024, and lean ones at the
 //!   bottom (seq 0); every get and a full scan give the model after a
@@ -74,8 +74,8 @@ fn defaults_equal_the_options_table() {
     assert_eq!(CompressionOptions::default(), c, "the two defaults agree");
 }
 
-/// The flip changed four fields and slice DEF1 three; every other one,
-/// those §I.6 does not name included, is the default from before them (`Debug` prints them all).
+/// Seven fields differ from `Options::legacy_runs()`; every other one is the
+/// same (`Debug` prints them all).
 #[test]
 fn every_other_field_is_unchanged() {
     let mut o = Options::legacy_runs();
@@ -104,8 +104,7 @@ fn the_default_budget_holds_the_dictionary_mode() {
 
     let mut o = Options::legacy_runs();
     o.block_cache_bytes = 32 << 20;
-    Db::open(verify_util::arc(&SimFs::new()), verify_util::dir(), o)
-        .expect("32 MiB opened before the flip");
+    Db::open(verify_util::arc(&SimFs::new()), verify_util::dir(), o).expect("a 32 MiB cache opens");
 }
 
 /// The mode a store of `Options::default()` with `set` applied opens in at

@@ -1,25 +1,22 @@
-//! Shared helpers for the slice 028 tests (`tests/memory_budget_*.rs`):
-//! one memory budget, phase 1.
+//! Shared helpers for the memory budget tests (`tests/memory_budget_*.rs`).
 //!
-//! # What the slice fixes
+//! # What the tests rely on
 //!
 //! - `Options::memory_budget`, default and minimum 256 MiB; below it,
 //!   `open` is `InvalidArgument`.
 //! - Four shares, fixed at open: memtables `memtable_bytes × (max_imms +
 //!   1)`, block cache `block_cache_bytes`, background (a fixed formula over
-//!   `block_bytes`, `table_bytes` and the number of concurrent jobs, which
-//!   the implementer names), and metadata, the rest of the budget and at
-//!   least 16 MiB. Shares that do not fit are `InvalidArgument`, and the
-//!   message names every share and its size.
+//!   `block_bytes`, `table_bytes` and the number of concurrent jobs), and
+//!   metadata, the rest of the budget and at least 16 MiB. Shares that do
+//!   not fit are `InvalidArgument`, and the message names every share and
+//!   its size.
 //! - `Db::memory_usage()`: each share's limit and live bytes, and `over`
 //!   when metadata's live bytes exceed its share.
 //!
-//! The background formula is the implementer's, so these tests never
-//! assume its value: where they need it they read it back from
-//! `memory_usage()` of a store opened with a large budget
-//! ([`background_limit`]). The formula does not depend on the budget
-//! (requirement: "a fixed formula over `block_bytes`, `table_bytes` and
-//! the number of concurrent jobs").
+//! The tests never assume the value of the background formula: where they
+//! need it they read it back from `memory_usage()` of a store opened with a
+//! large budget ([`background_limit`]). The formula does not depend on the
+//! budget.
 
 #![allow(dead_code)]
 
@@ -38,9 +35,9 @@ pub const KIB: u64 = 1 << 10;
 pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
 
-/// The minimum budget (decision "Minimum memory budget", slice 028).
+/// The minimum budget.
 pub const MIN_BUDGET: u64 = 256 * MIB;
-/// The metadata share's floor (slice 028, the shares table).
+/// The metadata share's floor.
 pub const MIN_METADATA: u64 = 16 * MIB;
 
 pub const DIR: &str = "/db";
@@ -90,8 +87,8 @@ pub fn background_limit(opts: &Options) -> u64 {
 }
 
 /// The charge `Memtable` gives one insert of `(key, kind, value)`: its
-/// `approximate_bytes` after that insert alone (slice 016's honest charge,
-/// read from the structure rather than restated).
+/// `approximate_bytes` after that insert alone (read from the structure
+/// rather than restated).
 pub fn insert_charge(key: &[u8], kind: Kind, value: &[u8]) -> u64 {
     let m = Memtable::new();
     m.insert(key, 1, kind, value);
@@ -124,9 +121,9 @@ pub fn check_usage(u: &MemoryUsage, opts: &Options, ctx: &str) {
         u.metadata.limit >= MIN_METADATA,
         "{ctx}: metadata limit below 16 MiB; {u:?}"
     );
-    // Slice CC (C7, m5): the decoder pool's fixed term N ×
-    // DECODER_CONTEXT_BYTES is taken from the metadata share and reported
-    // as its own share, charged whole from the open (limit = live).
+    // The decoder pool's fixed term N × DECODER_CONTEXT_BYTES is taken from
+    // the metadata share and reported as its own share, charged whole from
+    // the open (limit = live).
     let pool = gluon_storage::budget::decoder_pool_bytes(opts);
     assert_eq!(
         (u.decoder_pool.limit, u.decoder_pool.live),
@@ -167,8 +164,8 @@ pub fn check_usage(u: &MemoryUsage, opts: &Options, ctx: &str) {
 }
 
 /// Whether `msg` states `bytes`: as a decimal byte count, or exactly in
-/// KiB, MiB or GiB when it is a whole number of them. The slice does not
-/// fix the format, so any of these is accepted.
+/// KiB, MiB or GiB when it is a whole number of them. The format of the
+/// message is not fixed, so any of these is accepted.
 pub fn mentions_size(msg: &str, bytes: u64) -> bool {
     let mut forms = vec![bytes.to_string()];
     for (unit, name) in [(GIB, "GiB"), (MIB, "MiB"), (KIB, "KiB")] {
@@ -180,8 +177,8 @@ pub fn mentions_size(msg: &str, bytes: u64) -> bool {
     forms.iter().any(|f| msg.contains(f.as_str()))
 }
 
-/// The share names a refusal must contain (case-insensitive): the slice
-/// calls them memtables, block cache, background and metadata.
+/// The share names a refusal must contain (case-insensitive): memtables,
+/// block cache, background and metadata.
 pub const SHARE_NAMES: [&str; 5] = [
     "memtable",
     "cache",

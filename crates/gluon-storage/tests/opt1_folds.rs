@@ -1,28 +1,28 @@
-//! Slice OPT1, the items folded from the CE review (slice file, "Folded
-//! from CE review and merge", items 1 and 3; item 2 is a unit test in
-//! `src/compaction/pack.rs`, `keep_rule_t_*`; item 4, the flush speed, is
-//! diagnosed apart).
+//! Two limits that a large value or compressed values could break: the
+//! prefix a table's dictionary is trained on, and repair's memory budget.
+//! (The unit tests `keep_rule_t_*` in `src/compaction/pack.rs` cover the
+//! rule that decides whether a table keeps its dictionary.)
 //!
-//! - **Item 1, a prefix cut short by a large entry (§4.3):** a flush in
+//! - **A training prefix cut short by a large entry:** a flush in
 //!   dictionary mode whose first ~3.9 MB are compressible candidates, then
-//!   a 512 KiB value (so the buffered entries plus it pass the 4 MiB +
-//!   256 KiB buffer before the prefix reaches 4 MiB), then 1.5 MB more
+//!   a 512 KiB value (so the buffered entries plus it pass the 4 MiB + 256
+//!   KiB buffer before the prefix reaches 4 MiB), then 1.5 MB more
 //!   compressible candidates: the table continues past the prefix, so the
 //!   keep rule has evidence, and the table gets a dictionary (slot 1) and
-//!   packs values under it. The keep decision is stated with CA's
+//!   packs values under it. The keep decision is stated with
 //!   `KeepScore::keep` on the buffered candidates: trained on all but their
 //!   last 256 KiB, scored on those, scaled only to the buffered candidate
-//!   bytes (the smallest `T` any reading gives), it keeps. The control (the
-//!   same data without the large value) gets a dictionary today. Under
+//!   bytes (the smallest total the rule can use), it keeps. The control
+//!   (the same data without the large value) gets a dictionary too. Under
 //!   both layouts.
-//! - **Item 3, repair's budget in no-dictionary mode (`repair.rs` ~986):**
-//!   repair compares its cursors' need with the background share of the
-//!   mode the options open in (`budget::reserve_terms_no_dictionary` in
+//! - **Repair's budget in no-dictionary mode:** repair compares its
+//!   cursors' need with the background share of the mode the options open
+//!   in (`budget::reserve_terms_no_dictionary` in
 //!   `WriteMode::NoDictionary`), not the full reserve. A store of `n` L0
 //!   ILV tables whose cursors need between the two (each 81..=97 pages:
-//!   `tests/ilv_repair.rs`'s window rule) repairs at the budget that
-//!   holds the full reserve, and is `OverBudget` before any write one byte
-//!   under it (no-dictionary mode).
+//!   `tests/ilv_repair.rs`'s window rule) repairs at the budget that holds
+//!   the full reserve, and is `OverBudget` before any write one byte under
+//!   it (no-dictionary mode).
 //!
 //! Run: `cargo test -p gluon-storage --release --test opt1_folds`.
 
@@ -78,7 +78,7 @@ fn need(o: &Options, background: u64) -> u64 {
         + MIN_METADATA_BYTES
 }
 
-// ───────────────────────────── item 1 ─────────────────────────────
+// ───────────────────────────── a training prefix cut short ─────────────────────────────
 
 fn f1_opts(layout: ValueLayout) -> Options {
     let mut o = Options::legacy_runs();
@@ -244,7 +244,7 @@ fn a_prefix_cut_short_by_a_large_entry_still_gets_a_dictionary() {
     }
 }
 
-// ───────────────────────────── item 3 ─────────────────────────────
+// ───────────────────────────── repair's budget ─────────────────────────────
 
 /// `tests/ilv_verify_util`'s `small_opts`, under ILV `max_back` 4.
 fn r_small_opts() -> Options {

@@ -1,39 +1,39 @@
-//! Slice OPT1 (design 06 revision 7, §I.6, §I.8 OPT1): every `Options`
-//! field of §I.6, validated at open; any setting written, any setting
-//! read; no POC switch left.
+//! The layout, compression and reader fields of `Options`: each is
+//! validated at open, a store written under any setting is read under any
+//! other, and no hidden switch changes what is written.
 //!
-//! - **Defaults:** in `options_defaults.rs` since slice FLIP1; the stores
-//!   here start from `Options::legacy_runs()`.
-//! - **The decoder pool's default (speed item 3, a scope
-//!   addition):** `compression.decoder_contexts` defaults to 8
-//!   (`DEFAULT_DECODER_CONTEXTS`), and the budget's decoder-pool term
-//!   follows it (`8 × DECODER_CONTEXT_BYTES`, limit and live at open).
-//! - **Validation at open (§I.6 rule 1):** each bound of each field opens;
-//!   each out-of-range value is `InvalidArgument` naming the field and
-//!   the range (`lo..=hi`, with or without thousands separators; for
+//! - **Defaults:** in `options_defaults.rs`; the stores here start from
+//!   `Options::legacy_runs()`.
+//! - **The decoder pool's default:** `compression.decoder_contexts`
+//!   defaults to 8 (`DEFAULT_DECODER_CONTEXTS`), and the budget's
+//!   decoder-pool term follows it (`8 × DECODER_CONTEXT_BYTES`, limit and
+//!   live at open).
+//! - **Validation at open:** each bound of each field opens; each
+//!   out-of-range value is `InvalidArgument` naming the field and the
+//!   range (`lo..=hi`, with or without thousands separators; for
 //!   `old_version_inline_max` the range is `0..=inline_value_max`, its
 //!   value or its name). Nothing is clamped: an out-of-range value never
 //!   opens.
-//! - **Readers need no writer option (§I.6 rule 2):** a store written
-//!   under each of six settings (layouts, cutoffs, lean pages, codecs,
-//!   `min_value_bytes`, threads, and the reader knobs) opens and reads
-//!   under every one of the six: every get, a `multi_get`, forward and
-//!   reverse scans equal the model, and `Db::verify` is clean.
+//! - **Readers need no writer option:** a store written under each of six
+//!   settings (layouts, cutoffs, lean pages, codecs, `min_value_bytes`,
+//!   threads, and the reader knobs) opens and reads under every one of the
+//!   six: every get, a `multi_get`, forward and reverse scans equal the
+//!   model, and `Db::verify` is clean.
 //! - **Writer options switched between flushes:** seeded runs reopen the
 //!   store with random writer options before each flush (and some
 //!   compactions); after each step the store equals the model, and at the
 //!   end it verifies clean. `GLUON_OPT1_SEEDS` (default 3),
 //!   `GLUON_OPT1_SEED` replays one; every failure names its seed.
-//! - **No POC switch (R15, §I.6):** over `crates/gluon-storage/src`, no
-//!   `GLUON_POC` / `poc_` name and none of the POC's statics
+//! - **No hidden switch:** over `crates/gluon-storage/src`, no `GLUON_POC`
+//!   / `poc_` name and none of these statics of an early experiment
 //!   (`ILV_MAX_BACK`, `ILV_GET_PAGES`, `PACK_MIN`, `LEAN`, `HOOK`, the
 //!   reader gate); no process-wide mutable `static` outside a short
 //!   allowlist of counters and read-path switches that write no byte; no
 //!   environment read outside test code but `GLUON_PREFETCH` and
 //!   `GLUON_BURST_CAP` (read-path switches: they change no byte and decide
 //!   no layout).
-//! - **The region knobs are gone (§I.6):** no `value_region` or
-//!   `region_fill` name in any `.rs` file under `crates/`.
+//! - **No region knobs:** no `value_region` or `region_fill` name in any
+//!   `.rs` file under `crates/`.
 //!
 //! Keys include `0xFF` keys of 1, 16 and 1,024 bytes; values cover 0 B,
 //! every cutoff's edge (511-513, 1,023-1,025, 2,047-2,049), the largest
@@ -260,8 +260,8 @@ fn scan(db: &Db, reverse: bool) -> gluon_storage::Result<Vec<(Vec<u8>, Vec<u8>)>
 
 // ───────────────────────────── defaults ─────────────────────────────
 
-/// Scope addition (speed item 3): the decoder pool's
-/// default is 8 contexts, and the budget's pool term follows it.
+/// The decoder pool's default is 8 contexts, and the budget's pool term
+/// follows it.
 #[test]
 fn decoder_contexts_default_to_8_and_the_pool_term_follows() {
     assert_eq!(DEFAULT_DECODER_CONTEXTS, 8, "DEFAULT_DECODER_CONTEXTS");
@@ -384,10 +384,10 @@ fn bad_cases() -> Vec<(&'static str, Vec<String>, Set)> {
     ]
 }
 
-/// §I.6 "Validation at open": every out-of-range value is
-/// `InvalidArgument` naming the field and the range; nothing is clamped.
-/// Each case runs with compression off and on (validation does not depend
-/// on the codec) and under both layouts where the field is not the layout.
+/// Validation at open: every out-of-range value is `InvalidArgument`
+/// naming the field and the range; nothing is clamped. Each case runs with
+/// compression off and on (validation does not depend on the codec) and
+/// under both layouts where the field is not the layout.
 #[test]
 fn every_out_of_range_value_is_invalid_argument_naming_field_and_range() {
     let mut fails = Vec::new();
@@ -425,9 +425,9 @@ fn every_out_of_range_value_is_invalid_argument_naming_field_and_range() {
     );
 }
 
-/// Every bound of every §I.6 field opens (and writes and reads back), and
-/// the options are not clamped: the store reports what it was given
-/// through what it writes (a table under each setting reads back).
+/// Every bound of every field opens (and writes and reads back), and the
+/// options are not clamped: the store reports what it was given through
+/// what it writes (a table under each setting reads back).
 #[test]
 fn every_bound_of_every_field_opens() {
     let ok: Vec<(&str, Set)> = vec![
@@ -615,8 +615,8 @@ fn write_store(fs: &SimFs, o: &Options, what: &str) -> Model {
     model
 }
 
-/// §I.6 rule 2: "Readers need no writer option. Every table carries what
-/// a reader needs. Any option can change between opens."
+/// Readers need no writer option: every table carries what a reader needs,
+/// so any option can change between opens.
 #[test]
 fn a_store_written_under_one_setting_reads_under_every_other() {
     let ss = settings();
@@ -648,8 +648,8 @@ fn opt1_seeds(default: u64) -> Vec<u64> {
     (0..n).collect()
 }
 
-/// Random writer options (every writer field of §I.6 at a random in-range
-/// value, bounds favoured) and random reader options.
+/// Random writer options (every writer field at a random in-range value,
+/// bounds favoured) and random reader options.
 fn random_opts(r: &mut SimRng) -> (Options, String) {
     let mut o = base();
     o.value_layout = match r.below(3) {
@@ -706,8 +706,8 @@ fn random_opts(r: &mut SimRng) -> (Options, String) {
     (o, d)
 }
 
-/// §I.8 OPT1: "switching each writer option between flushes yields a
-/// store that verifies clean and equals the model".
+/// Switching each writer option between flushes yields a store that
+/// verifies clean and equals the model.
 #[test]
 fn writer_options_switched_between_flushes_keep_the_model() {
     for seed in opt1_seeds(3) {
@@ -794,7 +794,7 @@ fn switched_run(seed: u64) {
     db.close().unwrap_or_else(|e| panic!("{what}: close: {e}"));
 }
 
-// ───────────────────────────── no POC switch, no region names ─────────────────────────────
+// ───────────────────────────── no hidden switch, no region names ─────────────────────────────
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut es: Vec<_> = std::fs::read_dir(dir)
@@ -887,10 +887,10 @@ fn code_lines(p: &Path) -> Vec<(usize, String, bool)> {
     out
 }
 
-/// R15 (§I.6): "The POC's statics (`ILV_MAX_BACK`, `ILV_GET_PAGES`,
-/// `LEAN`, `HOOK`, the reader gate, the `GLUON_POC_*` environment reads,
-/// the bench's `PACK_MIN`) do not survive; a grep test over
-/// `gluon-storage/src` pins it."
+/// The statics and environment reads of an early experiment
+/// (`ILV_MAX_BACK`, `ILV_GET_PAGES`, `LEAN`, `HOOK`, the reader gate,
+/// `GLUON_POC_*`, `PACK_MIN`) are not in the engine: only `Options`
+/// decides a layout. This searches the source for them.
 #[test]
 fn no_poc_switch_decides_a_layout_in_gluon_storage_src() {
     let mut files = Vec::new();
@@ -944,7 +944,7 @@ fn no_poc_switch_decides_a_layout_in_gluon_storage_src() {
             }
             for id in poc_idents {
                 if holds_ident(&line, id) {
-                    fails.push(format!("{at}: the POC's {id}"));
+                    fails.push(format!("{at}: the experiment's {id}"));
                 }
             }
             if let Some(s) = line.find("static ")
@@ -990,15 +990,15 @@ fn no_poc_switch_decides_a_layout_in_gluon_storage_src() {
     }
     assert!(
         fails.is_empty(),
-        "{} POC switches or unlisted process-wide switches in gluon-storage/src:\n{}",
+        "{} experiment switches or unlisted process-wide switches in gluon-storage/src:\n{}",
         fails.len(),
         fails.join("\n")
     );
 }
 
-/// §I.6: "The region knobs are dropped: `value_region`,
-/// `value_region_pending_pages`, `region_fill` (all seven fields) and
-/// `IterOptions::region_fill`." No `.rs` file under `crates/` names them.
+/// The region fields `value_region`, `value_region_pending_pages` and
+/// `region_fill` (also of `IterOptions`) are not options: no `.rs` file
+/// under `crates/` names them.
 #[test]
 fn no_region_knob_name_exists() {
     // Built from parts, though this file is left out below.
@@ -1011,8 +1011,7 @@ fn no_region_knob_name_exists() {
         files.len()
     );
     let mut fails = Vec::new();
-    // This file quotes the names in its docs (§I.6's sentence): it is the
-    // one file left out.
+    // This file quotes the names in its docs: it is the one file left out.
     for p in files
         .iter()
         .filter(|p| !p.ends_with("gluon-storage/tests/options_ilv.rs"))

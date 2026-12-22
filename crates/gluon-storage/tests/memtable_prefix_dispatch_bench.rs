@@ -1,4 +1,3 @@
-//! Slice 016, requirement 3:
 //! `gluon_simd` offers no static entry point for `mismatch`, only the
 //! runtime kernel table (an indirect call through a function pointer). This
 //! measures what that indirect call costs on the memtable's tie path, where

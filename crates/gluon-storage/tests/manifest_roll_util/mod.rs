@@ -1,5 +1,4 @@
-//! Shared helpers for slice 036:
-//! rolling the manifest while the store is open.
+//! Shared helpers for the tests that roll the manifest while the store is open.
 //!
 //! # The seam: `TapFs`
 //!
@@ -40,36 +39,32 @@
 //!
 //! # What `TapFs` checks on every operation (`violations`)
 //!
-//! - **Bound** (acceptance 1): each edit appended while the store runs
-//!   leaves its manifest at most `max(max_manifest_bytes, 2 × S) + E`
-//!   bytes, where `E` is the edit's record and `S` is the manifest file's
-//!   length right after its creation: its 64-byte header, record 0 (the
-//!   snapshot) and the carry record of slice 030 (F1), if any (the slice's
-//!   "Rulings on review round 1", 1). `TapFs` takes it as the file's length
-//!   at its first sync, which `create_carrying` makes after writing all
-//!   three.
-//! - **Roll rule** (the same ruling): a roll starts only from a manifest
-//!   that is due, at least `max(max_manifest_bytes, 2 × S)` bytes long with
-//!   the same `S`. So a large carry cannot make every later edit roll: at
-//!   most one roll per doubling. Equality is not flagged (ruling 3 of review
-//!   round 1 leaves `>` against `>=` at the edge untested).
+//! - **Bound**: each edit appended while the store runs leaves its manifest at
+//!   most `max(max_manifest_bytes, 2 × S) + E` bytes, where `E` is the edit's
+//!   record and `S` is the manifest file's length right after its creation: its
+//!   64-byte header, record 0 (the snapshot) and the carry record, if any.
+//!   `TapFs` takes it as the file's length at its first sync, which
+//!   `create_carrying` makes after writing all three.
+//! - **Roll rule**: a roll starts only from a manifest that is due, at least
+//!   `max(max_manifest_bytes, 2 × S)` bytes long with the same `S`. So a large
+//!   carry cannot make every later edit roll: at most one roll per doubling.
+//!   Equality is not flagged (whether the edge is `>` or `>=` is left
+//!   untested).
 //! - **Count**: when the running store creates a `MANIFEST-*`, at most two
 //!   exist (the old and the new).
-//! - **No lost edit** (acceptance 3): `TapFs` replays every record the
-//!   engine acknowledged (appended, then synced) with an independent decoder
-//!   ([`Ver`]). An edit is appended only to the manifest `CURRENT` names.
-//!   A rolled manifest, when first synced, holds a valid header with its
-//!   own number and a snapshot in the pinned order (slice 039: `Identity`
-//!   first, then `LogNumber`, `NextFile`, `LastSeq`, then `AddTable2` by
-//!   `(level, number)`), and at
-//!   most a carried proof after it ([`check_rolled_records`]). The snapshot
-//!   equals the acknowledged version: same tables (level and metadata),
-//!   `log_number` and `last_seq`, and a `next_file` at least the
-//!   acknowledged one and above its own number ("`n` from `next_file`,
-//!   which the snapshot records as used").
+//! - **No lost edit**: `TapFs` replays every record the engine acknowledged
+//!   (appended, then synced) with an independent decoder ([`Ver`]). An edit is
+//!   appended only to the manifest `CURRENT` names. A rolled manifest, when
+//!   first synced, holds a valid header with its own number and a snapshot in
+//!   the pinned order (`Identity` first, then `LogNumber`, `NextFile`,
+//!   `LastSeq`, then `AddTable2` by `(level, number)`), and at most a carried
+//!   proof after it ([`check_rolled_records`]). The snapshot equals the
+//!   acknowledged version: same tables (level and metadata), `log_number` and
+//!   `last_seq`, and a `next_file` at least the acknowledged one and above its
+//!   own number, which comes from `next_file`.
 //! - A manifest `CURRENT` names is never removed.
 //!
-//! It also counts the bytes read from each file (acceptance 2).
+//! It also counts the bytes read from each file.
 
 #![allow(dead_code)]
 
@@ -88,11 +83,11 @@ use gluon_storage::manifest::{Identity, VersionState};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 pub const DIR: &str = "/db";
-/// The smallest `max_manifest_bytes` an open accepts (slice 036).
+/// The smallest `max_manifest_bytes` an open accepts.
 pub const MIN_MAX_MANIFEST_BYTES: u64 = 64 << 10;
 /// Manifest header length.
 pub const HDR: usize = 64;
-/// Edit record frame v1.
+/// Size of an edit record's frame.
 pub const FRAME: usize = 32;
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 pub const CURRENT: &str = "CURRENT";
@@ -106,7 +101,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 // ---------------------------------------------------------------------------
-// Spec decoder (manifest.rs module docs), independent of manifest.rs
+// The decoder of the format, independent of manifest.rs
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
@@ -130,8 +125,7 @@ pub struct Meta {
     pub min_seq: u64,
     pub max_seq: u64,
     pub entries: u64,
-    /// Slice 039 (tag 7): the table's nonce, uuid and shard (zero for a
-    /// tag 4 table).
+    /// Tag 7: the table's nonce, uuid and shard (zero for a tag 4 table).
     pub nonce: u64,
     pub store_uuid: [u8; 16],
     pub origin_shard: u32,
@@ -143,13 +137,13 @@ pub enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(u64),
-    /// Tag 7 `AddTable2` (slice 039); `size` is `pages * 4096`.
+    /// Tag 7 `AddTable2`; `size` is `pages * 4096`.
     Add(u8, Meta),
     Remove(u8, u64),
-    /// Tag 6 `Identity` (slice 039).
+    /// Tag 6 `Identity`.
     Ident(Identity),
-    /// Tag 4, M0's `AddTable`: replayed as an add, but no snapshot or carry
-    /// may hold it (slice 039).
+    /// Tag 4, `AddTable`: replayed as an add, but no snapshot or carry may hold
+    /// it.
     Add4(u8, Meta),
 }
 
@@ -307,9 +301,9 @@ impl ManImage {
     pub fn snapshot_bytes(&self) -> usize {
         self.records.first().map_or(self.len, |r| r.end)
     }
-    /// `S` of the bound and the roll rule (review round 1, ruling 1): the
-    /// file's length right after its creation, that is the header, record 0
-    /// and, when record 1 is a carried proof ([`is_carry`]), record 1.
+    /// `S` of the bound and the roll rule: the file's length right after its
+    /// creation, that is the header, record 0 and, when record 1 is a carried
+    /// proof ([`is_carry`]), record 1.
     pub fn created_bytes(&self) -> usize {
         let Some(first) = self.records.first() else {
             return self.len;
@@ -432,9 +426,8 @@ pub fn is_manifest(p: &Path) -> bool {
         .is_some_and(|n| n.starts_with("MANIFEST-"))
 }
 
-/// The pinned order of a snapshot (decision 3, and slice 039): `Identity`,
-/// `LogNumber`, `NextFile`, `LastSeq`, then `AddTable2` by strictly rising
-/// `(level, number)`.
+/// The pinned order of a snapshot: `Identity`, `LogNumber`, `NextFile`,
+/// `LastSeq`, then `AddTable2` by strictly rising `(level, number)`.
 pub fn check_snapshot_order(tags: &[Tag]) -> Result<(), String> {
     match tags {
         [
@@ -466,7 +459,7 @@ pub fn check_snapshot_order(tags: &[Tag]) -> Result<(), String> {
     }
 }
 
-/// Whether `tags` is a carried proof (slice 030, F1; the form
+/// Whether `tags` is a carried proof (the form
 /// `ManifestWriter::create_carrying` writes): `AddTable(l, m)` then
 /// `RemoveTable(l, m.number)` per table, none of them in `snapshot`.
 pub fn is_carry(tags: &[Tag], snapshot: &Ver) -> bool {
@@ -483,11 +476,8 @@ pub fn is_carry(tags: &[Tag], snapshot: &Ver) -> bool {
 /// What a rolled manifest may hold before any edit is appended to it: the
 /// snapshot, a valid header, and at most a carried proof after it.
 ///
-/// The slice says a roll writes "a new manifest whose only record is a
-/// snapshot"; a second record in the carry form of slice 030 (F1) is
-/// accepted here too, because acceptance 3 ("no unreferenced table is
-/// kept") may need it when compaction inputs still await deletion at the
-/// roll. That point is left open.
+/// The carried proof is accepted because compaction inputs may still await
+/// deletion at the roll, and the next open must know them dead.
 pub fn check_rolled_records(img: &ManImage) -> Result<(), String> {
     let Some(first) = img.records.first() else {
         return Err("no snapshot record".into());
@@ -517,12 +507,12 @@ pub struct Ver {
     pub last_seq: u64,
     /// Every table an acknowledged record removed (proven dead).
     pub removed: BTreeSet<u64>,
-    /// Slice 039: the store's identity (zero until an `Identity` tag).
+    /// The store's identity (zero until an `Identity` tag).
     pub identity: Identity,
 }
 
 impl Ver {
-    /// Applies one record as replay does (decision 5 checks).
+    /// Applies one record as replay does, with its checks.
     pub fn apply(&mut self, tags: &[Tag]) -> Result<(), String> {
         for t in tags {
             match t {
@@ -671,7 +661,7 @@ pub enum Step {
     OldRemoveSyncDir,
 }
 
-/// The steps every roll must run, in this order (the slice's "The order").
+/// The steps every roll must run, in this order.
 pub const REQUIRED_STEPS: [Step; 10] = [
     Step::NewCreate,
     Step::NewAppend,
@@ -1792,9 +1782,8 @@ pub enum Until {
     Missed(Vec<Step>),
 }
 
-/// Runs rounds until `tap`'s target fires or its roll is missed. Panics
-/// after `max_rounds` with no roll of the target's class: that is the red
-/// state before slice 036 (the manifest only grows).
+/// Runs rounds until `tap`'s target fires or its roll is missed. Panics after
+/// `max_rounds` with no roll of the target's class (the manifest only grows).
 pub fn run_until(
     db: &Db,
     tap: &TapFs,

@@ -1,5 +1,5 @@
-//! Hand-built stores for slice 049d's fixed cases (§4.4, §4.5, §4.6,
-//! §4.7): tables written by 049a's reference encoder
+//! Hand-built stores for the fixed cases of the range-delete tests:
+//! tables written by the reference encoder
 //! (`rdel_fmt_util::section::rd_table`) at chosen levels, with chosen
 //! entries and fragments, added by one hand-written manifest edit
 //! (`rdel_fmt_util::store`). Nothing here calls the engine's writers.

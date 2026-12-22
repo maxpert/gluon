@@ -1,6 +1,5 @@
-//! Slice 016, acceptance 2:
-//! a concurrent stress test of insert, get and range under the new
-//! structure (inline prefix, guard-scoped reads).
+//! A concurrent stress test of the memtable's insert, get and range (inline
+//! key prefix, guard-scoped reads).
 //!
 //! One writer inserts a seeded history (seq 1..=N, in order, as the
 //! engine's writer mutex does). Reader threads loop until the writer ends,
@@ -8,7 +7,7 @@
 //!
 //! - **get**: read `cap = max_seq()`, then `get(key, snap)` for a `snap <=
 //!   cap` must return exactly the model's newest version at or below `snap`
-//!   (requirement 5: snapshot visibility and the `max_seq` publish order).
+//!   (snapshot visibility and the `max_seq` publish order).
 //! - **range**: read `cap`, then stream `range(start)`. The raw stream is
 //!   strictly increasing in `cmp_internal` order, every item is the
 //!   history's entry for its seq (no torn or mixed entries), and the items
@@ -387,9 +386,9 @@ fn concurrent_insert_get_and_range_match_the_model() {
     }
 }
 
-/// Requirement 2: guards must not outlive a read call. An epoch guard is
-/// not `Send`, so iterators that are `Send + 'static` cannot be holding one
-/// between calls. The memtable itself stays `Send + Sync`.
+/// Guards must not outlive a read call. An epoch guard is not `Send`, so
+/// iterators that are `Send + 'static` cannot be holding one between calls.
+/// The memtable itself stays `Send + Sync`.
 #[test]
 fn iterators_and_the_memtable_hold_no_guard_across_calls() {
     fn shared<T: Send + Sync + 'static>() {}

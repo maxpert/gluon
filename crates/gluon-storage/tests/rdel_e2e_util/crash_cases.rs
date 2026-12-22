@@ -1,6 +1,6 @@
-//! Slice 049d §4.8 (design 05 §7): the range-delete cases the crash
-//! suites gain, one function per suite, each run by a new `#[test]` in
-//! that suite's file over [`super::crash`]'s harness.
+//! The range-delete cases of the crash suites, one function per suite,
+//! each run by a `#[test]` in that suite's file over [`super::crash`]'s
+//! harness.
 //!
 //! | Suite | Function |
 //! |---|---|
@@ -15,9 +15,8 @@
 //! | `iter_crash` | [`iterators_across_carrying_compactions`] |
 //! | `wal_crash` | [`op3_records_torn_or_damaged`] |
 //!
-//! Seeds: `GLUON_CRASH_SEEDS` (default 20, the Small limit),
-//! `GLUON_CRASH_SEED=n` replays one. A failure names the case, the seed,
-//! the cycle and the step.
+//! Seeds: `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n` replays
+//! one. A failure names the case, the seed, the cycle and the step.
 
 #![allow(dead_code)]
 

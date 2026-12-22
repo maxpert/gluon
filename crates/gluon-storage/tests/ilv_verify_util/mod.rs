@@ -1,9 +1,7 @@
-//! Slices IL9+IL10 (design 06 revision 7, §I.5.1-§I.5.3, §I.4.1 step 7,
-//! §I.4.5, §I.8): shared support for `tests/ilv_verify.rs`,
-//! `tests/ilv_fsck.rs`, `tests/ilv_repair.rs` and
-//! `tests/ilv_verify_canary.rs`.
+//! Shared support for `tests/ilv_verify.rs`, `tests/ilv_fsck.rs`, `tests/ilv_repair.rs`
+//! and `tests/ilv_verify_canary.rs`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::verify
@@ -17,7 +15,7 @@
 //! gluon-fsck: text `table <file> ilv|runs key_pages=N value_pages=N shared_pages=N
 //!   padded_bytes=N map_pages=N` per table, the rule on each problem line;
 //!   JSON `table_reports` (those keys) and, per problem, `rule`, `key_page`, `page`.
-//! repair: ILV tables salvaged per key page (§I.5.3); the window 16 pages more (§I.5.3).
+//! repair: ILV tables salvaged per key page; the read window 16 pages more.
 //! ```
 //!
 //! # The shared fixture ([`shared_base`])
@@ -109,20 +107,20 @@ pub fn wr64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Key page header fields (D04 §1.3, §I.2.3).
+/// Key page header fields (FORMAT.md section 5.4).
 pub const H_FLAGS: usize = 0x02;
 pub const H_N: usize = 0x04;
 pub const H_RUN_PAGES: usize = 0x16;
 pub const H_REND_OFF: usize = 0x2C;
 pub const H_RHASH_OFF: usize = 0x2E;
-/// Footer fields (D03 §1.5, §I.2.5).
+/// Footer fields (FORMAT.md section 5.2).
 pub const FT_FLAGS: usize = 0x0C;
 pub const FT_KEY_PAGES: usize = 0x34;
 pub const FT_GROUP_PAGES: usize = 0x38;
 pub const FT_INDEX_FIRST: usize = 0x64;
 pub const FT_RUN_BYTES: usize = 0xB0;
 pub const FT_ILV_MAP_PAGES: usize = 0xF4;
-/// A map page (§I.2.4).
+/// A map page (FORMAT.md section 5.10).
 pub const M_USED: usize = 0x000;
 pub const M_ZERO: usize = 0x004;
 pub const M_DATA: usize = 0x008;
@@ -208,8 +206,8 @@ pub fn ranges(pages: &[PageBuf], r: &Read) -> Vec<RangeEnd> {
         .collect()
 }
 
-/// What a correct verify reports for an ILV table (§I.5.1 item 7),
-/// computed from the bytes by the reference reader.
+/// What a correct verify reports for an ILV table, computed from the bytes by the
+/// reference reader.
 pub fn want_report(t: &TableInfo) -> TableReport {
     let pages = pages_of(t);
     let r = read_table(t, None);
@@ -239,13 +237,11 @@ pub fn want_report(t: &TableInfo) -> TableReport {
         shared_pages: r.covering.values().filter(|c| c.len() >= 2).count() as u64,
         padded_bytes: padded,
         map_pages: u64::from(r.ilv_map_pages),
-        // Slice CC (C6): the packed values verify decoded; none here.
+        // The packed values verify decoded; none here.
         packed_values: 0,
-        // Slice OPT1 (§I.6, the kind counts moved from `Db::stats` to the
-        // verify report): the reference reader's entries by kind (0
-        // inline, 3 large and 4 stream out of line); the reference reader
-        // reads codec-0 tables only, so no raw fallback and no packed
-        // bytes.
+        // The reference reader's entries by kind (0 inline, 3 large and 4 stream out of
+        // line); the reference reader reads codec-0 tables only, so no raw fallback and
+        // no packed bytes.
         inline_values: r.entries.iter().filter(|e| e.code == 0).count() as u64,
         out_of_line_values: r.entries.iter().filter(|e| matches!(e.code, 3 | 4)).count() as u64,
         raw_fallback_values: 0,

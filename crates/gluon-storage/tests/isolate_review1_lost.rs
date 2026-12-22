@@ -1,5 +1,5 @@
-//! Slice 059b review 1, weak tests (§9): after a power cut **after** a failed
-//! job, a reopen moves nothing to `lost/` (`Db::lost_files()` is empty).
+//! After a power cut **after** a failed job, a reopen moves nothing to
+//! `lost/` (`Db::lost_files()` is empty).
 //!
 //! A failed job removes its outputs (`Writer::discard`): their creates and
 //! removes are directory operations, durable only once the directory is
@@ -8,11 +8,12 @@
 //! named by no manifest, and the next open moves it to `lost/`, an
 //! operator-visible "lost file" no crash of a healthy store should leave.
 //!
-//! Per seed: a fork of slice 059's fixture (`verify_util`) with one flipped
-//! key-page byte near 80% of the last L1 table, so `compact_all`'s step
-//! creates outputs before it reads the page (as `isolate_util::named`'s
-//! test 5). The mode alternates `Inline` and `Manual` by seed (L0 triggers
-//! out of reach: no compaction but the call's). Then [`CYCLES`] cycles of:
+//! Per seed: a fork of the `verify_util` fixture with one flipped key-page
+//! byte near 80% of the last L1 table, so `compact_all`'s step creates
+//! outputs before it reads the page (as in
+//! `isolate_util::named::failed_job_leaves_no_output`). The mode alternates
+//! `Inline` and `Manual` by seed (L0 triggers out of reach: no compaction
+//! but the call's). Then [`CYCLES`] cycles of:
 //!
 //! 1. open: `lost_files()` is empty, and every acknowledged write reads
 //!    back;
@@ -34,15 +35,15 @@
 //!
 //! A final open checks the same. Every failure names its seed.
 //!
-//! **Not covered here (a decision the ruling left open):** a power cut
-//! *during* the failed job, before its removes are synced, may leave its
-//! outputs, as a cut during any compaction may; open then moves them to
-//! `lost/` (slice 026: every unreferenced table it cannot prove dead). So
-//! `lost_files()` is pinned empty only for cuts after the job returned;
-//! `isolate_crash` covers cuts during it (acknowledged writes survive).
+//! **Not covered here:** a power cut *during* the failed job, before its
+//! removes are synced, may leave its outputs, as a cut during any
+//! compaction may; open then moves them to `lost/` (it moves every
+//! unreferenced table it cannot prove dead). So `lost_files()` is pinned
+//! empty only for cuts after the job returned; `isolate_crash` covers cuts
+//! during it (acknowledged writes survive).
 //!
-//! Seeds: `GLUON_CRASH_SEEDS` (default 8; Small is at most 20),
-//! `GLUON_CRASH_SEED=n` replays one.
+//! Seeds: `GLUON_CRASH_SEEDS` (default 8), `GLUON_CRASH_SEED=n` replays
+//! one.
 
 mod audit_util;
 mod bg_util;

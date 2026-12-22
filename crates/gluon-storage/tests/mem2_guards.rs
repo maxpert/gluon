@@ -1,12 +1,11 @@
-//! Slice MEM-2: what must not change
-//! (acceptance 2, 5 and 7).
-//! Green before the slice; parts A and B both keep it green.
+//! What building tables without holding large values in memory must not
+//! change.
 //!
 //! - `table_bytes_are_unchanged`: XXH3-64 of the tables a flush and a
-//!   compaction write, taken from the builder of `172ecde7`: only small
-//!   values, only large ones, both, values at the edges (65,535 to 131,073
-//!   bytes), and large values among the entries a dictionary is trained on.
-//!   On a `SimFs`, whose nonces are a fixed sequence. `GLUON_MEM2_PRINT=1`
+//!   compaction write, against checked-in digests: only small values, only
+//!   large ones, both, values at the edges (65,535 to 131,073 bytes), and
+//!   large values among the entries a dictionary is trained on. On a
+//!   `SimFs`, whose nonces are a fixed sequence. `GLUON_MEM2_PRINT=1`
 //!   prints the digests instead of checking them.
 //! - `versions_of_large_values`: overwritten and deleted large values, two
 //!   versions of one key held by snapshots, in one memtable and across
@@ -119,7 +118,7 @@ struct Case {
     codec: Codec,
     keys: u64,
     values: Values,
-    /// The digests of `172ecde7`: the two L0 tables, then L1.
+    /// The recorded digests: the two L0 tables, then L1.
     want: [u64; 2],
 }
 

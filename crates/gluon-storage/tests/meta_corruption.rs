@@ -1,4 +1,4 @@
-//! Slice 050, acceptance 3: **corruption on demand is `Corruption`, never a
+//! **A corrupt metadata page read on demand is `Corruption`, never a
 //! panic.** Through `Db::get` and a scan of a table read as a shell (the
 //! metadata share at 16 KiB: below any Full table, so every table of the
 //! fixture loads as a shell; `meta_util::forge::check_paged`):
@@ -10,24 +10,20 @@
 //!   get on another table is right; a scan through the page is
 //!   `Corruption` too (not for the filter page: a scan reads no filter);
 //! - checksum-valid forgeries, resealed under the object seed (the index
-//!   pages re-encoded by slice 038's reference encoder): a separator that
-//!   is not its child's last entry (key; seq alone), a child's first entry
-//!   not after the previous separator, `CONT_PREV` wrong at a page start,
-//!   the wrong `ilevel`, `aux` outside the index region or past
+//!   pages re-encoded by the reference encoder of `g3a_util`): a separator
+//!   that is not its child's last entry (key; seq alone), a child's first
+//!   entry not after the previous separator, `CONT_PREV` wrong at a page
+//!   start, the wrong `ilevel`, `aux` outside the index region or past
 //!   `group_pages`, a level 0 value of 1 byte, `run` or `front`
 //!   disagreeing with the key page, a successor level 0 page out of order,
 //!   and a filter page with the wrong `planes`, `plane`, `n_blocks`,
 //!   `first_block` or `slots`, or a non-zero unused slot;
-//! - review T2 and T3: a level 0 page's first entry before the separator
-//!   carried down from its grandparent (long keys, `index_levels` ≥ 3),
-//!   and a level 0 separator whose seq alone differs from its key page's
-//!   last entry.
+//! - a level 0 page's first entry before the separator carried down from
+//!   its grandparent (long keys, `index_levels` ≥ 3), and a level 0
+//!   separator whose seq alone differs from its key page's last entry.
 //!
 //! The same cases on a Full table (an unlimited share) still fail at load
-//! (`check_full`), as on `main`.
-//!
-//! Red on `main`: every table is loaded whole, so each failing get reads
-//! the region.
+//! (`check_full`).
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_corruption`.
 
@@ -59,15 +55,15 @@ fn forged_lower_bounds_through_a_shell() {
     judge(forged_lower_bounds(), check_paged);
 }
 
-/// Review T2: B3 rule 2 with the bound carried from a grandparent page
-/// (`index_levels` ≥ 3).
+/// A page's first entry must be after the separator before it, with that
+/// bound carried from a grandparent page (`index_levels` ≥ 3).
 #[test]
 fn forged_carried_bounds_through_a_shell() {
     judge(forged_carried_bounds(), check_paged);
 }
 
-/// Review T3: B3 rule 4, the seq part of "the key page's last entry is its
-/// level 0 separator".
+/// A key page's last entry must equal its level 0 separator, in seq as
+/// well as in key.
 #[test]
 fn forged_level0_seq_through_a_shell() {
     judge(forged_level0_seq(), check_paged);

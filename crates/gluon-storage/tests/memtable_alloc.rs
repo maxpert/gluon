@@ -1,5 +1,5 @@
-//! Slice F1, acceptance 4 and the second canary of acceptance 6: after N inserts,
-//! opening a range iterator and taking 50 entries allocates O(50), not O(N).
+//! After N inserts, opening a range iterator and taking 50 entries allocates
+//! O(50), not O(N).
 //!
 //! This binary installs a counting global allocator. Counts are per thread
 //! and only while a measurement is running, so tests running in parallel do
@@ -9,10 +9,10 @@
 //!
 //! The budget is fixed and independent of N: 1,024 allocations and 256 KiB
 //! for `Memtable::range` plus 50 steps, which leaves room for a bounded
-//! refill buffer of a few hundred entries. A full copy of N = 100,000
-//! entries needs at least 2N allocations. The same bound, with room for the
-//! merge and the output, applies to `Db::scan` over a memtable-resident
-//! store, which is how requirement 4 (scans use the range iterator) shows.
+//! refill buffer of a few hundred entries. A full copy of N = 100,000 entries
+//! needs at least 2N allocations. The same bound, with room for the merge and
+//! the output, applies to `Db::scan` over a memtable-resident store, which
+//! shows that scans use the range iterator.
 //!
 //! What this cannot see: an iterator that walks from the beginning without
 //! allocating per skipped entry. The canary below shows that an iterator
@@ -161,7 +161,7 @@ fn within(c: Counts, allocs: u64, bytes: u64) -> bool {
 const STARTS: [u64; 3] = [N / 4, N / 2, N - 100];
 
 // ---------------------------------------------------------------------------
-// Acceptance 4
+// A range over a large memtable
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -195,7 +195,7 @@ fn db_scan_of_50_allocates_independent_of_memtable_size() {
         o.table_bytes = 8 << 20;
         o.level_base_bytes = 256 << 20;
         o.sync_writes = false;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     };
@@ -233,7 +233,7 @@ fn db_scan_of_50_allocates_independent_of_memtable_size() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 6, second canary: an iterator that starts at the beginning
+// The bound catches an iterator that starts at the beginning
 // ---------------------------------------------------------------------------
 
 /// The same measurement, over an iterator that starts at the beginning

@@ -1,41 +1,40 @@
-//! Slice 004 (manifest): tests for the slice's criteria, against the format
-//! and interface of m0-plan §P4.
+//! The manifest: its format, recovery, install protocol and crash safety,
+//! against the format in FORMAT.md section 3.
 //!
-//! - A spec encoder and decoder (`header_bytes`, `record`, `payload`,
-//!   `current_bytes`, `parse_manifest`), written from P4 without looking at
-//!   `manifest.rs`. Reader tests build files with the encoder, so a reader
-//!   bug cannot hide behind a matching writer bug; the writer's output is
-//!   checked against the decoder.
+//! - An encoder and a decoder of the format (`header_bytes`, `record`,
+//!   `payload`, `current_bytes`, `parse_manifest`), written from the format
+//!   description without looking at `manifest.rs`. Reader tests build files
+//!   with the encoder, so a reader bug cannot hide behind a matching writer
+//!   bug; the writer's output is checked against the decoder.
 //! - A naive model (`Model`): tables per level in `BTreeMap`s, compared to
 //!   the recovered `VersionState` without regard to order inside a level.
-//! - Format and round trip: criteria 1 and 2.
-//! - Reader tests over hand-built files: criteria 3 (truncation), 5 and 6.
-//! - Durability over `SimFs`: criteria 3 and 4, exhaustive over the fs
-//!   operation index, plus seeded multi-cycle crash runs. Criterion 7 (the
-//!   canary) is what `install_power_cut_at_every_op` checks once `create`
-//!   returns `Ok`.
+//! - Format and round trip.
+//! - Reader tests over hand-built files: truncation, corruption before the
+//!   tail, and unknown tags.
+//! - Durability over `SimFs`: torn tails and the install protocol, exhaustive
+//!   over the fs operation index, plus seeded multi-cycle crash runs.
+//!   `install_power_cut_at_every_op` fails if a sync of the install is
+//!   missing.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` sets the count (default 200), and
 //! `GLUON_CRASH_SEED=n` replays one seed. A seeded failure names its seed;
 //! an exhaustive failure names the cut index, the crash kind and the image
 //! seed.
 //!
-//! The tests hold under both the current `SimFs` and the corrected model of
-//! slice 001 (a `Process` crash keeps unsynced state pending; a directory is
-//! durable only after `sync_dir` of its parent): the store directory is made
+//! A `Process` crash keeps unsynced state pending, and a directory is durable
+//! only after `sync_dir` of its parent. So the store directory is made
 //! durable in setup, and an unacknowledged state stays a candidate until a
 //! later operation is acknowledged.
 //!
-//! Interpretations of P4 these tests rely on (confirmed
-//! as decisions 1 and 3, and moved to frame v1 by decision 7 of review
-//! round 1):
+//! What the tests rely on:
 //! - Header: `flags` = 0; bytes 0x18..0x20 hold the `u64` LE nonce, which
 //!   comes from `Fs::nonce`; bytes 0x20..0x38 are zero; the header checksum
 //!   covers the nonce.
-//! - Edit record (frame v1, 32 bytes, then the payload): `u32 len` (payload
+//! - Edit record (a 32-byte frame, then the payload): `u32 len` (payload
 //!   bytes), `u8 type = 1`, 3 zero bytes, `u64 index` (the record's ordinal
-//!   in the file; the snapshot is 0), `u64 hcheck = XXH3-64(frame[0x00..0x10],
-//!   seed = nonce)`, `u64 pcheck = XXH3-64(payload, seed = hcheck)`.
+//!   in the file; the snapshot is 0), `u64 hcheck =
+//!   XXH3-64(frame[0x00..0x10], seed = nonce)`, `u64 pcheck =
+//!   XXH3-64(payload, seed = hcheck)`.
 //! - Edit payload: a sequence of `u8 tag` + fields until the payload ends (no
 //!   count). Every number is `u64` LE, `level` is `u8`, and `smallest` and
 //!   `largest` are a canonical LEB128 length followed by the bytes. Tags
@@ -46,34 +45,30 @@
 //!   manifest is durable and `CURRENT` names it. `append` returns after the
 //!   edit is synced.
 //! - A new manifest holds exactly one snapshot record in the pinned tag
-//!   order (decision 3); `writer_golden_bytes` checks the whole file through
-//!   a wrapper `Fs` that fixes the nonce.
+//!   order; `writer_golden_bytes` checks the whole file through a wrapper
+//!   `Fs` that fixes the nonce.
 //! - Replaying edits starts from `VersionState::default()`. `RemoveTable`
 //!   removes `number` from `level`; a level is compared as a set of tables.
 //!
-//! Slice 039 re-baseline (G3b, design 03 §11.1): every manifest now starts
-//! with tag 6 `Identity` (the first tag of record 0, nowhere else), and
-//! tables are added with tag 7 `AddTable2` (`u32 pages`, a nonce, the
-//! writer's uuid and shard) instead of tag 4. The spec encoder, decoder and
-//! model below follow: `Model` carries the identity, `snapshot_tags` starts
-//! with it, `Add` is tag 7, table sizes are whole 4 KiB pages, random
-//! `NextFile` values never fall (a falling one is now `Corruption`), the
-//! unknown-tag test no longer counts 6 and 7, the malformed-payload cases
-//! use tag 7, and the golden fingerprints are re-pinned.
+//! Every manifest starts with tag 6 `Identity` (the first tag of record 0,
+//! nowhere else), and tables are added with tag 7 `AddTable2` (`u32 pages`, a
+//! nonce, the writer's uuid and shard). `Model` carries the identity, table
+//! sizes are whole 4 KiB pages, and random `NextFile` values never fall (a
+//! falling one is `Corruption`).
 //!
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness (`crash_cycles`):
 //!
-//! - `tears` (slice 030): zero extension on power loss, partial process
-//!   writes and counted `create_dir_all` (G5, G6, G9);
-//! - `reorder`, `stale`, `torn-sector` (slice 031): device models on the
-//!   harness's `SimFs` (G3, G4, G14): the install's directory operations
-//!   may survive out of order, a dropped tail may hold an older manifest's
-//!   bytes, and an edit may tear inside a sector;
+//! - `tears`: zero extension on power loss, partial process writes and
+//!   counted `create_dir_all`;
+//! - `reorder`, `stale`, `torn-sector`: device models on the harness's
+//!   `SimFs`: the install's directory operations may survive out of order, a
+//!   dropped tail may hold an older manifest's bytes, and an edit may tear
+//!   inside a sector;
 //!
 //! Not honoured, each for a reason:
-//! - `evict` (slice 031): no sync fails in this suite, so a process image
-//!   never holds a lost write to evict (its firing counter stays 0);
+//! - `evict`: no sync fails in this suite, so a process image never holds a
+//!   lost write to evict (its firing counter stays 0);
 //! - `open-cut`: recovery here is `manifest::recover`, which writes
 //!   nothing, so there is no open to cut; the harness already cuts the
 //!   install (`ManifestWriter::create`) and every append at random;
@@ -81,8 +76,8 @@
 //!   acknowledged call"; a failed call is modelled only as a power cut.
 //!   One-off faults on the manifest are covered at the engine level by
 //!   `crash.rs` and `table_cache_crash.rs` (`Target::Manifest`);
-//! - `rot`: criterion 5 below flips every byte of a manifest
-//!   deterministically, which subsumes a seeded flip;
+//! - `rot`: a test below flips every byte of a manifest, which covers a
+//!   seeded flip;
 //! - `full`: the manifest writer has no reserve or `NoSpace` contract of
 //!   its own; a full disk is covered at the engine level (`full_disk_*`,
 //!   `crash.rs`).
@@ -108,8 +103,8 @@ use gluon_storage::manifest::{
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 /// Manifest header length.
 const HDR: usize = 64;
-/// Edit record frame v1: `u32 len, u8 type, 3 zero bytes, u64 index,
-/// u64 hcheck, u64 pcheck`.
+/// Edit record frame: `u32 len, u8 type, 3 zero bytes, u64 index, u64 hcheck,
+/// u64 pcheck`.
 const FRAME: usize = 32;
 /// The nonce of hand-built manifests (any value is valid).
 const NONCE: u64 = 0x4e4f_4e43_452d_3031;
@@ -119,7 +114,7 @@ const IMAGES: u64 = 8;
 const MASKS: [u8; 4] = [0x01, 0x10, 0x80, 0xFF];
 
 // ---------------------------------------------------------------------------
-// Spec encoder (P4), independent of manifest.rs.
+// The encoder of the format, independent of manifest.rs.
 // ---------------------------------------------------------------------------
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
@@ -157,24 +152,23 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Tag 7 `AddTable2` (slice 039).
+    /// Tag 7 `AddTable2`.
     Add(u8, TableMeta),
     Remove(u8, u64),
-    /// Tag 6 `Identity` (slice 039).
+    /// Tag 6 `Identity`.
     Ident(Identity),
 }
 
 use Tag::{Add, Ident, LastSeq, LogNumber, NextFile, Remove};
 
-/// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
-/// Written out rather than taken from `key::MAX_KEY_LEN` so that the
-/// maximum-size scenarios pin the limit.
+/// The largest key: 1 KiB, engine-wide. Written out rather than taken from
+/// `key::MAX_KEY_LEN` so that the maximum-size scenarios pin the limit.
 const MAX_KEY_LEN: usize = 1024;
 
 /// Tag 7 records sizes in 4 KiB pages.
 const PAGE: u64 = 4096;
 
-/// The identity of the fixed manifests (slice 039).
+/// The identity of the fixed manifests.
 const IDENT: Identity = Identity {
     store_uuid: *b"manifest-crash-1",
     origin_shard: 0,
@@ -229,8 +223,8 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
                 p.push(3);
                 put_u64(&mut p, *v);
             }
-            // Slice 049a: a table with range tombstones is tag 8 (design 05
-            // §2.4): tag 7's fields, then its five.
+            // A table with range tombstones is tag 8: tag 7's fields, then
+            // its five.
             Add(level, m) if m.rd.is_some() => p.extend_from_slice(&tag8::tag8(*level, m)),
             Add(level, m) => {
                 assert_eq!(m.size % PAGE, 0, "fixture: size in whole pages");
@@ -348,7 +342,7 @@ fn current_bytes(number: u64) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Spec decoder, for checking what the writer produced.
+// The decoder of the format, for checking what the writer produced.
 // ---------------------------------------------------------------------------
 
 struct Cur<'a> {
@@ -423,7 +417,7 @@ fn decode_payload(p: &[u8], ctx: &str) -> Vec<Tag> {
                 let min_seq = c.u64();
                 let max_seq = c.u64();
                 let entries = c.u64();
-                // Slice 049a: tag 8's five fields.
+                // Tag 8's five fields.
                 let rd = (t == 8).then(|| TableRd {
                     bound_flags: c.u8(),
                     fragments: c.u32(),
@@ -546,7 +540,7 @@ struct Model {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
-    /// Slice 039: the store's identity.
+    /// The store's identity.
     identity: Identity,
 }
 
@@ -641,8 +635,8 @@ impl Model {
         }
     }
 
-    /// One full-snapshot edit, as the spec encoder writes it: `Identity`
-    /// first (slice 039), then the pinned order.
+    /// One full-snapshot edit, as the test encoder writes it: `Identity`
+    /// first, then the pinned order.
     fn snapshot_tags(&self) -> Vec<Tag> {
         let mut t = vec![
             Ident(self.identity),
@@ -807,9 +801,8 @@ fn is_corruption(r: &gluon_storage::Result<VersionState>) -> bool {
     matches!(r, Err(Error::Corruption(_)))
 }
 
-/// Recovery fails with `Corruption` and leaves every file as it was.
-/// Slice FMT-A: `fs` is refused as another build's, naming its manifest, and
-/// recovery changes nothing.
+/// Recovery refuses `fs` as another build's store, naming its manifest, and
+/// leaves every file as it was.
 fn expect_unsupported_untouched(fs: &SimFs, ctx: &str) {
     let before = dir_image(fs);
     match recover_fs(fs) {
@@ -992,8 +985,8 @@ fn rand_meta(rng: &mut SimRng, number: u64, level: u8, last_seq: Seq) -> TableMe
         (s, l)
     };
     let (min_seq, max_seq) = rand_seq_range(rng, last_seq);
-    // Slice 039: whole pages, a random nonce, usually this store's uuid
-    // (sometimes another store's: an inherited table).
+    // Whole pages, a random nonce, usually this store's uuid (sometimes
+    // another store's: an inherited table).
     let pages = match rng.below(4) {
         0 => 0,
         1 => u32::MAX,
@@ -1033,7 +1026,7 @@ fn alloc(counter: &mut u64) -> u64 {
 /// A random version. Every table number is below `next_file`, and every
 /// table's sequence range is within `1..=last_seq`.
 fn rand_model(rng: &mut SimRng, counter: &mut u64) -> Model {
-    // Slice 039: a random identity, sometimes all zero or all `FF`.
+    // A random identity, sometimes all zero or all `FF`.
     let identity = match rng.below(4) {
         0 => Identity::default(),
         1 => Identity {
@@ -1069,7 +1062,7 @@ fn rand_edit(rng: &mut SimRng, cur: &Model, counter: &mut u64) -> Vec<Tag> {
     let existing = cur.tables();
     let mut touched = BTreeSet::new();
     let mut last_seq = cur.last_seq;
-    // Slice 039: `NextFile` never falls (a falling one is `Corruption`).
+    // `NextFile` never falls (a falling one is `Corruption`).
     let mut next_file = cur.next_file;
     let mut tags = Vec::new();
     for _ in 0..1 + rng.below(5) {
@@ -1159,15 +1152,15 @@ fn golden_final() -> Model {
     m
 }
 
-/// Fingerprints (XXH3-64, seed 0) of the spec encoding of the fixed data,
-/// with nonce [`GOLDEN_NONCE`] (frame v1, decision 7).
+/// Fingerprints (XXH3-64, seed 0) of the test encoding of the fixed data,
+/// with nonce [`GOLDEN_NONCE`].
 const GOLDEN_HEADER_XXH3: u64 = 0xfbb6_4f40_4016_0f14;
 const GOLDEN_CURRENT_XXH3: u64 = 0x6b5e_07e7_3886_9f21;
 const GOLDEN_PAYLOADS_XXH3: u64 = 0x85e6_1d31_30ea_a796;
 const GOLDEN_FILE_XXH3: u64 = 0x17fc_b815_070c_3bd4;
 
-/// The golden manifest as the spec encoder writes it: one snapshot edit in
-/// the pinned tag order (decision 3), then the golden edits.
+/// The golden manifest as the test encoder writes it: one snapshot edit in
+/// the pinned tag order, then the golden edits.
 fn golden_manifest() -> Built {
     golden_manifest_with_nonce(GOLDEN_NONCE)
 }
@@ -1203,7 +1196,7 @@ fn damage_fixture() -> (Built, Vec<Model>) {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 1: format.
+// Format.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1222,8 +1215,8 @@ fn manifest_path_is_manifest_dash_16_lower_hex() {
     );
 }
 
-/// Pins the spec encoder itself, so the writer and reader tests can lean on
-/// it. Passes before the implementation exists.
+/// Pins the test encoder itself, so the writer and reader tests can lean on
+/// it.
 #[test]
 fn spec_encoder_golden() {
     let h = header_bytes(GOLDEN_NUMBER, GOLDEN_NONCE);
@@ -1244,9 +1237,8 @@ fn spec_encoder_golden() {
     let mut want = vec![1, 9, 0, 0, 0, 0, 0, 0, 0, 2, 0x24, 0, 0, 0, 0, 0, 0, 0, 3];
     want.extend_from_slice(&1000u64.to_le_bytes());
     assert_eq!(p, want);
-    // Slice 039: tag 7 `AddTable2` (level, number, u32 pages, nonce, uuid,
-    // shard, keys, seqs, entries) and tag 6 `Identity` (uuid, shard, u32 0,
-    // epoch).
+    // Tag 7 `AddTable2` (level, number, u32 pages, nonce, uuid, shard, keys,
+    // seqs, entries) and tag 6 `Identity` (uuid, shard, u32 0, epoch).
     let p = payload(&[Remove(6, 0x0102), Add(2, meta(7, 8, b"k", b"", 9, 10, 11))]);
     let want: Vec<u8> = [
         &[5u8, 6, 2, 1, 0, 0, 0, 0, 0, 0][..],
@@ -1303,7 +1295,7 @@ fn spec_encoder_golden() {
             GOLDEN_PAYLOADS_XXH3,
             GOLDEN_FILE_XXH3
         ],
-        "spec encoder fingerprints (header, CURRENT, payloads, file) changed: {fingerprints:#018x?}"
+        "test encoder fingerprints (header, CURRENT, payloads, file) changed: {fingerprints:#018x?}"
     );
 }
 
@@ -1360,7 +1352,7 @@ fn write_golden(fs: &Arc<dyn Fs>) {
 }
 
 /// The writer's bytes with the nonce fixed through `Fs::nonce`: byte-exact
-/// against the spec encoder, and pinned by fingerprint.
+/// against the test encoder, and pinned by fingerprint.
 #[test]
 fn writer_golden_bytes() {
     let fs = new_fs();
@@ -1420,7 +1412,7 @@ fn writer_golden_bytes() {
 
     assert!(
         file == golden_manifest().bytes,
-        "writer output differs from the spec encoding of the golden data"
+        "writer output differs from the test encoding of the golden data"
     );
     assert_eq!(xxh3(&file, 0), GOLDEN_FILE_XXH3, "writer file fingerprint");
     check_state(
@@ -1430,9 +1422,9 @@ fn writer_golden_bytes() {
     );
 }
 
-/// Under a plain `SimFs` the nonce comes from its deterministic sequence:
-/// the writer's bytes are the spec encoding under the nonce in the header,
-/// and identical on two fresh file systems.
+/// Under a plain `SimFs` the nonce comes from its deterministic sequence: the
+/// writer's bytes are the test encoding under the nonce in the header, and
+/// identical on two fresh file systems.
 #[test]
 fn writer_bytes_under_simfs_nonce_are_deterministic() {
     let run = || {
@@ -1445,7 +1437,7 @@ fn writer_bytes_under_simfs_nonce_are_deterministic() {
     assert_eq!(number, GOLDEN_NUMBER);
     assert!(
         a == golden_manifest_with_nonce(nonce).bytes,
-        "writer output differs from the spec encoding under its own nonce {nonce:#018x}"
+        "writer output differs from the test encoding under its own nonce {nonce:#018x}"
     );
     let b = run();
     assert!(
@@ -1474,7 +1466,7 @@ fn writer_names_hex_numbers_in_lowercase() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 2: round trip.
+// Round trip.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1524,7 +1516,7 @@ fn appended_edits_recover_in_order() {
 /// Extreme field values and key sizes, in the snapshot and in an edit.
 #[test]
 fn edge_tables_round_trip() {
-    /// The largest file number (slice FMT-D).
+    /// The largest file number.
     const LAST: u64 = (1 << 63) - 2;
     let big = vec![0xFF; MAX_KEY_LEN];
     let snap = Model::default().applied(&[
@@ -1585,8 +1577,7 @@ fn large_snapshot_round_trips() {
 }
 
 /// Writer differential: random edits, written and synced, recover to the
-/// model; the writer's file also decodes to the model under the spec
-/// decoder.
+/// model; the writer's file also decodes to the model under the test decoder.
 #[test]
 fn random_edits_match_model() {
     for_each_seed("random_edits_match_model", |seed| {
@@ -1615,7 +1606,7 @@ fn random_edits_match_model() {
         }
         assert!(
             decoded == model,
-            "spec decoding of the writer's file differs from the model"
+            "test decoding of the writer's file differs from the model"
         );
 
         for (mode, s) in crash_modes(seed) {
@@ -1627,7 +1618,7 @@ fn random_edits_match_model() {
     });
 }
 
-/// Reader differential: random manifests from the spec encoder, with random
+/// Reader differential: random manifests from the test encoder, with random
 /// nonces, recover to the model.
 #[test]
 fn reader_matches_model_on_spec_built_manifests() {
@@ -1647,12 +1638,12 @@ fn reader_matches_model_on_spec_built_manifests() {
         let nonce = rand_u64(&mut rng);
         let m = manifest_bytes_with_nonce(number, nonce, &edits);
         let fs = build_store(number, &m.bytes);
-        check_state(&recover_ok(&fs, "spec-built"), &model, "spec-built");
+        check_state(&recover_ok(&fs, "test-built"), &model, "test-built");
     });
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 3: torn tail.
+// Torn tail.
 // ---------------------------------------------------------------------------
 
 /// A power cut at every fs operation of one append, over many seeds and
@@ -1765,7 +1756,7 @@ fn final_record_flip_drops_only_that_edit() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 4: install protocol.
+// Install protocol.
 // ---------------------------------------------------------------------------
 
 /// An install: an optional old store (snapshot and edits in manifest 1),
@@ -1864,9 +1855,9 @@ impl Install {
 
 /// A power cut at every fs operation of the install, with both crash kinds
 /// and several power-loss images per cut: the old state or the new state,
-/// never neither, and the new state once `create` has returned `Ok`.
-/// This is the criterion 7 canary: without the `sync_dir` after the rename,
-/// or without the sync of `CURRENT.tmp`, the `Ok` case fails.
+/// never neither, and the new state once `create` has returned `Ok`. Without
+/// the `sync_dir` after the rename, or without the sync of `CURRENT.tmp`, the
+/// `Ok` case fails.
 fn exhaustive_install(case: &Install, name: &str) {
     let total = case.ops();
     for cut in 0..=total {
@@ -2003,7 +1994,7 @@ fn crash_cycles() {
         let got = recover_ok(&fs, "final");
         check_one_of(&got, &cands, "final");
     });
-    // Slice 031 (review L5): what the new knobs changed.
+    // What the audit knobs changed.
     eprintln!(
         "manifest_crash: knob firings: {}",
         audit_util::knob_firings()
@@ -2011,7 +2002,7 @@ fn crash_cycles() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 5: corruption before the tail, and `CURRENT`.
+// Corruption before the tail, and `CURRENT`.
 // ---------------------------------------------------------------------------
 
 /// A flipped byte anywhere before the final record (header included) is
@@ -2079,8 +2070,7 @@ fn current_naming_a_missing_manifest_is_corruption() {
     expect_corruption_untouched(&fs, "CURRENT names a missing manifest");
 }
 
-/// A wrong magic is corruption; an unknown version is another build's (slice
-/// FMT-A).
+/// A wrong magic is corruption; an unknown version is another build's.
 #[test]
 fn header_with_valid_checksum_but_bad_magic_or_version_is_refused() {
     let payloads = vec![
@@ -2106,8 +2096,7 @@ fn header_with_valid_checksum_but_bad_magic_or_version_is_refused() {
     }
 }
 
-/// Slice FMT-A (ruling 5): an authentic record of another type is another
-/// build's.
+/// An authentic record of another type is another build's.
 #[test]
 fn record_type_other_than_1_is_unsupported() {
     let snap = golden_snapshot();
@@ -2123,7 +2112,7 @@ fn record_type_other_than_1_is_unsupported() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 6: unknown tags, and malformed payloads with valid checksums.
+// Unknown tags, and malformed payloads with valid checksums.
 // ---------------------------------------------------------------------------
 
 /// Builds a manifest whose second record has payload `bad`, followed by a
@@ -2138,11 +2127,11 @@ fn with_bad_record(bad: Vec<u8>, last: bool) -> SimFs {
     build_store(9, &m.bytes)
 }
 
-/// Slice FMT-A: an unknown tag in an authentic record is another build's.
+/// An unknown tag in an authentic record is another build's.
 #[test]
 fn unknown_edit_tag_is_unsupported() {
-    // Slice 039: tags 6 and 7 are now known (`Identity`, `AddTable2`), and
-    // 8 (`AddTable3`): a malformed one is corruption.
+    // Tags 6, 7 and 8 are known (`Identity`, `AddTable2`, `AddTable3`): a
+    // malformed one is corruption.
     for tag in [0u8, 8, 0x80, 0xFF] {
         let mut alone = vec![tag];
         alone.extend_from_slice(&[0; 8]);
@@ -2165,8 +2154,8 @@ fn unknown_edit_tag_is_unsupported() {
 
 #[test]
 fn malformed_payload_is_corruption() {
-    // Slice 039: tables are added with tag 7 (tag 4 after an `Identity` is
-    // refused whatever follows it), so the cases use its fixed fields.
+    // Tables are added with tag 7 (tag 4 after an `Identity` is refused
+    // whatever follows it), so the cases use its fixed fields.
     let add_prefix = |level: u8| {
         let mut p = vec![7, level];
         put_u64(&mut p, 0x30);
@@ -2256,15 +2245,14 @@ fn failed_append_poisons_the_writer() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049a §4.4: tag 8 (`AddTable3`) in the spec encoder and in the
-// random edits. `rand_meta` and `rand_edit` are unchanged; these wrap them.
+// Tag 8 (`AddTable3`) in the test encoder and in the random edits: these wrap
+// `rand_meta` and `rand_edit`.
 // ---------------------------------------------------------------------------
 
-/// `m` as a valid tag 8 record (design 05 §2.4's validation): a random
-/// `bound_flags` with bounds that satisfy it, `entries = 0` (with both
-/// point sequences 0) one time in four, `rd_fragments >= 1`, `1 <=
-/// rd_min_seq <= rd_max_seq <= last_seq`, and `rd_covered` of 0, 1,
-/// `u64::MAX` or random.
+/// `m` as a valid tag 8 record (FORMAT.md section 3.3): a random
+/// `bound_flags` with bounds that satisfy it, `entries = 0` (with both point
+/// sequences 0) one time in four, `rd_fragments >= 1`, `1 <= rd_min_seq <=
+/// rd_max_seq <= last_seq`, and `rd_covered` of 0, 1, `u64::MAX` or random.
 fn as_tag8(rng: &mut SimRng, mut m: TableMeta, last_seq: Seq) -> TableMeta {
     let flags = rng.below(3) as u8;
     if rng.chance(1, 4) && flags != 0 {
@@ -2341,10 +2329,9 @@ fn rand_model8(rng: &mut SimRng, counter: &mut u64) -> Model {
     m
 }
 
-/// Slice 049a: the spec encoder's tag 8, read by `recover`: every
-/// `bound_flags`, `entries = 0`, `rd_covered` 0, 1 and `u64::MAX`, in the
-/// snapshot record and in an edit; and the writer's bytes for them equal
-/// the spec encoder's.
+/// The test encoder's tag 8, read by `recover`: every `bound_flags`, `entries
+/// = 0`, `rd_covered` 0, 1 and `u64::MAX`, in the snapshot record and in an
+/// edit; and the writer's bytes for them equal the test encoder's.
 #[test]
 fn tag8_records_round_trip() {
     let mut snap = golden_snapshot();
@@ -2387,7 +2374,7 @@ fn tag8_records_round_trip() {
 
     let built = manifest_bytes(5, &[snap.snapshot_tags(), edit.clone()]);
     let fs = build_store(5, &built.bytes);
-    check_state(&recover_ok(&fs, "spec encoder"), &want, "spec encoder");
+    check_state(&recover_ok(&fs, "test encoder"), &want, "test encoder");
 
     let fs = new_fs();
     let mut w = try_create(&fs, 6, &snap).unwrap_or_else(|e| panic!("create with tag 8: {e}"));
@@ -2404,8 +2391,8 @@ fn tag8_records_round_trip() {
     );
 }
 
-/// Slice 049a §4.4: [`crash_cycles`] with tag 8 tables in the snapshots and
-/// the edits. `GLUON_CRASH_SEEDS` seeds (20 in Small).
+/// [`crash_cycles`] with tag 8 tables in the snapshots and the edits.
+/// `GLUON_CRASH_SEEDS` seeds.
 #[test]
 fn crash_cycles_with_tag8() {
     for_each_seed("crash_cycles_with_tag8", |seed| {

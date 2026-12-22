@@ -1,15 +1,14 @@
-//! Slice 036 (DUR-3): the
-//! manifest rolls while the store is open. Acceptance 1, 2, 3, 6 and the
-//! speed report of 8; the crash and poison harness (4, 5) is
-//! `manifest_roll_crash.rs`.
+//! The manifest rolls while the store is open: its size stays bounded, a
+//! reopen reads little of it, no edit is lost, the option is validated, and a
+//! speed report. The crash and poison tests are in `manifest_roll_crash.rs`.
 //!
 //! Every store here runs over `TapFs` (`tests/manifest_roll_util`), which
 //! checks on every manifest operation that:
 //! - each edit leaves the manifest within `max(max_manifest_bytes, 2 × S) +
-//!   E` (S: the manifest file's length right after its creation, that is
-//!   its header, snapshot and carry record if any, per the slice's "Rulings
-//!   on review round 1", 1; E: the edit), and a roll starts only from a
-//!   manifest at least `max(max_manifest_bytes, 2 × S)` long;
+//!   E` (S: the manifest file's length right after its creation, that is its
+//!   header, snapshot and carry record if any; E: the edit), and a roll
+//!   starts only from a manifest at least `max(max_manifest_bytes, 2 × S)`
+//!   long;
 //! - at most two `MANIFEST-*` files exist when a roll creates one;
 //! - an edit goes only to the manifest `CURRENT` names, and each rolled
 //!   snapshot equals the version the acknowledged records build (no edit
@@ -19,9 +18,6 @@
 //! above `max_manifest_bytes` and above twice its **own** `S` (the bytes
 //! written when that file was created: header, record 0 and the carry
 //! record), not twice a snapshot of the live version.
-//!
-//! Before slice 036 nothing rolls: the bound fails at the first edit past
-//! 64 KiB, and every test that waits for a roll reports that none came.
 //!
 //! Sizes: `GLUON_ROLL_FLUSHES` overrides the 2,000 rounds (one flush each)
 //! of the size tests.
@@ -94,7 +90,7 @@ fn reopen_matches(sim: &SimFs, tap: &TapFs, m: &Model, o: &Options, ctx: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 6: validation
+// Validation
 
 /// `max_manifest_bytes` below 64 KiB is `InvalidArgument` at open, for a new
 /// store, an existing one, and a read-only open; 64 KiB and `u64::MAX` open.
@@ -197,7 +193,7 @@ fn tree(sim: &SimFs) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 1: bounded size
+// Bounded size
 
 /// Runs `n` rounds (write, flush, a compaction every 8) on a store with
 /// the 64 KiB bound in `mode`; with `inline_checks`, checks after every
@@ -239,12 +235,11 @@ fn assert_rolled(tap: &TapFs, min: usize, ctx: &str) {
     );
 }
 
-/// Acceptance 1, `Inline`: thousands of flushes and compactions keep the
-/// manifest within `max(64 KiB, 2 × S) + one edit` (S: header, snapshot and
-/// carry), at most two
-/// manifests exist and only during a roll (one after every call), every
-/// roll runs the slice's steps in order, and the store reopens to its
-/// model.
+/// `Inline`: thousands of flushes and compactions keep the manifest within
+/// `max(64 KiB, 2 × S) + one edit` (S: header, snapshot and carry), at most
+/// two manifests exist and only during a roll (one after every call), every
+/// roll runs its steps in order ([`REQUIRED_STEPS`]), and the store reopens
+/// to its model.
 #[test]
 fn bounded_manifest_inline() {
     let (sim, tap, model) = churn(Background::Inline, rounds(), 1, true);
@@ -256,8 +251,7 @@ fn bounded_manifest_inline() {
     reopen_matches(&sim, &tap, &model, &roll_opts(Background::Inline), "Inline");
 }
 
-/// Acceptance 1, `Threads`: the same bound and count with the flush and
-/// compaction workers.
+/// `Threads`: the same bound and count with the flush and compaction workers.
 #[test]
 fn bounded_manifest_threads() {
     let (sim, tap, model) = churn(Background::Threads, rounds(), 2, false);
@@ -272,11 +266,10 @@ fn bounded_manifest_threads() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: open cost
+// Open cost
 
-/// Acceptance 2: after a run that rolled, a reopen reads at most
-/// `max(64 KiB, 2 × S) + one edit` bytes of manifest (S: header, snapshot
-/// and carry) (counted by
+/// After a run that rolled, a reopen reads at most `max(64 KiB, 2 × S) + one
+/// edit` bytes of manifest (S: header, snapshot and carry) (counted by
 /// `TapFs` on every `MANIFEST-*` read).
 #[test]
 fn reopen_reads_at_most_the_bound() {
@@ -303,13 +296,12 @@ fn reopen_reads_at_most_the_bound() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 3: no lost edit
+// No lost edit
 
-/// Acceptance 3: with the `Threads` workers, a writer that flushes, and a
-/// second thread that compacts at the same time, under rolls: every
-/// acknowledged edit is in each rolled snapshot (`TapFs`) and in the
-/// reopened version, the table files are the version's, and nothing is
-/// kept unreferenced.
+/// With the `Threads` workers, a writer that flushes, and a second thread
+/// that compacts at the same time, under rolls: every acknowledged edit is in
+/// each rolled snapshot (`TapFs`) and in the reopened version, the table
+/// files are the version's, and nothing is kept unreferenced.
 #[test]
 fn no_lost_edit_with_concurrent_flushes_and_compactions() {
     let o = roll_opts(Background::Threads);
@@ -352,18 +344,15 @@ fn no_lost_edit_with_concurrent_flushes_and_compactions() {
     reopen_matches(&sim, &tap, &work.model, &o, "concurrent run");
 }
 
-/// Acceptance 3 ("no unreferenced table is kept") when a roll lands while
-/// a compaction's inputs await deletion: a pinned version holds an input,
-/// so the compaction installs its edit and waits (slice 029); flushes then
-/// roll the manifest, dropping the old manifest and the `RemoveTable` edit
-/// in it; `close` ends the wait with the inputs on disk (slice 030, F9).
-/// The next open must still know them dead: it deletes them and moves
-/// nothing to `lost/`.
+/// No unreferenced table is kept when a roll lands while a compaction's
+/// inputs await deletion: a pinned version holds an input, so the compaction
+/// installs its edit and waits; flushes then roll the manifest, dropping the
+/// old manifest and the `RemoveTable` edit in it; `close` ends the wait with
+/// the inputs on disk. The next open must still know them dead: it deletes
+/// them and moves nothing to `lost/`.
 ///
-/// This needs the roll to keep the proof the old manifest held (for
-/// example the carry record of `ManifestWriter::create_carrying`), which
-/// the slice's "whose only record is a snapshot" does not say; see the
-/// test report.
+/// So the roll must keep the proof the old manifest held: the carry record of
+/// `ManifestWriter::create_carrying`.
 #[test]
 fn roll_keeps_no_unreferenced_table_when_inputs_await_deletion() {
     let mut o = roll_opts(Background::Threads);
@@ -446,20 +435,18 @@ fn big_key(i: u32) -> Vec<u8> {
     k
 }
 
-/// Review round 1, ruling 1 (the reviewer's case, ported from their
-/// scratch test): a carry record much larger than the snapshot must not
-/// make every later edit roll.
+/// A carry record much larger than the snapshot must not make every later
+/// edit roll.
 ///
-/// `Threads`, `max_manifest_bytes` = 64 KiB. 80 puts of 1,000-byte keys,
-/// each flushed; all 80 deleted and flushed; a pinned version, and a
-/// compaction on a second thread whose 81 inputs then wait on the pin
-/// (slice 029). Small flushes follow until the manifest rolls: the new
-/// manifest carries the 81 inputs' proof (about 167 KB), with a snapshot
-/// of one small table. `S` counts the carry (ruling 1), so the next roll
-/// is due only past `2 × S`: the next 10 small flushes make at most one
-/// roll, every roll starts from a due manifest, and every edit leaves its
-/// manifest within `max(64 KiB, 2 × S) + one edit` (both checked by
-/// `TapFs`). With `S` the snapshot alone, each of the 10 flushes rolls to
+/// `Threads`, `max_manifest_bytes` = 64 KiB. 80 puts of 1,000-byte keys, each
+/// flushed; all 80 deleted and flushed; a pinned version, and a compaction on
+/// a second thread whose 81 inputs then wait on the pin. Small flushes follow
+/// until the manifest rolls: the new manifest carries the 81 inputs' proof
+/// (about 167 KB), with a snapshot of one small table. `S` counts the carry,
+/// so the next roll is due only past `2 × S`: the next 10 small flushes make
+/// at most one roll, every roll starts from a due manifest, and every edit
+/// leaves its manifest within `max(64 KiB, 2 × S) + one edit` (both checked
+/// by `TapFs`). With `S` the snapshot alone, each of the 10 flushes rolls to
 /// a new manifest of about 167 KB.
 #[test]
 fn large_carry_rolls_at_most_once_per_doubling() {
@@ -573,7 +560,7 @@ fn large_carry_rolls_at_most_once_per_doubling() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 8: speed report
+// Speed report
 
 fn bench_dir(name: &str) -> PathBuf {
     let d = env::var_os("GLUON_BENCH_DIR")
@@ -589,7 +576,7 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Acceptance 8 (a report, no bound), on `StdFs` under `GLUON_BENCH_DIR`:
+/// A report with no bound, on `StdFs` under `GLUON_BENCH_DIR`:
 ///
 /// - ns per roll at a version of about 1,000 tables: an `Inline` store
 ///   with compaction off flushes until it has rolled at 1,000 tables or
@@ -597,14 +584,13 @@ fn median(mut v: Vec<f64>) -> f64 {
 ///   it to the removal of the old manifest. Also `ManifestWriter::create`
 ///   of a 1,000-table snapshot alone (the install a roll reuses), median of
 ///   5.
-/// - open time at a 64 MiB manifest against after a roll: a store's
-///   manifest is replaced by one of the same version followed by about
-///   64 MiB of edits (tables added and removed again), then opened (the
-///   replay a 64 MiB bound allows, and what every open paid before this
-///   slice once the manifest grew that far); the open installs a
+/// - open time at a 64 MiB manifest against after a roll: a store's manifest
+///   is replaced by one of the same version followed by about 64 MiB of edits
+///   (tables added and removed again), then opened (the replay a 64 MiB bound
+///   allows, and what an open would pay without rolls); the open installs a
 ///   snapshot-only manifest, and a second open measures that.
 #[test]
-#[ignore = "slice 036 speed report: run alone, in release"]
+#[ignore = "speed report: run alone, in release"]
 fn roll_speed_report() {
     if cfg!(debug_assertions) {
         panic!("run the speed report with --release");

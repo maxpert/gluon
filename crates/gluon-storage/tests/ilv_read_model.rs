@@ -1,6 +1,5 @@
-//! Slice IL4 (design 06 revision 7, §I.3, §I.8 IL4): gets, `multi_get`,
-//! forward and reverse iterators and compaction inputs answer right on ILV
-//! tables, against a `BTreeMap` model.
+//! Gets, `multi_get`, forward and reverse iterators and compaction inputs
+//! answer right on interleaved (ILV) tables, against a `BTreeMap` model.
 //!
 //! - `boundary_fixture_reads`: one ILV table whose layout is fixed
 //!   (`tests/ilv_read_util`: a key page with no range between a carried

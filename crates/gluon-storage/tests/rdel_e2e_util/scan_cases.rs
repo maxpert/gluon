@@ -1,8 +1,9 @@
-//! Slice 049d §4.5 (scans and the trap, design 05 §5.4, §5.6, §5.7): the
-//! named tests of `tests/rdel_e2e_scan.rs`, shared with
-//! `tests/rdel_e2e_canary.rs` (`LevelFragsFromCursor`).
+//! Scans and iterators under range tombstones: the named tests of
+//! `tests/rdel_e2e_scan.rs`, shared with `tests/rdel_e2e_canary.rs`
+//! (`LevelFragsFromCursor`).
 //!
-//! Included by path beside `built.rs` and 049a's utilities:
+//! Included by path beside `built.rs` and the range-delete format
+//! utilities:
 //!
 //! ```ignore
 //! #[path = "rdel_e2e_util/scan_cases.rs"]
@@ -137,7 +138,8 @@ fn opts(shells: bool) -> Options {
 /// A fixed case: its name, its tables and its live keys.
 pub type TrapCase = (&'static str, Vec<Spec>, Vec<&'static [u8]>);
 
-/// The §5.7 fixed cases: `(name, specs, the live keys)`.
+/// The fixed cases of the trap (described in `rdel_e2e_scan.rs`): `(name,
+/// specs, the live keys)`.
 pub fn trap_cases() -> Vec<TrapCase> {
     vec![
         (
@@ -236,10 +238,10 @@ pub fn trap_cases() -> Vec<TrapCase> {
     ]
 }
 
-/// §4.5 the trap (§5.7), forward and reverse: each fixed case, Full and
-/// shell tables, under `max_open_files = 4`, by `scan`, whole walks with
-/// every pair of bounds, step patterns with direction switches inside the
-/// covered spans and at their edges, and random walks.
+/// The trap, forward and reverse: each fixed case, Full and shell tables,
+/// under `max_open_files = 4`, by `scan`, whole walks with every pair of
+/// bounds, step patterns with direction switches inside the covered spans
+/// and at their edges, and random walks.
 pub fn trap_cases_both_ways() {
     for (name, specs, live) in trap_cases() {
         for shells in [false, true] {
@@ -277,11 +279,11 @@ pub fn lazy_specs() -> Vec<Spec> {
     v
 }
 
-/// §4.5 laziness: a 100-key scan forward (and a 100-step reverse walk)
-/// loads every marked table its walk crosses, and no unmarked table it
-/// does not reach: tombstones are looked for only in marked tables. By
-/// the load counts, under `max_open_files = 4` with shell tables, after
-/// the cache is emptied.
+/// Laziness: a 100-key scan forward (and a 100-step reverse walk) loads
+/// every marked table its walk crosses, and no unmarked table it does not
+/// reach: tombstones are looked for only in marked tables. By the load
+/// counts, under `max_open_files = 4` with shell tables, after the cache
+/// is emptied.
 ///
 /// The walk forward from `d` returns `d0000..` up to the 100th live key,
 /// in L2 table 5 (`d05..`); it crosses marked tables 200, 201 and 202
@@ -361,8 +363,7 @@ pub fn laziness() {
     }
 }
 
-/// 1,500 disjoint fragments with 8-byte bounds (as 049a's `big_list`):
-/// columns of about 80 KiB.
+/// 1,500 disjoint fragments with 8-byte bounds: columns of about 80 KiB.
 pub fn big_frags() -> Vec<crate::rdel_fmt_util::Frag> {
     (0..1500u64)
         .map(|i| {
@@ -373,8 +374,8 @@ pub fn big_frags() -> Vec<crate::rdel_fmt_util::Frag> {
         .collect()
 }
 
-/// §4.5 charges: a `DbIter` positioned inside a level's covered span
-/// holds that level's `Arc<FragList>` (an entry-free L1 table of 1,500
+/// Charges: a `DbIter` positioned inside a level's covered span holds
+/// that level's `Arc<FragList>` (an entry-free L1 table of 1,500
 /// fragments) and counts it in the reader-held charge (the metadata
 /// share's live bytes), also after the table cache is emptied; once the
 /// iterator drops and the cache is emptied again, the live bytes return
@@ -423,8 +424,8 @@ pub fn held_list_is_charged() {
     );
 }
 
-/// §4.5 no tombstones anywhere: no span cursor is built, by `rd_static`
-/// false and the memtable flag clear — on a store of puts and deletes in
+/// No tombstones anywhere: no span cursor is built, by `rd_static` false
+/// and the memtable flag clear — on a store of puts and deletes in
 /// memtables and tables, while a scan and an iterator run. Then a range
 /// delete sets the memtable flag, and its flush sets `rd_static`.
 pub fn no_tombstones_no_span_cursor() {

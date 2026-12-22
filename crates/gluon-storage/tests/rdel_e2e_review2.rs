@@ -1,7 +1,8 @@
-//! Slice 049d, re-review (§10, "Re-review rulings", on `9c84d42`): the test
-//! gaps and the regression tests for M-A, M-B and L-D.
+//! Regression tests for the memory that range deletes take: a write that
+//! must wait for room, and a compaction's carry (the range tombstones it
+//! carries into its outputs), which borrows from the metadata share.
 //!
-//! - **Gap 1, `wait_for_memtables(admit)`** (decision 2, review 1's L1):
+//! - **A range batch waits for room** (`wait_for_memtables(admit)`):
 //!   `admit_waits_for_room_*`, `Threads`, every flush held at a gate in the
 //!   test's file system. A range batch whose entry charge fits the
 //!   memtables share's headroom but whose charge with its list growth does
@@ -11,48 +12,48 @@
 //!   memtable whose list it would grow, and lands on the new memtable's
 //!   empty list) and `_without_a_seal` (the current memtable is empty, so
 //!   the seal is a no-op).
-//! - **Gap 2, the borrow:** `carry_borrow_seen_during_inline_carries`:
-//!   default options, `Inline`, 50,000 disjoint range deletes in random
-//!   order (every L0 table spans the key space, so each inline compaction
-//!   carries every fragment so far); the store is sampled at every table
-//!   file create, append and sync, during the inline flushes and
-//!   compactions themselves. The metadata share rises above its level
-//!   before the write by more than a flush output can add (the carry's
-//!   borrow), and the background share and the total stay within their
+//! - **The borrow:** `carry_borrow_seen_during_inline_carries`: default
+//!   options, `Inline`, 50,000 disjoint range deletes in random order
+//!   (every L0 table spans the key space, so each inline compaction carries
+//!   every fragment so far); the store is sampled at every table file
+//!   create, append and sync, during the inline flushes and compactions
+//!   themselves. The metadata share rises above its level before the write
+//!   by more than a flush output can add (the carry's borrow), and the
+//!   background share and the total stay within their limits.
+//! - **The carry leaves the other jobs their room:**
+//!   `carry_leaves_flush_and_compaction_terms_free`: `Manual`; a compaction
+//!   held at its first output's create (its carry admitted, no builder yet)
+//!   while a flush runs beside it on another thread. At the hold the
+//!   background share holds only the carry's part, which must leave both
+//!   terms free (`limit - flush - compaction`, 0 at the defaults); sampled
+//!   during the flush, the background share and the total stay within their
 //!   limits.
-//! - **M-B (gap 3):** `carry_leaves_flush_and_compaction_terms_free`:
-//!   `Manual`; a compaction held at its first output's create (its carry
-//!   admitted, no builder yet) while a flush runs beside it on another
-//!   thread. At the hold the background share holds only the carry's part,
-//!   which must leave both terms free (`limit - flush - compaction`, 0 at
-//!   the defaults); sampled during the flush, the background share and the
-//!   total stay within their limits.
-//! - **L-D (gap 4):** `carry_admission_is_an_upper_bound_110k`: 110,000
-//!   disjoint fragments over many L0 tables, one compaction held at its
-//!   first output's create. The carry's charge then (background plus the
-//!   metadata share's rise) is at least the merged list's `memory_bytes()`
-//!   (the same list, built by the test), and the background share holds no
-//!   more than the share less the compaction's term (no unchecked growth
-//!   past what was admitted).
-//! - **M-A (guard):** `m_a_150k_disjoint_deletes_not_refused_*`: default
-//!   options, no snapshot, 150,000 disjoint range deletes in random order,
-//!   `Inline` and `Threads`: no write and no carry is refused (between
-//!   today's threshold, about 100k-120k, and the doubled one, about 200k).
-//! - **M-A message:** `l0_refusal_without_snapshot_names_its_cause`: a
-//!   refused L0 pick at the stop trigger with no snapshot held; the write's
-//!   `OverBudget` text does not blame a snapshot.
+//! - **The carry's admission is an upper bound:**
+//!   `carry_admission_is_an_upper_bound_110k`: 110,000 disjoint fragments
+//!   over many L0 tables, one compaction held at its first output's create.
+//!   The carry's charge then (background plus the metadata share's rise) is
+//!   at least the merged list's `memory_bytes()` (the same list, built by
+//!   the test), and the background share holds no more than the share less
+//!   the compaction's term (no unchecked growth past what was admitted).
+//! - **Many deletes, no refusal:**
+//!   `m_a_150k_disjoint_deletes_not_refused_*`: default options, no
+//!   snapshot, 150,000 disjoint range deletes in random order, `Inline` and
+//!   `Threads`: no write and no carry is refused (the limit is about
+//!   200,000).
+//! - **The refusal's message:**
+//!   `l0_refusal_without_snapshot_names_its_cause`: a refused L0 pick at
+//!   the stop trigger with no snapshot held; the write's `OverBudget` text
+//!   does not blame a snapshot.
 //!
-//! **Slice 049e (§5.10 and §13, ruling 2 amended: option B keeps 049d's
-//! whole-list carry and its refusal)** changed, keeping each intent: gap 2,
-//! M-B and L-D hold a snapshot below every delete (with none, the
-//! compaction into the bottom drops every floor and the carry these tests
-//! measure is gone); the M-A message also must not name 049e (§13.1). The
-//! M-A guard is unchanged: GC can only shorten its lists.
+//! The tests of the borrow, of the other jobs' room and of the admission
+//! hold a snapshot below every delete. Without one, the compaction into the
+//! bottom level drops the tombstones (nothing lies beneath), and the carry
+//! they measure is gone.
 //!
 //! Every body runs under a watchdog. Deterministic: fixed seeds for the
-//! orders (printed), gates instead of sleeps. One bounded wait remains in
-//! gap 1 ([`HOLD`]): it proves the batch blocks; a correct store passes
-//! whatever its length.
+//! orders (printed), gates instead of sleeps. One bounded wait remains, in
+//! `admit_waits_for_room_*` ([`HOLD`]): it proves the batch blocks; a
+//! correct store passes whatever its length.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_review2`.
 
@@ -515,8 +516,8 @@ fn merged_list(n: u64) -> FragList {
 }
 
 // ---------------------------------------------------------------------------
-// Gap 1: `wait_for_memtables(admit)` blocks a range batch the share cannot
-// take with its list growth
+// `wait_for_memtables(admit)` blocks a range batch the share cannot take
+// with its list growth
 
 /// How long a batch must stay blocked behind the closed gate to count as
 /// waiting. A store that applies the batch without waiting does so within
@@ -562,14 +563,14 @@ fn g1_first() -> Vec<Op> {
 /// share after `before` (each its own write).
 fn added(before: &[Op], ops: &[Op]) -> u64 {
     let fs = SimFs::new();
-    let db = open_ok(&fs, &g1_opts(Background::Manual), "gap 1 twin");
+    let db = open_ok(&fs, &g1_opts(Background::Manual), "twin");
     for op in before {
         db.write(&batch(std::slice::from_ref(op)), false)
-            .unwrap_or_else(|e| panic!("gap 1 twin: {e}"));
+            .unwrap_or_else(|e| panic!("twin: {e}"));
     }
     let was = db.memory_usage().memtables.live;
     db.write(&batch(ops), false)
-        .unwrap_or_else(|e| panic!("gap 1 twin: {e}"));
+        .unwrap_or_else(|e| panic!("twin: {e}"));
     db.memory_usage().memtables.live - was
 }
 
@@ -591,7 +592,7 @@ fn g1_charges() -> (u64, u64, u64) {
     (entry, fresh, grown)
 }
 
-/// Gap 1's two ways to the wait.
+/// The two ways to the wait.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Way {
     /// The batch's growth on the current memtable's list does not fit: it
@@ -603,15 +604,14 @@ enum Way {
     WithoutASeal,
 }
 
-/// Gap 1 (re-review test gap 1): `Threads`, flushes held at the gate. The
-/// batch of [`g1_batch`] meets a memtables share whose headroom is
-/// between its entry charge and its charge with the list growth on the
-/// list it lands on. It must wait for a flush: it is still blocked after
-/// [`HOLD`] with the gate closed (applied, the share would pass its
-/// limit). Once the gate opens it completes, and the share never passed
-/// its limit.
+/// `Threads`, flushes held at the gate. The batch of [`g1_batch`] meets a
+/// memtables share whose headroom is between its entry charge and its
+/// charge with the list growth on the list it lands on. It must wait for a
+/// flush: it is still blocked after [`HOLD`] with the gate closed (applied,
+/// the share would pass its limit). Once the gate opens it completes, and
+/// the share never passed its limit.
 fn admit_case(way: Way) {
-    let name = format!("gap 1: wait_for_memtables(admit), {way:?} (Threads)");
+    let name = format!("wait_for_memtables(admit), {way:?} (Threads)");
     watch(&name.clone(), Duration::from_secs(30), move |step| {
         let ctx = name.as_str();
         step.at("twin stores");
@@ -782,24 +782,23 @@ fn admit_waits_for_room_without_a_seal() {
 }
 
 // ---------------------------------------------------------------------------
-// Gap 2: the carry's borrow, seen during the inline carries
+// The carry's borrow, seen during the inline carries
 
-/// Gap 2 (re-review test gap 2, ruling on review 1's fix round, decision
-/// 1): default options (`Inline`), a snapshot taken after the puts and
-/// held below every delete (slice 049e, §5.10: with none, GC drops every
-/// floor at the bottom and the carry never needs to borrow), 50,000
+/// Default options (`Inline`), a snapshot taken after the puts and held
+/// below every delete (with none, the compaction into the bottom level
+/// drops the tombstones and the carry never needs to borrow), 50,000
 /// disjoint range deletes in random order (seed 49_042), each its own
-/// write. Every table
-/// file create, append and sync is sampled, so the inline flushes and
-/// compactions are seen as they run; before each write the test records
-/// the metadata share. The carry's borrow is a metadata charge: during
-/// some inline compaction the metadata share rises above its level before
-/// the write by more than a flush output adds (its list is at most the
-/// memtable cap, 256 KiB at the defaults). No sample sees the background
-/// share over its limit or the total over the budget; nothing is refused.
+/// write. Every table file create, append and sync is sampled, so the
+/// inline flushes and compactions are seen as they run; before each write
+/// the test records the metadata share. The carry's borrow is a metadata
+/// charge: during some inline compaction the metadata share rises above its
+/// level before the write by more than a flush output adds (its list is at
+/// most the memtable cap, 256 KiB at the defaults). No sample sees the
+/// background share over its limit or the total over the budget; nothing is
+/// refused.
 #[test]
 fn carry_borrow_seen_during_inline_carries() {
-    let name = "gap 2: the borrow during inline carries, 50,000 random deletes, defaults";
+    let name = "the borrow during inline carries, 50,000 random deletes, defaults";
     watch(name, Duration::from_secs(120), move |step| {
         let ctx = name;
         const N: u64 = 50_000;
@@ -811,7 +810,7 @@ fn carry_borrow_seen_during_inline_carries() {
         let _opener = Opener(Arc::clone(&probe));
         step.at("puts");
         spot_puts(&db, N, ctx);
-        // Slice 049e (§5.10): held to the end of the case.
+        // Held to the end of the case.
         let _snap = db.snapshot();
         step.at("range deletes (sampled)");
         probe.arm();
@@ -879,8 +878,7 @@ fn carry_borrow_seen_during_inline_carries() {
 }
 
 // ---------------------------------------------------------------------------
-// M-B (gap 3) and L-D (gap 4): a compaction held at its first output's
-// create, its carry admitted
+// A compaction held at its first output's create, its carry admitted
 
 /// `Manual`, default sizes otherwise; no triggered compaction (L0 holds up
 /// to 64 tables), so `compact()` is the only compaction.
@@ -907,27 +905,24 @@ fn l0_of_deletes(db: &Db, n: u64, seed: u64, every: u64, ctx: &str) {
     assert_eq!(db.shape().imms, 0, "{ctx}: fixture: no sealed memtable");
 }
 
-/// Gap 3, M-B: `Manual`. L0 holds 30,000 disjoint deletes (random order,
-/// seed 49_043) in 10 tables, and a sealed memtable waits for its flush
-/// (its list at the cap, and 2,000 puts). `compact()` runs on one thread
-/// and is held at its first output's create: its carry is admitted, no
-/// builder exists yet, and nothing else runs, so the background share
-/// holds the carry's part alone. That part must leave the flush term and
-/// the compaction term free (`limit - flush - compaction`, 0 at the
-/// defaults; whatever the carry needs beyond it is borrowed). Then the
-/// flush runs beside it on another thread (`run_background_once`); sampled
-/// at its table's create, appends and sync, and at the compaction's, the
-/// background share stays within its limit and the total within the
-/// budget.
+/// `Manual`. L0 holds 30,000 disjoint deletes (random order, seed 49_043)
+/// in 10 tables, and a sealed memtable waits for its flush (its list at the
+/// cap, and 2,000 puts). `compact()` runs on one thread and is held at its
+/// first output's create: its carry is admitted, no builder exists yet, and
+/// nothing else runs, so the background share holds the carry's part alone.
+/// That part must leave the flush term and the compaction term free (`limit
+/// - flush - compaction`, 0 at the defaults; whatever the carry needs
+/// beyond it is borrowed). Then the flush runs beside it on another thread
+/// (`run_background_once`); sampled at its table's create, appends and
+/// sync, and at the compaction's, the background share stays within its
+/// limit and the total within the budget.
 ///
-/// On `9c84d42` the carry's part is the flush term (1.52 MiB at the
-/// defaults). Whether the share also passes its limit then depends on the
-/// builders' actual use, which at these sizes stays far below their terms
-/// (each term counts 1.5 MiB of write buffer and fixed buffers no builder
-/// charges), so that part is a guard.
+/// That the share stays within its limit is a guard only: the builders'
+/// actual use at these sizes stays far below their terms (each term counts
+/// 1.5 MiB of write buffer and fixed buffers no builder charges).
 #[test]
 fn carry_leaves_flush_and_compaction_terms_free() {
-    let name = "gap 3 (M-B): a carry beside a concurrent flush (Manual)";
+    let name = "a carry beside a concurrent flush (Manual)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
         const N: u64 = 30_000;
@@ -938,8 +933,8 @@ fn carry_leaves_flush_and_compaction_terms_free() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
-        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
-        // (with none, the bottom drops every floor and nothing is carried).
+        // A snapshot below every delete keeps the carry (with none, the
+        // bottom drops the tombstones and nothing is carried).
         let _snap = db.snapshot();
         step.at("L0 tables of deletes");
         l0_of_deletes(&db, N, SEED, 3_000, ctx);
@@ -1024,7 +1019,7 @@ fn carry_leaves_flush_and_compaction_terms_free() {
         );
         assert!(
             at_hold.background.live <= free,
-            "{ctx}: M-B: the carry holds {} B of the background share, more than the {free} B \
+            "{ctx}: the carry holds {} B of the background share, more than the {free} B \
              its limit ({limit} B) leaves beside the flush term ({flush_term} B) and the \
              compaction term ({comp_term} B): a flush beside it may not have its term",
             at_hold.background.live
@@ -1047,28 +1042,26 @@ fn carry_leaves_flush_and_compaction_terms_free() {
     });
 }
 
-/// Gap 4, L-D: `Manual`, default sizes. L0 holds 110,000 disjoint deletes
-/// (random order, seed 49_044), in tables of 3,000. `compact()` is held at
-/// its first output's create: the carry's merged list is live and
-/// charged, no builder exists, nothing else runs. Its charge then (the
-/// background share plus the metadata share's rise since before
-/// `compact()`) is at least the merged list's `memory_bytes()` (the test
-/// builds the same list); and the background share holds at most its
-/// limit less the compaction's term: no growth past what was admitted
-/// went to the share unchecked. After the job every fragment is carried
-/// and the charge is gone.
+/// `Manual`, default sizes. L0 holds 110,000 disjoint deletes (random
+/// order, seed 49_044), in tables of 3,000. `compact()` is held at its
+/// first output's create: the carry's merged list is live and charged, no
+/// builder exists, nothing else runs. Its charge then (the background share
+/// plus the metadata share's rise since before `compact()`) is at least the
+/// merged list's `memory_bytes()` (the test builds the same list); and the
+/// background share holds at most its limit less the compaction's term: no
+/// growth past what was admitted went to the share unchecked. After the job
+/// every fragment is carried and the charge is gone.
 ///
-/// On `9c84d42` the merge's admission (`with_fence` of its columns) is
-/// below the list's `memory_bytes()` from about 105,000 such fragments
-/// (the fence grows a step there: at 110,000, 7,986,141 B admitted for
-/// 8,278,912 B; at 160,000, the reviewer's 11,616,138 B for 12,041,952
-/// B), and the difference is added to the background share by `set`, past
-/// the share less the builder's reserve. 110,000 is below the size whose
-/// carry `9c84d42` refuses (with `l0_stop_trigger` 64 the background
-/// share is 15.2 MB, and so is the borrow cap).
+/// The list's `memory_bytes()` is more than its columns with their fence
+/// (`with_fence`) from about 105,000 such fragments, where the fence grows
+/// a step: at 110,000, 8,278,912 B against 7,986,141 B. An admission of the
+/// columns alone would add the difference to the background share
+/// unchecked. 110,000 is small enough that the carry is not refused (with
+/// `l0_stop_trigger` 64 the background share is 15.2 MB, and so is the
+/// borrow cap).
 #[test]
 fn carry_admission_is_an_upper_bound_110k() {
-    let name = "gap 4 (L-D): carry admission, 110,000 fragments (Manual)";
+    let name = "carry admission, 110,000 fragments (Manual)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
         const N: u64 = 110_000;
@@ -1079,8 +1072,8 @@ fn carry_admission_is_an_upper_bound_110k() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
-        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
-        // whole (with none, the bottom drops every floor).
+        // A snapshot below every delete keeps the carry whole (with none,
+        // the bottom drops the tombstones).
         let _snap = db.snapshot();
         step.at("the merged list, built by the test");
         let list = merged_list(N);
@@ -1145,13 +1138,13 @@ fn carry_admission_is_an_upper_bound_110k() {
         r.unwrap_or_else(|e| panic!("{ctx}: compact: {e}"));
         assert!(
             charged >= mem,
-            "{ctx}: L-D: the carry is charged {charged} B (background {} B, metadata rise \
+            "{ctx}: the carry is charged {charged} B (background {} B, metadata rise \
              {rise} B) while its merged list holds {mem} B",
             at_hold.background.live
         );
         assert!(
             at_hold.background.live + comp_term <= limit,
-            "{ctx}: L-D: the carry holds {} B of the background share, past its {limit} B \
+            "{ctx}: the carry holds {} B of the background share, past its {limit} B \
              limit less the compaction's term ({comp_term} B): growth past the admission was \
              charged unchecked (the list's memory_bytes {mem} B, its columns with cols/8 {} B)",
             at_hold.background.live,
@@ -1177,18 +1170,17 @@ fn carry_admission_is_an_upper_bound_110k() {
 }
 
 // ---------------------------------------------------------------------------
-// M-A: the threshold guard and the refusal's message
+// The threshold guard and the refusal's message
 
-/// M-A guard: default options, no snapshot, 150,000 disjoint range deletes
-/// in random order (seed 49_045), each its own write, then `flush`. No
-/// write is refused and no carry is refused (the ruling's new
-/// `piece_bound` roughly doubles today's threshold of about 100k-120k),
-/// and every 100th delete's key reads as deleted, the key beside it as
-/// live. (`Inline` never refuses a write, as it does not wait on L0: there
-/// the refused carries show as `carry_refusals` and an L0 past its stop
+/// Default options, no snapshot, 150,000 disjoint range deletes in random
+/// order (seed 49_045), each its own write, then `flush`. No write is
+/// refused and no carry is refused (the limit is about 200,000), and every
+/// 100th delete's key reads as deleted, the key beside it as live.
+/// (`Inline` never refuses a write, as it does not wait on L0: there the
+/// refused carries show as `carry_refusals` and an L0 past its stop
 /// trigger.)
 fn m_a_case(mode: Background) {
-    let name = format!("M-A guard: 150,000 random disjoint deletes, defaults ({mode:?})");
+    let name = format!("150,000 random disjoint deletes, defaults ({mode:?})");
     watch(&name.clone(), Duration::from_secs(120), move |step| {
         let ctx = name.as_str();
         const N: u64 = 150_000;
@@ -1222,7 +1214,7 @@ fn m_a_case(mode: Background) {
         assert_eq!(
             refusals,
             0,
-            "{ctx} (seed {SEED}): M-A: {refusals} carries refused below the doubled threshold; \
+            "{ctx} (seed {SEED}): {refusals} carries refused below the limit; \
              {:?}",
             db.shape()
         );
@@ -1241,12 +1233,11 @@ fn m_a_150k_disjoint_deletes_not_refused_threads() {
     m_a_case(Background::Threads);
 }
 
-/// M-A change 2: `Manual`, no snapshot. A carry that can neither borrow
-/// nor fall back, so its L0 pick is refused under any of the carry rules
-/// (slice file §10, M-B conflict: (b) borrow first, evicting unpinned
-/// table-cache residents, else the background share less the compaction
-/// term; (c); (d) the borrow capped at one background share less the flush
-/// term's range-delete part; and the rules before it):
+/// `Manual`, no snapshot. A carry that can neither borrow nor fall back, so
+/// its L0 pick is refused. (A carry first borrows from the metadata share,
+/// evicting unpinned table-cache residents, up to one background share less
+/// the flush term's range-delete part. What it cannot borrow must fit the
+/// background share less the compaction term.) Here:
 ///
 /// - the metadata share is capped at 1 B (`metadata_limit`), so nothing can
 ///   be borrowed, even with every table evicted;
@@ -1263,7 +1254,7 @@ fn m_a_150k_disjoint_deletes_not_refused_threads() {
 /// a snapshot: none is held.
 #[test]
 fn l0_refusal_without_snapshot_names_its_cause() {
-    let name = "M-A message: L0 refusal with no snapshot held (Manual)";
+    let name = "message: L0 refusal with no snapshot held (Manual)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
         const N: u64 = 1_200;
@@ -1350,21 +1341,20 @@ fn l0_refusal_without_snapshot_names_its_cause() {
         eprintln!("{ctx} (seed {SEED}): L0 {l0}, refusals {refusals}: {r:?}");
         assert!(
             is_over_budget(&r),
-            "{ctx}: a write behind the refused L0 pick returns OverBudget (decision 3): {r:?}"
+            "{ctx}: a write behind the refused L0 pick returns OverBudget: {r:?}"
         );
         let Err(Error::OverBudget(msg)) = r else {
             unreachable!()
         };
         assert!(
             !msg.contains("while a snapshot holds them"),
-            "{ctx}: M-A: no snapshot is held, yet the refusal says the fragments are held by \
+            "{ctx}: no snapshot is held, yet the refusal says the fragments are held by \
              one: {msg:?}"
         );
-        // Slice 049e (§13.1): the refusal stays under option B, and its
-        // text no longer names 049e.
+        // The text is for a user: it must not hold this internal label.
         assert!(
             !msg.contains("049e"),
-            "{ctx}: the refusal's text still names 049e: {msg:?}"
+            "{ctx}: the refusal's text holds an internal label: {msg:?}"
         );
     });
 }

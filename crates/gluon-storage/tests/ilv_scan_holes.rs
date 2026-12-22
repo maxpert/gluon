@@ -1,5 +1,5 @@
-//! Slice IL7 (design 06 revision 7, §I.3.2 `fill_ck` and `fill_holes`,
-//! L4, §I.8 IL7): a forward scan that finds its key page in the cache.
+//! A forward scan over an interleaved table that finds its key page in the
+//! cache.
 //!
 //! The holes fixture (`tests/ilv_path_util::fx_holes`, `max_back` 4):
 //!
@@ -37,9 +37,8 @@
 //!   `[2, 7)`, then K0's `[0, 3)`), and a forward scan of the fixture held
 //!   as a shell reads one span `[2, 7)`.
 //!
-//! Ambiguity (written down, not decided here): what a `prev` after a
-//! `fill_ck` load does to the holes ("stepped back", §I.3.2) against "a
-//! reverse scan ... fills as a miss does"; no test steps back.
+//! Not tested: what a `prev` does to the holes after a load with a cached
+//! key page. No test steps back.
 //!
 //! Run: `cargo test -p gluon-storage --release --test ilv_scan_holes`.
 

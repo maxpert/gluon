@@ -1,27 +1,29 @@
-//! Fix F2: reads pin the current
-//! version without a mutex. Behavioural tests of the read path under a
-//! concurrent writer that forces flushes and compactions.
+//! Reads pin the current version without a mutex. Behavioural tests of the
+//! read path under a concurrent writer that forces flushes and compactions.
 //!
-//! - **Acceptance 2** (`readers_see_every_acked_write_and_never_go_back`):
-//!   one writer and 8 readers using `get`, `multi_get` and `scan`. Every
-//!   read sees every write acknowledged before it began, and no reader ever
-//!   sees an older state than one it has already seen.
-//! - **Ruling 5** (`snapshots_repeat_while_compactions_run`): snapshots
-//!   are taken and dropped while compactions run. A snapshot sees every
-//!   write acknowledged before `snapshot()` was called, and reading again at
-//!   a live snapshot (`get_at`, `scan_at`) gives an identical result. The
-//!   writer waits on the snapshot threads at two points, so that each one
-//!   rereads a snapshot 50+ writes after taking it, whatever the scheduling.
-//! - **Ruling 3** (`new_snapshots_see_acked_writes_under_compaction`): only
-//!   short-lived snapshots, so most compactions see none live and drop
-//!   every shadowed version. A snapshot that reads the visible seq outside
-//!   the snapshot-list lock can then register too late and miss a version.
-//!   That race needs the thread to be descheduled between two instructions,
-//!   so this test catches it only some of the time (about half the runs in
-//!   local trials). It never fails on correct code.
+//! - **Readers never go back**
+//!   (`readers_see_every_acked_write_and_never_go_back`): one writer and 8
+//!   readers using `get`, `multi_get` and `scan`. Every read sees every write
+//!   acknowledged before it began, and no reader ever sees an older state
+//!   than one it has already seen.
+//! - **Snapshots repeat** (`snapshots_repeat_while_compactions_run`):
+//!   snapshots are taken and dropped while compactions run. A snapshot sees
+//!   every write acknowledged before `snapshot()` was called, and reading
+//!   again at a live snapshot (`get_at`, `scan_at`) gives an identical
+//!   result. The writer waits on the snapshot threads at two points, so that
+//!   each one rereads a snapshot 50+ writes after taking it, whatever the
+//!   scheduling.
+//! - **New snapshots see acknowledged writes**
+//!   (`new_snapshots_see_acked_writes_under_compaction`): only short-lived
+//!   snapshots, so most compactions see none live and drop every shadowed
+//!   version. A snapshot that reads the visible seq outside the snapshot-list
+//!   lock can then register too late and miss a version. That race needs the
+//!   thread to be descheduled between two instructions, so this test catches
+//!   it only some of the time (about half the runs in local trials). It never
+//!   fails on correct code.
 //!
-//! Red status: today's mutex-based `pin` is correct, so these pass before
-//! and after F2. The red test for F2 is `tests/pin_nolock.rs`.
+//! A read path that pinned under a mutex would pass these tests too;
+//! `tests/pin_nolock.rs` checks that it takes none.
 //!
 //! # The model
 //!
@@ -51,8 +53,8 @@
 //!   in debug).
 //! - `GLUON_PIN_READERS`: reader threads (default 8; the snapshot test uses
 //!   at most 6).
-//! - `GLUON_PIN_QUICK_SNAPSHOTTERS`: threads in the ruling 3 test (default
-//!   4).
+//! - `GLUON_PIN_QUICK_SNAPSHOTTERS`: threads in the new-snapshots test
+//!   (default 4).
 //!
 //! Every failure names its seed, reader and the read that failed.
 
@@ -541,7 +543,7 @@ fn window(sh: &Shared, floor: u64, before: u64, after: u64) -> (u64, u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2
+// Readers never go back
 
 /// One read by reader `r`; returns its observations, or an error.
 fn one_read(sh: &Shared, rng: &mut SimRng) -> Result<(String, Obs), String> {
@@ -636,7 +638,7 @@ fn readers_see_every_acked_write_and_never_go_back() {
 }
 
 // ---------------------------------------------------------------------------
-// Ruling 5
+// Snapshots repeat
 
 struct Held {
     snap: Snapshot,
@@ -827,11 +829,11 @@ fn quick_snapshotters() -> usize {
     env_u64("GLUON_PIN_QUICK_SNAPSHOTTERS").unwrap_or(4) as usize
 }
 
-/// A tight loop: take a snapshot, read one hot key at it twice, drop it.
-/// The read must see every write acknowledged before `snapshot()` was
-/// called. Most of this loop's time is inside `snapshot()`, so it is the
-/// thread most likely to be descheduled between reading the visible seq
-/// and registering the snapshot, which is the race ruling 3 closes.
+/// A tight loop: take a snapshot, read one hot key at it twice, drop it. The
+/// read must see every write acknowledged before `snapshot()` was called.
+/// Most of this loop's time is inside `snapshot()`, so it is the thread most
+/// likely to be descheduled between reading the visible seq and registering
+/// the snapshot, which is the race this test looks for.
 fn quick_snapshotter(sh: &Shared, r: usize) {
     let mut rng = SimRng::new(sh.seed.wrapping_mul(1000).wrapping_add(900 + r as u64));
     let who = format!("quick snapshot thread {r}");
@@ -929,10 +931,10 @@ fn snapshots_repeat_while_compactions_run() {
     });
 }
 
-/// Ruling 3: `snapshot()` is atomic with respect to compaction. Only short
-/// lived snapshots run here, so that most compactions see no live snapshot
-/// and drop every shadowed version: a snapshot whose seq is read before a
-/// compaction but registered after it would miss a version it should see.
+/// `snapshot()` is atomic with respect to compaction. Only short lived
+/// snapshots run here, so that most compactions see no live snapshot and drop
+/// every shadowed version: a snapshot whose seq is read before a compaction
+/// but registered after it would miss a version it should see.
 #[test]
 fn new_snapshots_see_acked_writes_under_compaction() {
     for_each_seed("new_snapshots_see_acked_writes_under_compaction", |seed| {

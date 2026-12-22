@@ -1,5 +1,4 @@
-//! Slice 048a, acceptance §6.3: **differential** test of `Db::iter`
-//! against a versioned `BTreeMap` model.
+//! **Differential** test of `Db::iter` against a versioned `BTreeMap` model.
 //!
 //! Each seed runs a random workload of puts, deletes, batches, flushes,
 //! compactions (`compact`, `compact_all`, `Manual` steps), snapshots
@@ -19,22 +18,21 @@
 //! `GLUON_SIMD=scalar` runs in a child process
 //! ([`scalar_simd_child`]); this process runs the native level.
 //!
-//! **The reader cap (ruling B2):** parked iterators hold retired
-//! memtables (32 KiB memtables, `max_imms` 2), so `Db::iter` may refuse
-//! with `OverBudget` once what readers hold reaches the memtables share.
-//! Every `Db::iter` here goes through [`open_iter`]: on `OverBudget` at
-//! least one iterator must be parked (or, in `Manual`, sealed memtables be
-//! held); it drops the oldest parked iterator (or, with none parked, runs
-//! the pending `Manual` work) and retries. Once nothing is parked the
-//! retry must succeed. The events are counted and printed per seed; any
-//! other error fails the seed.
+//! **The reader cap:** parked iterators hold retired memtables (32 KiB
+//! memtables, `max_imms` 2), so `Db::iter` may refuse with `OverBudget` once
+//! what readers hold reaches the memtables share. Every `Db::iter` here goes
+//! through [`open_iter`]: on `OverBudget` at least one iterator must be
+//! parked (or, in `Manual`, sealed memtables be held); it drops the oldest
+//! parked iterator (or, with none parked, runs the pending `Manual` work) and
+//! retries. Once nothing is parked the retry must succeed. The events are
+//! counted and printed per seed; any other error fails the seed.
 //!
 //! **`scan` equals the iterator:** at random points, `Db::scan_at(snap,
 //! start, end, n)` equals the first `n` pairs of `iter(lower = start,
 //! upper = end)` at the same snapshot after `seek_to_first`.
 //!
-//! Seeds: `GLUON_ITER_DIFF_SEEDS` (default 50; Medium 1,000),
-//! `GLUON_ITER_DIFF_SEED=n` replays one. A failure names its seed.
+//! Seeds: `GLUON_ITER_DIFF_SEEDS` (default 50), `GLUON_ITER_DIFF_SEED=n`
+//! replays one. A failure names its seed.
 //!
 //! Run: `cargo test -p gluon-storage --release --test iter_diff`.
 
@@ -248,12 +246,12 @@ fn bounded(vm: &VModel, seq: Seq, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Pairs
 // ---------------------------------------------------------------------------
 // The reader cap
 
-/// `Db::iter(io)`, handling the reader cap (ruling B2). On `OverBudget`:
-/// at least one iterator is parked, or (`Manual`) sealed memtables are
-/// held; the oldest parked iterator is dropped (or, with none parked, the
-/// pending `Manual` work runs) and the call is retried. With nothing
-/// parked and nothing sealed, `OverBudget` fails the seed, as does any
-/// other error. `hits` counts the refusals.
+/// `Db::iter(io)`, handling the reader cap. On `OverBudget`: at least one
+/// iterator is parked, or (`Manual`) sealed memtables are held; the oldest
+/// parked iterator is dropped (or, with none parked, the pending `Manual`
+/// work runs) and the call is retried. With nothing parked and nothing
+/// sealed, `OverBudget` fails the seed, as does any other error. `hits`
+/// counts the refusals.
 fn open_iter<'a>(
     db: &'a Db,
     io: IterOptions<'_>,
@@ -634,13 +632,11 @@ fn scalar_simd_child() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.2: range deletes (new function only; the workload lives in
-// `rdel_e2e_util::iters`).
+// Range deletes (the workload lives in `rdel_e2e_util::iters`).
 
-/// §4.2: parked iterators across range deletes, flushes and compactions
-/// whose inputs carry fragments, stepped both ways; every observation
-/// equals the model at the iterator's sequence. Seeds as
-/// [`iterator_matches_the_model`].
+/// Parked iterators across range deletes, flushes and compactions whose
+/// inputs carry fragments, stepped both ways; every observation equals the
+/// model at the iterator's sequence. Seeds as [`iterator_matches_the_model`].
 #[test]
 fn iterator_with_range_deletes_matches_the_model() {
     for_each_seed(50, rdel_e2e_util::iters::parked_iterators);

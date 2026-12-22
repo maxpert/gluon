@@ -1,7 +1,6 @@
-//! Slice RPR-1, item 1: a flush and a compaction write their tables as
-//! `build-{n:016x}.gtb` and rename them, all together, right before the
-//! manifest edit that lists them. So `lost/` grows only when a process dies
-//! between a step's first rename and its edit.
+//! A flush and a compaction write their tables as `build-{n:016x}.gtb` and rename
+//! them, all together, right before the manifest edit that lists them. So `lost/`
+//! grows only when a process dies between a step's first rename and its edit.
 //!
 //! - [`no_cut_in_a_flush_grows_lost`], [`no_cut_in_a_compaction_grows_lost`]
 //!   and [`no_cut_in_a_flushing_open_grows_lost`]: the step is ended at every

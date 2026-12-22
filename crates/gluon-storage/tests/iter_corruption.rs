@@ -1,4 +1,4 @@
-//! Slice 048a, acceptance §6.4: **corruption** through `Db::iter`.
+//! **Corruption** through `Db::iter`.
 //!
 //! A store holding one L0 table (the `getpath_util::PathStore`
 //! construction) whose pages the test replaces under the open store
@@ -29,7 +29,7 @@
 //!   `Corruption` itself.
 //!
 //! [`fixtures_are_detected_by_scan`] checks each construction against
-//! `Db::scan` (green before the slice: it validates the fixtures).
+//! `Db::scan`, which must report it: it validates the fixtures.
 //!
 //! Run: `cargo test -p gluon-storage --release --test iter_corruption`.
 
@@ -55,8 +55,8 @@ use getcpu_util::reseal;
 use getpath_util::{Page, PathStore, inline_spec, mixed_spec};
 use iter_util::{Pairs, assert_pairs, show};
 
-/// `CONT_PREV` and `CONT_NEXT` in a key page's flags (`0x02`, design 04
-/// §1.3).
+/// `CONT_PREV` and `CONT_NEXT` in a key page's flags (`0x02`; FORMAT.md
+/// section 5.4).
 const CONT_PREV: u16 = 1 << 2;
 const CONT_NEXT: u16 = 1 << 3;
 
@@ -411,8 +411,8 @@ fn out_of_order_across_key_pages_is_corruption() {
     }
 }
 
-/// Fixture check (green before the slice): `Db::scan` reports each
-/// construction as `Corruption`, so each is detectable on the scan path.
+/// Fixture check: `Db::scan` reports each construction as `Corruption`, so
+/// each is detectable on the scan path.
 #[test]
 fn fixtures_are_detected_by_scan() {
     for d in damages() {

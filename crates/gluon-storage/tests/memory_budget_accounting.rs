@@ -1,4 +1,4 @@
-//! Slice 028 (one memory budget, phase 1), acceptance 2: accounting.
+//! The accounting of the memory budget.
 //!
 //! `memory_usage()` equals the sum of the structures' charges at random
 //! points of a mixed workload (puts, deletes, gets, scans, multi-gets,
@@ -10,32 +10,30 @@
 //! # The structures' charges, computed outside the engine
 //!
 //! - **Memtables.** Each insert is charged what `Memtable` charges it
-//!   (`memory_budget_util::insert_charge`, slice 016's estimate read from
-//!   the structure). The memtable and the sealed memtables always hold a
-//!   suffix of the writes, since flushes go oldest first and WAL replay
-//!   replays exactly the writes not yet flushed. So `memtables.live` must
-//!   be the charge of some suffix of the acknowledged writes, and the
-//!   suffix's start never moves back ([`Writes::check`]). This holds
-//!   whatever rule decides when the memtable switches. After `flush()` in
-//!   `Inline` and `Manual` modes it is exactly 0, and in `Manual` mode,
-//!   where only a background step, `flush`, `compact` or a reopen moves
-//!   data to tables, it is exactly the charge of every write since the
-//!   last check if none of those ran in between.
-//! - **Block cache.** `block_cache.live` is `Db::cache_usage()`, the
-//!   cache's own charge (slice 012).
+//!   (`memory_budget_util::insert_charge`, its estimate read from the
+//!   structure). The memtable and the sealed memtables always hold a suffix
+//!   of the writes, since flushes go oldest first and WAL replay replays
+//!   exactly the writes not yet flushed. So `memtables.live` must be the
+//!   charge of some suffix of the acknowledged writes, and the suffix's start
+//!   never moves back ([`Writes::check`]). This holds whatever rule decides
+//!   when the memtable switches. After `flush()` in `Inline` and `Manual`
+//!   modes it is exactly 0, and in `Manual` mode, where only a background
+//!   step, `flush`, `compact` or a reopen moves data to tables, it is exactly
+//!   the charge of every write since the last check if none of those ran in
+//!   between.
+//! - **Block cache.** `block_cache.live` is `Db::cache_usage()`, the cache's
+//!   own charge.
 //! - **Metadata.** For every live table of the store, a fresh `Table2::open`
-//!   gives the structures' charges, `resident_bytes()` (slice 040
-//!   re-baseline; it was v1's filter payload plus `index_memory_bytes`). The
-//!   share's live bytes must be at least their sum and at most
-//!   [`TABLE_SLACK`] plus the footer's two keys more per table, for what the
-//!   slice leaves open (the table and handle structs, the footer). With no
-//!   table it is 0. Checked whenever no background step can run: between
-//!   calls in `Inline` and `Manual` modes; in `Threads` mode after
-//!   `flush()` and `compact()`, retrying while a worker may still drop a
-//!   compaction's inputs ([`METADATA_RETRIES`]).
-//! - **Background.** No working buffer exists between calls in `Inline`
-//!   and `Manual` modes, so the share's live bytes are 0 there (assumption,
-//!   see the report); in `Threads` mode they stay within the limit.
+//!   gives the structures' charges, `resident_bytes()`. The share's live
+//!   bytes must be at least their sum and at most [`TABLE_SLACK`] plus the
+//!   footer's two keys more per table, for the table and handle structs and
+//!   the footer. With no table it is 0. Checked whenever no background step
+//!   can run: between calls in `Inline` and `Manual` modes; in `Threads` mode
+//!   after `flush()` and `compact()`, retrying while a worker may still drop
+//!   a compaction's inputs ([`METADATA_RETRIES`]).
+//! - **Background.** No working buffer exists between calls in `Inline` and
+//!   `Manual` modes, so the share's live bytes are 0 there; in `Threads` mode
+//!   they stay within the limit.
 //!
 //! Across a crash and reopen at a quiescent point (everything flushed and
 //! compacted) the metadata charge is the same: the ledger built up by
@@ -229,11 +227,11 @@ fn table_files(fs: &SimFs) -> Vec<(PathBuf, u64)> {
     out
 }
 
-/// `(tables, the sum of their structures' charges, the slack allowed)`.
-/// Slice 040 re-baseline: each live table opened on its own as a table v2
-/// (under its manifest identity) charges its `resident_bytes()` (filter and
-/// index pages, index level 0 and the fence); the slack per table is
-/// [`TABLE_SLACK`] plus the footer's two keys, which the table keeps.
+/// `(tables, the sum of their structures' charges, the slack allowed)`. Each
+/// live table opened on its own (under its manifest identity) charges its
+/// `resident_bytes()` (filter and index pages, index level 0 and the fence);
+/// the slack per table is [`TABLE_SLACK`] plus the footer's two keys, which
+/// the table keeps.
 fn table_charges(fs: &SimFs) -> (u64, u64, u64) {
     let afs: Arc<dyn Fs> = arc(fs);
     let ts = g3c_util::assert_store_v2(&afs, "metadata charges");
@@ -249,7 +247,7 @@ fn table_charges(fs: &SimFs) -> (u64, u64, u64) {
 }
 
 /// The I/O controller's state, charged to metadata at open while
-/// `adaptive_io` is on (slice 046, ruling 9).
+/// `adaptive_io` is on.
 fn control_charge(o: &Options) -> u64 {
     if o.adaptive_io {
         CONTROL_CHARGE as u64
@@ -258,9 +256,9 @@ fn control_charge(o: &Options) -> u64 {
     }
 }
 
-/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
-/// `SLOTS` x `SLOT_BYTES`), charged to metadata at open while the cache
-/// has a frame arena: `block_cache_bytes > 0` and `wire_frames`.
+/// The page cache's packed staging slots (`StagingSlots`, `SLOTS` x
+/// `SLOT_BYTES`), charged to metadata at open while the cache has a frame
+/// arena: `block_cache_bytes > 0` and `wire_frames`.
 fn staging_charge(o: &Options) -> u64 {
     if o.block_cache_bytes > 0 && o.wire_frames {
         (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
@@ -273,7 +271,7 @@ fn staging_charge(o: &Options) -> u64 {
 /// controller's, or why not.
 fn metadata_matches(u: &MemoryUsage, fs: &SimFs, o: &Options) -> Result<(), String> {
     let (n, tables, slack) = table_charges(fs);
-    // Slice 058: the controller's charge plus the staging slots'.
+    // The controller's charge plus the staging slots'.
     let control = control_charge(o) + staging_charge(o);
     let sum = tables + control;
     let live = u.metadata.live;
@@ -316,8 +314,8 @@ struct Run {
 impl Run {
     fn new(mode: Background, seed: u64) -> Self {
         let mut o = opts(mode);
-        // Slice 046: odd seeds run with the controller off, so its charge
-        // is checked both ways.
+        // Odd seeds run with the controller off, so its charge is checked
+        // both ways.
         o.adaptive_io = seed.is_multiple_of(2);
         let fs = SimFs::new();
         let db = open_sim(&fs, o.clone()).expect("open");
@@ -665,9 +663,8 @@ fn accounting_matches_the_charges_threads() {
 // ---------------------------------------------------------------------------
 // Metadata over its share
 
-/// Metadata may exceed its share in phase 1; then `over` is set and
-/// nothing else changes: writes, reads and the other shares go on as
-/// before (slice 029 adds the paging that enforces the share).
+/// Metadata may exceed its share; then `over` is set and nothing else
+/// changes: writes, reads and the other shares go on as before.
 ///
 /// The fixture: a 256 MiB budget whose cache takes all but 16 MiB of
 /// metadata, one entry per block (`block_bytes = 0`) and 200-byte keys,

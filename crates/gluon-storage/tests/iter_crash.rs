@@ -1,5 +1,5 @@
-//! Slice 048a, acceptance §6.6: **crash** cycles with long-lived readers,
-//! over `SimFs`, in `Manual` mode (deterministic; the `bg_crash` setting).
+//! **Crash** cycles with long-lived readers, over `SimFs`, in `Manual` mode
+//! (deterministic; the `bg_crash` setting).
 //!
 //! # The workload
 //!
@@ -33,10 +33,8 @@
 //! (`iter_util::named::every_cut_point_of_a_deferred_purge`), with each
 //! holder kind.
 //!
-//! Seeds: `GLUON_CRASH_SEEDS` (default 20; Medium 200),
-//! `GLUON_CRASH_SEED=n` replays one. A failure names its seed. Before the
-//! slice every seed hangs in its first compaction under a version pin
-//! (the hang guard fails it) or fails at `Db::iter`.
+//! Seeds: `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n` replays one.
+//! A failure names its seed.
 //!
 //! Run: `cargo test -p gluon-storage --release --test iter_crash`.
 
@@ -391,25 +389,25 @@ fn every_cut_point_of_a_deferred_purge_iterator() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds:
+// `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `iter_crash`: iterators across compactions whose inputs carry fragments.
+/// Iterators across compactions whose inputs carry fragments.
 #[test]
 fn range_deletes_iterators_across_carrying_compactions() {
     rdel_e2e_util::crash_cases::iterators_across_carrying_compactions();
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049e §5.7: compaction GC (new functions only; the cases live in
+// Compactions that drop what a range delete covers (the cases live in
 // `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
 // `GLUON_CRASH_SEED=n`.
 
 #[path = "rdel_gc_util/crash_cases.rs"]
 mod rdel_gc_crash;
 
-/// Slice 049e §5.7 `iter_crash`: iterators held across compactions that skip inputs (deferred, then purged).
+/// Iterators held across compactions that skip inputs (deferred, then
+/// purged).
 #[test]
 fn range_deletes_gc_iterators_across_skipping_compactions() {
     rdel_gc_crash::iterators_across_skipping_compactions();

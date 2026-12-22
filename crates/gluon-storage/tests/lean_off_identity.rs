@@ -1,20 +1,19 @@
-//! Slice 060 §0 item 5:
-//! with `lean_pages` false, every table is byte-identical to `main`'s.
+//! With `lean_pages` false, every table keeps the bytes it had before that
+//! option existed (the baseline).
 //!
 //! - **Builder level.** Each golden input of `g1_golden` and `g3a_golden`
-//!   that exists on `main`, built with `lean_pages: false`, equals `main`'s
-//!   frozen bytes: G1's page hashes in `tests/golden/gb2/<case>.txt` as
-//!   they are on `main`, the whole tables in `tests/golden/gtb2-v0/` (byte
-//!   copies taken at the red commit) and the per-page hash lists
+//!   that has baseline bytes, built with `lean_pages: false`, equals them:
+//!   the page hashes in `tests/golden/gb2/<case>.txt`, the whole tables in
+//!   `tests/golden/gtb2-v0/` and the per-page hash lists
 //!   `tests/golden/gtb2/g-cap.txt` and `g-large.txt`. No page has
-//!   `NO_VEND`. (The new `g-seq0` cases have no bytes on `main`, so they
-//!   are not here: review note of the red-commit brief.)
-//! - **Engine level** (`seq0_util/identity.rs`). A fixed script on
-//!   `SimFs` leaves every bottom entry with its original seq, no key page
-//!   with `NO_VEND`, and every table file byte-identical to what the same
-//!   script writes on `main` (XXH3-64 digests recorded at `83986c6`).
+//!   `NO_VEND`. (The `g-seq0` cases have no baseline bytes, so they are
+//!   not here.)
+//! - **Engine level** (`seq0_util/identity.rs`). A fixed script on `SimFs`
+//!   leaves every bottom entry with its original seq, no key page with
+//!   `NO_VEND`, and every table file byte-identical to what the same
+//!   script wrote at the baseline (XXH3-64 digests, checked in).
 //! - The same script with `lean_pages: true` differs from those digests (a
-//!   guard that the test can fail). Red until the slice is implemented.
+//!   guard that the test can fail).
 //!
 //! The `Seq0IgnoresOption` canary (zeroing with the option off) must fail
 //! the engine-level case (`seq0_canary.rs`).
@@ -73,7 +72,7 @@ fn no_no_vend(pages: &[PageBuf], keys: &[u32], ctx: &str) {
     }
 }
 
-/// G1's cases: `(file, input, writer numbers)`.
+/// The page cases of `g1_golden`: `(file, input, writer numbers)`.
 fn g1_cases() -> Vec<(&'static str, Model, BuilderConfig)> {
     let c0 = cfg(0, 0, 75, 128, 2);
     vec![
@@ -94,8 +93,8 @@ fn g1_cases() -> Vec<(&'static str, Model, BuilderConfig)> {
     ]
 }
 
-/// Builder level, pages: every G1 golden input at `lean_pages` false gives
-/// G1's checked-in page hashes, at every level.
+/// Builder level, pages: every golden input of `g1_golden` at `lean_pages`
+/// false gives its checked-in page hashes, at every level.
 #[test]
 fn builder_pages_equal_main_with_lean_off() {
     assert!(
@@ -113,7 +112,7 @@ fn builder_pages_equal_main_with_lean_off() {
                 assert_eq!(
                     xxh3(&r.pages[*p as usize], 0),
                     *h,
-                    "{ctx}: logical page {p} differs from main's gb2/{name}.txt"
+                    "{ctx}: logical page {p} differs from the golden gb2/{name}.txt"
                 );
             }
             no_no_vend(&r.pages, &key_page_numbers(&r.pages, r.group_pages), &ctx);
@@ -124,7 +123,7 @@ fn builder_pages_equal_main_with_lean_off() {
     }
 }
 
-/// G3a's whole-table cases.
+/// The whole-table cases of `g3a_golden`.
 fn g3a_cases() -> Vec<(&'static str, Model, BuilderConfig)> {
     let c0 = cfg(0, 0, 75, 128, 2);
     vec![
@@ -143,9 +142,9 @@ fn g3a_cases() -> Vec<(&'static str, Model, BuilderConfig)> {
     ]
 }
 
-/// Builder level, tables: every G3a whole-table input at `lean_pages`
-/// false equals its frozen copy in `gtb2-v0/`, at every level; G-cap and
-/// G-large equal their checked-in page hash lists.
+/// Builder level, tables: every whole-table input of `g3a_golden` at
+/// `lean_pages` false equals its checked-in copy in `gtb2-v0/`, at every
+/// level; G-cap and G-large equal their checked-in page hash lists.
 #[test]
 fn builder_tables_equal_main_with_lean_off() {
     for (name, m, c) in g3a_cases() {
@@ -159,7 +158,7 @@ fn builder_tables_equal_main_with_lean_off() {
             assert_eq!(bytes.len(), want.len(), "{ctx}: table length");
             if let Some(at) = bytes.iter().zip(&want).position(|(a, b)| a != b) {
                 panic!(
-                    "{ctx}: differs from main's gtb2-v0/{name}.gtb at page {} byte {:#05x}",
+                    "{ctx}: differs from the golden gtb2-v0/{name}.gtb at page {} byte {:#05x}",
                     at / PAGE_SIZE,
                     at % PAGE_SIZE
                 );
@@ -180,7 +179,7 @@ fn builder_tables_equal_main_with_lean_off() {
             assert_eq!(
                 xxh3(&pages[*p as usize], 0),
                 *h,
-                "{name}: logical page {p} differs from main's gtb2/{name}.txt"
+                "{name}: logical page {p} differs from the golden gtb2/{name}.txt"
             );
         }
     }

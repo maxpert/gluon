@@ -1,5 +1,4 @@
-//! Slice 016, requirement 2:
-//! a lookup or a range step writes no shared reference count.
+//! A lookup or a range step writes no shared reference count.
 //!
 //! # Why this is a source check
 //!
@@ -122,7 +121,7 @@ fn memtable_source_uses_no_reference_counting_skiplist_api() {
     }
     assert!(
         found.is_empty(),
-        "the memtable uses reference-counting skiplist APIs (requirement 2 asks for \
+        "the memtable uses reference-counting skiplist APIs (the read path needs \
          guard-scoped `base::SkipList` reads or an equivalent):\n{}",
         found.join("\n")
     );

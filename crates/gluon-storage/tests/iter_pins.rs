@@ -1,6 +1,5 @@
-//! Slice 048a, acceptance
-//! §6.1: **Part 1, long-lived read pins**, with `Db::pin_version` and with
-//! a `DbIter`, in each of `Inline`, `Threads` and `Manual`.
+//! **Long-lived read pins**, held with `Db::pin_version` and with a `DbIter`,
+//! in each of `Inline`, `Threads` and `Manual`.
 //!
 //! - **Self-deadlock gone** ([`self_deadlock_gone`]): a thread takes a
 //!   holder, then writes until three memtable switches, two flushes and a
@@ -10,41 +9,35 @@
 //!   drop and one background step, or `close`, delete them.
 //! - **Order** ([`purge_order`]): each deferred input's `remove` after the
 //!   synced manifest edit that drops it; oldest data first, one `sync_dir`
-//!   right after each of the purge's removes (slice RPR-1; before, one after
-//!   them all).
-//! - **No pin, no change** ([`no_pin_trace_is_unchanged`]): the `Fs` op
-//!   sequence of a fixed flush-and-compaction script equals the trace
-//!   recorded on `main`, its input deletes in slice RPR-1's order
-//!   (`iter_util/nopin_trace_*.txt`; re-record with
-//!   `GLUON_ITER_RECORD_TRACE=1`, only on `main`).
+//!   right after each of the purge's removes.
+//! - **No pin, no change** ([`no_pin_trace_is_unchanged`]): without a pin, the
+//!   `Fs` op sequence of a fixed flush-and-compaction script equals a recorded
+//!   trace (`iter_util/nopin_trace_*.txt`; re-record with
+//!   `GLUON_ITER_RECORD_TRACE=1`).
 //! - **Recovery**: deferred inputs at `Drop` without `close`, on a store
 //!   poisoned while they are deferred, and across a manifest roll; the next
 //!   open deletes them, the model holds.
 //! - **Purge failure**: a failed `remove` or `sync_dir` in the purge
 //!   poisons the store; the next open deletes the tables.
-//! - **Memtables** (P2): the flushed memtable's charge moves to the
-//!   reader-held charge; the ledger returns to the twin store's without
-//!   holders; a writer never waits on a held memtable.
-//! - **Cap** (P4) and **charge** (P3): `Db::iter` is `OverBudget` once
-//!   reader-held bytes reach the memtables share, changes nothing, and live
-//!   iterators keep working; an iterator's buffers appear in
-//!   `memory_usage()` and go on drop.
-//! - **Review rulings** (R1-R3): a pin dropped between a compaction's
-//!   two loads of the pin count ([`pin_dropped_between_the_loads`], at the
-//!   hidden hook point `entry_cache::Point::CompactionPinsChecked`) still
-//!   has its inputs deleted, with no step and no reopen; in `Threads` a
-//!   holder's drop alone purges ([`threads_purge_on_drop`]); a `next`
-//!   whose sources' buffers grew, landing or exhausting, is charged within
-//!   that `next` ([`hidden_growth`]).
+//! - **Memtables**: the flushed memtable's charge moves to the reader-held
+//!   charge; the ledger returns to the twin store's without holders; a writer
+//!   never waits on a held memtable.
+//! - **Cap** and **charge**: `Db::iter` is `OverBudget` once reader-held
+//!   bytes reach the memtables share, changes nothing, and live iterators
+//!   keep working; an iterator's buffers appear in `memory_usage()` and go on
+//!   drop.
+//! - **Edge cases**: a pin dropped between a compaction's two loads of the
+//!   pin count ([`pin_dropped_between_the_loads`], at the hidden hook point
+//!   `entry_cache::Point::CompactionPinsChecked`) still has its inputs
+//!   deleted, with no step and no reopen; in `Threads` a holder's drop alone
+//!   purges ([`threads_purge_on_drop`]); a `next` whose sources' buffers
+//!   grew, landing or exhausting, is charged within that `next`
+//!   ([`hidden_growth`]).
 //!
-//! Before the slice: a `VersionPin` case hangs (the compaction waits for
-//! the pin; the hang guard fails it after 10 s), and every `DbIter` case
-//! fails at `Db::iter` (the red stub returns an error).
-//!
-//! Not observable, so not tested here: "`tables_deleted` runs only after
-//! that `sync_dir`" (in-memory; the crash sweep in `iter_crash` catches a
-//! lost proof), and the spec's "`Stall` count of 0" (no public counter; a
-//! wait on a held memtable shows as the hang in
+//! Not observable, so not tested here: "`tables_deleted` runs only after that
+//! `sync_dir`" (in-memory; the crash sweep in `iter_crash` catches a lost
+//! proof), and that the `Stall` count stays 0 (no public counter; a wait on a
+//! held memtable shows as the hang in
 //! `writer_never_waits_on_a_held_memtable`).
 //!
 //! Run: `cargo test -p gluon-storage --release --test iter_pins`.
@@ -176,10 +169,10 @@ fn self_deadlock_gone(mode: Background, kind: PinKind) {
             let s = db.shape();
             let switches = logs.load(Ordering::SeqCst) - logs0;
             let built = tables.load(Ordering::SeqCst) - tables0;
-            // At least three switches, two flushes and a compaction (the
-            // spec's minimum); and more switches than `l0_stop_trigger`, so
-            // that in `Threads` a compaction worker blocked by the holder
-            // would stall this writer on L0.
+            // At least three switches, two flushes and a compaction; and more
+            // switches than `l0_stop_trigger`, so that in `Threads` a
+            // compaction worker blocked by the holder would stall this writer
+            // on L0.
             if switches >= SWITCHES && built >= 3 && s.tables.get(1).is_some_and(|&n| n > 0) {
                 break;
             }
@@ -348,8 +341,8 @@ fn purge_order(mode: Background, kind: PinKind) {
             );
             removes.push(rm);
         }
-        // Slice RPR-1: oldest data first (round 0's table, then round 1's), a
-        // `sync_dir` after each, and nothing else in between.
+        // Oldest data first (round 0's table, then round 1's), a `sync_dir`
+        // after each, and nothing else in between.
         assert!(
             removes.windows(2).all(|w| w[0] < w[1]),
             "{ctx}: inputs {inputs:x?} removed at {removes:?}, not oldest first"
@@ -456,8 +449,8 @@ fn drop_without_close(mode: Background, kind: PinKind) {
                 drop(it);
                 drop(db);
                 if mode != Background::Threads {
-                    // Decision 4: dropping the iterator does no I/O, and
-                    // Drop of the `Db` runs no purge.
+                    // Dropping the iterator does no I/O, and Drop of the `Db`
+                    // runs no purge.
                     assert_on_disk(&sim, &inputs, &format!("{ctx}: after Drop"));
                 }
             }
@@ -629,7 +622,7 @@ per_mode_kind!(purge_sync_dir_failure, |m, k| purge_failure(
 ));
 
 // ---------------------------------------------------------------------------
-// Memtables (P2)
+// Memtables
 
 per_mode_kind!(
     memtable_charge_moves,
@@ -702,7 +695,7 @@ fn ledger_returns_to_baseline_manual() {
 }
 
 // ---------------------------------------------------------------------------
-// Cap (P4)
+// Cap
 
 fn cap(mode: Background) {
     let ctx = format!("cap ({mode:?})");
@@ -778,7 +771,7 @@ fn cap(mode: Background) {
 per_mode!(cap_at_the_memtables_share, cap);
 
 // ---------------------------------------------------------------------------
-// Charge (P3)
+// Charge
 
 fn charge(mode: Background) {
     let ctx = format!("iterator charge ({mode:?})");
@@ -830,13 +823,12 @@ fn charge(mode: Background) {
 per_mode!(charge_of_an_iterator, charge);
 
 // ---------------------------------------------------------------------------
-// Review rulings R1, R2, R3
+// Edge cases of deferral and of the iterator's charge
 
-/// R1: the last long-lived pin is dropped after the compaction found its
-/// inputs pinned (its wait skipped) and before it decides whether to
-/// defer them. The inputs must still go, by the compaction's own purge,
-/// with no later step and no reopen: deferred, never leaked until the
-/// next open.
+/// The last long-lived pin is dropped after the compaction found its inputs
+/// pinned (its wait skipped) and before it decides whether to defer them. The
+/// inputs must still go, by the compaction's own purge, with no later step
+/// and no reopen: deferred, never leaked until the next open.
 ///
 /// The drop happens at the hidden hook point `CompactionPinsChecked`
 /// (`entry_cache::Point`, reached only with the entry cache on), on the
@@ -920,7 +912,7 @@ per_mode!(
     pin_dropped_between_the_loads
 );
 
-/// R3: in `Threads`, dropping the last holder of deferred inputs, with no
+/// In `Threads`, dropping the last holder of deferred inputs, with no
 /// background step, no flush or compaction and no `close`, has the worker
 /// purge them.
 fn threads_purge_on_drop(kind: PinKind) {
@@ -958,7 +950,7 @@ fn threads_purge_on_drop_iter() {
 /// The size of the hidden versions in [`hidden_growth`].
 const HIDDEN: usize = 1 << 20;
 
-/// R2: buffer growth during `next` is charged within that `next`.
+/// Buffer growth during `next` is charged within that `next`.
 ///
 /// One L0 table holds `a00..a19`, `m-key` and `z00..z19` (small values,
 /// under a snapshot), and, written after the snapshot, a 1 MiB version of

@@ -1,24 +1,23 @@
-//! Slice 050, item E: the block cache's `Priority::Meta`.
+//! The block cache's `Priority::Meta`.
 //!
 //! - **Admission:** a `Meta` entry is held as `Meta` while the shard's
 //!   `Meta` charge plus the entry stays within `meta_page_share` percent of
 //!   the shard.
 //! - **Above the share:** the oldest `Meta` entry is demoted to `Normal`,
-//!   evicting nothing, and then competes as `Normal`. Slice 055 (ruling 5
-//!   on its red tests): CLOCK's reference bit on the demoted entry is no
-//!   longer pinned; where it goes on the S3-FIFO queues is the
-//!   implementer's choice.
+//!   evicting nothing, and then competes as `Normal`. Where the demoted
+//!   entry goes on the S3-FIFO queues is not pinned.
 //! - **Protection:** `Protected`, `Normal` and `Low` inserts never evict
 //!   `Meta` entries.
-//! - **Carried over:** charges are `len + ENTRY_OVERHEAD`; `erase_files`
-//!   removes a table's `Meta` entries; 043's bypass counts `Meta` as
-//!   protected; `meta_usage` reports each shard's `Meta` charge.
+//! - **Accounting:** charges are `len + ENTRY_OVERHEAD`; `erase_files`
+//!   removes a table's `Meta` entries; the bypass of a full protected class
+//!   counts `Meta` as protected; `meta_usage` reports each shard's `Meta`
+//!   charge.
 //!
 //! One shard (`with_shares(_, 1, ..)`) makes the order observable.
 //!
-//! Not pinned (the spec does not settle it): what a `Meta` insert larger
-//! than the whole `Meta` share does (043 admits such a `Protected` entry
-//! as `Normal`); here only that the share holds.
+//! Not pinned: what a `Meta` insert larger than the whole `Meta` share does
+//! (such a `Protected` entry is admitted as `Normal`); here only that the
+//! share holds.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_cache`.
 
@@ -66,12 +65,10 @@ fn meta_is_admitted_within_its_share_and_charged_exactly() {
     assert!(held(&c, 1, 0) && held(&c, 1, 1));
 }
 
-/// Slice 055 (ruling 5 on its red tests): "above the share, the oldest
-/// `Meta` entry is demoted", restated without CLOCK's reference bit
-/// (where a demoted entry goes on the S3-FIFO queues is the
-/// implementer's choice). Each entry has a file of its own and a charge
-/// of its own, so `meta_usage` names the entry demoted and `file_usage`
-/// tells whether an entry is held without counting as a hit:
+/// Above the share, the oldest `Meta` entry is demoted (where it goes on
+/// the S3-FIFO queues is not pinned). Each entry has a file of its own and
+/// a charge of its own, so `meta_usage` names the entry demoted and
+/// `file_usage` tells whether an entry is held without counting as a hit:
 ///
 /// - past the share, the oldest `Meta` entry (none was hit) is demoted,
 ///   and a demotion evicts nothing;
@@ -155,9 +152,9 @@ fn other_priorities_never_evict_meta() {
     }
 }
 
-/// 043's bypass, with `Meta` counted as protected: a `Normal` insert that
-/// only evicting `Meta` entries would make room for is not kept, and
-/// evicts nothing.
+/// The bypass of a full protected class, with `Meta` counted as protected:
+/// a `Normal` insert that only evicting `Meta` entries would make room for
+/// is not kept, and evicts nothing.
 #[test]
 fn bypass_counts_meta_as_protected() {
     let c = cache();

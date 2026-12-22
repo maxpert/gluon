@@ -1,11 +1,10 @@
-//! Slice 059b §4 test 5:
-//! a crash test over the failed-job path, across seeds.
+//! A crash test over the failed-job path, across seeds.
 //!
-//! Per seed: a fork of slice 059's fixture (`verify_util`) with one
-//! flipped key-page byte in a seeded L1 table, at a seeded page; the mode
-//! rotates `Inline`, `Manual`, `Threads` by seed (the L0 triggers are set
-//! out of reach, so no background compaction runs beside the call). Then
-//! [`CYCLES`] cycles of:
+//! Per seed: a fork of the `verify_util` fixture with one flipped key-page
+//! byte in a seeded L1 table, at a seeded page; the mode rotates `Inline`,
+//! `Manual`, `Threads` by seed (the L0 triggers are set out of reach, so
+//! no background compaction runs beside the call). Then [`CYCLES`] cycles
+//! of:
 //!
 //! 1. open; the bad set is empty at open; every acknowledged write reads
 //!    back (the model);
@@ -26,8 +25,8 @@
 //! A final open checks the model. Every write is synced, so after any crash
 //! every acknowledged write must be there, with its value.
 //!
-//! Seeds: `GLUON_CRASH_SEEDS` (default 8; Small is at most 20),
-//! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed.
+//! Seeds: `GLUON_CRASH_SEEDS` (default 8), `GLUON_CRASH_SEED=n` replays
+//! one. Every failure names its seed.
 
 mod audit_util;
 mod bg_util;

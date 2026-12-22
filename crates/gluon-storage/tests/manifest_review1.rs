@@ -1,22 +1,21 @@
-//! Slice 004 (manifest), review round 1: regression tests for the findings
-//! and rulings in slice 004, "Review round 1
-//! rulings (binding)", decisions 7 to 10, and the amended `last_seq` rule.
+//! Regression tests for the manifest: forged and torn frames, the order of
+//! records, sequence-number rules in replay, and linear-time recovery.
 //!
-//! Each test is named after its finding. The file-format helpers below are a
-//! spec encoder for frame v1 (decision 7), written without looking at
-//! `manifest.rs`, plus an encoder for the old chained frame, which is used
-//! only to build forgeries.
+//! The file-format helpers below are an encoder of the format, written
+//! without looking at `manifest.rs`, plus an encoder for a frame whose
+//! checksums are chained from record to record, which is used only to build
+//! forgeries.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` sets the number of crash images per case
 //! (default 128, never fewer than 64), and `GLUON_CRASH_SEED=n` replays one
 //! image seed. A failure names its seed.
 //!
-//! Slice 039 re-baseline (design 03 §11.1): every snapshot starts with tag
-//! 6 `Identity`, and tables are tag 7 `AddTable2` (whole 4 KiB pages, a
-//! nonce, the writer's uuid and shard); the model carries the identity.
+//! Every snapshot starts with tag 6 `Identity`, and tables are tag 7
+//! `AddTable2` (whole 4 KiB pages, a nonce, the writer's uuid and shard); the
+//! model carries the identity.
 //!
-//! Timing: two tests bound wall-clock time (decision 7's linear scan and
-//! decision 8's linear replay). They run the work on a helper thread and
+//! Timing: two tests bound wall-clock time (the scan after a damaged frame
+//! and the replay, both linear). They run the work on a helper thread and
 //! fail as soon as the bound passes, so a quadratic implementation fails
 //! quickly instead of hanging. The bound is 2 s in release and generous in
 //! debug.
@@ -40,16 +39,16 @@ use gluon_storage::manifest::{
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 /// Manifest header length.
 const HDR: usize = 64;
-/// Frame v1: `u32 len, u8 type, 3 zero bytes, u64 index, u64 hcheck,
-/// u64 pcheck`.
+/// Record frame: `u32 len, u8 type, 3 zero bytes, u64 index, u64 hcheck, u64
+/// pcheck`.
 const FRAME: usize = 32;
 /// The nonce of hand-built manifests.
 const NONCE: u64 = 0x7265_7669_6577_2d31;
 /// Media sector.
 const SECTOR: usize = 512;
 
-/// The wall-clock bound of decisions 7 and 8 in release; debug builds get a
-/// generous one, since only release is specified.
+/// The wall-clock bound of the two timed tests in release; debug builds get a
+/// generous one.
 fn time_bound() -> Duration {
     if cfg!(debug_assertions) {
         Duration::from_secs(20)
@@ -59,7 +58,7 @@ fn time_bound() -> Duration {
 }
 
 // ---------------------------------------------------------------------------
-// Spec encoder: frame v1 (decision 7).
+// The encoder of the format.
 // ---------------------------------------------------------------------------
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
@@ -101,24 +100,24 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Tag 7 `AddTable2` (slice 039).
+    /// Tag 7 `AddTable2`.
     Add(u8, TableMeta),
     Remove(u8, u64),
-    /// Tag 6 `Identity` (slice 039).
+    /// Tag 6 `Identity`.
     Ident(Identity),
 }
 
 use Tag::{Add, Ident, LastSeq, LogNumber, NextFile, Remove};
 
-/// The identity of the fixed manifests (slice 039).
+/// The identity of the fixed manifests.
 const IDENT: Identity = Identity {
     store_uuid: *b"manifest-review1",
     origin_shard: 0,
     writer_epoch: 0,
 };
 
-/// A table of `1 + number` pages (slice 039: whole 4 KiB pages), with a
-/// nonce from its number.
+/// A table of `1 + number` pages (whole 4 KiB pages), with a nonce from its
+/// number.
 fn meta(number: u64, smallest: &[u8], largest: &[u8], min_seq: Seq, max_seq: Seq) -> TableMeta {
     TableMeta {
         number,
@@ -213,7 +212,7 @@ fn header(number: u64, nonce: u64) -> Vec<u8> {
     header_from(header_body(number, nonce))
 }
 
-/// A frame-v1 record: `len, type 1, 0 0 0, index, hcheck, pcheck, payload`.
+/// A record: `len, type 1, 0 0 0, index, hcheck, pcheck, payload`.
 fn record(index: u64, payload: &[u8], nonce: u64) -> Vec<u8> {
     let mut r = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
     r.extend_from_slice(&[1, 0, 0, 0]);
@@ -264,8 +263,8 @@ fn manifest(number: u64, edits: &[Vec<Tag>]) -> Built {
     manifest_nonce(number, NONCE, edits)
 }
 
-/// Strictly parses a frame-v1 manifest the writer produced: the nonce and
-/// `(start, end)` of each record.
+/// Strictly parses a manifest the writer produced: the nonce and `(start,
+/// end)` of each record.
 fn parse(b: &[u8], ctx: &str) -> (u64, Vec<(usize, usize)>) {
     assert!(b.len() >= HDR, "{ctx}: shorter than a header");
     let number = get_u64(b, 0x10);
@@ -273,7 +272,7 @@ fn parse(b: &[u8], ctx: &str) -> (u64, Vec<(usize, usize)>) {
     assert_eq!(
         &b[..HDR],
         &header(number, nonce)[..],
-        "{ctx}: header is not frame-v1 byte-exact"
+        "{ctx}: header is not byte-exact"
     );
     let mut pos = HDR;
     let mut recs = Vec::new();
@@ -285,7 +284,7 @@ fn parse(b: &[u8], ctx: &str) -> (u64, Vec<(usize, usize)>) {
         assert_eq!(
             &b[pos..end],
             &record(recs.len() as u64, &b[pos + FRAME..end], nonce)[..],
-            "{ctx}: record {} at {pos} is not frame-v1 byte-exact",
+            "{ctx}: record {} at {pos} is not byte-exact",
             recs.len()
         );
         recs.push((pos, end));
@@ -294,9 +293,9 @@ fn parse(b: &[u8], ctx: &str) -> (u64, Vec<(usize, usize)>) {
     (nonce, recs)
 }
 
-/// A record in the old chained format (`u32 len, u8 type, 3 zero bytes,
-/// u64 checksum` over len, type and payload, seeded with `prev`), and its
-/// checksum. Used only to build forgeries.
+/// A record in a chained format the engine does not read (`u32 len, u8 type,
+/// 3 zero bytes, u64 checksum` over len, type and payload, seeded with
+/// `prev`), and its checksum. Used only to build forgeries.
 fn old_record(payload: &[u8], prev: u64) -> (Vec<u8>, u64) {
     let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
     let ck = xxh3_parts(&[&len, &[1], payload], prev);
@@ -323,7 +322,7 @@ struct Model {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
-    /// Slice 039: the store's identity.
+    /// The store's identity.
     identity: Identity,
 }
 
@@ -585,14 +584,15 @@ fn within<T: Send + 'static>(
 }
 
 // ---------------------------------------------------------------------------
-// Finding: a torn append whose keys are crafted reads as Corruption.
+// A torn append whose keys hold crafted frames is a torn tail, not
+// Corruption.
 // ---------------------------------------------------------------------------
 
-/// Frames an attacker can put in a key: old-format chained pairs and
-/// seed-0 records (what defeated the old scan), and the best frame-v1
-/// forgeries without the nonce: indexes at and just past the torn record's,
-/// hashed with guessed nonces. A guess equal to the real nonce is left out:
-/// an attacker who knows it is out of scope.
+/// Frames an attacker can put in a key: chained pairs and seed-0 records
+/// (which would defeat a scan that ignores the nonce), and the best forgeries
+/// without the nonce: indexes at and just past the torn record's, hashed with
+/// guessed nonces. A guess equal to the real nonce is left out: an attacker
+/// who knows it is out of scope.
 fn forged_frames(real_nonce: u64, number: u64, torn_index: u64) -> Vec<u8> {
     let p = payload(&[LogNumber(0x41)]);
     let mut b = Vec::new();
@@ -603,7 +603,7 @@ fn forged_frames(real_nonce: u64, number: u64, torn_index: u64) -> Vec<u8> {
     b.extend_from_slice(&r1);
     b.extend_from_slice(&r2);
     b.extend_from_slice(&old_record(&p, 0).0);
-    // Frame v1 with guessed nonces.
+    // The real frame with guessed nonces.
     let guesses = [0, 1, u64::MAX, SEED_FILE, number, NONCE, torn_index];
     for g in guesses.into_iter().filter(|&g| g != real_nonce) {
         for idx in torn_index..torn_index + 3 {
@@ -707,7 +707,7 @@ fn crafted_key_torn_append_never_reads_as_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding: one zeroed sector silently drops many acknowledged edits.
+// One zeroed sector must not silently drop many acknowledged edits.
 // ---------------------------------------------------------------------------
 
 /// Writes a snapshot whose table key has `pad` bytes, then small edits until
@@ -801,7 +801,7 @@ fn zeroed_sector_mid_file_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 7's accepted limitation: a destroyed final header is a torn tail.
+// A known limit: a destroyed final header is a torn tail.
 // ---------------------------------------------------------------------------
 
 fn tail_edits() -> Vec<Vec<Tag>> {
@@ -849,7 +849,7 @@ fn destroyed_final_record_header_is_a_torn_tail() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 7 (a): an intact header with a damaged body and bytes after it.
+// An intact header with a damaged body and bytes after it.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -896,8 +896,8 @@ fn header_intact_damaged_record_with_bytes_after_it_is_corruption() {
     expect_corruption(&build_store(9, &b), "record 2 payload damaged");
 }
 
-/// Order is enforced by `index` (decision 7): records swapped, duplicated or
-/// skipped, with valid frames, are `Corruption` when more bytes follow.
+/// Order is enforced by `index`: records swapped, duplicated or skipped, with
+/// valid frames, are `Corruption` when more bytes follow.
 #[test]
 fn records_out_of_order_are_corruption() {
     let edits = vec![
@@ -951,7 +951,7 @@ fn record_from_another_manifest_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding: the damage scan is quadratic. Decision 7 (b) is linear.
+// The scan after a damaged record is linear in the file's length.
 // ---------------------------------------------------------------------------
 
 /// 2 MiB of frame-like garbage after a record whose frame is destroyed: the
@@ -981,9 +981,9 @@ fn hostile_tail_scan_is_linear() {
         old.extend_from_slice(&[1, 0, 0, 0]);
         put_u64(&mut old, rng.next_u64());
     }
-    // Frame-v1 lookalikes at every 32 bytes: type 1, zero bytes, increasing
-    // indexes past the damaged record, 1 MiB payloads, hashed without the
-    // nonce.
+    // Lookalikes of the real frame at every 32 bytes: type 1, zero bytes,
+    // increasing indexes past the damaged record, 1 MiB payloads, hashed
+    // without the nonce.
     let mut v1 = Vec::with_capacity(TAIL);
     let mut idx = 4;
     while v1.len() < TAIL {
@@ -1006,7 +1006,7 @@ fn hostile_tail_scan_is_linear() {
         i += 16;
     }
 
-    for (what, tail) in [("old-format", old), ("frame-v1", v1), ("mixed", mixed)] {
+    for (what, tail) in [("chained", old), ("lookalike", v1), ("mixed", mixed)] {
         let mut b = base.clone();
         b.extend_from_slice(&tail[..TAIL]);
         let fs = build_store(9, &b);
@@ -1022,7 +1022,7 @@ fn hostile_tail_scan_is_linear() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding: replay clones the state per edit. Decision 8: linear replay.
+// Replay is linear: it does not clone the state per edit.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1054,10 +1054,11 @@ fn replay_of_100k_one_table_edits_is_linear() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 9: sequence bounds.
+// Sequence bounds.
 // ---------------------------------------------------------------------------
 
-/// Edits that break decision 9, after `base_snapshot` (`last_seq` 100).
+/// Edits that break the sequence-number rules of replay, after
+/// `base_snapshot` (`last_seq` 100).
 fn seq_violations() -> Vec<(&'static str, Vec<Tag>)> {
     vec![
         ("LastSeq MAX_SEQ + 1", vec![LastSeq(MAX_SEQ + 1)]),
@@ -1179,7 +1180,7 @@ fn writer_refuses_seq_bounds_violations() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 10: an append error propagates and poisons the writer.
+// An append error propagates and poisons the writer.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1380,7 +1381,7 @@ fn append_error_propagates_and_poisons_the_writer() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 10: empty levels are skipped in snapshots.
+// Empty levels are skipped in snapshots.
 // ---------------------------------------------------------------------------
 
 /// Tables only at L0, with empty levels after it (up to L6, and far past
@@ -1427,7 +1428,7 @@ fn empty_high_levels_are_skipped_in_the_snapshot() {
 }
 
 // ---------------------------------------------------------------------------
-// The amended `last_seq` rule (ruling on decision 5).
+// `last_seq` within an edit and across edits.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1480,7 +1481,7 @@ fn last_seq_net_decrease_across_edits_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 7: the nonce.
+// The nonce.
 // ---------------------------------------------------------------------------
 
 /// `SimFs::nonce` is deterministic: two fresh file systems give the same
@@ -1570,8 +1571,8 @@ fn any_nonce_value_is_accepted() {
     }
 }
 
-/// Header bytes 0x24..0x38 stay zero (decision 7 with decision 2). Slice
-/// FMT-A: 0x20..0x24 are bits a reader may ignore.
+/// Header bytes 0x24..0x38 stay zero. 0x20..0x24 are bits a reader may
+/// ignore.
 #[test]
 fn header_bytes_after_the_nonce_must_be_zero() {
     let p = vec![payload(&base_snapshot())];
@@ -1601,7 +1602,7 @@ fn header_checksum_covers_the_nonce() {
     expect_corruption(&build_store(9, &b), "nonce changed under the old checksum");
 }
 
-/// Frame offsets used above are those of decision 7.
+/// The frame offsets used above are the format's.
 #[test]
 fn frame_constants_match_decision_7() {
     let r = record(5, b"ab", 9);

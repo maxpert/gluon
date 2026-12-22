@@ -1,8 +1,8 @@
-//! Slice 059b review 1, M1 (§9): `Inline`, the default mode, applies the
-//! stop-trigger refusal too. With L0 at its stop trigger and an L0 pick that
-//! includes an isolated table, a write returns the §2.4 `Corruption` (naming
-//! the table as `{n:016x}` and saying `gluon-fsck --repair`) before its
-//! append, and L0 stays bounded.
+//! `Inline`, the default mode, refuses writes at the stop trigger as
+//! `Threads` does. With L0 at its stop trigger and an L0 pick that includes
+//! an isolated table, a write returns `Corruption` (naming the table as
+//! `{n:016x}` and saying `gluon-fsck --repair`) before its append, and L0
+//! stays bounded.
 //!
 //! The store (`isolate_review1_util`): [`KEYS`] keys in several L1 tables;
 //! the middle L1 table rots one key page at rest. Every batch the tests
@@ -11,14 +11,12 @@
 //! compaction trigger, 2) reads the bad page and isolates the table; every
 //! later L0 pick is refused, so only the stop trigger (4) can hold L0.
 //!
-//! - [`writes_alone_keep_l0_bounded`]: writes only. Each memtable that
-//!   fills is flushed by the write that finds it full (`Inline`), so L0
-//!   grows one table per memtable. L0 never passes the stop trigger; a
-//!   write is refused with the §2.4 error once L0 is at it, and again
-//!   after.
-//! - [`flush_to_stop_then_write_is_refused`]: writes and flushes until L0
-//!   is at the stop trigger (each flush succeeds, ruling 5), then a write
-//!   is refused.
+//! - [`writes_alone_keep_l0_bounded`]: writes only. Each memtable that fills
+//!   is flushed by the write that finds it full (`Inline`), so L0 grows one
+//!   table per memtable. L0 never passes the stop trigger; a write is
+//!   refused with that error once L0 is at it, and again after.
+//! - [`flush_to_stop_then_write_is_refused`]: writes and flushes until L0 is
+//!   at the stop trigger (each flush succeeds), then a write is refused.
 //!
 //! Both then read every acknowledged write back, `close`, and a reopen
 //! holds every acknowledged write.
@@ -75,14 +73,15 @@ fn setup(fs: &SimFs) -> (TableInfo, String) {
     let (p, rot) = rot_key_page(fs, &t, 0.5);
     let (lo, hi) = index_range(&t);
     let ctx = format!(
-        "M1 (Inline): {rot:?}: key page {p} of L1 table {} (keys {lo}..={hi}), stop trigger \
+        "Inline: {rot:?}: key page {p} of L1 table {} (keys {lo}..={hi}), stop trigger \
          {STOP}",
         t.name
     );
     (t, ctx)
 }
 
-/// The §2.4 refusal: `Corruption`, naming `t` and `gluon-fsck --repair`.
+/// The refusal of a write at the stop trigger: `Corruption`, naming `t` and
+/// `gluon-fsck --repair`.
 #[track_caller]
 fn assert_refusal(e: &Error, t: &TableInfo, ctx: &str) {
     assert!(is_corruption(e), "{ctx}: want Corruption, got {e:?}");
@@ -132,16 +131,14 @@ fn reads_close_reopen(fs: &SimFs, db: Db, model: &Model, o: &Options, ctx: &str)
 ///
 /// - L0 never holds more than the stop trigger's tables (checked before
 ///   and after every write);
-/// - a write is refused, with the §2.4 error, and L0 is then at the stop
+/// - a write is refused, with that `Corruption`, and L0 is then at the stop
 ///   trigger (not below: before it every write succeeds);
 /// - a second write is refused the same way, and L0 does not move;
 /// - the table is in the bad set, at L1;
 /// - reads, `close` and a reopen hold every acknowledged write.
-///
-/// Today `Inline` never applies the refusal: L0 grows past the trigger.
 #[test]
 fn writes_alone_keep_l0_bounded() {
-    guarded("M1, writes alone", writes_alone_body);
+    guarded("Inline, writes alone", writes_alone_body);
 }
 
 /// Enough batches to fill about 12 memtables (each ~17 batches): three
@@ -205,15 +202,13 @@ fn writes_alone_body() {
     reads_close_reopen(&fs, db, &model, &o, &ctx);
 }
 
-/// Writes and flushes (each flush succeeds: a flush never waits on L0,
-/// ruling 5) until L0 is at the stop trigger, then a write is refused with
-/// the §2.4 error, twice, L0 stays at the stop trigger, and reads, `close`
+/// Writes and flushes (each flush succeeds: a flush never waits on L0) until
+/// L0 is at the stop trigger, then a write is refused with `Corruption`
+/// naming the table, twice, L0 stays at the stop trigger, and reads, `close`
 /// and a reopen hold every acknowledged write.
-///
-/// Today `Inline` never applies the refusal: the write succeeds.
 #[test]
 fn flush_to_stop_then_write_is_refused() {
-    guarded("M1, flush to the stop trigger", flush_to_stop_body);
+    guarded("Inline, flush to the stop trigger", flush_to_stop_body);
 }
 
 fn flush_to_stop_body() {

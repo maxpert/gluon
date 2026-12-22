@@ -1,11 +1,9 @@
-//! Slice 016, requirement 2
-//! and the ruling: the memtable reads under epoch guards
-//! scoped to one call. No guard outlives a read call, so the calling thread
-//! is not pinned after `insert`, `get`, `iter`, `range`, or between two
-//! `next` calls on an iterator (including across refills, the end of the
-//! stream, and after the memtable is dropped). A guard held across calls
-//! would stall epoch reclamation for every other user of the default
-//! collector.
+//! The memtable reads under epoch guards scoped to one call. No guard
+//! outlives a read call, so the calling thread is not pinned after
+//! `insert`, `get`, `iter`, `range`, or between two `next` calls on an
+//! iterator (including across refills, the end of the stream, and after the
+//! memtable is dropped). A guard held across calls would stall epoch
+//! reclamation for every other user of the default collector.
 
 use std::sync::Arc;
 

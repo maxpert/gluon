@@ -1,21 +1,20 @@
-//! Slice RPR-1: what open and
-//! compaction leave behind. One section per item.
+//! What open and compaction leave behind.
 //!
-//! - **Item 1** ([`the_only_copy_stays_in_lost`]): what the clean-up must
-//!   never delete. Its bound on `lost/` waits for a ruling: an unfinished
-//!   table and a finished one that lost its footer look the same.
-//! - **Item 2**: a compaction, and an open that finishes one's clean-up,
-//!   delete the replaced tables so that no power loss, followed by a repair
-//!   without the manifest, shows an overwritten or deleted value. Every
-//!   operation from the first delete on is cut, and at each cut every subset
-//!   of the directory operations not yet synced is an image.
-//! - **Item 3**: a table whose manifest record is not its footer's is
-//!   `Corruption` when it is loaded, so at open.
-//! - **Item 4**: a log segment off the chain with a bad header, longer than
+//! - **The only copy** ([`the_only_copy_stays_in_lost`]): what the clean-up must never
+//!   delete. Nothing bounds the size of `lost/`: an unfinished table and a finished one that
+//!   lost its footer look the same.
+//! - **The order of the deletes**: a compaction, and an open that finishes one's clean-up,
+//!   delete the replaced tables so that no power loss, followed by a repair without the
+//!   manifest, shows an overwritten or deleted value. Every operation from the first delete
+//!   on is cut, and at each cut every subset of the directory operations not yet synced is
+//!   an image.
+//! - **A table's record and its footer**: a table whose manifest record is not its footer's
+//!   is `Corruption` when it is loaded, so at open.
+//! - **Segments off the chain**: a log segment off the chain with a bad header, longer than
 //!   the header and with no record of this store, moves to `lost/`.
 //!
-//! Item 5 is `tests/open_cleanup_cause.rs`. No test draws a seed: the cuts
-//! and the subsets are exhaustive.
+//! `tests/open_cleanup_cause.rs` checks how the cause of a poisoned store is reported. No
+//! test draws a seed: the cuts and the subsets are exhaustive.
 
 mod bg_util;
 mod store_safety_util;
@@ -80,7 +79,7 @@ fn pairs_of(kv: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-// ───────────────────────────── item 1: the only copy ─────────────────────────────
+// ───────────────────────────── the only copy ─────────────────────────────
 
 /// `CURRENT`, the manifests and the log: what a backup that is copied back
 /// over a store replaces.
@@ -177,7 +176,7 @@ fn the_only_copy_stays_in_lost() {
     }
 }
 
-// ───────────────────────────── item 2: the order of the deletes ─────────────────────────────
+// ───────────────────────────── the order of the deletes ─────────────────────────────
 
 const NEWEST: [(&str, &str); 2] = [("k", "new"), ("r5", "new")];
 
@@ -310,7 +309,7 @@ fn no_cut_in_an_opens_deletes_brings_an_old_value_back() {
     report(&wrong);
 }
 
-// ───────────────────────────── item 3: a table's record and its footer ─────────────────────────────
+// ───────────────────────────── a table's record and its footer ─────────────────────────────
 
 /// Installs `fs`'s manifest anew, with `forge` applied to the record of the
 /// table whose smallest key is `smallest`.
@@ -386,7 +385,7 @@ fn a_record_that_is_not_its_tables_footer_is_corruption() {
     assert!(accepted.is_empty(), "opened with:\n{}", accepted.join("\n"));
 }
 
-// ───────────────────────────── item 4: segments off the chain ─────────────────────────────
+// ───────────────────────────── segments off the chain ─────────────────────────────
 
 /// A clean store, and segments with a bad header and no record: one below
 /// the log's first segment and one above its last, 200 and 65 bytes long,

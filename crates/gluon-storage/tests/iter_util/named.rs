@@ -1,7 +1,5 @@
-//! Slice 048a: the scenarios the canaries (`tests/iter_canary.rs`, spec
-//! §6.7) name. Each also runs as an ordinary test in `iter_api`,
-//! `iter_pins` or `iter_crash`, so it is red before the slice and green
-//! after it.
+//! The scenarios the canaries (`tests/iter_canary.rs`) name. Each also runs
+//! as an ordinary test in `iter_api`, `iter_pins` or `iter_crash`.
 //!
 //! | Canary | Scenario |
 //! |---|---|
@@ -169,13 +167,12 @@ pub fn upper_bound_is_exclusive() {
 }
 
 // ---------------------------------------------------------------------------
-// Part 1
+// Long-lived read pins
 
-/// P1: the purge deletes only inputs whose handles are all gone. A holder
-/// pins round 0's table; a background step (a purge) runs while it lives
-/// and must leave the inputs on disk, and the holder (an iterator) still
-/// reads its creation-time data; once it drops, the next step deletes
-/// them.
+/// The purge deletes only inputs whose handles are all gone. A holder pins
+/// round 0's table; a background step (a purge) runs while it lives and must
+/// leave the inputs on disk, and the holder (an iterator) still reads its
+/// creation-time data; once it drops, the next step deletes them.
 pub fn purge_keeps_inputs_a_live_holder_pins(mode: Background, kind: PinKind) {
     let ctx = format!("purge keeps held inputs ({mode:?}, {kind:?})");
     within(&ctx.clone(), move || {
@@ -215,16 +212,16 @@ pub fn purge_keeps_inputs_a_live_holder_pins(mode: Background, kind: PinKind) {
     })
 }
 
-/// The cut-point sweep of a deferred purge (spec §6.6, the crash point
-/// "the purge's `remove`, `sync_dir` and the manifest roll included"):
-/// `Manual`, every write synced. The script, on a store created first:
-/// round 0 flushed, a holder of `kind`, round 1 flushed (its compaction
-/// defers), the holder dropped, a background step (the purge), round 2
-/// flushed, close. Dry-run once to count its mutating operations; then for
-/// every cut point power is cut there, the image is taken (power loss, or
-/// a process crash for odd points), and the reopened store must hold every
-/// acknowledged write, name only tables that exist, and keep no table a
-/// durable `RemoveTable` edit dropped (in the store or in `lost/`).
+/// The cut-point sweep of a deferred purge (its `remove`s, its `sync_dir`s
+/// and the manifest roll included): `Manual`, every write synced. The script,
+/// on a store created first: round 0 flushed, a holder of `kind`, round 1
+/// flushed (its compaction defers), the holder dropped, a background step
+/// (the purge), round 2 flushed, close. Dry-run once to count its mutating
+/// operations; then for every cut point power is cut there, the image is
+/// taken (power loss, or a process crash for odd points), and the reopened
+/// store must hold every acknowledged write, name only tables that exist, and
+/// keep no table a durable `RemoveTable` edit dropped (in the store or in
+/// `lost/`).
 pub fn every_cut_point_of_a_deferred_purge(kind: PinKind) {
     let ctx = format!("cut-point sweep ({kind:?})");
     within_for(&ctx.clone(), 6 * HANG, move || {
@@ -378,14 +375,14 @@ pub fn check_image(
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
 
-/// P2: a writer never waits on a memtable a holder pins. `max_imms` 1 and
-/// a 256 KiB memtable (a 512 KiB share): a holder pins a memtable of about
-/// 440 KB; the next batches seal and flush it. Before the slice its
-/// charge stays in the memtables share while the holder lives, so the next
-/// batch waits for room that only the holder's drop frees: a deadlock on
-/// the holder's own thread (`Inline`), or a wait that never ends
-/// (`Threads`). After: every write completes, the memtables share stays
-/// within its limit, and an iterator still reads its creation-time data.
+/// A writer never waits on a memtable a holder pins. `max_imms` 1 and a 256
+/// KiB memtable (a 512 KiB share): a holder pins a memtable of about 440 KB;
+/// the next batches seal and flush it. If its charge stayed in the memtables
+/// share while the holder lives, the next batch would wait for room that only
+/// the holder's drop frees: a deadlock on the holder's own thread (`Inline`),
+/// or a wait that never ends (`Threads`). So every write must complete, the
+/// memtables share stays within its limit, and an iterator still reads its
+/// creation-time data.
 pub fn writer_never_waits_on_a_held_memtable(mode: Background, kind: PinKind) {
     let ctx = format!("writer never waits on a held memtable ({mode:?}, {kind:?})");
     within(&ctx.clone(), move || {
@@ -451,10 +448,9 @@ pub fn writer_never_waits_on_a_held_memtable(mode: Background, kind: PinKind) {
     })
 }
 
-/// P2 and the ledger: a flush moves the held memtable's charge from the
-/// memtables counter to the reader-held charge (the metadata share,
-/// ruling 2). With `M` the memtable's charge, `B` the holder's own
-/// charge and `T` the flushed table's metadata:
+/// A flush moves the held memtable's charge from the memtables counter to the
+/// reader-held charge (the metadata share). With `M` the memtable's charge,
+/// `B` the holder's own charge and `T` the flushed table's metadata:
 ///
 /// - after the flush, `memtables.live` dropped by `M` (to 0);
 /// - `metadata.live` rose by `M + T`, so the ledger's sum

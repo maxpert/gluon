@@ -1,6 +1,5 @@
-//! Slice 016, review finding L1: a stronger source check than
-//! `memtable_prefix_norefcount.rs` that a lookup or range step writes no
-//! shared reference count (requirement 2).
+//! A stronger source check than `memtable_prefix_norefcount.rs` that a lookup
+//! or range step writes no shared reference count.
 //!
 //! What it adds:
 //!
@@ -362,8 +361,8 @@ q "esc \" // SkipMap" r
     );
 }
 
-/// The frozen check's weak spot: a `//` inside a string hid the rest of
-/// the line. Here it does not.
+/// The weak spot of `memtable_prefix_norefcount.rs`: a `//` inside a string
+/// hid the rest of the line. Here it does not.
 #[test]
 fn slash_slash_in_a_string_does_not_hide_code() {
     let src = "let s = \"http://x\"; let m = SkipMap::new(); let e = x.pin();\n";

@@ -1,8 +1,7 @@
-//! Slices IL9+IL10 (design 06 revision 7, §I.8): the planted-bug canaries
-//! of verify, repair and the builder's I6 check on ILV tables. Each
-//! planted bug must make its named test fail; with nothing planted the
-//! named test must pass (so a red build fails here too). A planted bug
-//! applies to the planting thread only: verify and repair run on it (the
+//! The planted-bug canaries of verify, repair and the builder's I6 check on interleaved
+//! (ILV) tables. Each planted bug must make its named test fail; with nothing planted
+//! the named test must pass (so a build that already has the bug fails here too). A
+//! planted bug applies to the planting thread only: verify and repair run on it (the
 //! stores use `Background::Inline`).
 //!
 //! ```sh
@@ -10,7 +9,7 @@
 //!   cargo test -p gluon-storage --release --test ilv_verify_canary
 //! ```
 //!
-//! Slice 059's verify canaries on their ILV forms (the runs forms stay in
+//! The verify canaries on their ILV forms (the runs forms stay in
 //! `tests/verify_canary.rs`, which must keep failing them on runs tables):
 //!
 //! | Planted bug (`verify::canary`) | Named test (`tests/ilv_verify_util/named.rs`) |
@@ -33,12 +32,11 @@
 //! | Repair's window without the 16 pages behind (`page::canary::IlvRepairNoBackWindow`) | `window_over_budget` |
 //! | Repair salvages an out-of-line value unhashed (`page::canary::IlvRepairSkipsRhash`) | `repair_damaged_page` at pages 1, 2, 7 |
 //!
-//! Deferred from IL3+IL4 (a), the builder's I6 check (§I.4.1 step 7): with
-//! `page::canary::IlvBuilderStreamGap` planted (the builder leaves a
-//! one-byte gap before a continued range), building the shared fixture's
-//! entries must fail with a checked error that poisons the builder (a
-//! later call fails too), and no table is finished; with nothing planted
-//! the same entries build the reference table.
+//! The builder's I6 check: with `page::canary::IlvBuilderStreamGap` planted (the builder
+//! leaves a one-byte gap before a continued range), building the shared fixture's
+//! entries must fail with a checked error that poisons the builder (a later call fails
+//! too), and no table is finished; with nothing planted the same entries build the
+//! reference table.
 
 #![cfg(gluon_canary)]
 
@@ -98,7 +96,7 @@ fn page_canary(c: pc::Canary, name: &str, f: &dyn Fn()) {
     );
 }
 
-// ───────────────────────── slice 059's canaries, ILV forms ─────────────────────────
+// ───────────────────────── the region canaries, ILV forms ─────────────────────────
 
 #[test]
 fn skips_run_pages_on_ilv() {
@@ -214,7 +212,7 @@ fn repair_skips_rhash() {
     }
 }
 
-// ───────────────────────── deferred (a): the builder's I6 check ─────────────────────────
+// ───────────────────────── the builder's I6 check ─────────────────────────
 
 /// Builds `ins` under `rc` with the bug `c` planted (or none): the first
 /// error from `add` or `finish`, and whether a later call failed too.

@@ -1,10 +1,9 @@
-//! Slice 049d §4.7 (charges; 049a low 2 and G2): the named test of
-//! `tests/rdel_e2e_charge.rs`, shared with `tests/rdel_e2e_canary.rs`
-//! (`RdEngineChargeAfterDecode`).
+//! A table's range tombstones are charged before they are decoded: the
+//! named test of `tests/rdel_e2e_charge.rs`, shared with
+//! `tests/rdel_e2e_canary.rs` (`RdEngineChargeAfterDecode`).
 //!
-//! Included by path in a binary that also includes 049a's counting
-//! allocator (`rdel_fmt_util/alloc.rs`, which installs the global
-//! allocator):
+//! Included by path in a binary that also includes the counting allocator
+//! (`rdel_fmt_util/alloc.rs`, which installs the global allocator):
 //!
 //! ```ignore
 //! #[path = "rdel_fmt_util/alloc.rs"]
@@ -18,7 +17,7 @@
 //! second read. A wrapper file system ([`ProbeFs`]) records, at each read
 //! of a table file on the test thread, the store's metadata share
 //! (`memory_usage().metadata.live`) and what this thread allocated since
-//! the previous read (049a's counting allocator). The store runs
+//! the previous read (the counting allocator). The store runs
 //! `Background::Manual`, so every load runs on the test thread. For each
 //! loaded table with a section of `rd_fragments`, `rd_seqs` and
 //! `rd_key_bytes`:
@@ -30,9 +29,7 @@
 //!   and it is less than the list's columns: no byte of the list exists
 //!   yet.
 //!
-//! On `main` the third load (a compaction output registered `whole` that
-//! does not fit) decodes first and charges after (`table_cache.rs`'s
-//! `!fits && whole` path): its window shows no growth.
+//! A load that decoded before it charged would fail both checks.
 
 #![allow(dead_code)]
 
@@ -322,27 +319,25 @@ fn newest(fs: &SimFs, level: usize) -> gluon_storage::manifest::TableMeta {
         .unwrap_or_else(|| panic!("no table at L{level}"))
 }
 
-/// §4.7 `engine_charges_before_section_decode`: four loads through `Db`
-/// (`Manual`, so each runs on the test thread), each checked by
-/// [`charged_before_decode`] and [`metadata_is_the_tables`]:
+/// Four loads through `Db` (`Manual`, so each runs on the test thread),
+/// each checked by [`charged_before_decode`] and
+/// [`metadata_is_the_tables`]:
 ///
 /// 1. an L0 Full load (a flush registers its table);
 /// 2. a deeper Full load that fits (a compaction output registered
 ///    `whole`, the metadata share roomy);
 /// 3. a compaction output registered `whole` that does not fit (the
-///    metadata share capped at 1 byte: low 2's path, which fails on
-///    `main`);
+///    metadata share capped at 1 byte);
 /// 4. a shell load (that store's L1 table, after the table cache is
 ///    emptied, read by a `get`).
 ///
-/// A snapshot is held from the open (slice 049e): with none, the
-/// compaction into the bottom would drop every fragment.
+/// A snapshot is held from the open: with none, the compaction into the
+/// bottom would drop every fragment.
 pub fn engine_charges_before_section_decode() {
     for (case, limit) in [("roomy", None), ("capped", Some(1u64))] {
         let (fs, probe, db) = open_probed(limit);
-        // Slice 049e (§5.10): a snapshot from the open keeps every fragment
-        // above `oldest`, so the compaction's output (the bottom) still has
-        // a section to load.
+        // A snapshot from the open keeps every fragment above `oldest`, so
+        // the compaction's output (the bottom) still has a section to load.
         let snap = db.snapshot();
         let mut m = Model::default();
         // The empty store's metadata (no table loaded).
@@ -368,7 +363,7 @@ pub fn engine_charges_before_section_decode() {
         let what = if limit.is_none() {
             "2. a deeper Full load that fits (an output registered whole)"
         } else {
-            "3. an output registered whole that does not fit (low 2)"
+            "3. an output registered whole that does not fit"
         };
         charged_before_decode(&ev, t.number, tot, &format!("{case}: {what}"));
         metadata_is_the_tables(&db, &fs, base, &format!("{case}: after the compaction"));

@@ -1,8 +1,7 @@
-//! Slice 059b §4 test 7:
-//! after `compact_all` isolated an L1 table with one flipped key-page byte,
+//! After `compact_all` isolated an L1 table with one flipped key-page byte,
 //! `Db::verify`'s report lists the table in `bad`, and `problems` still
-//! holds its `Checksum` (verify lists every bad table it finds, as
-//! before). Before any compaction read it, `bad` is empty.
+//! holds its `Checksum` (verify lists every bad table it finds, isolated or
+//! not). Before any compaction read it, `bad` is empty.
 
 mod audit_util;
 mod bg_util;
@@ -23,7 +22,7 @@ fn verify_lists_the_isolated_table() {
     let t = table_where(&ts, "L1+", |t| t.level > 0);
     let p = key_page_near(&t, 0.4);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("test 7: {rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
     let db = open_rw(&fs);
 
     let r = db

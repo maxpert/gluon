@@ -1,15 +1,13 @@
-//! Slice F1 tests:
 //! `Memtable::range(start)` and the scans built on it.
 //!
-//! - Acceptance 2: a seeded differential test of `range(start)` plus the
-//!   engine-side visibility filter against a `BTreeMap` model, with random
-//!   starts and snapshots, the empty key, `0xFF` keys and 1,024-byte keys.
-//!   The same model also checks `Db::scan_at` over a memtable-resident store,
-//!   where the engine's own filter runs.
-//! - Acceptance 3: one writer and 4 reader threads; every scan at snapshot
-//!   `s` equals the model at `s`, and no entry is torn.
-//! - Acceptance 6, first canary: a comparator without the seq tie-break
-//!   fails the differential check.
+//! - A seeded differential test of `range(start)` plus the engine-side
+//!   visibility filter against a `BTreeMap` model, with random starts and
+//!   snapshots, the empty key, `0xFF` keys and 1,024-byte keys. The same
+//!   model also checks `Db::scan_at` over a memtable-resident store, where
+//!   the engine's own filter runs.
+//! - One writer and 4 reader threads; every scan at snapshot `s` equals the
+//!   model at `s`, and no entry is torn.
+//! - A comparator without the seq tie-break fails the differential check.
 //! - Unit tests: seek position at boundaries, all versions of the start key
 //!   (including seq `MAX_SEQ`), `0xFF` and maximum-size keys, long version
 //!   chains (buffer refills inside one key), the iterator outliving the
@@ -18,7 +16,7 @@
 //! Seeds: `GLUON_MEMTABLE_SEEDS=n` sets every seeded test's count, and
 //! `GLUON_MEMTABLE_SEED=n` replays one seed. A failure names its seed.
 //!
-//! Readings of the slice these tests rely on:
+//! What these tests rely on:
 //! - `range` yields every version (tombstones included) of every user key
 //!   `>= start`, in internal order. It hides nothing; visibility is the
 //!   caller's filter.
@@ -44,9 +42,8 @@ use gluon_storage::key::{Kind, MAX_SEQ, Seq, cmp_internal};
 use gluon_storage::memtable::{MemRange, Memtable};
 use gluon_storage::{Db, Options, Snapshot, WriteBatch};
 
-/// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
-/// Written out rather than taken from `key::MAX_KEY_LEN` so that the
-/// maximum-size scenarios pin the limit.
+/// The largest key: 1 KiB, engine-wide. Written out rather than taken from
+/// `key::MAX_KEY_LEN` so that the maximum-size scenarios pin the limit.
 const MAX_KEY_LEN: usize = 1024;
 
 type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
@@ -692,7 +689,7 @@ fn all_starts(rng: &mut SimRng, pool: &[Vec<u8>]) -> Vec<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: differential against a BTreeMap model
+// Differential against a BTreeMap model
 // ---------------------------------------------------------------------------
 
 /// What the differential check drives: the real memtable, or a mutant for
@@ -818,7 +815,7 @@ fn differential_range_and_visibility_against_btreemap() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 6, first canary: no seq tie-break
+// The model catches a comparator with no seq tie-break
 // ---------------------------------------------------------------------------
 
 /// A key ordered by user key alone: versions of one key compare equal.
@@ -886,7 +883,7 @@ fn canary_comparator_without_seq_tie_break_fails_the_differential() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2, engine side: Db::scan_at over a memtable-resident store
+// The engine side: Db::scan_at over a memtable-resident store
 // ---------------------------------------------------------------------------
 
 /// Sizes large enough that nothing flushes: every scan reads the memtable.
@@ -983,7 +980,7 @@ fn db_scan_over_the_memtable_matches_the_model() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 3: one writer, 4 readers, snapshot-exact scans
+// One writer, 4 readers, snapshot-exact scans
 // ---------------------------------------------------------------------------
 
 const CONC_OPS: Seq = 6000;

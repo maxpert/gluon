@@ -1,5 +1,4 @@
-//! Slice 049d §4.4
-//! (design 05 §5.2, §5.3): point gets under range tombstones.
+//! Point gets under range tombstones.
 //!
 //! - **Cover before the filter** (`cover_before_the_filter`): a table
 //!   whose filter rejects `k` and whose fragment covers `k` above an older

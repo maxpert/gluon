@@ -1,5 +1,6 @@
-//! Slice IL6 (design 06 revision 7, §I.3.2 "Each shared page is checked
-//! once", L2, I8, §I.8 IL6): the scan memo, counted by the check counter
+//! A scan over an interleaved table checks each shared value page once: it
+//! remembers the page's hash (the memo) instead of hashing the page again
+//! for the next key page. Counted by the check counter
 //! (`table2::ilv_value_hashes`: one per value page hashed against a key
 //! page's `rhash[j]`) and the cache trace.
 //!
@@ -21,7 +22,9 @@
 //!   and in reverse, 3 hashes (pages 1, 2 and 7) and one read.
 //! - `compaction_input_hashes_each_value_page_once`: `compact_all` over
 //!   the boundary fixture hashes its input's value pages 3 times in all.
-//! - `shared_page_disagreement_is_corruption` (`named::disagreement`): I8.
+//! - `shared_page_disagreement_is_corruption` (`named::disagreement`): key
+//!   pages that share a value page must agree on its hash (verify rule
+//!   I8).
 //!
 //! Run: `cargo test -p gluon-storage --release --test ilv_scan_memo`.
 

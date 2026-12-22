@@ -1,7 +1,7 @@
-//! Slices IL9+IL10: the named test bodies. `tests/ilv_verify.rs` and
-//! `tests/ilv_repair.rs` run each as a test; `tests/ilv_verify_canary.rs`
-//! plants a bug (`verify::canary`, `page::canary`) and requires the named
-//! body to fail with it and pass without it.
+//! The named test bodies. `tests/ilv_verify.rs` and `tests/ilv_repair.rs`
+//! run each as a test; `tests/ilv_verify_canary.rs` plants a bug
+//! (`verify::canary`, `page::canary`) and requires the named body to fail
+//! with it and pass without it.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,9 +19,9 @@ use crate::verify_util::{self, TableInfo};
 
 // ───────────────────────────── verify ─────────────────────────────
 
-/// A clean ILV table verifies clean, its report has the counts of §I.5.1
-/// item 7, and every value page is hashed exactly once (3 value pages,
-/// two of them shared).
+/// A clean ILV table verifies clean, its report has the counts the
+/// reference reader finds, and every value page is hashed exactly once (3
+/// value pages, two of them shared).
 pub fn clean_hashed_once() {
     let (fs, t, _) = shared();
     let (r, hashes) = verify_counted(&fs);
@@ -33,14 +33,10 @@ pub fn clean_hashed_once() {
         (3, 2, 1288),
         "test bug: the fixture's counts"
     );
-    assert_eq!(
-        table_report(&r, &t.name),
-        &want,
-        "the table's report (§I.5.1 item 7)"
-    );
+    assert_eq!(table_report(&r, &t.name), &want, "the table's report");
     assert_eq!(
         hashes, want.value_pages,
-        "every value page is hashed exactly once (§I.5.1 item 3): {hashes} hashes for {} \
+        "every value page is hashed exactly once: {hashes} hashes for {} \
          value pages",
         want.value_pages
     );
@@ -252,8 +248,8 @@ pub fn check_repaired(fs: &SimFs, model: &Model, probe: &[Vec<u8>], what: &str) 
 /// One byte of value page `page` of the shared fixture flipped (its
 /// covering entries left as they were): repair loses exactly the values
 /// that touch it, on every sharer, and salvages every other entry; the
-/// repaired store reads the others and none of the lost ones, and
-/// verifies clean (§I.5.3 rows 1 and 3).
+/// repaired store reads the others and none of the lost ones, and verifies
+/// clean.
 pub fn repair_damaged_page(page: u32) {
     let (fs, t, model) = shared();
     let hit = touching(&fs, page);
@@ -327,14 +323,14 @@ pub fn l0_store(layout: ValueLayout, tables: u64, big: usize, len: usize) -> Sim
     fs
 }
 
-/// Today's runs window (`repair.rs` `window_pages`): one group at least,
-/// 16 pages at least, no more than the group region.
+/// The read window of a runs table (`repair.rs` `window_pages`): one group
+/// at least, 16 pages at least, no more than the group region.
 pub fn window_pages(runs: u32, group_pages: u32) -> u32 {
     let group = 1 + runs.min(64);
     group.max(16).min(group_pages.max(group))
 }
 
-/// The window §I.5.3 gives each input of `fs`, in pages: `16 +
+/// The read window repair gives each input of `fs`, in pages: `16 +
 /// window_pages(runs, group_pages)` on an ILV table, `window_pages` on a
 /// runs table.
 pub fn windows(fs: &SimFs) -> Vec<u32> {
@@ -366,16 +362,16 @@ pub fn over_budget(fs: &SimFs, o: Options, what: &str) {
     );
 }
 
-/// §I.5.3 (the window): ILV tables of 64 value pages or more count 81
-/// pages each; slice CC (IL10 minor 6) adds the cursor's `owned` buffer,
-/// at most 64 KiB (16 pages), the bytes of a value that straddles a
-/// carried page and the key page's own pages: 97 pages per ILV cursor. A
-/// runs cursor never joins pages, so it counts its 65-page window alone.
-/// With as many L0 tables (one cursor each) as make 97 pages each pass the
-/// background share while 81 (the window without the buffer) and 65 (a
-/// runs table's window) do not, repair of the ILV store returns
-/// `OverBudget` before any write; the same data written as runs tables
-/// repairs; and one table fewer of the ILV store repairs.
+/// Repair's read window: ILV tables of 64 value pages or more count 81
+/// pages each, plus the cursor's `owned` buffer, at most 64 KiB (16
+/// pages), the bytes of a value that straddles a carried page and the key
+/// page's own pages: 97 pages per ILV cursor. A runs cursor never joins
+/// pages, so it counts its 65-page window alone. With as many L0 tables
+/// (one cursor each) as make 97 pages each pass the background share while
+/// 81 (the window without the buffer) and 65 (a runs table's window) do
+/// not, repair of the ILV store returns `OverBudget` before any write; the
+/// same data written as runs tables repairs; and one table fewer of the
+/// ILV store repairs.
 pub fn window_over_budget() {
     let o = small_opts();
     let share = background_reserve(&o);

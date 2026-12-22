@@ -1,33 +1,30 @@
-//! Slice 061: **the default of `Options::key_page_share` is 50** (slice 043
-//! shipped 100). No algorithm changes; only the default does.
+//! **The default of `Options::key_page_share` is 50**, and what follows from
+//! it.
 //!
-//! - **The default** (acceptance 1): `Options::default().key_page_share`
-//!   is 50.
-//! - **The default reaches the cache** (acceptance 2): a store opened with
-//!   the default options, whose key pages with runs (the `Protected`
-//!   class) are more than the cache holds, keeps at most half its capacity
-//!   protected after they are all read. At 100 they hold it all.
-//! - **No starvation at the default** (acceptance 3, POC I7 / I6d): in
-//!   that cache, a working set of run pages of a quarter of the cache, each
-//!   page re-hit by the `get`s after the one that read it (1,500 B values:
-//!   about 2.7 `get`s per run page), is read twice; the second pass reads
-//!   at most a tenth of its run pages again. At 100 the protected key pages
-//!   fill each shard, so every `Normal` insert is bypassed (cache.rs,
-//!   "Bypass") and the second pass rereads every run page: the 8 MiB
-//!   ycsb-c cell of I6d/I7 (reads/op 0.83 at 100, 0.54 at 50). A guard at
-//!   an explicit share of 50 runs the same workload and passes today.
-//! - **Scan survival at the default** (acceptance 4, a guard: passes today
-//!   at 100 and, per POC I7 step 1, at every share 0..=100 for scans that
-//!   do not overflow the protected class): the setup of `g4_scan_hot.rs`
-//!   (2 MiB cache, 32 hot key pages of groups with runs) at the default
-//!   options; every hot key page survives a scan of 10x the cache, one
-//!   `Db::scan` or scans of 100, inline and run-valued hot keys.
-//! - **A pressured scan at the default** (review round 1, a margin guard):
-//!   a scan of about 600 key pages with runs (2.5x the protected cap at
-//!   50) keeps every hot key page. Before slice 062 survival of such
-//!   scans depended on the share (measured cliff: 844 key pages at 50,
-//!   1,266 at 100); since 062 a scan's key pages are `Normal` and the
-//!   longer scans are `scan_key_normal.rs`'s. See the test.
+//! - **The default**: `Options::default().key_page_share` is 50.
+//! - **The default reaches the cache**: a store opened with the default
+//!   options, whose key pages with runs (the `Protected` class) are more than
+//!   the cache holds, keeps at most half its capacity protected after they
+//!   are all read. At 100 they hold it all.
+//! - **No starvation at the default**: in that cache, a working set of run
+//!   pages of a quarter of the cache, each page re-hit by the `get`s after
+//!   the one that read it (1,500 B values: about 2.7 `get`s per run page), is
+//!   read twice; the second pass reads at most a tenth of its run pages
+//!   again. At 100 the protected key pages fill each shard, so every `Normal`
+//!   insert is bypassed (cache.rs, "Bypass") and the second pass rereads
+//!   every run page. (YCSB C with an 8 MiB cache reads 0.83 pages per
+//!   operation at 100 and 0.54 at 50.) A guard runs the same workload at an
+//!   explicit share of 50.
+//! - **Scan survival at the default** (a guard: it holds at every share
+//!   0..=100 for scans that do not overflow the protected class): the setup
+//!   of `g4_scan_hot.rs` (2 MiB cache, 32 hot key pages of groups with runs)
+//!   at the default options; every hot key page survives a scan of 10x the
+//!   cache, one `Db::scan` or scans of 100, inline and run-valued hot keys.
+//! - **A pressured scan at the default** (a margin guard): a scan of about
+//!   600 key pages with runs (2.5x the protected cap at
+//!   50) keeps every hot key page. A scan's key pages are `Normal`, so they
+//!   never compete with the protected ones; `scan_key_normal.rs` has the
+//!   longer scans. See the test.
 //!
 //! Deterministic: one fixture per test, no randomness, no clock.
 
@@ -44,19 +41,19 @@ use g3d_util::LogFs;
 use g4_util::*;
 
 // ---------------------------------------------------------------------------
-// Acceptance 1: the default
+// The default
 
 #[test]
 fn key_page_share_defaults_to_50() {
     assert_eq!(
         Options::default().key_page_share,
         50,
-        "slice 061: the default key_page_share is 50 (it was 100 before the slice)"
+        "the default key_page_share is 50"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Acceptances 2 and 3: a cache whose key pages with runs overfill it
+// A cache whose key pages with runs overfill it
 
 /// The starvation cache: 1 MiB (242 pages of `PAGE_COST`).
 const STARVE_CACHE: u64 = 1 << 20;
@@ -229,8 +226,8 @@ fn assert_not_starved(r: &Starve, ctx: &str) {
     );
 }
 
-/// Acceptance 2: with the default options the protected key pages hold at
-/// most half the cache, however many are read.
+/// With the default options the protected key pages hold at most half the
+/// cache, however many are read.
 #[test]
 fn default_share_keeps_protected_key_pages_within_half_the_cache() {
     let ctx = "default options, key pages with runs of 1.25x+ the cache";
@@ -255,8 +252,8 @@ fn default_share_keeps_protected_key_pages_within_half_the_cache() {
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
 
-/// Acceptance 3: with the default options, re-hit run pages are admitted
-/// in a cache whose key pages with runs overfill it.
+/// With the default options, re-hit run pages are admitted in a cache whose
+/// key pages with runs overfill it.
 #[test]
 fn default_share_admits_re_hit_run_pages_beside_overfull_key_pages() {
     let ctx = "default options, starvation workload";
@@ -264,9 +261,9 @@ fn default_share_admits_re_hit_run_pages_beside_overfull_key_pages() {
     assert_not_starved(&r, ctx);
 }
 
-/// Guard for acceptance 3 (passes before the slice): the same workload at
-/// an explicit share of 50 is not starved, so a red
-/// `default_share_admits_...` means the default, not the workload.
+/// Guard for the test above: the same workload at an explicit share of 50 is
+/// not starved, so a failing `default_share_admits_...` means the default,
+/// not the workload.
 #[test]
 fn explicit_share_50_admits_re_hit_run_pages_beside_overfull_key_pages() {
     let ctx = "share 50, starvation workload";
@@ -281,7 +278,7 @@ fn explicit_share_50_admits_re_hit_run_pages_beside_overfull_key_pages() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 4 (guard): hot key pages through a scan, at the default
+// Guard: hot key pages through a scan, at the default
 
 /// The scan cache: 2 MiB, as `g4_scan_hot.rs`.
 const SCAN_CACHE: u64 = 2 << 20;
@@ -406,7 +403,7 @@ fn hot_set_through_a_scan_at_the_default(inline: bool, scan: Scan) {
     assert_eq!(
         after, before,
         "{ctx}: {after} of {before} hot key pages survived a scan of 10x the cache at the \
-         default share (POC I7 step 1: all survive at every share 0..=100)"
+         default share (all survive at every share 0..=100)"
     );
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
@@ -427,8 +424,8 @@ fn run_valued_hot_key_pages_survive_a_whole_scan_at_the_default_share() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 1 (a margin guard): hot key pages through a scan that
-// pressures the protected class, at the default
+// A margin guard: hot key pages through a scan that pressures the protected
+// class, at the default
 
 /// Key pages with runs the pressured scan reads: about 2.5x the protected
 /// cap of [`SCAN_CACHE`] at the default share (485 pages, about 240
@@ -457,24 +454,20 @@ fn pressured_scan_store() -> Store {
 /// `Db::scan` of the `s` and `t` regions: about 600 key pages with runs
 /// (2.5x the protected cap of about 240 pages), over 10x the cache.
 ///
-/// Until slice 062, scan-read key pages with runs were `Protected`
-/// inserts, so a scan of enough of them overflowed the protected class and
-/// the hot key pages went. Measured in review round 1 (2 MiB cache, these
-/// hot keys): all 32 survived up to 844 scanned key pages with runs at 50
-/// (loss began by 867), and up to 1,266 at 100; past that, both lost every
-/// hot page. This guard sits about 30% below that cliff at 50, so it
-/// passes before and after slice 062, which admits a scan's key pages
-/// `Normal` (`scan_key_normal.rs` holds the longer scans).
+/// A scan's key pages with runs are admitted `Normal`. If they were admitted
+/// `Protected`, a scan of enough of them would overflow the protected class
+/// and evict the hot key pages. Measured that way (2 MiB cache, these hot
+/// keys): all 32 survived up to 844 scanned key pages with runs at a share of
+/// 50 (loss began by 867), and up to 1,266 at 100; past that, both lost every
+/// hot page. This guard sits about 30% below the cliff at 50.
+/// `scan_key_normal.rs` holds the longer scans.
 ///
-/// It caught a `victim()` that ignores frequency for the `Main` and
-/// `Protected` classes (0 of 32 kept at 703 pages, 9 of 32 at 469) only
-/// while scans admitted key pages `Protected`, before slice 062; since
-/// 062 it no longer does (measured in 062's review round 1). The `Main`
-/// half of that mutation is caught by `s3fifo_policy.rs`'s
-/// `main_reinserts_an_entry_with_frequency_minus_1` and by
-/// `s3fifo_replay.rs`; the `Protected` half by `protected_freq.rs`. It
+/// It does not catch a `victim()` that ignores frequency for the `Main` and
+/// `Protected` classes. The `Main` half of that mistake is caught by
+/// `s3fifo_policy.rs`'s `main_reinserts_an_entry_with_frequency_minus_1` and
+/// by `s3fifo_replay.rs`; the `Protected` half by `protected_freq.rs`. It
 /// asserts nothing on run pages, which a scan may evict by design, so a
-/// mutation that only drops the hot run pages goes uncaught.
+/// mistake that only drops the hot run pages goes uncaught.
 #[test]
 fn hot_key_pages_survive_a_scan_of_2_5x_the_protected_cap_at_the_default() {
     let ctx = "default options, pressured scan (about 600 key pages with runs)";

@@ -1,13 +1,12 @@
-//! The model of slice 049d §4:
-//! every write is kept as `(op, seq)`. The answer for `k` at `S` is the
-//! newest point version or covering range op at or below `S`; it is absent
-//! when that is a tombstone of either kind (design 05 §1.1). It shares no
-//! code with `range_del`: a range op is a plain `(start, end, seq)` and
-//! `cover` is a scan.
+//! The model of the range-delete tests: every write is kept as `(op,
+//! seq)`. The answer for `k` at `S` is the newest point version or
+//! covering range op at or below `S`; it is absent when that is a
+//! tombstone of either kind. It shares no code with `range_del`: a range
+//! op is a plain `(start, end, seq)` and `cover` is a scan.
 //!
 //! The latest state is also kept materialised (`latest`), updated by every
-//! op, so reads at the newest sequence cost a map lookup even after tens of
-//! thousands of range deletes (§4.1's queue).
+//! op, so reads at the newest sequence cost a map lookup even after tens
+//! of thousands of range deletes (as in `rdel_e2e_write`'s queue test).
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -130,8 +129,8 @@ impl Model {
         }
     }
 
-    /// Applies a batch whose last op got `last`: op `i` of `n` gets
-    /// `last - n + 1 + i` (design 05 §1.2).
+    /// Applies a batch whose last op got `last`: op `i` of `n` gets `last
+    /// - n + 1 + i`.
     pub fn apply_batch(&mut self, ops: &[Op], last: Seq) {
         let first = last + 1 - ops.len() as u64;
         for (i, op) in ops.iter().enumerate() {
@@ -180,7 +179,7 @@ impl Model {
         v.cloned()
     }
 
-    /// Design 05 §4.2's reported sequence: `p` when a point version
+    /// The sequence an answer dates from: `p` when a point version
     /// decides, the covering `c` when it is above `p` or there is no point
     /// version, 0 when neither exists.
     pub fn vseq(&self, k: &[u8], s: Seq) -> Seq {
@@ -237,9 +236,9 @@ impl Model {
     }
 
     /// Point versions a compaction into one bottom level keeps under
-    /// `DropRule` alone at `oldest` (no version dropped for being covered:
-    /// 049e): per key, every version above `oldest`, and the newest at or
-    /// below it unless it is a point tombstone (`bottom`).
+    /// `DropRule` alone at `oldest` (no version dropped for being
+    /// covered): per key, every version above `oldest`, and the newest at
+    /// or below it unless it is a point tombstone (`bottom`).
     pub fn kept_by_drop_rule(&self, oldest: Seq, bottom: bool) -> u64 {
         let mut n = 0;
         for vs in self.points.values() {
@@ -259,7 +258,7 @@ impl Model {
     }
 
     /// Covered point versions: a point version `(k, p)` whose key some
-    /// range op `r > p` holds. (What 049e would drop with no snapshot.)
+    /// range op `r > p` holds. (What a compaction drops with no snapshot.)
     pub fn covered_versions(&self) -> u64 {
         let mut n = 0;
         for (k, vs) in &self.points {

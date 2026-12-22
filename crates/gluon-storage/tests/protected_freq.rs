@@ -1,10 +1,10 @@
-//! Slice 062 review round 1 (coverage gap): **the `Protected` class
-//! demotes by frequency, not by FIFO order.** When a `Protected` insert
-//! overflows the share, the oldest protected entry *not hit* is demoted to
-//! `Normal` (`BlockCache::insert_with`'s doc): a head whose frequency is
-//! above 0 has it lowered by 1 and goes to the tail (a second chance).
+//! **The `Protected` class demotes by frequency, not by FIFO order.** When
+//! a `Protected` insert overflows the share, the oldest protected entry
+//! *not hit* is demoted to `Normal` (`BlockCache::insert_with`'s doc): a
+//! head whose frequency is above 0 has it lowered by 1 and goes to the
+//! tail (a second chance).
 //!
-//! The mutation this pins (nothing else caught it alone): `victim()`
+//! The mistake this catches (no other test does alone): `victim()`
 //! ignoring frequency for the protected list only, so the head is demoted
 //! even when it was hit. `s3fifo_policy.rs` and `s3fifo_replay.rs` catch
 //! the same mutation on the `Main` list.

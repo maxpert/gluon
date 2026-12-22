@@ -1,42 +1,39 @@
-//! Slice OPT1, the speed items of the packed read path (slice file, "Speed
-//! items from CD review", items 1-6), as counting tests: what a read
-//! allocates, charges, hashes or looks up, never a time.
+//! Counting tests of the read path of packed (compressed) values: what a
+//! read allocates, charges, hashes or looks up, never a time.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, counts allocations and sums the net heap
 //! bytes (allocated less freed). Each measurement runs on a thread of its
 //! own (fresh thread-local scratch), the stores run `Inline` background.
 //!
-//! - **Item 1 (scans lend the stored bytes):** positioned on the 65,536 B
-//!   packed value (65,535 B stored), `value()` read, an iterator charges no
-//!   more than the raw twin's iterator at the same key (+ 8 KiB): it holds
-//!   the decoded value, as the twin holds the raw one, and no copy of the
-//!   65,535 stored bytes. Today it copies them into a second buffer and
-//!   charges it.
-//! - **Item 4 (`multi_get` decodes into the result):** on a fresh reader
-//!   thread, a cached `multi_get` of one key whose 60,000 B value packs
-//!   into its key page (kind 2) grows the thread's heap by no more than a
-//!   cached `get` of it on another fresh thread (+ 4 KiB): the result, and
-//!   no scratch copy of the decoded value.
-//! - **Item 5 (a cold single-page value skips the gather scratch):** on a
-//!   fresh reader thread, a cold get of a kind 5 value whose stored bytes
-//!   lie in one page charges no more reader-held bytes than the stored
-//!   twin's cold get of the same key (+ 1 KiB): no 64 KiB gather scratch
-//!   is taken. At read gaps 0, 1 and 63 (whole-group and key-alone reads),
-//!   runs and ILV, with a dictionary and without.
-//! - **Item 6 (verify hashes each value page once):** `Db::verify` of a
-//!   packed ILV store of more than 64 value pages hashes
-//!   (`table2::ilv_value_hashes`, which counts every value-page hash
-//!   verify makes) exactly its value pages, as the table reports count
-//!   them: the hash check of a packed value's pages reuses the run-page
-//!   and covered-page checks' results.
-//! - **Item 2 (the dictionary handle in `LoadedTable`):** once a table's
-//!   dictionaries are loaded, packed gets make no lookup of the cache's
-//!   global dictionary map (`table_cache::dict_map_lookups`).
-//! - **Item 3 (the decoder pool's fast path):** with N contexts, N − 1
-//!   checked out by other threads (held behind a gate), a checkout for a
-//!   different `(table, slot)` succeeds without waiting (`waits` stays 0);
-//!   the next one, with all N out, waits, and is woken when one comes back.
+//! - **Scans lend the stored bytes:** positioned on the 65,536 B packed
+//!   value (65,535 B stored), `value()` read, an iterator charges no more
+//!   than the raw twin's iterator at the same key (+ 8 KiB): it holds the
+//!   decoded value, as the twin holds the raw one, and no copy of the 65,535
+//!   stored bytes. A second buffer for them would be charged.
+//! - **`multi_get` decodes into the result:** on a fresh reader thread, a
+//!   cached `multi_get` of one key whose 60,000 B value packs into its key
+//!   page (kind 2) grows the thread's heap by no more than a cached `get` of
+//!   it on another fresh thread (+ 4 KiB): the result, and no scratch copy
+//!   of the decoded value.
+//! - **A cold single-page value skips the gather scratch:** on a fresh
+//!   reader thread, a cold get of a kind 5 value whose stored bytes lie in
+//!   one page charges no more reader-held bytes than the stored twin's cold
+//!   get of the same key (+ 1 KiB): no 64 KiB gather scratch is taken. At
+//!   read gaps 0, 1 and 63 (whole-group and key-alone reads), runs and ILV,
+//!   with a dictionary and without.
+//! - **Verify hashes each value page once:** `Db::verify` of a packed ILV
+//!   store of more than 64 value pages hashes (`table2::ilv_value_hashes`,
+//!   which counts every value-page hash verify makes) exactly its value
+//!   pages, as the table reports count them: the hash check of a packed
+//!   value's pages reuses the run-page and covered-page checks' results.
+//! - **The dictionary handle in `LoadedTable`:** once a table's dictionaries
+//!   are loaded, packed gets make no lookup of the cache's global dictionary
+//!   map (`table_cache::dict_map_lookups`).
+//! - **The decoder pool's fast path:** with N contexts, N − 1 checked out by
+//!   other threads (held behind a gate), a checkout for a different `(table,
+//!   slot)` succeeds without waiting (`waits` stays 0); the next one, with
+//!   all N out, waits, and is woken when one comes back.
 //!
 //! Every failure names its fixture.
 //!
@@ -168,7 +165,7 @@ fn specs() -> Vec<Spec> {
     v
 }
 
-// ───────────────────────────── item 1 ─────────────────────────────
+// ───────────────────────────── scans lend the stored bytes ─────────────────────────────
 
 /// The metadata share's growth while an iterator is positioned on `k`
 /// with `value()` read (`want`).
@@ -183,9 +180,8 @@ fn iterator_charge(db: &Db, k: &[u8], want: &[u8], what: &str) -> i64 {
     charged
 }
 
-/// Item 1: "Scans copy each visited packed value's stored bytes before
-/// the lazy decode. Lend them from the span buffer or cached page
-/// instead."
+/// A scan lends a packed value's stored bytes to the lazy decode from the
+/// span buffer or the cached page, without copying them first.
 #[test]
 fn a_scan_holds_no_copy_of_a_packed_values_stored_bytes() {
     let mut fails = Fails::default();
@@ -221,7 +217,7 @@ fn a_scan_holds_no_copy_of_a_packed_values_stored_bytes() {
     fails.finish();
 }
 
-// ───────────────────────────── item 4 ─────────────────────────────
+// ───────────────────────────── multi_get ─────────────────────────────
 
 /// Key 11's value: 60,000 B of a 200 B noise unit repeated; it packs to
 /// about the unit, under `C`: kind 2.
@@ -232,8 +228,8 @@ fn big_kind2() -> Vec<u8> {
 
 const BIG2: u64 = 11;
 
-/// Item 4: "`multi_get` decodes into thread scratch, then copies the value
-/// out. Decode straight into the result."
+/// `multi_get` decodes a packed value straight into the result, not into
+/// thread scratch and then out of it.
 #[test]
 fn multi_get_decodes_straight_into_the_result() {
     let mut fails = Fails::default();
@@ -295,11 +291,11 @@ fn multi_get_decodes_straight_into_the_result() {
     fails.finish();
 }
 
-// ───────────────────────────── item 5 ─────────────────────────────
+// ───────────────────────────── a cold single-page value ─────────────────────────────
 
-/// Item 5: "Cold whole-group and key-alone run reads go through the
-/// gather scratch even for single-page values: one extra copy of up to 4
-/// KiB."
+/// A cold whole-group or key-alone run read of a single-page value does not
+/// go through the gather scratch, which would cost one extra copy of up to 4
+/// KiB.
 #[test]
 fn a_cold_single_page_packed_get_takes_no_gather_scratch() {
     let mut fails = Fails::default();
@@ -349,7 +345,7 @@ fn a_cold_single_page_packed_get_takes_no_gather_scratch() {
     fails.finish();
 }
 
-// ───────────────────────────── item 6 ─────────────────────────────
+// ───────────────────────────── verify ─────────────────────────────
 
 fn v6_text(r: &mut SimRng, n: usize) -> Vec<u8> {
     const W: [&str; 8] = [
@@ -369,8 +365,8 @@ fn v6_text(r: &mut SimRng, n: usize) -> Vec<u8> {
     v
 }
 
-/// Item 6: "Verify hashes each value page twice for packed tables. The
-/// `pages_ok` memo covers only the first 64 pages."
+/// Verify hashes each value page of a packed table once, also past the first
+/// 64 pages.
 #[test]
 fn verify_hashes_each_value_page_of_a_packed_ilv_table_once() {
     for big_store in [true, false] {
@@ -437,12 +433,10 @@ fn verify_hashes_each_value_page_of_a_packed_ilv_table_once() {
     }
 }
 
-// ───────────────────────────── item 2 ─────────────────────────────
+// ───────────────────────────── the dictionary handle ─────────────────────────────
 
-/// Item 2 (scope addition): "Move the dictionary handle off
-/// the global `cache.dicts` map ... into `LoadedTable`". Once a table's
-/// dictionaries are loaded, a packed get makes no lookup of the global
-/// map.
+/// The dictionary handle lives in `LoadedTable`: once a table's dictionaries
+/// are loaded, a packed get makes no lookup of the global map.
 #[test]
 fn packed_gets_with_loaded_dictionaries_skip_the_global_dict_map() {
     let mut fails = Fails::default();
@@ -479,7 +473,7 @@ fn packed_gets_with_loaded_dictionaries_skip_the_global_dict_map() {
     fails.finish();
 }
 
-// ───────────────────────────── item 3 ─────────────────────────────
+// ───────────────────────────── the decoder pool ─────────────────────────────
 
 fn pool_dict() -> TableDict {
     let src = text(&mut SimRng::new(0x0F71_0003), 20_000);
@@ -487,11 +481,10 @@ fn pool_dict() -> TableDict {
     TableDict::new(enc.as_bytes()).expect("decoder dictionary")
 }
 
-/// Item 3 (scope addition): with N contexts and N − 1 held
-/// by other threads, a checkout for another `(table, slot)` takes the
-/// free one without waiting; with all N out, the next waits and is woken
-/// when one comes back. No sleeps: gates (channels) and the pool's `waits`
-/// counter.
+/// With N contexts and N − 1 held by other threads, a checkout for another
+/// `(table, slot)` takes the free one without waiting; with all N out, the
+/// next waits and is woken when one comes back. No sleeps: gates (channels)
+/// and the pool's `waits` counter.
 #[test]
 fn pool_checkout_with_a_free_context_never_waits() {
     for n in [2usize, 4, 8] {

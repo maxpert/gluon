@@ -1,11 +1,11 @@
-//! Slice 060 §4.4: the cases of `tests/novend_page.rs`, shared with the
+//! The cases of `tests/novend_page.rs`, shared with the
 //! `NoVendIgnoresHeap` canary of `tests/seq0_canary.rs`. See
 //! `novend_page.rs` for the rule. A test file that uses this module also
 //! declares `mod g1_util; mod g2_util; mod g3a_util;`.
 
 #![allow(dead_code)]
 
-/// Slice FMT-A: which of the two refusals a sealed page gets.
+/// Which of the two refusals a sealed page gets.
 #[path = "../fmta_util/mod.rs"]
 pub mod fmta_util;
 
@@ -83,8 +83,8 @@ fn oracle_page(m: &Model, c: &BuilderConfig) -> (PageBuf, TableContext) {
 /// Every parser's verdict on `page`: `parse_key_page`, and at every level
 /// `validate_key_page` and `KeyPageView::parse_with_kernels`. They must
 /// agree; a rejection must be `Corruption` (for a newer build's page
-/// `UnsupportedVersion`, slice FMT-A); a panic fails. Returns whether
-/// the page is accepted.
+/// `UnsupportedVersion`); a panic fails. Returns whether the page is
+/// accepted.
 fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> bool {
     let mut verdicts: Vec<(String, Result<(), Error>)> = Vec::new();
     let r = no_panic(|| parse_key_page(page, page_no, ctx).map(|_| ()))
@@ -231,8 +231,8 @@ pub fn lean_builder_keeps_vend_for_heap_bytes() {
     }
 }
 
-/// With `lean_pages` clear the builder writes today's bytes: no page has
-/// `NO_VEND`, even with an empty heap (green at the red commit: a guard).
+/// With `lean_pages` clear no page the builder writes has `NO_VEND`, even
+/// with an empty heap.
 pub fn lean_off_builder_keeps_the_column() {
     for (name, m) in [("runs", runs(40, 100)), ("no bytes", no_bytes(50, 1))] {
         let r = build(&m, &c0(), name);
@@ -250,9 +250,9 @@ pub fn lean_off_builder_keeps_the_column() {
 }
 
 /// The close-rule partition (rule 1 and the fill share use the no-column
-/// derivation, with the entry added) equals the spec oracle's, over random
-/// models of every shape at `C` = 0 with `lean_pages`, and the lean pages
-/// hold at least as many entries as the pages without the option.
+/// derivation, with the entry added) equals the reference encoder's, over
+/// random models of every shape at `C` = 0 with `lean_pages`, and the lean
+/// pages hold at least as many entries as the pages without the option.
 pub fn lean_partition_equals_the_oracle() {
     for seed in seeds(9) {
         let shape = SHAPES[(seed % 3) as usize];
@@ -390,8 +390,8 @@ fn parse_key_page_lenient(p: &PageBuf) -> Vec<u8> {
     (0..hdr(p).n).map(|i| p[kinds_at(i)] & 0x07).collect()
 }
 
-/// Bit 7 (design 06's `FLAG_REGION`, unknown until VR1) and bit 9 set, on
-/// a `NO_VEND` page and on a column-present page.
+/// Bit 7 (`ILV`, which these tables do not have) and bit 9 set, on a
+/// `NO_VEND` page and on a column-present page.
 pub fn hostile_unknown_flag_bits() {
     let m = runs(30, 100);
     let (lean_p, ctx) = oracle_page(&m, &lean0());
@@ -537,9 +537,9 @@ pub fn hostile_no_vend_on_index_pages() {
 /// An entry with its inline value as bytes (`page[start..end]`) instead of
 /// its location. `ValueLoc::Inline` is page-absolute and `NO_VEND` moves
 /// the value heap (`vheap_off`), so an empty inline value has a different
-/// location in a legacy page and in a `NO_VEND` page of the same entries
-/// (slice 060 ruling B). The engine's location semantics stay as they are
-/// (`g42_hostile`, `g42_differential`); two layouts compare by bytes.
+/// location in a legacy page and in a `NO_VEND` page of the same entries.
+/// `g42_hostile` and `g42_differential` pin the locations; two layouts
+/// compare by bytes.
 #[derive(Debug, PartialEq, Eq)]
 struct ByBytes {
     key: Vec<u8>,
@@ -578,10 +578,10 @@ fn all_by_bytes(es: &[PageEntry], page: &[u8], what: &str) -> Vec<ByBytes> {
     es.iter().map(|e| by_bytes(e, page, what)).collect()
 }
 
-/// `NO_VEND` clear, `vheap_len` 0 and a zero column (the pre-slice
-/// encoding) parse to the same entries as the `NO_VEND` page of the same
-/// entries (inline values compared by bytes, not by page-absolute
-/// location: [`ByBytes`]); a non-zero `vend` there is still rejected.
+/// `NO_VEND` clear, `vheap_len` 0 and a zero column (the legacy encoding)
+/// parse to the same entries as the `NO_VEND` page of the same entries
+/// (inline values compared by bytes, not by page-absolute location:
+/// [`ByBytes`]); a non-zero `vend` there is still rejected.
 pub fn legacy_zero_column_equals_the_no_vend_page() {
     for (name, m) in [
         ("runs", runs(30, 100)),

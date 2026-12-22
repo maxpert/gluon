@@ -1,43 +1,43 @@
-//! Slices IL3 + IL4, review round 1 (design 06 revision 7, §I.2.3 I6 and
-//! I7, §I.3 and §I.3.2, §I.4.4): red tests for the review's rulings.
+//! Compaction inputs are checked for breaks in the value stream and for non-zero
+//! padding, user reads are not, and `compact_all` reports a table it cannot load.
+//! Two rules of `Db::verify` matter here. I6: a key page's range with `head > 0`
+//! starts exactly where the range before it ended. I7: the bytes of a value page
+//! after its last value are zero.
 //!
-//! - **Ruling 1, mid-table I7.** `max_back` 1. K0 (p0) has one 5,000 B
-//!   value (pages 1 and 2, page 2 partial at 904); K1 (p3) has none, and
-//!   its close pads page 2 (the eager close); K2 (p4) has a 600 B value
-//!   at head 0 (own page 5). A non-zero byte at offset 4,000 of page 2,
-//!   with K0's `rhash[1]` and checksum rewritten so every page passes its
-//!   page-in rules: `compact_all` is `Corruption`, the table is isolated
-//!   and no table file is added. The pad is in the middle of the table:
-//!   only the check made when the next range starts fresh sees it.
-//! - **Ruling 2, I6 variants**, hashes kept valid, `compact_all` is
+//! - **A non-zero pad in the middle of a table (I7).** `max_back` 1. K0 (p0) has one
+//!   5,000 B value (pages 1 and 2, page 2 partial at 904); K1 (p3) has none, and its
+//!   close pads page 2 (the eager close); K2 (p4) has a 600 B value at head 0 (own
+//!   page 5). A non-zero byte at offset 4,000 of page 2, with K0's `rhash[1]` and
+//!   checksum rewritten so every page passes its page-in rules: `compact_all` is
+//!   `Corruption`, the table is isolated and no table file is added. The pad is in
+//!   the middle of the table: only the check made when the next range starts fresh
+//!   sees it.
+//! - **Two breaks of the value stream (I6)**, hashes kept valid, `compact_all` is
 //!   `Corruption`:
 //!   - a break on the page alone: in the boundary fixture K2 (p4)
 //!     continues page 1 at offset 904 instead of page 2 at 904 (the offset
 //!     is the previous range's end; the page is not);
 //!   - the table's first range has `head > 0`: K0 (p0) has no range, K1
 //!     (p1) continues "page 0 at 3,600" although no range ended before it.
-//! - **Ruling 3, user scans do not enforce the walk rules** (§I.2.3: I6
-//!   and I7 are checked by `Db::verify`, `gluon-fsck`, repair and
-//!   compaction inputs; §I.3.2: compaction inputs "also check I6 and I7").
-//!   On ruling 1's table, every value page hashes right, so a user scan
-//!   lends only verified bytes (L1): every get, `multi_get`, a full
-//!   forward and reverse scan, and seek, next, prev and `seek_for_prev` at
-//!   every key answer the model, with a block cache and without one.
-//! - **Ruling 5, the uncached user iterator over ILV tables**
-//!   (`block_cache_bytes` 0, so no `Src::Ilv` page comes from a cache):
-//!   the boundary fixture, then random stores (`max_back` 1, 4 or 16; out-
-//!   of-line, inline, empty and large values, overwrites and deletes over
-//!   several flushes), read forward, in reverse and by seek against a
-//!   `BTreeMap` model, before and after `compact_all`.
-//! - **Ruling 6, `compact_all`'s layout conversion surfaces load errors.**
-//!   A store whose one table (L1) was written under `Runs`, reopened under
-//!   `Interleaved` with no table metadata pinned; the table's footer rots
-//!   after open and the table cache is emptied, so the conversion's look
-//!   at the table must load it again and fails. `compact_all` must return
-//!   that error; skipping the table returns `Ok` with the table
-//!   unconverted.
+//! - **User scans do not check I6 and I7.** `Db::verify`, `gluon-fsck`, repair and
+//!   compaction inputs do. On the first test's table every value page hashes right,
+//!   so a user scan lends only verified bytes: every get, `multi_get`, a full
+//!   forward and reverse scan, and seek, next, prev and `seek_for_prev` at every key
+//!   answer the model, with a block cache and without one.
+//! - **The user iterator over interleaved (ILV) tables with no cache**
+//!   (`block_cache_bytes` 0, so no `Src::Ilv` page comes from a cache): the boundary
+//!   fixture, then random stores (`max_back` 1, 4 or 16; out-of-line, inline, empty
+//!   and large values, overwrites and deletes over several flushes), read forward,
+//!   in reverse and by seek against a `BTreeMap` model, before and after
+//!   `compact_all`.
+//! - **`compact_all`'s layout conversion reports load errors.** A store whose one
+//!   table (L1) was written under `Runs`, reopened under `Interleaved` with no table
+//!   metadata pinned; the table's footer rots after open and the table cache is
+//!   emptied, so the conversion's look at the table must load it again and fails.
+//!   `compact_all` must return that error; skipping the table returns `Ok` with the
+//!   table unconverted.
 //!
-//! Seeds (ruling 5's random stores): `GLUON_ILV3_SEED` replays one, else
+//! Seeds (the random stores): `GLUON_ILV3_SEED` replays one, else
 //! `0..GLUON_ILV3_SEEDS` (default 3). Every failure names its seed.
 
 mod audit_util;
@@ -54,7 +54,7 @@ use gluon_storage::WriteBatch;
 use gluon_storage::fs::{SimFs, SimRng};
 use ilv_read_util::*;
 
-/// Key page header offsets (D04 §1.3).
+/// Key page header offsets (FORMAT.md section 5.4).
 const H_N: usize = 0x04;
 const H_RUN_PAGES: usize = 0x16;
 const H_REND_OFF: usize = 0x2C;
@@ -68,8 +68,8 @@ fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-/// Where a key page's ILV head (`base` u32, `head` u16, reserved u16) is:
-/// `rend_off + 4n` (§I.2.3).
+/// Where a key page's ILV head (`base` u32, `head` u16, reserved u16) is: `rend_off
+/// + 4n` (FORMAT.md section 5.5).
 fn head_off(b: &PageBuf) -> usize {
     le16(b, H_REND_OFF) + 4 * le16(b, H_N)
 }
@@ -140,16 +140,16 @@ fn compaction_refuses(fs: &SimFs, max_back: u8, what: &str) {
     );
 }
 
-// ───────────────────────────── ruling 1: mid-table I7 ─────────────────────────────
+// ───────────────────────────── a non-zero pad mid-table (I7) ─────────────────────────────
 
-/// Ruling 1's entries (`max_back` 1): K0 5,000 B, K1 inline only, K2
-/// 600 B.
+/// The entries of the mid-table pad store (`max_back` 1): K0 5,000 B, K1 inline
+/// only, K2 600 B.
 fn mid_pad_ins() -> Vec<In> {
     groups(&[vec![(0, 5000)], vec![], vec![(3, 600)]], 0x77)
 }
 
-/// Ruling 1's store, planted: page 2's pad has a non-zero byte at 4,000,
-/// and K0's `rhash[1]` (page 2) and checksum match it.
+/// The mid-table pad store: page 2's pad has a non-zero byte at 4,000, and K0's
+/// `rhash[1]` (page 2) and checksum match it.
 fn mid_pad_store() -> (SimFs, Model) {
     let what = "mid-table pad";
     let (fs, model) = one_table_store(&mid_pad_ins(), 1, what);
@@ -188,21 +188,19 @@ fn mid_pad_store() -> (SimFs, Model) {
     (fs, model)
 }
 
-/// Ruling 1: a non-zero pad in the middle of the table (page 2, padded by
-/// the eager close, followed by a range that starts fresh) is
-/// `Corruption` for a compaction input.
+/// A non-zero pad in the middle of the table (page 2, padded by the eager close,
+/// followed by a range that starts fresh) is `Corruption` for a compaction input.
 #[test]
 fn compaction_input_with_a_nonzero_pad_mid_table_is_corruption() {
     let (fs, _) = mid_pad_store();
     compaction_refuses(&fs, 1, "I7 mid-table: page 2's pad");
 }
 
-// ───────────────────────────── ruling 2: I6 variants ─────────────────────────────
+// ───────────────────────────── breaks of the value stream (I6) ─────────────────────────────
 
-/// Ruling 2, first variant: in the boundary fixture, K2 (p4) continues
-/// page 1 at 904, where the range before (K0's) ended at page 2, 904: the
-/// offset is right, the page is not. K2's `rhash[0]` is page 1's hash, so
-/// its covered page verifies.
+/// A break on the page alone: in the boundary fixture, K2 (p4) continues page 1 at
+/// 904, where the range before (K0's) ended at page 2, 904: the offset is right, the
+/// page is not. K2's `rhash[0]` is page 1's hash, so its covered page verifies.
 #[test]
 fn compaction_input_with_a_break_on_the_page_alone_is_corruption() {
     let what = "I6: break on the page alone";
@@ -232,13 +230,12 @@ fn compaction_input_with_a_break_on_the_page_alone_is_corruption() {
     compaction_refuses(&fs, 4, what);
 }
 
-/// Ruling 2, second variant: the table's first range has `head > 0`. K0
-/// (p0) has no out-of-line value; K1 (p1) had a 600 B value at head 0
-/// (own page 2). Planted: K1 continues page 0 at 3,600 (`p − base` = 1,
-/// `covered` 2, so `run_pages` stays 1 and level 0's tiling holds), with
-/// `rhash` = [page 0's hash, page 2's hash]. The value's last 500 bytes
-/// are zero, so the planted range's end (page 2, offset 104) leaves page 2
-/// zero after it: only I6's "no previous end" is broken.
+/// The table's first range has `head > 0`. K0 (p0) has no out-of-line value; K1 (p1)
+/// had a 600 B value at head 0 (own page 2). Planted: K1 continues page 0 at 3,600
+/// (`p − base` = 1, `covered` 2, so `run_pages` stays 1 and level 0's tiling holds),
+/// with `rhash` = [page 0's hash, page 2's hash]. The value's last 500 bytes are
+/// zero, so the planted range's end (page 2, offset 104) leaves page 2 zero after
+/// it: only one part of I6 is broken: no range ended before this one.
 #[test]
 fn compaction_input_whose_first_range_has_a_head_is_corruption() {
     let what = "I6: the first range has head > 0";
@@ -289,12 +286,11 @@ fn compaction_input_whose_first_range_has_a_head_is_corruption() {
     compaction_refuses(&fs, 1, what);
 }
 
-// ───────────────────────────── ruling 3: user scans ─────────────────────────────
+// ───────────────────────────── user scans ─────────────────────────────
 
-/// Ruling 3: on ruling 1's table (a non-zero pad mid-table, every hash
-/// valid), user reads are not compaction inputs: every get and a full
-/// forward scan from the first key (and the rest of `check_reads`) answer
-/// the model, through a block cache and without one.
+/// User reads do not check I6 and I7: on the mid-table pad store (every hash valid)
+/// every get and a full forward scan from the first key (and the rest of
+/// `check_reads`) answer the model, through a block cache and without one.
 #[test]
 fn user_scans_do_not_enforce_the_table_walk_rules() {
     let (fs, model) = mid_pad_store();
@@ -348,7 +344,7 @@ fn user_scans_do_not_enforce_the_table_walk_rules() {
     }
 }
 
-// ───────────────────────────── ruling 5: uncached reads ─────────────────────────────
+// ───────────────────────────── uncached reads ─────────────────────────────
 
 /// `opts` with no block cache.
 fn uncached(layout: ValueLayout) -> gluon_storage::Options {
@@ -357,8 +353,8 @@ fn uncached(layout: ValueLayout) -> gluon_storage::Options {
     o
 }
 
-/// Ruling 5, the boundary fixture: read with no block cache, then
-/// compacted (an ILV input, an ILV output) and read again.
+/// The boundary fixture read with no block cache, then compacted (an ILV input, an
+/// ILV output) and read again.
 #[test]
 fn uncached_reads_of_the_boundary_fixture() {
     let (fs, model) = boundary_store();
@@ -458,7 +454,7 @@ fn uncached_seed(seed: u64) {
         .unwrap_or_else(|e| panic!("{}", ctx(&format!("close: {e}"))));
 }
 
-/// Ruling 5, random stores read with no block cache.
+/// Random stores read with no block cache.
 #[test]
 fn uncached_reads_against_the_model() {
     for seed in seeds(3) {
@@ -466,11 +462,11 @@ fn uncached_reads_against_the_model() {
     }
 }
 
-// ───────────────────────────── ruling 6: conversion load errors ─────────────────────────────
+// ───────────────────────────── conversion load errors ─────────────────────────────
 
-/// Ruling 6: `compact_all` under `Interleaved` over a store whose only
-/// table (L1) is a runs table that fails to load must fail, not skip the
-/// table (and return `Ok` with it unconverted).
+/// `compact_all` under `Interleaved` over a store whose only table (L1) is a runs
+/// table that fails to load must fail, not skip the table (and return `Ok` with it
+/// unconverted).
 #[test]
 fn compact_all_conversion_surfaces_a_table_that_fails_to_load() {
     let what = "layout conversion, a table that fails to load";

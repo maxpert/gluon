@@ -1,11 +1,10 @@
-//! Slice 049d §4.7
-//! (049a low 2 and G2): `engine_charges_before_section_decode`, four loads
-//! through `Db`, each holding the list's charge before the read it decodes
-//! and allocating no byte of the list before it; and the metadata share
-//! equal to the tables' charges after each load. The method is in
-//! `rdel_e2e_util/charge_cases.rs` (shared with `rdel_e2e_canary.rs`).
+//! `engine_charges_before_section_decode`, four loads through `Db`, each
+//! holding the list's charge before the read it decodes and allocating no
+//! byte of the list before it; and the metadata share equal to the tables'
+//! charges after each load. The method is in `rdel_e2e_util/charge_cases.rs`
+//! (shared with `rdel_e2e_canary.rs`).
 //!
-//! The binary installs 049a's counting allocator (`rdel_fmt_util/alloc.rs`).
+//! The binary installs the counting allocator (`rdel_fmt_util/alloc.rs`).
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_charge`.
 

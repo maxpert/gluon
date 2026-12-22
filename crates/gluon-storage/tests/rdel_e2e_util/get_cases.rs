@@ -1,15 +1,16 @@
-//! Slice 049d §4.4 (point get, design 05 §5.2 and §5.3): the named tests
-//! of `tests/rdel_e2e_get.rs`, shared with `tests/rdel_e2e_canary.rs`
+//! Point gets under range tombstones: the named tests of
+//! `tests/rdel_e2e_get.rs`, shared with `tests/rdel_e2e_canary.rs`
 //! (`CoverAfterFilter`, `NoEarlyStopCompare`, `BoundsIgnoreFragments`).
 //!
-//! Included by path beside `built.rs` and 049a's utilities:
+//! Included by path beside `built.rs` and the range-delete format
+//! utilities:
 //!
 //! ```ignore
 //! #[path = "rdel_e2e_util/get_cases.rs"]
 //! mod get_cases;
 //! ```
 //!
-//! The hand-built stores (`built`) open with 049a's `store::opts()` or
+//! The hand-built stores (`built`) open with `store::opts()` or
 //! `shell_opts()`: no background work, so the tables stay where they were
 //! placed. Every case reads by `get` and `multi_get` (and the full check:
 //! `scan` and `DbIter` both ways) against the model.
@@ -69,12 +70,12 @@ fn c(i: u64) -> Vec<u8> {
     format!("c{i:02}").into_bytes()
 }
 
-/// §4.4 cover before the filter: the newer table's filter rejects the
-/// keys `c00..c19` (it holds only `b` and `z`) while its fragment
-/// `[c, d) @ 50` covers them above the older table's versions. Each is
-/// absent by `get` and `multi_get`. Twenty keys, so that the filter's
-/// false positives cannot let every key through. At (L0 over L1) and (L1
-/// over L2), and with the deeper table a shell.
+/// Cover before the filter: the newer table's filter rejects the keys
+/// `c00..c19` (it holds only `b` and `z`) while its fragment `[c, d) @
+/// 50` covers them above the older table's versions. Each is absent by
+/// `get` and `multi_get`. Twenty keys, so that the filter's false
+/// positives cannot let every key through. At (L0 over L1) and (L1 over
+/// L2), and with the deeper table a shell.
 pub fn cover_before_the_filter() {
     for (newer, older) in [(0u8, 1u8), (1, 2)] {
         for shells in [false, true] {
@@ -104,7 +105,7 @@ pub fn cover_before_the_filter() {
     }
 }
 
-/// §4.4 early stop: a get under a tombstone loads no table older than the
+/// Early stop: a get under a tombstone loads no table older than the
 /// tombstone's holder (`Db::table_load_counts`, after
 /// `Db::empty_table_cache`). The holder (L0 or L1) holds `[k, l) @ 100`;
 /// L2 and L3 hold versions of `k5` at 10 and 5 and are shells
@@ -163,11 +164,11 @@ pub fn early_stop() {
     }
 }
 
-/// §4.4 extended bounds, hand-built: a level table whose last entry is `c`
-/// and whose fragment `[c, m) @ 50` runs past it; `level_find` must
-/// choose it for `h` (only its fragment covers `h`), which an older table
-/// holds below. And entry-free tables (fragments only) at L0 and at L1
-/// answer through their fragments.
+/// Extended bounds, hand-built: a level table whose last entry is `c` and
+/// whose fragment `[c, m) @ 50` runs past it; `level_find` must choose it
+/// for `h` (only its fragment covers `h`), which an older table holds
+/// below. And entry-free tables (fragments only) at L0 and at L1 answer
+/// through their fragments.
 pub fn extended_bounds_built() {
     for shells in [false, true] {
         let o = if shells {
@@ -230,12 +231,12 @@ pub fn extended_bounds_built() {
     }
 }
 
-/// §4.4 extended bounds, engine-made (the `BoundsIgnoreFragments` canary
+/// Extended bounds, engine-made (the `BoundsIgnoreFragments` canary
 /// plants point bounds in the engine's tag 8 records): a flush of a
 /// memtable holding `b`, `c` and `[c, m)` writes a tag 8 table whose
-/// record has the extended bounds `[b, m)` (exclusive), and an
-/// entry-free flush writes `[s, t)`. A get of `h` (deeper, older) through
-/// either table is absent.
+/// record has the extended bounds `[b, m)` (exclusive), and an entry-free
+/// flush writes `[s, t)`. A get of `h` (deeper, older) through either
+/// table is absent.
 pub fn extended_bounds_engine() {
     let mut o = small(Background::Inline);
     o.l0_compaction_trigger = 64;
@@ -344,10 +345,10 @@ pub fn extended_bounds_engine() {
     );
 }
 
-/// §4.4 same source: in one memtable, and in one table (after a flush,
-/// and after a compaction), a put after the range delete is visible and
-/// a put before it is not (§1.2: the source's own cover is compared with
-/// its point version).
+/// Same source: in one memtable, and in one table (after a flush, and
+/// after a compaction), a put after the range delete is visible and a put
+/// before it is not (the source's own cover is compared with its point
+/// version).
 pub fn same_source() {
     let mut o = small(Background::Inline);
     o.l0_compaction_trigger = 64;
@@ -373,7 +374,7 @@ pub fn same_source() {
     );
     write(&db, &mut m, &[p(b"k3", b"after")], false, ctx);
     // A range over `k4` (not over `k3`, whose put follows the first range
-    // and stays visible), then `k4`'s put in the same batch (§1.2).
+    // and stays visible), then `k4`'s put in the same batch.
     write(
         &db,
         &mut m,

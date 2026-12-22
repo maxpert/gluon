@@ -1,7 +1,6 @@
-//! Slice 050, acceptance 9 (canaries): **each planted bug must fail a
-//! named test.** Compiled only with the cfg `gluon_canary`; a planted bug
-//! applies to the planting thread only (`meta_util::Planted` carries it to
-//! the threads a test spawns):
+//! Canaries of paged metadata: **each planted bug must fail a named test.** Compiled only with
+//! the cfg `gluon_canary`; a planted bug applies to the planting thread only
+//! (`meta_util::Planted` carries it to the threads a test spawns):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -13,25 +12,23 @@
 //!
 //! | Planted bug (`page::Canary`) | Named tests |
 //! |---|---|
-//! | `ShellReloadsRegion`: a shell get loads the whole region | `two_x_warm_reads_no_region` (acceptance 1) |
-//! | `PromotionEvicts`: a promotion may evict | `a_promotion_never_evicts` (acceptance 1 and 5) |
-//! | `FilterMissIsAbsent`: a filter page not cached counts as absent | `two_x_cache_off_matches_the_model` (acceptance 2) |
-//! | `DescentSkipsSeparator`: no B3 rule 1 | `forged_separators_through_a_shell` (acceptance 3) |
-//! | `DescentSkipsLowerBound`: no B3 rule 2 | `forged_lower_bounds_through_a_shell` (acceptance 3) |
-//! | `SuccessorSkipsOrder`: the B4 successor skips `order_across` | `forged_successor_through_a_shell` (acceptance 3) |
-//! | `MetaAdmittedNormal`: metadata pages admitted `Normal` | `shell_pages_are_cached_as_meta` (item E; see below) |
-//! | `ShellChargeOmitsRoot`: the shell charge omits the root frame | `charges_are_exact` (acceptance 4) |
+//! | `ShellReloadsRegion`: a shell get loads the whole region | `two_x_warm_reads_no_region` |
+//! | `PromotionEvicts`: a promotion may evict | `a_promotion_never_evicts` |
+//! | `FilterMissIsAbsent`: a filter page not cached counts as absent | `two_x_cache_off_matches_the_model` |
+//! | `DescentSkipsSeparator`: the descent does not check that a separator is its child's last entry | `forged_separators_through_a_shell` |
+//! | `DescentSkipsLowerBound`: the descent does not check that a page's first entry is after the separator before it | `forged_lower_bounds_through_a_shell` |
+//! | `SuccessorSkipsOrder`: the step to the next index page skips `order_across` | `forged_successor_through_a_shell` |
+//! | `MetaAdmittedNormal`: metadata pages admitted `Normal` | `shell_pages_are_cached_as_meta` (see below) |
+//! | `ShellChargeOmitsRoot`: the shell charge omits the root frame | `charges_are_exact` |
 //!
-//! `MetaAdmittedNormal`: the spec names acceptance 1 (warm), "with key
-//! pages pushing them out". On these fixtures the metadata pages are hit
-//! far more often than one CLOCK sweep, so `Normal` pages may well survive
-//! and the reads test may pass with the bug. The named test observes the
-//! admission itself: the `Meta` charge is the pages read.
+//! `MetaAdmittedNormal`: a test of the reads per get would not do. On these fixtures the metadata
+//! pages are hit so often that `Normal` pages may well survive, so it may pass with the bug. The
+//! named test observes the admission itself: the `Meta` charge is the pages read.
 //!
-//! `SuccessorSkipsOrder`: the forged seq on the successor's first entry
-//! may be caught first by B3 rule 4 (that entry is its key page's level 0
-//! separator), so the named test also clears the successor's `CONT_PREV`,
-//! which only `order_across` on the B4 step checks (ruling 5).
+//! `SuccessorSkipsOrder`: the forged seq on the successor's first entry may be caught first by
+//! the check of the key page against its level 0 separator (that entry is one), so the named test
+//! also clears the successor's `CONT_PREV`, which only `order_across` checks, on the step to the
+//! next index page.
 
 #![cfg(gluon_canary)]
 

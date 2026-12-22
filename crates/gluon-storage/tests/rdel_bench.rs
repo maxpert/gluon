@@ -1,7 +1,5 @@
-//! Slice 049b, §5 "Speed proof": the targeted microbenchmark of the
-//! fragment library (`#[ignore]`; not a red test; a long benchmark: run it
-//! by hand). Design 05 §9, cells P2 (`cover`) and
-//! P8's list half (`insert`). Later slices add their cells here.
+//! Targeted microbenchmarks of range deletes (`#[ignore]`: they are long, so
+//! run them by hand): the fragment lists, then a store, then compactions.
 //!
 //! No store: the lists are built in memory from keys of the 1M bench
 //! shape (16-byte keys, `k{i:015}` as `getpath_bench` builds them).
@@ -27,61 +25,63 @@
 //!   Pass: at most 1 µs at 4,000 for the disjoint insert (estimate); the
 //!   spanning insert is reported, not gated.
 //!
-//! Slice 049d (§5) adds the store cells. They use only `Db::write` with
-//! `WriteBatch::delete_range` (no API of 049d's), so this file builds
-//! unchanged on A (`main` at the base), where only `get_none_ec` runs. The
-//! store is 1M × (16 + 100 B) (`GLUON_RDEL_BENCH_KEYS`), loaded once (cell
-//! `load`) through `StdFs::uncached()` into `$GLUON_BENCH_DIR/rdel-<keys>`
-//! (a RAM disk); a cell that writes works on a copy of it
+//! The store cells compare two builds: A (the base, without range deletes in
+//! the read path) and B (with them). They use only `Db::write` with
+//! `WriteBatch::delete_range`, so this file builds unchanged on A, where only
+//! `get_none_ec` runs. The store is 1M × (16 + 100 B)
+//! (`GLUON_RDEL_BENCH_KEYS`), loaded once (cell `load`) through
+//! `StdFs::uncached()` into `$GLUON_BENCH_DIR/rdel-<keys>` (a RAM disk); a
+//! cell that writes works on a copy of it
 //! (`$GLUON_BENCH_DIR/rdel-<keys>-<cell>`), made fresh per run.
 //!
-//! - **`get_none_ec`** (P1): a cached hot-key `get` (1,000 hot keys) with
-//!   the entry cache at a 20% share, readers of `GLUON_RDEL_BENCH_READERS`.
-//!   Pass: B/A <= 1.02 at every reader count.
-//! - **`get_live`** (P3, B only): a cached `get` of live keys with 1,000
-//!   range tombstones (in gaps, covering no key) in the memtable and 1,000
-//!   in one L0 table. Pass: at most `get_none` + 2 × `mem_cover` + 2 ×
-//!   `cover` at 4,096 fragments, the same pass.
-//! - **`get_live0`** (P3's reference, added by 049d's speed-fix round):
-//!   `get_live` with 0 fragments (no range delete; the same keys, the
-//!   entry cache off), in the same binary and pass.
-//! - **`get_dead`** (P4, B only): a `get` of missing keys, then one range
-//!   delete over the middle half of the keys (not compacted), then a `get`
-//!   of keys under it. Pass: dead at most 1.0 × missing.
-//! - **`write`** (P8, B only): ns per range delete of a new disjoint range
-//!   with 0, 100, 1,000 and 4,000 fragments live, against a put of the same
-//!   WAL bytes (key as long as the start, value as long as the end);
-//!   `sync = false`; entry cache off and on (20%); and one spanning delete
-//!   over 4,000 (reported). Pass: at most put + 1 µs at 4,000.
-//! - **`queue`** (P9, B only): 100,000 range deletes of consumed prefixes
-//!   (`GLUON_RDEL_BENCH_QUEUE`), interleaved with appends, while readers
-//!   read the head; peak `memory_usage` (the sum of the live shares) and
-//!   RSS (`ps`) reported against the budget; ns per op. The caps (no list
-//!   or section above its cap) are pinned by `rdel_e2e_write`'s queue test
+//! - **`get_none_ec`**: a cached hot-key `get` (1,000 hot keys) with the
+//!   entry cache at a 20% share, readers of `GLUON_RDEL_BENCH_READERS`. Pass:
+//!   B/A <= 1.02 at every reader count.
+//! - **`get_live`** (B only): a cached `get` of live keys with 1,000 range
+//!   tombstones (in gaps, covering no key) in the memtable and 1,000 in one
+//!   L0 table. Pass: at most `get_none` + 2 × `mem_cover` + 2 × `cover` at
+//!   4,096 fragments, the same pass.
+//! - **`get_live0`** (the reference of `get_live`): `get_live` with 0
+//!   fragments (no range delete; the same keys, the entry cache off), in the
+//!   same binary and pass.
+//! - **`get_dead`** (B only): a `get` of missing keys, then one range delete
+//!   over the middle half of the keys (not compacted), then a `get` of keys
+//!   under it. Pass: dead at most 1.0 × missing.
+//! - **`write`** (B only): ns per range delete of a new disjoint range with
+//!   0, 100, 1,000 and 4,000 fragments live, against a put of the same WAL
+//!   bytes (key as long as the start, value as long as the end); `sync =
+//!   false`; entry cache off and on (20%); and one spanning delete over 4,000
+//!   (reported). Pass: at most put + 1 µs at 4,000.
+//! - **`queue`** (B only): 100,000 range deletes of consumed prefixes
+//!   (`GLUON_RDEL_BENCH_QUEUE`), interleaved with appends, while readers read
+//!   the head; peak `memory_usage` (the sum of the live shares) and RSS
+//!   (`ps`) reported against the budget; ns per op. The caps (no list or
+//!   section above its cap) are pinned by `rdel_e2e_write`'s queue test
 //!   through `Db::range_del_stats`, which A lacks.
 //!
-//! Slice 049e (§6) adds the compaction cells. They too use only APIs that
-//! exist at A (`Db::compact_all`, `Db::shape`, `Db::snapshot`, the `Fs`
-//! trait), so this file builds unchanged on A. They work on copies of a
-//! second base, `$GLUON_BENCH_DIR/rdel-<keys>-l0`: the same 1M keys and
-//! values written through `StdFs::uncached()` with `Background::Manual`
-//! and an L0 trigger of 1,000, flushed per memtable and never compacted
-//! (L0 tables only), built once on the first compaction cell (row
-//! `load_l0`). The cell's `Fs` wraps `StdFs::uncached()` and counts the
-//! bytes read (`read_exact_at`, `read_block`) while `compact_all` runs.
+//! The compaction cells too use only APIs that exist at A (`Db::compact_all`,
+//! `Db::shape`, `Db::snapshot`, the `Fs` trait), so this file builds
+//! unchanged on A. They work on copies of a second base,
+//! `$GLUON_BENCH_DIR/rdel-<keys>-l0`: the same 1M keys and values written
+//! through `StdFs::uncached()` with `Background::Manual` and an L0 trigger of
+//! 1,000, flushed per memtable and never compacted (L0 tables only), built
+//! once on the first compaction cell (row `load_l0`). The cell's `Fs` wraps
+//! `StdFs::uncached()` and counts the bytes read (`read_exact_at`,
+//! `read_block`) while `compact_all` runs.
 //!
 //! - **`compact_none`** (A/B): ns per merged entry (the tables' entries
 //!   before, `Db::shape().entries`) for `compact_all` of a fresh copy with
 //!   no range delete. Pass: B/A <= 1.02.
 //! - **`compact_gc`** (B only; runs on A too, where nothing is dropped):
-//!   4,096 disjoint range deletes over the copy, each over `keys/8,192`
-//!   keys at `key(j * keys/4,096)`: half the keys. Two variants, each on
-//!   its own fresh copy: `snapshot=none` (no snapshot: GC drops, §2.1 to
-//!   §2.4) and `snapshot=held` (a snapshot taken before the deletes and
-//!   held through `compact_all`: GC off, no skip). ns per merged entry,
-//!   entries before and after, and bytes read are reported: the held
-//!   variant's bytes read are those without §2.4's skip, the other's
-//!   those with it. Gate (question 7): held <= 1.02 x `compact_none`.
+//!   4,096 disjoint range deletes over the copy, each over `keys/8,192` keys
+//!   at `key(j * keys/4,096)`: half the keys. Two variants, each on its own
+//!   fresh copy: `snapshot=none` (no snapshot, so the compaction drops what
+//!   the deletes cover) and `snapshot=held` (a snapshot taken before the
+//!   deletes and held through `compact_all`, so nothing is dropped or
+//!   skipped). ns per merged entry, entries before and after, and bytes read
+//!   are reported: the held variant's bytes read are those without skipping
+//!   covered pages, the other's those with it. Pass: held <= 1.02 x
+//!   `compact_none`.
 //!
 //! Every row reports allocations per op (a counting `GlobalAlloc`; 0 for
 //! both `cover` cells) and the SIMD level (`GLUON_SIMD`).
@@ -452,7 +452,7 @@ fn rdel_bench_cells() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d: the store cells (module docs). Only `Db::write` with
+// The store cells (module docs). Only `Db::write` with
 // `WriteBatch::delete_range`: this builds on A unchanged.
 
 mod store {
@@ -594,7 +594,7 @@ mod store {
         }
     }
 
-    /// P1: a cached hot-key get, the entry cache at 20%.
+    /// A cached hot-key get, the entry cache at 20%.
     pub fn get_none_ec(cfg: &Cfg) {
         let db = Db::open(StdFs::uncached(), &loaded(), options(20)).unwrap();
         let hot: Vec<Vec<u8>> = (0..1000u64).map(|i| key(i * (keys() / 1000))).collect();
@@ -620,8 +620,8 @@ mod store {
         }
     }
 
-    /// P3: live keys with 1,000 tombstones in the memtable and 1,000 in
-    /// one L0 table.
+    /// Live keys with 1,000 tombstones in the memtable and 1,000 in one L0
+    /// table.
     pub fn get_live(cfg: &Cfg) {
         let db = Db::open(StdFs::uncached(), &copy("get_live"), options(0)).unwrap();
         let stride = keys() / 2000;
@@ -635,12 +635,11 @@ mod store {
         gets_row(cfg, "get_live", "live", &db, &live);
     }
 
-    /// P3's reference (speed-proof ruling, added by the implementer): the
-    /// `get_live` cell's shape with 0 fragments: the same copy of the
-    /// store, the entry cache off, the same 4,096 live keys warmed the
-    /// same way, and no range delete. Run in the same binary and pass as
-    /// `get_live`; gate: `get_live <= get_live0 + 2 x mem_cover + 2 x
-    /// cover` (4,096 fragments) at every reader count.
+    /// The reference of `get_live`: the `get_live` cell's shape with 0
+    /// fragments: the same copy of the store, the entry cache off, the same
+    /// 4,096 live keys warmed the same way, and no range delete. Run in the
+    /// same binary and pass as `get_live`; gate: `get_live <= get_live0 + 2 x
+    /// mem_cover + 2 x cover` (4,096 fragments) at every reader count.
     pub fn get_live0(cfg: &Cfg) {
         let db = Db::open(StdFs::uncached(), &copy("get_live0"), options(0)).unwrap();
         db.flush().unwrap();
@@ -651,7 +650,7 @@ mod store {
         gets_row(cfg, "get_live0", "live", &db, &live);
     }
 
-    /// P4: missing keys, then keys under an uncompacted range tombstone.
+    /// Missing keys, then keys under an uncompacted range tombstone.
     pub fn get_dead(cfg: &Cfg) {
         let db = Db::open(StdFs::uncached(), &copy("get_dead"), options(0)).unwrap();
         let (a, b) = (keys() / 4, 3 * keys() / 4);
@@ -674,7 +673,7 @@ mod store {
         gets_row(cfg, "get_dead", "dead", &db, &probe);
     }
 
-    /// P8: a range delete of a new disjoint range with `n` fragments live,
+    /// A range delete of a new disjoint range with `n` fragments live,
     /// against a put of the same WAL bytes; the entry cache off and on.
     pub fn write(cfg: &Cfg) {
         for share in [0u8, 20] {
@@ -740,7 +739,7 @@ mod store {
             .unwrap_or(0)
     }
 
-    /// P9: the queue.
+    /// The queue.
     pub fn queue(cfg: &Cfg) {
         let n = env_u64("GLUON_RDEL_BENCH_QUEUE", 100_000);
         for &readers in &cfg.readers {
@@ -803,7 +802,7 @@ mod store {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049e §6: the compaction cells (module docs). APIs of A only.
+// The compaction cells (module docs). APIs of A only.
 
 mod compact {
     use super::*;

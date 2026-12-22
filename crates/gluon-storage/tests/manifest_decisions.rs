@@ -1,31 +1,25 @@
-//! Slice 004 (manifest): tests for the decisions on the red
-//! commit ("Decisions"),
-//! plus the implementer's own decisions. The frozen criteria tests are in
-//! `tests/manifest_crash.rs`.
+//! Details of the manifest format and of recovery that
+//! `tests/manifest_crash.rs` does not pin:
 //!
-//! - Decision 2: strict header fields.
-//! - Decision 3: the pinned snapshot encoding (golden bytes).
-//! - Decision 4: a stale `CURRENT.tmp` and a reused manifest number.
-//! - Decision 5: replay validation, and the writer refusing edits that
-//!   replay would reject.
-//! - Decision 6: the install's operation order, observed through a
-//!   recording `Fs` (the `sync_dir` before the `CURRENT` rename included).
-//! - Implementer decisions: torn-tail classification and the snapshot
-//!   record being mandatory.
-//! - Review round 1 (frame v1, decision 7): the boundary of rule (a), records
-//!   under another nonce, readings 1 and 3 (an authentic but
-//!   wrong frame; the `SimFs` nonce counter), and the fail-closed default of
-//!   `Fs::sync_file`.
-//! - Review round 2 (rulings 12 and 13): writer and replay agree across
-//!   separate appends, and the simplified, strictly linear rule (b).
+//! - Strict header fields.
+//! - The pinned snapshot encoding (golden bytes).
+//! - A stale `CURRENT.tmp` and a reused manifest number.
+//! - Replay validation, and the writer refusing edits that replay would
+//!   reject.
+//! - The install's operation order, observed through a recording `Fs` (the
+//!   `sync_dir` before the `CURRENT` rename included).
+//! - Torn-tail classification and the snapshot record being mandatory.
+//! - Which later frames prove that a damaged one was acknowledged, records
+//!   under another nonce, an authentic but wrong frame, the `SimFs` nonce
+//!   counter, and the default of `Fs::sync_file`, which fails closed.
+//! - Writer and replay agree across separate appends, and the scan after a
+//!   damaged frame is strictly linear.
 //!
-//! The file-format helpers below are written from P4 and frame v1 (review
-//! round 1, decision 7), independent of `manifest.rs`.
+//! The file-format helpers below are written from the format description,
+//! independent of `manifest.rs`.
 //!
-//! Slice 039 re-baseline (design 03 §11.1): every snapshot starts with tag
-//! 6 `Identity`, tables are tag 7 `AddTable2` (whole 4 KiB pages, a nonce,
-//! the writer's uuid and shard), and the pinned snapshot bytes and
-//! fingerprint follow.
+//! Every snapshot starts with tag 6 `Identity`, and tables are tag 7
+//! `AddTable2` (whole 4 KiB pages, a nonce, the writer's uuid and shard).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -44,14 +38,14 @@ use gluon_storage::manifest::{
 
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 const HDR: usize = 64;
-/// Frame v1: `u32 len, u8 type, 3 zero bytes, u64 index, u64 hcheck,
-/// u64 pcheck`.
+/// Record frame: `u32 len, u8 type, 3 zero bytes, u64 index, u64 hcheck, u64
+/// pcheck`.
 const FRAME: usize = 32;
 /// The nonce of hand-built manifests.
 const NONCE: u64 = 0x6465_6369_7369_6f6e;
 
 // ---------------------------------------------------------------------------
-// Spec encoder (P4).
+// The encoder of the format.
 // ---------------------------------------------------------------------------
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
@@ -81,16 +75,16 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Tag 7 `AddTable2` (slice 039).
+    /// Tag 7 `AddTable2`.
     Add(u8, TableMeta),
     Remove(u8, u64),
-    /// Tag 6 `Identity` (slice 039).
+    /// Tag 6 `Identity`.
     Ident(Identity),
 }
 
 use Tag::{Add, Ident, LastSeq, LogNumber, NextFile, Remove};
 
-/// The identity of the fixed manifests (slice 039).
+/// The identity of the fixed manifests.
 const IDENT: Identity = Identity {
     store_uuid: *b"manifest-decide!",
     origin_shard: 0,
@@ -101,8 +95,8 @@ fn nonce_of(number: u64) -> u64 {
     number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x6465_6369_6465_2d31
 }
 
-/// A table of `1000 + number` pages (slice 039: sizes are whole 4 KiB
-/// pages), with a nonce from its number.
+/// A table of `1000 + number` pages (sizes are whole 4 KiB pages), with a
+/// nonce from its number.
 fn meta(number: u64, smallest: &[u8], largest: &[u8]) -> TableMeta {
     TableMeta {
         number,
@@ -188,8 +182,8 @@ fn header_bytes(number: u64) -> Vec<u8> {
     header_from(header_body(number, NONCE))
 }
 
-/// A frame-v1 record with arbitrary type, reserved bytes and index; its
-/// `hcheck` and `pcheck` are correct for `nonce`.
+/// A record with arbitrary type, reserved bytes and index; its `hcheck` and
+/// `pcheck` are correct for `nonce`.
 fn record_raw(rtype: u8, zeros: [u8; 3], index: u64, payload: &[u8], nonce: u64) -> Vec<u8> {
     let mut r = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
     r.push(rtype);
@@ -292,8 +286,8 @@ fn recover_fs(fs: &SimFs) -> gluon_storage::Result<VersionState> {
     recover(&dynfs(fs), dir())
 }
 
-/// Slice FMT-A: `fs` is refused as another build's, naming its manifest, and
-/// recovery changes nothing.
+/// Recovery refuses `fs` as another build's store, naming its manifest, and
+/// changes nothing.
 fn expect_unsupported_untouched(fs: &SimFs, ctx: &str) {
     let before = dir_image(fs);
     match recover_fs(fs) {
@@ -363,10 +357,10 @@ fn base_snapshot() -> Vec<Tag> {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 2: strict header.
+// The header is checked strictly.
 // ---------------------------------------------------------------------------
 
-/// Slice FMT-A: the flags are feature bits a reader must understand.
+/// The flags are feature bits a reader must understand.
 #[test]
 fn header_nonzero_flags_is_unsupported() {
     for flags in [1u32, 0x8000_0000, u32::MAX] {
@@ -377,8 +371,8 @@ fn header_nonzero_flags_is_unsupported() {
     }
 }
 
-/// Bytes 0x24..0x38 must be zero. Slice FMT-A: 0x20..0x24 are bits a reader
-/// may ignore (`unsupported_version.rs`).
+/// Bytes 0x24..0x38 must be zero. 0x20..0x24 are bits a reader may ignore
+/// (`unsupported_version.rs`).
 #[test]
 fn header_nonzero_reserved_byte_is_corruption() {
     for at in 0x24..0x38 {
@@ -411,7 +405,7 @@ fn header_number_differing_from_current_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 3: pinned snapshot encoding.
+// The snapshot encoding is pinned.
 // ---------------------------------------------------------------------------
 
 /// Tables given in the order the engine holds them (L0 newest first, L1+
@@ -433,8 +427,7 @@ fn unsorted_snapshot() -> VersionState {
     }
 }
 
-/// The pinned tag order for `unsorted_snapshot` (slice 039: `Identity`
-/// first).
+/// The pinned tag order for `unsorted_snapshot` (`Identity` first).
 fn pinned_tags() -> Vec<Tag> {
     vec![
         Ident(IDENT),
@@ -467,13 +460,12 @@ fn snapshot_encoding_is_pinned() {
     let file = fs.read_all(&path(&manifest_name(0x31))).unwrap();
 
     // Exactly one record, holding exactly the pinned tags, under the nonce.
-    // The spec encoding is pinned first (slice 039 re-baseline: it holds
-    // before the writer does).
+    // The test encoding is pinned first.
     let (want, _) = manifest_nonce(0x31, PINNED_NONCE, &[pinned_tags()]);
     assert_eq!(
         xxh3(&want, 0),
         PINNED_SNAPSHOT_FILE_XXH3,
-        "pinned spec fingerprint changed: {:#018x}",
+        "pinned fingerprint of the test encoding changed: {:#018x}",
         xxh3(&want, 0)
     );
     assert_eq!(get_u64(&file, 0x18), PINNED_NONCE, "header nonce");
@@ -493,7 +485,7 @@ fn snapshot_encoding_is_pinned() {
     );
 
     // The payload, spelled out, so the pin does not rest on the encoder.
-    // Slice 039: `Identity` first (tag 6), tables as `AddTable2` (tag 7).
+    // `Identity` first (tag 6), tables as `AddTable2` (tag 7).
     let p = &file[HDR + FRAME..];
     let mut expect = vec![6];
     expect.extend_from_slice(&IDENT.store_uuid);
@@ -572,7 +564,7 @@ fn recovered_level_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 4: stale files.
+// Stale files.
 // ---------------------------------------------------------------------------
 
 fn old_store() -> SimFs {
@@ -670,7 +662,7 @@ fn create_with_an_existing_number_fails_and_keeps_current() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 5: replay validation.
+// Replay validation.
 // ---------------------------------------------------------------------------
 
 /// Edits that replay rejects, after `base_snapshot` (tables 5 at L0 and 6
@@ -827,7 +819,7 @@ fn create_refuses_tables_above_level_255() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 6: install operation order, through a recording Fs.
+// Install operation order, through a recording Fs.
 // ---------------------------------------------------------------------------
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -935,9 +927,9 @@ fn recorded_install(fs: SimFs, number: u64) -> Vec<String> {
     log.lock().unwrap().clone()
 }
 
-/// D-B5 and the `CURRENT` swap: the manifest is synced and its directory
-/// entry synced before `CURRENT.tmp` exists; `CURRENT.tmp` is synced before
-/// the rename; the directory is synced after it.
+/// The order of an install: the manifest is synced and its directory entry
+/// synced before `CURRENT.tmp` exists; `CURRENT.tmp` is synced before the
+/// rename; the directory is synced after it.
 #[test]
 fn install_operation_order() {
     let m = manifest_name(0x31);
@@ -986,7 +978,7 @@ fn append_is_one_write_then_one_sync() {
 }
 
 // ---------------------------------------------------------------------------
-// Implementer decisions: torn tail versus damage; the snapshot record.
+// Torn tail versus damage; the snapshot record.
 // ---------------------------------------------------------------------------
 
 /// A snapshot and three edits; the last spans several 512-byte sectors.
@@ -1026,9 +1018,9 @@ fn torn_tail_with_zeroed_frame_recovers_the_earlier_edits() {
 }
 
 /// Zeroing a whole record that is not the last (a lost synced sector) is
-/// damage, since valid records follow it: the scan of rule (b) finds a later
-/// record that verifies with the nonce. (Decision 7's accepted limitation is
-/// a destroyed *final* record, which reads as a torn tail.)
+/// damage, since valid records follow it: the scan after a damaged record
+/// finds a later record that verifies with the nonce. (A destroyed *final*
+/// record cannot be told from a torn tail, and reads as one.)
 #[test]
 fn zeroed_record_before_the_tail_is_corruption() {
     let (m, starts) = tail_fixture();
@@ -1044,10 +1036,9 @@ fn zeroed_record_before_the_tail_is_corruption() {
     expect_corruption_untouched(&build_store(9, &b), "frame of record 2 zeroed");
 }
 
-/// A final record whose `hcheck` verifies is never a torn tail when its
-/// frame is wrong (reading 1 on the round-1 red): non-zero
-/// reserved bytes or an unexpected index there is corruption, and a type
-/// other than 1 is another build's (slice FMT-A, ruling 5), even when the
+/// A final record whose `hcheck` verifies is never a torn tail when its frame
+/// is wrong: non-zero reserved bytes or an unexpected index there is
+/// corruption, and a type other than 1 is another build's, even when the
 /// payload is cut short: `hcheck` covers the type.
 #[test]
 fn final_record_with_authentic_but_bad_frame_is_corruption() {
@@ -1193,9 +1184,8 @@ fn uppercase_current_is_corruption() {
     recover_fs(&build_store(0xab, &m)).unwrap();
 }
 
-/// The `SimFs` nonce counter (reading 3 on the round-1 red):
-/// clones share it, and a crash image starts again at 0 rather than carrying
-/// it over.
+/// The `SimFs` nonce counter: clones share it, and a crash image starts again
+/// at 0 rather than carrying it over.
 #[test]
 fn simfs_nonce_counter_is_shared_by_clones_and_reset_by_crash() {
     let fresh: Vec<u64> = {
@@ -1213,13 +1203,13 @@ fn simfs_nonce_counter_is_shared_by_clones_and_reset_by_crash() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 2: rulings 12 and 13.
+// Removals across appends, and frames after a damaged one.
 // ---------------------------------------------------------------------------
 
-/// Ruling 13: the writer tracks removals across appends exactly as replay
-/// does. Removing a table twice in separate appends is `InvalidArgument`
-/// (replay would reject the second), and removing then re-adding it is
-/// accepted and replays.
+/// The writer tracks removals across appends exactly as replay does. Removing
+/// a table twice in separate appends is `InvalidArgument` (replay would
+/// reject the second), and removing then re-adding it is accepted and
+/// replays.
 #[test]
 fn writer_and_replay_agree_across_separate_appends() {
     let fs = new_fs();
@@ -1268,10 +1258,10 @@ fn small_fixture() -> (Vec<u8>, Vec<usize>) {
     )
 }
 
-/// Ruling 12: after a damaged frame at P, an authentic frame with an index
-/// above the expected one proves P was acknowledged, so it is `Corruption`
-/// whether or not that frame's payload is intact or fits the file (media
-/// damage to P together with a torn append of the next record).
+/// After a damaged frame at P, an authentic frame with an index above the
+/// expected one proves P was acknowledged, so it is `Corruption` whether or
+/// not that frame's payload is intact or fits the file (media damage to P
+/// together with a torn append of the next record).
 #[test]
 fn authentic_later_frame_with_bad_payload_is_corruption() {
     let (m, starts) = small_fixture();
@@ -1303,8 +1293,8 @@ fn authentic_later_frame_with_bad_payload_is_corruption() {
     assert_eq!(v.log_number, 4);
 }
 
-/// Ruling 12: an authentic frame after P whose index is at most the
-/// expected one does not count; P is a torn tail.
+/// An authentic frame after P whose index is at most the expected one does
+/// not count; P is a torn tail.
 #[test]
 fn authentic_later_frame_with_index_not_above_expected_is_a_torn_tail() {
     let (m, starts) = small_fixture();
@@ -1352,12 +1342,12 @@ fn within<T: Send + 'static>(
     }
 }
 
-/// The round-2 quadratic case, built by someone who knows the nonce: a
-/// damaged frame at P, then nonce-authentic frames every 32 bytes, each
-/// claiming a payload that runs to EOF, with a wrong `pcheck`. With indexes
-/// above the expected one this is `Corruption` (ruling 12); with indexes at
-/// most the expected one it is a torn tail. Either way, a 4 MiB tail
-/// recovers within 2 s in release.
+/// A tail that would make a naive scan quadratic, built by someone who knows
+/// the nonce: a damaged frame at P, then nonce-authentic frames every 32
+/// bytes, each claiming a payload that runs to EOF, with a wrong `pcheck`.
+/// With indexes above the expected one this is `Corruption`; with indexes at
+/// most the expected one it is a torn tail. Either way, a 4 MiB tail recovers
+/// within 2 s in release.
 #[test]
 fn crafted_authentic_tail_scan_is_linear() {
     const TAIL: usize = 4 << 20;

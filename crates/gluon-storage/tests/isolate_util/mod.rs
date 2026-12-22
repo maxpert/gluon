@@ -1,29 +1,25 @@
-//! Shared support for slice 059b's tests (`tests/isolate_*.rs`,
-//! slice 059b): isolate a corrupt
-//! table online.
+//! Shared support for the `tests/isolate_*.rs` tests: a table with a
+//! corrupt page is isolated while the store stays open.
 //!
-//! The corrupt tables come from slice 059's fixture and rot
-//! (`verify_util`): one flipped bit of one key page, at rest before open
-//! (open reads no key page, so open succeeds, as in the POC), or in place
-//! under an open store. The named tests the canaries plant bugs under are
-//! in [`named`].
+//! The corrupt tables come from the fixture and rot of `verify_util`: one
+//! flipped bit of one key page, at rest before open (open reads no key
+//! page, so it succeeds), or in place under an open store. The named tests
+//! the canaries plant bugs under are in [`named`].
 //!
-//! # Decisions the spec left open (see the slice report)
+//! # What these tests take the terms to mean
 //!
-//! - **"Names the table"** (§4 tests 1 and 2): the error text holds the
-//!   table's file number as the file name writes it, 16 lowercase hex
-//!   digits (`{n:016x}`, so `{n:016x}.gtb` matches too): what an operator
-//!   needs to find the file ([`names_table`]).
+//! - **"Names the table"**: the error text holds the table's file number as
+//!   the file name writes it, 16 lowercase hex digits (`{n:016x}`, so
+//!   `{n:016x}.gtb` matches too): what an operator needs to find the file
+//!   ([`names_table`]).
 //! - **`VerifyReport::bad`** holds names that end with the table's file
 //!   name (`{n:016x}.gtb`), a bare name or a path, as `Problem::file`.
 //! - **`BadTable::first_seen`** is a stamp of the store's own (no wall
 //!   clock in the engine); the tests check only that it does not change
 //!   while the table stays bad.
-//! - **A flush that brings L0 to its stop trigger** (§2.4: "a flush that
-//!   only needs to add an L0 table below the stop trigger succeeds"):
-//!   test 2 reaches the stop trigger with a flush, so it requires the flush
-//!   that adds the stop trigger's table to succeed; a flush never waits on
-//!   L0 today.
+//! - **A flush that brings L0 to its stop trigger** succeeds: a flush never
+//!   waits on L0. `threads_stop_refuses` reaches the stop trigger with a
+//!   flush and requires that flush to succeed.
 
 #![allow(dead_code)]
 
@@ -42,15 +38,14 @@ use gluon_storage::{Db, Error, Options, WriteBatch};
 use crate::bg_util::{Ev, HookFs, is_table};
 use crate::verify_util::{self, TableInfo, dir, fill, key, val};
 
-/// The hang guard of every test that could block (§4 test 2: a hang must
-/// fail, not block). Not a sleep: the passing case never waits for it.
+/// The hang guard of every test that could block (a hang must fail, not
+/// block). Not a sleep: the passing case never waits for it.
 pub const HANG: Duration = Duration::from_secs(60);
 
 // ───────────────────────────── seeds ─────────────────────────────
 
-/// `GLUON_CRASH_SEED` replays one seed; otherwise
-/// `0..GLUON_CRASH_SEEDS` (default `default`, at most 20 in this slice's
-/// files: Small). Every failure message names its seed.
+/// `GLUON_CRASH_SEED` replays one seed; otherwise `0..GLUON_CRASH_SEEDS`
+/// (default `default`, at most 20). Every failure message names its seed.
 pub fn seeds(default: u64) -> Vec<u64> {
     if let Some(s) = std::env::var("GLUON_CRASH_SEED")
         .ok()

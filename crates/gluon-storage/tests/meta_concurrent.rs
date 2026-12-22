@@ -1,4 +1,4 @@
-//! Slice 050, acceptance 6: **concurrency.**
+//! **Concurrency** with paged table metadata.
 //!
 //! - **Load:** 8 readers (gets of present and absent keys, and forward
 //!   scans), 1 writer and background compaction (`Threads`), at 2× and
@@ -11,8 +11,7 @@
 //!   table (`LogFs::hold`, cache off), the hook runs, the reader is
 //!   released and must answer right; the table then has its new form.
 //!
-//! Not testable yet: reverse scans (`Db` has no reverse iterator before
-//! slice 048b).
+//! Not covered: reverse scans.
 //!
 //! Seeds: `GLUON_META_SEEDS` (default 2) pick the readers' keys.
 //!

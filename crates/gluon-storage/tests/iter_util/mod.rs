@@ -1,11 +1,10 @@
-//! Slice 048a: shared
-//! helpers for `tests/iter_*.rs`.
+//! Shared helpers for `tests/iter_*.rs`.
 //!
 //! Every file that includes this module declares `mod bg_util; mod
 //! iter_util;` (the `HookFs` seam, the gate and the seeds are
 //! `bg_util`'s).
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! Db::iter(&self, IterOptions<'_>) -> Result<DbIter<'_>>
@@ -17,18 +16,16 @@
 //!     RetireSkipped, RetireKeepsMemtableCharge}     (--cfg gluon_canary)
 //! ```
 //!
-//! Part 1 (long-lived read pins) is driven through two holders
-//! ([`PinKind`]): `Db::pin_version` (the existing seam, which stands in for
-//! a long-lived reader) and a positioned `DbIter`. Before the slice, a
-//! compaction whose inputs a holder pins waits for it forever, so every
-//! scenario runs under a hang guard ([`within`], 10 s, the spec's
-//! `within`): the passing case never depends on it.
+//! Long-lived read pins are driven through two holders ([`PinKind`]):
+//! `Db::pin_version` (the existing seam, which stands in for a long-lived
+//! reader) and a positioned `DbIter`. A compaction that waited for the holder
+//! of its inputs would wait forever, so every scenario runs under a hang
+//! guard ([`within`], 10 s): the passing case never depends on it.
 //!
-//! # Readings of the spec these helpers fix
+//! # What the helpers take the terms to mean
 //!
-//! - **Reader-held bytes** are charged to the metadata share (ruling 2:
-//!   "through `MetaCharge`"), so the tests observe them as
-//!   `memory_usage().metadata.live`; `MemoryUsage` keeps its fields.
+//! - **Reader-held bytes** are charged to the metadata share, so the tests
+//!   observe them as `memory_usage().metadata.live`.
 //! - **"Deferred"** is observed on disk: an input of a compaction that
 //!   returned is still a file in the store directory while a holder
 //!   lives.
@@ -54,7 +51,7 @@ use crate::bg_util::{Ev, HookFs, l0, wait_until};
 
 pub const DIR: &str = "/db";
 
-/// The hang guard of every Part 1 scenario (the spec's `within`, 10 s).
+/// The hang guard of every read-pin scenario ([`within`]).
 pub const HANG: Duration = Duration::from_secs(10);
 
 pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -108,10 +105,10 @@ pub fn within_for<T: Send + 'static>(
 // ---------------------------------------------------------------------------
 // Holders
 
-/// What holds a version across calls in a Part 1 scenario.
+/// What holds a version across calls in a read-pin scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinKind {
-    /// `Db::pin_version` (P1 counts it as a long-lived pin).
+    /// `Db::pin_version`, a long-lived pin.
     Version,
     /// A `DbIter`, positioned by `seek_to_first`.
     Iter,
@@ -256,7 +253,7 @@ impl VModel {
 // ---------------------------------------------------------------------------
 // Stores
 
-/// Small-store options for Part 1 scenarios in `mode`: nothing is
+/// Small-store options for the read-pin scenarios in `mode`: nothing is
 /// triggered by size unless a test lowers it, two L0 tables trigger a
 /// compaction, the block cache is off and the I/O gate is static.
 pub fn pin_opts(mode: Background) -> Options {
@@ -295,7 +292,7 @@ pub fn table_path(n: u64) -> PathBuf {
 /// The number of the table file at `p`, if it is one.
 pub fn number_of(p: &Path) -> Option<u64> {
     let name = p.file_name()?.to_str()?;
-    // Slice RPR-1: a table is created as `build-{number}.gtb`.
+    // A table is created as `build-{number}.gtb`.
     let name = name.strip_prefix("build-").unwrap_or(name);
     u64::from_str_radix(name.strip_suffix(".gtb")?, 16).ok()
 }
@@ -320,14 +317,14 @@ pub fn round(db: &Db, m: &mut Model, r: u32, ctx: &str) {
     db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
 }
 
-/// The P1 fixture: round 0 flushed to one L0 table, a holder of `kind`
-/// taken, round 1 flushed, which triggers a compaction of both tables
-/// (`l0_compaction_trigger` 2) whose inputs the holder pins (round 0's
+/// The fixture of a deferred purge: round 0 flushed to one L0 table, a holder
+/// of `kind` taken, round 1 flushed, which triggers a compaction of both
+/// tables (`l0_compaction_trigger` 2) whose inputs the holder pins (round 0's
 /// table). Returns the holder and the compaction's inputs once its edit is
 /// installed (L0 empty).
 ///
-/// In `Inline` and `Manual`, `flush` runs the compaction on this thread:
-/// before the slice it waits for the holder forever, so callers run this
+/// In `Inline` and `Manual`, `flush` runs the compaction on this thread. A
+/// compaction that waited for the holder would hang it, so callers run this
 /// under [`within`].
 pub fn deferred<'a>(
     db: &'a Db,
@@ -396,9 +393,9 @@ pub fn assert_gone(fs: &dyn Fs, inputs: &[u64], ctx: &str) {
 }
 
 /// Reopens the store on `fs` with `o` and checks: the inputs are gone (the
-/// open deleted them, rule (a)), nothing went to `lost/`, every table the
-/// manifest names exists, and a full scan equals `m` (extra keys allowed
-/// only from `may_extra`).
+/// open deleted them), nothing went to `lost/`, every table the manifest
+/// names exists, and a full scan equals `m` (extra keys allowed only from
+/// `may_extra`).
 pub fn reopen_holds(
     fs: Arc<dyn Fs>,
     o: &Options,

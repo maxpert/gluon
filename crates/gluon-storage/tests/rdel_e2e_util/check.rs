@@ -1,9 +1,8 @@
-//! Every read path against the model (slice 049d §4.2): `get`, `get_at`,
-//! `multi_get`, `scan`, `scan_at`, and `DbIter` forward, reverse, with
-//! random direction switches, `seek`, `seek_for_prev`, `seek_to_first` and
-//! `seek_to_last`. Reverse must also equal reversed forward (design 05
-//! §5.6). Every failure message names the read path, the key, `S` and the
-//! caller's context (its seed and op index).
+//! Every read path against the model: `get`, `get_at`, `multi_get`, `scan`,
+//! `scan_at`, and `DbIter` forward, reverse, with random direction switches,
+//! `seek`, `seek_for_prev`, `seek_to_first` and `seek_to_last`. Reverse must
+//! also equal reversed forward. Every failure message names the read path,
+//! the key, `S` and the caller's context (its seed and op index).
 
 use gluon_storage::fs::SimRng;
 use gluon_storage::key::Seq;
@@ -202,7 +201,7 @@ pub fn walk_rev(it: &mut DbIter<'_>, ctx: &str) -> Pairs {
 }
 
 /// Forward and reverse walks within `[lo, hi)` equal the model, and each
-/// other (reverse equals reversed forward, §5.6).
+/// other (reverse equals reversed forward).
 #[track_caller]
 pub fn walks(db: &Db, m: &Model, at: At<'_>, lo: Option<&[u8]>, hi: Option<&[u8]>, ctx: &str) {
     let what = format!(
@@ -225,7 +224,7 @@ pub fn walks(db: &Db, m: &Model, at: At<'_>, lo: Option<&[u8]>, hi: Option<&[u8]
 }
 
 // ---------------------------------------------------------------------------
-// A model cursor (as 048b's `rev_util::ModelCursor`)
+// A model cursor (as `rev_util::ModelCursor`)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MPos {

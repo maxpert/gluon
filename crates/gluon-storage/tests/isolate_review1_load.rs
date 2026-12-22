@@ -1,15 +1,14 @@
-//! Slice 059b review 1, weak tests (§9): a failed table **load** inside the
-//! merge isolates the right table.
+//! A failed table **load** inside the merge isolates the right table.
 //!
 //! A deeper level's inputs share one level source, which loads each table
-//! through the table cache only when the merge reaches it (slice 029). A
-//! table with no range-delete section is not loaded before the merge
-//! (`lists_of` reads its list only if the manifest says it has one, and
-//! the skip is decided from manifest fields). So a table whose footer is
-//! damaged fails in the middle of the merge, in `LevelIter::open`, before
-//! the level moves on to it: the step's `Fault` must name the table the
-//! level was loading (`Source::fault`'s `!live → next` branch), not the
-//! one it had finished reading.
+//! through the table cache only when the merge reaches it. A table with no
+//! range-delete section is not loaded before the merge (`lists_of` reads
+//! its list only if the manifest says it has one, and the skip is decided
+//! from manifest fields). So a table whose footer is damaged fails in the
+//! middle of the merge, in `LevelIter::open`, before the level moves on to
+//! it: the step's `Fault` must name the table the level was loading
+//! (`Source::fault`'s `!live → next` branch), not the one it had finished
+//! reading.
 //!
 //! The store (`isolate_review1_util`): [`KEYS`] keys in 5+ L1 tables, none
 //! with range deletes, and one small L0 table. The **third** L1 table's

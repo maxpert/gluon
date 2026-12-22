@@ -1,38 +1,34 @@
-//! Slice 049d:
-//! shared helpers for `tests/rdel_e2e_*.rs` and for the new functions in
+//! Shared helpers for `tests/rdel_e2e_*.rs` and for the range-delete tests in
 //! `iter_diff`, `rev_diff`, the entry cache files and the crash suites.
 //!
-//! - [`model`]: the multi-version model of §4 (shares no code with
-//!   `range_del`).
+//! - [`model`]: the multi-version model (shares no code with `range_del`).
 //! - [`check`]: every read path against the model: `get`, `get_at`,
 //!   `multi_get`, `scan`, `scan_at`, and `DbIter` forward, reverse, with
 //!   direction switches and every positioning call.
 //! - [`ops`]: the seeded op generator (puts, deletes, range deletes
 //!   bounded and unbounded, nested, touching, single-key, with an empty
 //!   start).
-//! - [`crash`]: a crash-cycle harness over `SimFs` (`PowerLoss` and
-//!   `Process`) for the crash suites' new cases (§4.8), and
-//!   [`crash_cases`], one case per suite.
+//! - [`crash`]: a crash-cycle harness over `SimFs` (`PowerLoss` and `Process`)
+//!   for the crash suites' cases, and [`crash_cases`], one case per suite.
 //! - [`disk`]: what the store wrote (manifest records, sections, WAL
 //!   files), read without the engine's read paths.
-//! - [`ec`]: the entry cache cases (§4.3) and the thread gate.
-//! - [`iters`]: `iter_diff`'s and `rev_diff`'s new workloads (§4.2).
+//! - [`ec`]: the entry cache cases and the thread gate.
+//! - [`iters`]: `iter_diff`'s and `rev_diff`'s workloads.
 //!
-//! Included by path where they need 049a's utilities (`g1_util`,
-//! `g2_util`, `g3a_util`, `g3b_util`, `rdel_fmt_util`, `rdel_util`):
-//! `built.rs` (hand-built stores), `get_cases.rs` (§4.4), `scan_cases.rs`
-//! (§4.5), `carry_cases.rs` (§4.6), `charge_cases.rs` (§4.7, with 049a's
-//! counting allocator). `rdel_e2e_canary.rs` includes them all.
+//! Included by path where they need the format utilities (`g1_util`, `g2_util`,
+//! `g3a_util`, `g3b_util`, `rdel_fmt_util`, `rdel_util`): `built.rs` (hand-built
+//! stores), `get_cases.rs`, `scan_cases.rs`, `carry_cases.rs`, `charge_cases.rs`
+//! (with the counting allocator). `rdel_e2e_canary.rs` includes them all.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! Db::delete_range(start, Option<end>) -> Result<Seq>
-//! Db::write(&batch) accepting WriteBatch::delete_range (049a's op 3)
+//! Db::write(&batch) accepting WriteBatch::delete_range (op 3)
 //! Options::{memtable_range_del_bytes, table_range_del_bytes}
 //! Db::range_del_stats() -> db::RangeDelStats { rd_static, mem_flag, memtables, tables }
 //! Db::table_load_counts() -> BTreeMap<u64, u64>; Db::empty_table_cache() -> u64
-//! MemoryUsage::carry_refusals (decision 3)
+//! MemoryUsage::carry_refusals
 //! page::canary::Canary::{EpochAfterPublish, ProbeIgnoresEpoch, CoverAfterFilter,
 //!   NoEarlyStopCompare, LevelFragsFromCursor, BoundsIgnoreFragments, ClipDropsPiece,
 //!   CarryDropsFragments, FlushPruneIgnoresSnapshot, RdEngineChargeAfterDecode}
@@ -44,9 +40,9 @@
 //! op index, the key, `S` and the read path.
 //!
 //! Range ops are written with `Db::write` of a batch holding
-//! `WriteBatch::delete_range` (049a), except where a test pins
-//! `Db::delete_range` itself, so that the differential and crash
-//! harnesses exercise batches mixing op 3 with point ops.
+//! `WriteBatch::delete_range`, except where a test pins `Db::delete_range`
+//! itself, so that the differential and crash harnesses exercise batches mixing
+//! op 3 with point ops.
 
 #![allow(dead_code, unused_imports)]
 
@@ -82,7 +78,7 @@ pub fn seeds_or(default: u64) -> Vec<u64> {
     env_seeds("GLUON_RDEL_SEEDS", "GLUON_RDEL_SEED", default)
 }
 
-/// The seeds of §4: default 50.
+/// The seeds of the differential tests: default 50.
 pub fn seeds() -> Vec<u64> {
     seeds_or(50)
 }

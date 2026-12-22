@@ -1,11 +1,10 @@
-//! Slice 048a, §7 "Speed proof": the targeted microbenchmark of the
-//! iterator and of the scan path it touches (`#[ignore]`; not a red test;
-//! a long benchmark: run it by hand).
+//! A targeted microbenchmark of the iterator and of the scan path it touches
+//! (`#[ignore]`: it is long, so run it by hand).
 //!
-//! **Builds against the base's API too:** built with `RUSTFLAGS='--cfg
-//! gluon_bench_a'` (A: `main` before the slice, with this file copied in)
-//! the cells that need `Db::iter` compile out, and `scan_e`, `scan_full`
-//! and `write` remain. B is the slice head, built plainly.
+//! **Builds against a version without `Db::iter` too:** built with
+//! `RUSTFLAGS='--cfg gluon_bench_a'` (A: that older version, with this file
+//! copied in) the cells that need `Db::iter` compile out, and `scan_e`,
+//! `scan_full` and `write` remain. B is the version to compare, built plainly.
 //!
 //! Store: `GLUON_ITER_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //! 100 B values, loaded once (cell `load`) through `StdFs::uncached()`
@@ -34,8 +33,8 @@
 //!   writer never stalls (the row reports `max_put_us`).
 //!
 //! ```sh
-//! # A: main with this file copied in, built with RUSTFLAGS='--cfg gluon_bench_a'
-//! # into its own target dir; B: this branch. Each built once (`--no-run`).
+//! # A: the older version with this file copied in, built with RUSTFLAGS='--cfg gluon_bench_a'
+//! # into its own target dir; B: the version to compare. Each built once (`--no-run`).
 //! GLUON_ITER_BENCH_CELLS=load $B --ignored --nocapture --exact iter_bench_cells
 //! for pass in 1 2 3 4 5; do
 //!   GLUON_ITER_BENCH_LABEL=A GLUON_ITER_BENCH_PASS=$pass $A --ignored --nocapture --exact iter_bench_cells

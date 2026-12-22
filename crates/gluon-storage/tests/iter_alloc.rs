@@ -1,5 +1,5 @@
-//! Slice 048a, acceptance §6.5: **allocation and memory** of `DbIter`,
-//! under a counting `GlobalAlloc` that forwards to `System`.
+//! **Allocation and memory** of `DbIter`, under a counting `GlobalAlloc` that
+//! forwards to `System`.
 //!
 //! - **`next` allocates nothing after warm-up** over hidden versions,
 //!   tombstones, and visible inline and run values, from tables (a warm
@@ -10,9 +10,9 @@
 //! - **10,000 versions of one key**: a walk over them allocates nothing per
 //!   version (the same as over 100 versions, within [`WALK_SLACK`]).
 //! - **Memory**: eight threads, each holding an iterator through
-//!   seek-plus-100 walks over a store with a small cache. The peak live
-//!   heap above the baseline stays within the cache's bytes plus 8 × the
-//!   per-iterator bound (P3's buffers at [`V_MAX`]); the test prints the
+//!   seek-plus-100 walks over a store with a small cache. The peak live heap
+//!   above the baseline stays within the cache's bytes plus 8 × the
+//!   per-iterator bound (its buffers at [`V_MAX`]); the test prints the
 //!   bound.
 //!
 //! Counts are per thread and only while armed; live bytes are global, so
@@ -124,9 +124,9 @@ const CREATE_FIXED: u64 = 16;
 const WALK_SLACK: u64 = 8;
 /// The largest value the memory test stores.
 const V_MAX: u64 = 4096;
-/// P3: one source's read-ahead buffer, at most.
+/// One source's read-ahead buffer, at most.
 const READ_AHEAD: u64 = 256 << 10;
-/// P3: the key buffer.
+/// The key buffer.
 const KEY_BUF: u64 = 1 << 10;
 /// Per-iterator fixed state (the merge, the source handles, the bounds),
 /// a stated allowance.

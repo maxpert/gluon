@@ -1,22 +1,20 @@
-//! Slice 049d §4.1:
-//! the write path and replay of range deletes.
+//! The write path and replay of range deletes.
 //!
 //! - `Db::delete_range` returns its sequence; within one batch a put then
-//!   a covering range delete deletes the key, the reverse order keeps it
-//!   (design 05 §1.2); `delete_range(b"", None)` deletes everything.
+//!   a covering range delete deletes the key, the reverse order keeps it;
+//!   `delete_range(b"", None)` deletes everything.
 //! - Refusals (`start >= end`, `Some(b"")`, a 1,025-byte bound) are
 //!   `InvalidArgument`: nothing written (WAL bytes and `visible`
 //!   unchanged), not poisoned, the next put takes the next sequence.
 //! - Replay: a store closed with range ops in its WAL reopens with every
-//!   answer equal to the model, by `Db::open` and by a read-only open; the
-//!   replay flush writes sections pruned to one sequence each; replay
-//!   checks the list cap at segment ends (decision 5).
+//!   answer equal to the model, by `Db::open` and by a read-only open;
+//!   the replay flush writes sections pruned to one sequence each; replay
+//!   checks the list cap at segment ends.
 //! - A memtable holding only range deletes seals and flushes to an
 //!   entry-free L0 table, and its WAL segment is deleted (the floor
 //!   passes it).
-//! - The memtable cap (§4.3, decisions 2 and 5) and the charge of a range
-//!   op.
-//! - The queue (P9's shape, small).
+//! - The memtable cap and the charge of a range op.
+//! - The queue (a small one).
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_write`.
 
@@ -45,9 +43,9 @@ fn invalid<T: std::fmt::Debug>(r: gluon_storage::Result<T>, what: &str) {
     }
 }
 
-/// §4.1: `Db::delete_range` returns its sequence and deletes `[start,
-/// end)`, nothing else; batch order decides (§1.2); `delete_range(b"",
-/// None)` deletes everything.
+/// `Db::delete_range` returns its sequence and deletes `[start, end)`,
+/// nothing else; batch order decides; `delete_range(b"", None)` deletes
+/// everything.
 #[test]
 fn delete_range_returns_its_sequence() {
     let fs = SimFs::new();
@@ -73,7 +71,7 @@ fn delete_range_returns_its_sequence() {
     }
     check::full(&db, &m, At::latest(&db), "after [k00005, k00009)");
 
-    // §1.2: put then delete_range in one batch: deleted.
+    // Put then delete_range in one batch: deleted.
     let ops = [
         Op::Put(b"b1".to_vec(), b"x".to_vec()),
         Op::Range(b"b".to_vec(), Some(b"c".to_vec())),
@@ -126,10 +124,10 @@ fn delete_range_returns_its_sequence() {
 /// A refused range: (what, start, end).
 type Refusal = (&'static str, Vec<u8>, Option<Vec<u8>>);
 
-/// §4.1: the refusals. Each is `InvalidArgument` through
-/// `Db::delete_range` and through `Db::write` (alone and beside a put),
-/// with and without `sync`; nothing is written, the store is not
-/// poisoned, and the next put takes the next sequence.
+/// The refusals. Each is `InvalidArgument` through `Db::delete_range` and
+/// through `Db::write` (alone and beside a put), with and without `sync`;
+/// nothing is written, the store is not poisoned, and the next put takes
+/// the next sequence.
 #[test]
 fn refusals_write_nothing() {
     let fs = SimFs::new();
@@ -227,9 +225,8 @@ fn wal_store(seed: u64, o: &Options, n: u64) -> (SimFs, Model, Vec<Vec<u8>>) {
     (fs, m, u)
 }
 
-/// §4.1 replay: a store closed with range ops in its WAL reopens with
-/// every answer equal to the model, by `Db::open` and by a read-only
-/// open.
+/// Replay: a store closed with range ops in its WAL reopens with every
+/// answer equal to the model, by `Db::open` and by a read-only open.
 #[test]
 fn replay_equals_the_model() {
     let mut o = opts();
@@ -258,10 +255,10 @@ fn replay_equals_the_model() {
     );
 }
 
-/// §4.1 replay flush (design 05 §6.1): the replay flush writes sections
-/// pruned to one sequence each (`oldest` = the last recovered sequence).
-/// Decision 5: replay checks the list cap at segment ends, so a WAL whose
-/// lists pass `memtable_range_del_bytes` replays into several L0 tables.
+/// The replay flush: it writes sections pruned to one sequence each
+/// (`oldest` = the last recovered sequence). Replay checks the list cap
+/// at segment ends, so a WAL whose lists pass `memtable_range_del_bytes`
+/// replays into several L0 tables.
 #[test]
 fn replay_flush_prunes_and_checks_the_cap() {
     let mut o = opts();
@@ -337,7 +334,7 @@ fn replay_flush_prunes_and_checks_the_cap() {
     );
 }
 
-/// §4.1: a memtable that holds only range deletes seals and flushes to an
+/// A memtable that holds only range deletes seals and flushes to an
 /// entry-free L0 table, so its WAL segment is deleted: the manifest's
 /// floor (`log_number`) passes it and the file is gone. Reopen; `get`,
 /// `scan` and `DbIter` agree with the model.
@@ -378,7 +375,7 @@ fn tombstone_only_memtable_flushes() {
     let free: Vec<_> = l0.iter().filter(|t| t.entries == 0).collect();
     assert_eq!(free.len(), 1, "one entry-free L0 table: {l0:?}");
     let rd = free[0].rd.expect("the entry-free table is tag 8");
-    assert_eq!(rd.covered, 0, "rd_covered is written as 0 (049f fills it)");
+    assert_eq!(rd.covered, 0, "rd_covered is written as 0");
     assert_eq!(free[0].min_seq, 0);
     assert_eq!(free[0].max_seq, 0);
     check::full(&db, &m, At::latest(&db), "after the flush");
@@ -396,11 +393,11 @@ fn stats_mem(db: &Db) -> Vec<u64> {
     db.range_del_stats().memtables
 }
 
-/// §4.1, §4.3, decision 2: the memtable seals once its list reaches
-/// `memtable_range_del_bytes`: a write into a memtable whose list is at
-/// or above the cap seals it first, so no sealed list is above the cap
-/// plus its last batch's growth. A batch whose own growth passes the cap
-/// on an empty list is `InvalidArgument`, nothing written.
+/// The memtable seals once its list reaches `memtable_range_del_bytes`: a
+/// write into a memtable whose list is at or above the cap seals it
+/// first, so no sealed list is above the cap plus its last batch's
+/// growth. A batch whose own growth passes the cap on an empty list is
+/// `InvalidArgument`, nothing written.
 #[test]
 fn memtable_cap_seals() {
     const CAP: u64 = 8 << 10;
@@ -469,7 +466,7 @@ fn memtable_cap_seals() {
             );
             check::full(&db, &m, At::latest(&db), &format!("seed {seed}: end"));
 
-            // Decision 2: a batch alone over the cap.
+            // A batch alone over the cap.
             let wal = disk::wal_files(&fs);
             let seen = visible(&db);
             let mut b = WriteBatch::new();
@@ -500,7 +497,7 @@ fn memtable_cap_seals() {
     );
 }
 
-/// §4.1 charges: `memory_usage().memtables` moves by exactly the list's
+/// Charges: `memory_usage().memtables` moves by exactly the list's
 /// `MemFrags::bytes()` growth per range op, plus the two keys' entry
 /// charge (measured as a put of the start as key and the end as value).
 #[test]
@@ -541,8 +538,8 @@ fn a_range_op_charges_its_growth_and_keys() {
     check::full(&db, &m, At::latest(&db), "end");
 }
 
-/// §4.1, P9's shape (small): 20,000 range deletes of consumed prefixes
-/// (`[q, head)`), interleaved with appends and head reads, with small
+/// A small queue: 20,000 range deletes of consumed prefixes (`[q,
+/// head)`), interleaved with appends and head reads, with small
 /// memtables. Every answer equals the model; no memtable list is above
 /// its cap and no table section above `table_range_del_bytes`
 /// (`range_del_stats`); `memory_usage` stays within the budget.

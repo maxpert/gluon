@@ -1,18 +1,18 @@
-//! Slice 049d, narrow re-review (§10, "Narrow re-review rulings", on
-//! `e1dba8f`): M1's regression test and the end-to-end test gaps (gaps 4 and 5
-//! are lib unit tests in `table_cache.rs` and `compaction.rs`).
+//! Regression tests for a refused compaction of range deletes: the refusal
+//! ends when its cause does, the borrow cap and the flush's charge hold, and
+//! the message names the cause. (Unit tests in `table_cache.rs` and
+//! `compaction.rs` cover the parts.)
 //!
-//! - **M1, a transient refusal stays latched** (red on `e1dba8f`):
-//!   `m1_transient_refusal_*`, the reviewer's case (`rv-uG3QNA/zz_latch.rs`).
-//!   L1 holds 3,000,000 small keys whose tables' Full metadata is about
-//!   three times a 10 MiB metadata share; an iterator positioned in every
-//!   L1 table holds its resident, so the carry's borrow can evict none.
-//!   Disjoint range deletes, a flush every 3,000, until L0 reaches its stop
-//!   trigger (8) and the L0 pick is refused for lack of room: a write then
-//!   returns `OverBudget`, whose text must not say the store holds more
-//!   fragments than one compaction can carry (the shortage is the readers'
-//!   residents, not the fragments). The readers drop. Then a write must
-//!   succeed with no `compact()` or `compact_all()` call:
+//! - **A refusal for lack of room ends when the room is back:**
+//!   `m1_transient_refusal_*`. L1 holds 3,000,000 small keys whose tables'
+//!   Full metadata is about three times a 10 MiB metadata share; an iterator
+//!   positioned in every L1 table holds its resident, so the carry's borrow
+//!   can evict none. Disjoint range deletes, a flush every 3,000, until L0
+//!   reaches its stop trigger (8) and the L0 pick is refused for lack of
+//!   room: a write then returns `OverBudget`, whose text must not say the
+//!   store holds more fragments than one compaction can carry (the shortage
+//!   is the readers' residents, not the fragments). The readers drop. Then a
+//!   write must succeed with no `compact()` or `compact_all()` call:
 //!   - `_manual`: the write runs on its own thread (it stalls or is
 //!     retried, as the interleaving falls) while the test runs
 //!     `run_background_once` (the `Manual` worker's step) until it finds
@@ -20,50 +20,45 @@
 //!   - `_threads`: the write alone, on the watched thread; only the stalled
 //!     writer can ask the worker to retry the pick.
 //!
-//!   On `e1dba8f` the refusal is latched on `(version, oldest)`, neither of
-//!   which the readers' drop changes, so the write returns the same
-//!   `OverBudget` (and its text blames the fragments).
-//! - **Gap 1, the borrow cap's range tombstone part** (M-B conflict ruling
-//!   (d), `compaction.rs` `limit.saturating_sub(rd)`):
-//!   `gap1_carry_borrow_capped_with_explicit_list_cap`, `Manual`, an
-//!   explicit `memtable_range_del_bytes` of 1 MiB (above the largest
-//!   derived cap, 256 KiB, so the flush term's range tombstone part `rd`
-//!   is above 0). L0 holds `N` disjoint deletes whose carried list alone
-//!   is larger than the borrow cap (one background share less `rd`) but
-//!   which fits the cap plus the fallback. Sampled at `compact()`'s first
-//!   output create (carry admitted, no builder yet, nothing else running):
-//!   the metadata share rose by at most the cap, and the background share
-//!   holds at least the carried list less the cap (what the borrow could
-//!   not take) and no more than the fallback. With the cap at a whole
-//!   background share the borrow takes the whole carry, and the background
-//!   share holds none of it.
-//! - **Gap 2, the flush charges its range tombstone work up front**
-//!   (`db.rs` `flush_range_dels`, `charge.set(flush_list_bound(..))`):
-//!   `gap2_flush_charges_range_delete_work_up_front`. No I/O happens
-//!   between that charge and the list's settled charge, so no file system
-//!   sample can see it; the open's `RecoveryReport::background_peak` (the
-//!   most the background share held at once) does. A sealed memtable whose
-//!   list reached a 1 MiB cap is left in the WAL; the reopen's replay
-//!   flushes it at its segment end through the same `write_l0`. The peak
-//!   must be at least what the flat copy and the pruned list take
-//!   together, `2 × memory_bytes` of the same list built by the test plus
-//!   prune's 8-byte column per fragment (a lower bound on
-//!   `flush_list_bound` of its totals).
-//! - **Gap 3, the refusal message, each branch its own text**
-//!   (`db.rs` `l0_refused`): `gap3_l0_refusal_message_*`, review 2's
-//!   refusal fixture (a carry that can neither borrow nor fall back). With
+//!   A refusal kept only by `(version, oldest)` would last: the readers' drop
+//!   changes neither, so the write would return the same `OverBudget`.
+//! - **The borrow cap leaves the flush its range tombstone part**
+//!   (`compaction.rs`, `limit.saturating_sub(rd)`):
+//!   `gap1_carry_borrow_capped_with_explicit_list_cap`, `Manual`, an explicit
+//!   `memtable_range_del_bytes` of 1 MiB (above the largest derived cap, 256
+//!   KiB, so the flush term's range tombstone part `rd` is above 0). L0 holds
+//!   `N` disjoint deletes whose carried list alone is larger than the borrow
+//!   cap (one background share less `rd`) but which fits the cap plus the
+//!   fallback. Sampled at `compact()`'s first output create (carry admitted,
+//!   no builder yet, nothing else running): the metadata share rose by at
+//!   most the cap, and the background share holds at least the carried list
+//!   less the cap (what the borrow could not take) and no more than the
+//!   fallback. With the cap at a whole background share the borrow takes the
+//!   whole carry, and the background share holds none of it.
+//! - **The flush charges its range tombstone work up front** (`db.rs`
+//!   `flush_range_dels`, `charge.set(flush_list_bound(..))`):
+//!   `gap2_flush_charges_range_delete_work_up_front`. No I/O happens between
+//!   that charge and the list's settled charge, so no file system sample can
+//!   see it; the open's `RecoveryReport::background_peak` (the most the
+//!   background share held at once) does. A sealed memtable whose list
+//!   reached a 1 MiB cap is left in the WAL; the reopen's replay flushes it
+//!   at its segment end through the same `write_l0`. The peak must be at
+//!   least what the flat copy and the pruned list take together, `2 ×
+//!   memory_bytes` of the same list built by the test plus prune's 8-byte
+//!   column per fragment (a lower bound on `flush_list_bound` of its totals).
+//! - **The refusal message, each branch its own text** (`db.rs`
+//!   `l0_refused`): `gap3_l0_refusal_message_*`, the refusal fixture of
+//!   `rdel_e2e_review2` (a carry that can neither borrow nor fall back). With
 //!   no snapshot held the text says `no snapshot held` and does not ask to
-//!   release snapshots; with one held it says `release old snapshots` and
-//!   not `no snapshot held`.
+//!   release snapshots; with one held it says `release old snapshots` and not
+//!   `no snapshot held`.
 //!
-//! **Slice 049e (§5.10 and §13, ruling 2 amended: option B keeps 049d's
-//! whole-list carry and its refusal)** changed, keeping each intent: M1
-//! and gap 1 hold a snapshot below every delete (with none, the compaction
-//! into the bottom drops every floor, so the carry stays small: M1's
-//! refusal would not arise and gap 1's compaction would write no output);
-//! M1's refused text must name the shortage as transient (with a snapshot
-//! held, "not too many fragments" alone no longer tells the branches
-//! apart); gap 3's texts must not name 049e (§13.1).
+//! The first two hold a snapshot below every delete. Without one, the
+//! compaction into the bottom level drops the tombstones, so the carry stays
+//! small: the refusal would not arise, and the compaction of the borrow-cap
+//! test would write no output. With the snapshot held, the refusal must also
+//! name the shortage as transient: a text that merely does not blame too many
+//! fragments would not tell the branches apart.
 //!
 //! Every body runs under a watchdog (a spawned thread and a channel's
 //! `recv_timeout`, no sleeps). Deterministic: fixed seeds for the delete
@@ -185,9 +180,8 @@ fn is_over_budget<T: std::fmt::Debug>(r: &gluon_storage::Result<T>) -> bool {
     matches!(r, Err(Error::OverBudget(_)))
 }
 
-/// What the no-snapshot refusal text said on `e1dba8f`: the fragments
-/// themselves are too many. M1: a shortage the readers' residents cause
-/// is not that.
+/// The refusal text for a store whose fragments themselves are too many. A
+/// shortage the readers' residents cause is not that.
 const TOO_MANY_FRAGMENTS: &str = "more range tombstone fragments than one compaction can carry";
 
 // ---------------------------------------------------------------------------
@@ -301,11 +295,11 @@ fn open_probed(fs: &SimFs, probe: &Arc<Probe>, o: &Options, ctx: &str) -> Arc<Db
 }
 
 // ---------------------------------------------------------------------------
-// M1: a refusal for lack of room the readers held ends when they drop
+// A refusal for lack of room the readers held ends when they drop
 
-/// The reviewer's options: 8 MiB memtables, 256 KiB tables, L0's trigger
-/// and stop at 8, everything below in L1, a 10 MiB metadata share, no
-/// reserve file.
+/// The options of the transient-refusal case: 8 MiB memtables, 256 KiB
+/// tables, L0's trigger and stop at 8, everything below in L1, a 10 MiB
+/// metadata share, no reserve file.
 fn m1_opts(mode: Background) -> Options {
     let mut o = Options::legacy_runs();
     o.background = mode;
@@ -325,11 +319,11 @@ fn m1_opts(mode: Background) -> Options {
 /// Keys in L1.
 const M1_L1: u64 = 3_000_000;
 
-/// M1, the reviewer's latch case (see the module docs). `Manual` runs the
+/// The transient-refusal case (see the module docs). `Manual` runs the
 /// retried pick with `run_background_once` (the worker's step, not a
 /// `compact()`); `Threads` leaves it to the stalled writer's notification.
 fn m1_case(mode: Background) {
-    let name = format!("M1: a transient refusal ends when the readers drop ({mode:?})");
+    let name = format!("a transient refusal ends when the readers drop ({mode:?})");
     let ctx_name = name.clone();
     watch(&name, Duration::from_secs(90), move |step| {
         let ctx = ctx_name.as_str();
@@ -382,9 +376,9 @@ fn m1_case(mode: Background) {
             its.len(),
             db.table_cache_stats()
         );
-        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
-        // at 049d's size (with none, GC drops the floors at the bottom and
-        // no refusal arises). Held to the end of the case.
+        // A snapshot below every delete keeps every fragment in the carry
+        // (with none, the bottom drops the tombstones and no refusal arises).
+        // Held to the end of the case.
         let snap = db.snapshot();
         step.at("disjoint range deletes until a write is refused");
         let mut refused = None;
@@ -426,42 +420,43 @@ fn m1_case(mode: Background) {
         );
 
         step.at("a write after the readers left, with no compact() call");
-        let w =
-            match mode {
-                Background::Manual => {
-                    // The write on its own thread: it may stall at L0's stop
-                    // trigger until the pick's retry frees L0, or find L0
-                    // freed already. `run_background_once` is the `Manual`
-                    // worker's step.
-                    let (tx, rx) = channel();
-                    let d = Arc::clone(&db);
-                    let writer = std::thread::spawn(move || {
-                        let _ = tx.send(d.put(b"after", b"v"));
-                    });
-                    let mut steps = Vec::new();
-                    for _ in 0..64 {
-                        match db.run_background_once() {
-                            Ok(true) => steps.push(true),
-                            Ok(false) => break,
-                            Err(e) => panic!("{ctx}: run_background_once: {e}"),
-                        }
+        let w = match mode {
+            Background::Manual => {
+                // The write on its own thread: it may stall at L0's stop
+                // trigger until the pick's retry frees L0, or find L0
+                // freed already. `run_background_once` is the `Manual`
+                // worker's step.
+                let (tx, rx) = channel();
+                let d = Arc::clone(&db);
+                let writer = std::thread::spawn(move || {
+                    let _ = tx.send(d.put(b"after", b"v"));
+                });
+                let mut steps = Vec::new();
+                for _ in 0..64 {
+                    match db.run_background_once() {
+                        Ok(true) => steps.push(true),
+                        Ok(false) => break,
+                        Err(e) => panic!("{ctx}: run_background_once: {e}"),
                     }
-                    eprintln!("{ctx}: {} background steps ran", steps.len());
-                    step.at("the write after the background steps");
-                    let w = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|e| {
-                    panic!(
-                        "{ctx}: M1: the write after the readers left is still waiting after \
+                }
+                eprintln!("{ctx}: {} background steps ran", steps.len());
+                step.at("the write after the background steps");
+                let w = rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{ctx}: the write after the readers left is still waiting after \
                          {} background steps ({e:?}): the refused pick was not retried; \
                          shape {:?}",
-                        steps.len(),
-                        db.shape().tables
-                    )
-                });
-                    writer.join().unwrap();
-                    w
-                }
-                _ => db.put(b"after", b"v"),
-            };
+                            steps.len(),
+                            db.shape().tables
+                        )
+                    });
+                writer.join().unwrap();
+                w
+            }
+            _ => db.put(b"after", b"v"),
+        };
         let done = db.memory_usage();
         eprintln!(
             "{ctx}: after the readers: put {w:?}; shape {:?}; {done:?}",
@@ -469,7 +464,7 @@ fn m1_case(mode: Background) {
         );
         assert!(
             w.is_ok(),
-            "{ctx}: M1: a write after the readers left is still refused (the refusal for lack \
+            "{ctx}: a write after the readers left is still refused (the refusal for lack \
              of room the readers held stays latched on the version and `oldest`): {w:?}"
         );
         let l0 = db.shape().tables.first().copied().unwrap_or(0);
@@ -478,16 +473,16 @@ fn m1_case(mode: Background) {
         // the write first.
         assert!(
             !msg.contains(TOO_MANY_FRAGMENTS),
-            "{ctx}: M1: the pick (delete {j}, {what}) was refused for lack of room the \
+            "{ctx}: the pick (delete {j}, {what}) was refused for lack of room the \
              readers' residents held (they could not be evicted while held, and the write \
              after they dropped succeeded), not because the store holds too many fragments; \
              the refusal must name the shortage as transient: {msg:?}"
         );
-        // Slice 049e: with the snapshot held, the other branch's text
-        // ("release old snapshots") would pass the check above too.
+        // With the snapshot held, the other branch's text ("release old
+        // snapshots") would pass the check above too.
         assert!(
             msg.contains("transient"),
-            "{ctx}: M1: the refusal (delete {j}, {what}) must name the shortage as transient: \
+            "{ctx}: the refusal (delete {j}, {what}) must name the shortage as transient: \
              {msg:?}"
         );
         assert_eq!(
@@ -522,7 +517,7 @@ fn m1_transient_refusal_ends_when_readers_drop_threads() {
 }
 
 // ---------------------------------------------------------------------------
-// Gap 1: the borrow cap leaves the flush term's range tombstone part
+// The borrow cap leaves the flush term's range tombstone part
 
 /// `Manual`; L0 holds up to 64 tables, so `compact()` is the only
 /// compaction; 256 KiB tables (a smaller compaction term, so a smaller
@@ -546,10 +541,10 @@ fn gap1_opts() -> Options {
 const GAP1_N: u64 = 61_000;
 const GAP1_SEED: u64 = 49_051;
 
-/// Gap 1 (see the module docs).
+/// The borrow cap (see the module docs).
 #[test]
 fn gap1_carry_borrow_capped_with_explicit_list_cap() {
-    let name = "gap 1: a carry's borrow cap with memtable_range_del_bytes 1 MiB (Manual)";
+    let name = "a carry's borrow cap with memtable_range_del_bytes 1 MiB (Manual)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
         let o = gap1_opts();
@@ -560,9 +555,9 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
-        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
-        // (with none, the bottom drops every floor and `compact()` writes
-        // no output). Held to the end of the case.
+        // A snapshot below every delete keeps the carry (with none, the
+        // bottom drops the tombstones and `compact()` writes no output). Held
+        // to the end of the case.
         let _snap = db.snapshot();
         step.at("L0 tables of disjoint deletes");
         for (j, &i) in shuffled(GAP1_N, GAP1_SEED).iter().enumerate() {
@@ -625,7 +620,7 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
         eprintln!("{ctx}: at {file}: background {bg} B, metadata {rise} B above its level before");
         assert!(
             bg >= list - cap,
-            "{ctx}: M-B (d): the carry's borrow takes at most one background share less the \
+            "{ctx}: the carry's borrow takes at most one background share less the \
              flush term's range tombstone part ({limit} B - {rd} B = {cap} B), so at least \
              {} B of the {list} B carried list come from the background share; it holds \
              {bg} B (metadata {rise} B above its level): the borrow took past its cap",
@@ -633,7 +628,7 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
         );
         assert!(
             rise <= cap,
-            "{ctx}: M-B (d): the metadata share rose {rise} B during the carry, past the \
+            "{ctx}: the metadata share rose {rise} B during the carry, past the \
              borrow cap ({limit} B - {rd} B = {cap} B)"
         );
         assert!(
@@ -651,12 +646,12 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
 }
 
 // ---------------------------------------------------------------------------
-// Gap 2: the flush charges its range tombstone work before it builds it
+// The flush charges its range tombstone work before it builds it
 
-/// Gap 2 (see the module docs).
+/// The flush's charge (see the module docs).
 #[test]
 fn gap2_flush_charges_range_delete_work_up_front() {
-    let name = "gap 2: a flush's range tombstone work charged up front (replay flush)";
+    let name = "a flush's range tombstone work charged up front (replay flush)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
         let mut o = Options::legacy_runs();
@@ -715,14 +710,15 @@ fn gap2_flush_charges_range_delete_work_up_front() {
 }
 
 // ---------------------------------------------------------------------------
-// Gap 3: the refusal message, each branch its own text
+// The refusal message, each branch its own text
 
-/// Review 2's refusal fixture (`l0_refusal_without_snapshot_names_its_cause`):
-/// a carry that can neither borrow (a 1-byte metadata share) nor fall back
-/// (1,200 fragments with 1,000-byte bounds), so the first L0 pick at the
-/// stop trigger is refused under any carry rule; with `snapshot`, one
-/// snapshot is held from before the first delete to after the refused
-/// write. Returns the refused write's text.
+/// The refusal fixture of `rdel_e2e_review2`
+/// (`l0_refusal_without_snapshot_names_its_cause`): a carry that can neither
+/// borrow (a 1-byte metadata share) nor fall back (1,200 fragments with
+/// 1,000-byte bounds), so the first L0 pick at the stop trigger is refused
+/// under any carry rule; with `snapshot`, one snapshot is held from before
+/// the first delete to after the refused write. Returns the refused write's
+/// text.
 fn refusal_text(snapshot: bool, ctx: &str) -> String {
     const N: u64 = 1_200;
     const BOUND: usize = 1_000;
@@ -765,7 +761,7 @@ fn refusal_text(snapshot: bool, ctx: &str) -> String {
     eprintln!("{ctx} (seed {SEED}): L0 {l0}, refusals {refusals}: {r:?}");
     assert!(
         is_over_budget(&r),
-        "{ctx}: a write behind the refused L0 pick returns OverBudget (decision 3): {r:?}"
+        "{ctx}: a write behind the refused L0 pick returns OverBudget: {r:?}"
     );
     drop(snap);
     let Err(Error::OverBudget(msg)) = r else {
@@ -777,22 +773,21 @@ fn refusal_text(snapshot: bool, ctx: &str) -> String {
 /// No snapshot held: the text says so, and does not ask to release one.
 #[test]
 fn gap3_l0_refusal_message_without_snapshot() {
-    let name = "gap 3: the L0 refusal's text with no snapshot held";
+    let name = "the L0 refusal's text with no snapshot held";
     watch(name, Duration::from_secs(60), move |_| {
         let msg = refusal_text(false, name);
         assert!(
             msg.contains("no snapshot held"),
-            "{name}: M-A: no snapshot is held, and the text must say so: {msg:?}"
+            "{name}: no snapshot is held, and the text must say so: {msg:?}"
         );
         assert!(
             !msg.contains("release old snapshots"),
-            "{name}: M-A: no snapshot is held, yet the text asks to release them: {msg:?}"
+            "{name}: no snapshot is held, yet the text asks to release them: {msg:?}"
         );
-        // Slice 049e (§13.1): the refusal stays under option B, and its
-        // text no longer names 049e.
+        // The text is for a user: it must not hold this internal label.
         assert!(
             !msg.contains("049e"),
-            "{name}: the refusal's text still names 049e: {msg:?}"
+            "{name}: the refusal's text holds an internal label: {msg:?}"
         );
     });
 }
@@ -800,7 +795,7 @@ fn gap3_l0_refusal_message_without_snapshot() {
 /// A snapshot held: the text names it and asks to release old snapshots.
 #[test]
 fn gap3_l0_refusal_message_with_snapshot() {
-    let name = "gap 3: the L0 refusal's text with a snapshot held";
+    let name = "the L0 refusal's text with a snapshot held";
     watch(name, Duration::from_secs(60), move |_| {
         let msg = refusal_text(true, name);
         assert!(
@@ -814,7 +809,7 @@ fn gap3_l0_refusal_message_with_snapshot() {
         );
         assert!(
             !msg.contains("049e"),
-            "{name}: the refusal's text names 049e: {msg:?}"
+            "{name}: the refusal's text holds an internal label: {msg:?}"
         );
     });
 }

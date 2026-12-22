@@ -1,9 +1,8 @@
-//! Slice OPT1 speed proof for the packed read path (slice file, "Speed
-//! items from CD review", items 2 and 3, and the measured
-//! context on `5dbd488`: packed dictionary gets serialise on locks, 689 /
-//! 1,480 / 6,401 ns per get at 1 / 4 / 8 readers against the raw twin's
-//! 506 / 608 / 791). **`#[ignore]`: run it by
-//! hand**, release, on a RAM disk, nothing else heavy running.
+//! Speed proof of the packed read path: cached gets of packed values scale with the
+//! readers as gets of raw values do. When packed gets with a dictionary took locks,
+//! they cost 689 / 1,480 / 6,401 ns per get at 1 / 4 / 8 readers, against 506 / 608 /
+//! 791 for the raw twin. **`#[ignore]`: run it by hand**, release, on a RAM disk,
+//! nothing else heavy running.
 //!
 //! Stores (on `SimFs`, cached whole and warmed before timing, each opened
 //! under its fixture's options with a 64 MiB block cache and the default
@@ -35,26 +34,25 @@
 //! 1. **Scaling:** at 4 and at 8 readers, packed ≤ raw + 1.3 × (packed −
 //!    raw at 1 reader): the decode's extra cost grows by at most 30% under
 //!    contention.
-//! 2. **No single-reader regression:** packed at 1 reader ≤ 1.02 × `main`'s,
-//!    read from `GLUON_OPT1_MAIN_1R_NS_RUNS` and `GLUON_OPT1_MAIN_1R_NS_ILV4`
-//!    (ns per get). A missing variable fails the bar (it is not skipped).
+//! 2. **No single-reader regression:** packed at 1 reader ≤ 1.02 × the base version's,
+//!    read from `GLUON_OPT1_MAIN_1R_NS_RUNS` and `GLUON_OPT1_MAIN_1R_NS_ILV4` (ns per
+//!    get). A missing variable fails the bar (it is not skipped).
 //!
-//! **`main`'s number.** This file uses only APIs `5dbd488` has (`Db`,
-//! `tests/cc_util`'s `packed_store`, `Spec`, `Twin`, `ilv4`), so it is
-//! copied unchanged into a worktree at `5dbd488` and run there; its
-//! `packed_get ... readers=1` rows are the two numbers (its bar 1 is
-//! expected to fail there, and bar 2 with them unset; only the rows are
-//! read):
+//! **The base version's number.** The base is the commit to compare with. This file
+//! uses only `Db` and `tests/cc_util`'s `packed_store`, `Spec`, `Twin` and `ilv4`, so
+//! it can be copied unchanged into a worktree of the base and run there; its
+//! `packed_get ... readers=1` rows are the two numbers (only the rows are read; the
+//! bars may fail there):
 //!
 //! ```sh
-//! git worktree add $ram/main-5dbd488 5dbd488
-//! cp crates/gluon-storage/tests/opt1_read_scaling.rs $ram/main-5dbd488/crates/gluon-storage/tests/
-//! cd $ram/main-5dbd488 && cargo test -p gluon-storage \
+//! git worktree add $ram/base <base commit>
+//! cp crates/gluon-storage/tests/opt1_read_scaling.rs $ram/base/crates/gluon-storage/tests/
+//! cd $ram/base && cargo test -p gluon-storage \
 //!     --release --test opt1_read_scaling -- --ignored --nocapture --test-threads 1 \
 //!     | grep 'cell=packed_get .* readers=1 '
 //! ```
 //!
-//! Then on the slice's tree:
+//! Then on the tree to test:
 //!
 //! ```sh
 //! GLUON_OPT1_MAIN_1R_NS_RUNS=<ns> GLUON_OPT1_MAIN_1R_NS_ILV4=<ns> \
@@ -249,7 +247,7 @@ fn packed_get_scales_with_readers() {
                 );
                 if !ok {
                     bars.push(format!(
-                        "{name}, 1 reader: packed {:.1} ns > 1.02 × main's {main:.1} = {limit:.1}",
+                        "{name}, 1 reader: packed {:.1} ns > 1.02 × the base's {main:.1} = {limit:.1}",
                         med[0][0]
                     ));
                 }
@@ -261,7 +259,7 @@ fn packed_get_scales_with_readers() {
                     med[0][0]
                 );
                 bars.push(format!(
-                    "{name}, 1 reader: {main_var} (main's packed ns per get at 1 reader) is not \
+                    "{name}, 1 reader: {main_var} (the base's packed ns per get at 1 reader) is not \
                      set; the bar is not checked"
                 ));
             }

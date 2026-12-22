@@ -1,5 +1,5 @@
-//! Slice 016, review finding L2: `Memtable::insert` must release the
-//! counted entry that `base::SkipList::insert` hands back.
+//! `Memtable::insert` must release the counted entry that
+//! `base::SkipList::insert` hands back.
 //!
 //! # What is observable
 //!

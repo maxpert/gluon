@@ -1,8 +1,6 @@
-//! Slice F1, acceptance 5
-//! (requirement 2): the memtable's internal-key `Ord`, which finds the first
-//! differing byte with the SIMD `mismatch` kernel, agrees with the naive
-//! order: user key ascending by unsigned bytes, a proper prefix first, then
-//! seq descending.
+//! The memtable's internal-key `Ord`, which finds the first differing byte
+//! with the SIMD `mismatch` kernel, agrees with the naive order: user key
+//! ascending by unsigned bytes, a proper prefix first, then seq descending.
 //!
 //! Every shared-prefix length from 0 to 1,024 bytes is covered, so the
 //! mismatch lands at every position across 16-, 32- and 64-byte vector
@@ -22,9 +20,8 @@ use gluon_storage::fs::SimRng;
 use gluon_storage::key::{MAX_SEQ, Seq};
 use gluon_storage::memtable::InternalKey;
 
-/// The largest key: 1 KiB, engine-wide (decision Q1, API-12; slice 033).
-/// Written out rather than taken from `key::MAX_KEY_LEN` so that the
-/// maximum-size scenarios pin the limit.
+/// The largest key: 1 KiB, engine-wide. Written out rather than taken from
+/// `key::MAX_KEY_LEN` so that the maximum-size scenarios pin the limit.
 const MAX_KEY_LEN: usize = 1024;
 
 /// The oracle: unsigned lexicographic bytes (a proper prefix sorts first),

@@ -1,11 +1,11 @@
-//! Slice 049d §4.9:
-//! **canaries**. Each planted bug (`page::canary::Canary`) must fail its
-//! named test, and each named test must pass with nothing planted.
-//! Compiled only with the cfg `gluon_canary`. A planted bug applies to the
-//! planting thread: every named test runs its store on this thread
-//! (`Background::Inline` or `Manual`), and the threads a test spawns (the
-//! entry cache's parked reader and writer, the watchdog) carry the
-//! planted bug with them (`rdel_e2e_util::ec::spawn`).
+//! **Canaries** of range deletes. Each planted bug
+//! (`page::canary::Canary`) must fail its named test, and each named test
+//! must pass with nothing planted. Compiled only with the cfg
+//! `gluon_canary`. A planted bug applies to the planting thread: every
+//! named test runs its store on this thread (`Background::Inline` or
+//! `Manual`), and the threads a test spawns (the entry cache's parked
+//! reader and writer, the watchdog) carry the planted bug with them
+//! (`rdel_e2e_util::ec::spawn`).
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \

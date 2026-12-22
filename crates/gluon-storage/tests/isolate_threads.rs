@@ -1,4 +1,3 @@
-//! Slice 059b §4 test 2,
 //! `Background::Threads`: a bad L0 table under a write load until L0
 //! reaches the stop trigger. Before the trigger every write and flush
 //! succeeds; at it a write returns `Corruption` naming the table and

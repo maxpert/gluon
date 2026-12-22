@@ -1,9 +1,8 @@
-//! Slices IL9+IL10, the repair half (design 06 revision 7, §I.5.3,
-//! §I.4.5, §I.8 IL10): `repair` on ILV tables. The fixture is
-//! `tests/ilv_verify_util`'s (read its module docs first); every repaired
-//! store must read its model and verify clean.
+//! `repair` on interleaved (ILV) tables. The fixture is
+//! `tests/ilv_verify_util`'s (read its module docs first); every repaired store
+//! must read its model and verify clean.
 //!
-//! §I.5.3's table, row by row:
+//! What repair saves and loses, by the kind of damage:
 //!
 //! - **A key page parses:** its inline entries are salvaged, and an
 //!   out-of-line one only if every covered page it touches passes `rhash`
@@ -16,24 +15,24 @@
 //!   lost, on every sharer (the page shared by `max_back` + 1 key pages
 //!   and the one shared by 3), and every other value of those key pages is
 //!   salvaged.
-//! - **A map page is damaged (M1), or the map is not canonical (M7):** no
-//!   entry is lost, and the repaired table's new map verifies.
+//! - **A map page is damaged (verify rule M1), or the map is not the one its key
+//!   pages give (rule M7):** no entry is lost, and the repaired table's new map
+//!   verifies.
 //! - **The footer is lost:** the walk salvages the ILV table whole, with
 //!   `FLAG_ILV` read per page; a footer-less table whose key pages disagree
 //!   on the flag is exactly one lost range (the manifest record's smallest
 //!   to largest), nothing of it salvaged, while repair returns `Ok` and
 //!   salvages the other table whole.
 //!
-//! And: a carried page 16 pages behind its key page (`max_back` 16) is
-//! salvaged; the window is 16 pages more than today's, sized from the
-//! table-level count (81 pages for 64 value pages or more, `16 +
-//! window_pages(runs, group_pages)` below), and a plan whose windows pass
-//! the background share is `OverBudget` before any write; the IL2 twin and
-//! an ILV table with range tombstones (refused until IL10) are salvaged
-//! whole; flipped bytes never make repair panic; and crash cycles of a
-//! repair of a damaged ILV store (`PowerLoss` and `Process`, several
-//! cycles per seed) leave the old store or the repaired one, never
-//! anything else.
+//! And: a carried page 16 pages behind its key page (`max_back` 16) is salvaged;
+//! the read window is 16 pages more than a runs table's, sized from the table's
+//! page counts (81 pages for 64 value pages or more, `16 + window_pages(runs,
+//! group_pages)` below), and a plan whose windows pass the background share is
+//! `OverBudget` before any write; the twin store (an ILV table of inline values
+//! only, beside a runs table) and an ILV table with range tombstones are
+//! salvaged whole; flipped bytes never make repair panic; and crash cycles of a
+//! repair of a damaged ILV store (`PowerLoss` and `Process`, several cycles per
+//! seed) leave the old store or the repaired one, never anything else.
 //!
 //! Seeds: `GLUON_ILV9_SEEDS` / `GLUON_ILV9_SEED` (flips),
 //! `GLUON_CRASH_SEEDS` / `GLUON_CRASH_SEED` (crash cycles; default 6).
@@ -158,8 +157,8 @@ fn unparsable_key_page_loses_its_entries_only() {
 
 // ───────────────────────────── the map ─────────────────────────────
 
-/// A damaged map page (M1) and a non-canonical record (M7): nothing lost;
-/// the repaired store's new map verifies (M7 included).
+/// A damaged map page (rule M1) and a record its key page does not give (rule
+/// M7): nothing lost; the repaired store's new map verifies, rule M7 included.
 #[test]
 fn damaged_map_loses_nothing() {
     for m7 in [false, true] {
@@ -365,15 +364,15 @@ fn window_of_a_small_ilv_table_is_16_more() {
     over_budget(&l0_store(ilv(MAX_BACK), n_over, 1, 40_000), o, &what);
 }
 
-// ─────────────────── tables IL2 refused until IL10 ───────────────────
+// ─────────────────── the twin store, and range tombstones ───────────────────
 
-/// The IL2 twin (an ILV table of inline values only beside a runs table):
-/// both salvaged whole, through the manifest and with `rebuild_manifest`.
+/// The twin store (an ILV table of inline values only beside a runs table): both
+/// salvaged whole, through the manifest and with `rebuild_manifest`.
 #[test]
 fn ilv_twin_repairs_whole() {
     use ilv_map_util::store::{self, KEYS};
     for rebuild in [false, true] {
-        let what = format!("the IL2 twin, rebuild_manifest {rebuild}");
+        let what = format!("the twin store, rebuild_manifest {rebuild}");
         let s = store::build();
         s.make_b_ilv();
         let mut ro = RepairOptions::new(store::options());

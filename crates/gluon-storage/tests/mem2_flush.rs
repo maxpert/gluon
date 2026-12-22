@@ -1,14 +1,10 @@
-//! Slice MEM-2, **part B**: a flush refers to the large values of its
-//! memtable, the memtable cursor stops at a byte limit, and the WAL record
-//! buffer is charged and given back
-//! (design 3 to 6).
-//!
-//! Part B turns every test here green.
+//! A flush refers to the large values of its memtable, the memtable cursor stops at
+//! a byte limit, and the WAL record buffer is charged and given back.
 //!
 //! The cursor and the WAL buffer are private, so their tests measure the
 //! heap; each test takes [`SERIAL`], as the counters are the process's.
 //!
-//! # Decisions the slice left open
+//! # What the tests leave open
 //!
 //! - **The cursor's limit** (256 KiB, at least one entry) may be tested
 //!   before or after the entry that passes it, and a `Vec` may double: the

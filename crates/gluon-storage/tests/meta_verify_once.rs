@@ -1,5 +1,4 @@
-//! Slice 050, fix round (ruling R2): how key pages read on a
-//! shell are verified, through the block cache.
+//! How key pages read on a shell are verified, through the block cache.
 //!
 //! - **First read:** a key page on a shell whose bytes are bad is
 //!   `Corruption` on the first read that brings it in: a flipped bit (K1),
@@ -43,7 +42,7 @@ fn reseal(t: &TableInfo, p: &mut PageBuf) {
     p[0xFF8..].copy_from_slice(&sum.to_le_bytes());
 }
 
-/// The header byte `ilevel` (design 04 §1.3): 0 on every key page.
+/// The header byte `ilevel` (FORMAT.md section 5.4): 0 on every key page.
 const H_ILEVEL: usize = 0x09;
 
 /// The fixture opened with every table a shell.

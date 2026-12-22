@@ -1,28 +1,27 @@
-//! Slice 050 review rulings, red tests.
+//! Regression tests for paged table metadata.
 //!
-//! - **F1:** a compaction output loaded at `register` is verified whole
-//!   (every filter and index page, and the whole-tree rules), whatever form
-//!   it is then held in. An output with a damaged filter page, and
-//!   separately a damaged (non-root) index page, at a share so small that
-//!   outputs load as shells: the compaction fails with `Corruption`, the
-//!   inputs stay on disk, and every key reads its value (a fresh open of
-//!   the same files). The damage is injected by `LogFs::damage_new`: a
-//!   table file numbered above the inputs, opened once written and synced,
-//!   gets one bit of that page flipped in every read through the wrapper
-//!   (the bytes on disk are unchanged).
-//! - **F2:** a failed promotion is counted (`promote_failures`) and not
-//!   retried. The promotion's region read fails once (`LogFs::fail_once`):
-//!   `promote_failures` is 1, the get returns the right value, and later
-//!   gets on the table read no region (`region_bytes` and the logged region
-//!   reads unchanged).
-//! - **F3:** a Full form is installed only if its exact charge fits (F1:
-//!   without eviction; a promotion: with the `limit / 16` margin). Mostly
-//!   short keys with runs of long ones at key page ends make the exact
-//!   charge exceed `full_estimate` (level 0's key buffer, sized by the
-//!   mean key):
-//!   at a share where the estimate fits and the exact charge does not, the
-//!   store is within its share and not `over` after open (with no eviction
-//!   or demotion) and after a promotion attempt.
+//! - **Verified at registration:** a compaction output loaded at `register`
+//!   is verified whole (every filter and index page, and the whole-tree
+//!   rules), whatever form it is then held in. An output with a damaged
+//!   filter page, and separately a damaged (non-root) index page, at a share
+//!   so small that outputs load as shells: the compaction fails with
+//!   `Corruption`, the inputs stay on disk, and every key reads its value (a
+//!   fresh open of the same files). The damage is injected by
+//!   `LogFs::damage_new`: a table file numbered above the inputs, opened once
+//!   written and synced, gets one bit of that page flipped in every read
+//!   through the wrapper (the bytes on disk are unchanged).
+//! - **A failed promotion:** a failed promotion is counted
+//!   (`promote_failures`) and not retried. The promotion's region read fails
+//!   once (`LogFs::fail_once`): `promote_failures` is 1, the get returns the
+//!   right value, and later gets on the table read no region (`region_bytes`
+//!   and the logged region reads unchanged).
+//! - **The exact charge decides:** a Full form is installed only if its exact
+//!   charge fits (a load: without eviction; a promotion: with the `limit /
+//!   16` margin). Mostly short keys with runs of long ones at key page ends
+//!   make the exact charge exceed `full_estimate` (level 0's key buffer,
+//!   sized by the mean key): at a share where the estimate fits and the exact
+//!   charge does not, the store is within its share and not `over` after open
+//!   (with no eviction or demotion) and after a promotion attempt.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_review`.
 
@@ -39,9 +38,9 @@ use meta_util::named::{key_in, shells, unpinned_full};
 use meta_util::*;
 
 // ---------------------------------------------------------------------------
-// F1
+// Verified at registration
 
-/// Keys of the F1 store.
+/// Keys of the store above.
 fn f1_keys() -> u64 {
     if RELEASE { 100_000 } else { 40_000 }
 }
@@ -139,7 +138,7 @@ fn f1_a_compaction_output_with_a_bad_index_page_is_not_installed() {
 }
 
 // ---------------------------------------------------------------------------
-// F2
+// A failed promotion
 
 #[test]
 fn f2_a_failed_promotion_is_counted_and_not_retried() {
@@ -185,13 +184,13 @@ fn f2_a_failed_promotion_is_counted_and_not_retried() {
 }
 
 // ---------------------------------------------------------------------------
-// F3
+// The exact charge decides
 
-/// Keys of the F3 fixture, in periods of 65 short keys (16 B) then 3 long
-/// ones (1,000 B), about 4.3 KB a period with 4 B values: a little more
-/// than a key page, so most key pages end inside a run of long keys. The
-/// mean key (what `full_estimate` sizes level 0's key buffer by) is about
-/// 60 B; level 0 holds each key page's last key, most of them 1,000 B.
+/// Keys of the exact-charge fixture, in periods of 65 short keys (16 B) then
+/// 3 long ones (1,000 B), about 4.3 KB a period with 4 B values: a little
+/// more than a key page, so most key pages end inside a run of long keys. The
+/// mean key (what `full_estimate` sizes level 0's key buffer by) is about 60
+/// B; level 0 holds each key page's last key, most of them 1,000 B.
 fn f3_key(i: u64) -> Vec<u8> {
     let (p, j) = (i / 68, i % 68);
     if j < 65 {
@@ -217,7 +216,8 @@ fn f3_store() -> &'static Store {
     })
 }
 
-/// One table of the F3 store, in key order (the order open loads them).
+/// One table of the exact-charge store, in key order (the order open loads
+/// them).
 #[derive(Debug, Clone)]
 struct Row {
     t: TableInfo,
@@ -232,7 +232,7 @@ struct Row {
 fn f3_shape() -> (&'static Store, Vec<Row>) {
     let s = f3_store();
     // Every table a shell: 1 KiB above the shells, below any estimate (plus
-    // the staging slots, slice 058, charged at open before the tables).
+    // the staging slots, charged at open before the tables).
     let limit = Cache::Warm.staging() + s.shell_sum_each() + KIB;
     let (db, _fs) = s.open(Share::Bytes(limit), Cache::Warm);
     db.check_table_cache().unwrap();
@@ -267,8 +267,8 @@ fn f3_shape() -> (&'static Store, Vec<Row>) {
     (s, rows)
 }
 
-/// F1 at open: the first table's estimate fits with the reserve for the
-/// others, its exact charge does not.
+/// At open: the first table's estimate fits with the reserve for the others,
+/// its exact charge does not.
 #[test]
 fn f3_open_installs_full_only_if_the_exact_charge_fits() {
     let (s, rows) = f3_shape();
@@ -281,7 +281,7 @@ fn f3_open_installs_full_only_if_the_exact_charge_fits() {
         r0.exact,
         r0.est
     );
-    // Slice 058: the share holds the staging slots on top.
+    // The share holds the staging slots on top.
     let staging = Cache::Warm.staging();
     let limit = staging + r0.est + (n - 1) * r0.shell + (r0.exact - r0.est) / 2;
     let ctx = format!(
@@ -324,8 +324,8 @@ fn f3_a_promotion_installs_full_only_if_the_exact_charge_fits() {
     let r0 = &rows[0];
     let others: u64 = rows[1..].iter().map(|r| r.shell).sum();
     let max_shell = rows.iter().map(|r| r.shell).max().unwrap();
-    // Slice 058: the share holds the staging slots on top; they are live
-    // through the promotion, so they count in its room.
+    // The share holds the staging slots on top; they are live through the
+    // promotion, so they count in its room.
     let staging = Cache::Warm.staging();
     let limit = staging + r0.exact + others + max_shell;
     let shells: u64 = rows.iter().map(|r| r.shell).sum();

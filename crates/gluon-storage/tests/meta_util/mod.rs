@@ -1,7 +1,7 @@
-//! Slice 050 (table metadata at scale): shared helpers for
-//! `tests/meta_*.rs`.
+//! Shared helpers for `tests/meta_*.rs`: stores whose table metadata does not
+//! fit in memory.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! Options::meta_page_share: u8                      (default 50, 0..=100)
@@ -12,8 +12,8 @@
 //! table_cache::{TableForm::{Full, Shell}, TableCharge { number, form, charge, wanted, pinned }}
 //! Db::table_charges() -> Vec<TableCharge>          (#[doc(hidden)])
 //! Db::cache_meta_usage() -> Vec<(u64, u64)>        (#[doc(hidden)]: per shard, (Meta charge, cap))
-//! Db::demote_table(number) -> Result<bool>         (#[doc(hidden)] hook, F3)
-//! Db::promote_table(number) -> Result<bool>        (#[doc(hidden)] hook, F2)
+//! Db::demote_table(number) -> Result<bool>         (#[doc(hidden)] hook)
+//! Db::promote_table(number) -> Result<bool>        (#[doc(hidden)] hook)
 //! cache::Priority::Meta, BlockCache::{with_shares, meta_usage}
 //! page::canary::Canary::{ShellReloadsRegion, PromotionEvicts, FilterMissIsAbsent,
 //!     DescentSkipsSeparator, DescentSkipsLowerBound, SuccessorSkipsOrder,
@@ -22,24 +22,24 @@
 //!
 //! # Fixtures
 //!
-//! - [`big`]: the acceptance fixture. 600K keys of 16 + 100 B (seed 1;
-//!   120K in debug builds), `table_bytes` 2 MiB, `compact_all`: one level
-//!   of about 40 tables, `index_levels` 2. Built once per test binary on a
-//!   `SimFs`; each test opens a [`SimFs::fork`] of it. (The slice says
-//!   300K keys at 1 MiB; a 1 MiB table of this shape has fewer than 256
-//!   key pages, so its index is one page, `index_levels` 1. Doubling both
-//!   keeps about 40 tables and gives the two levels the slice asks for.)
+//! - [`big`]: the main fixture. 600K keys of 16 + 100 B (seed 1; 120K in
+//!   debug builds), `table_bytes` 2 MiB, `compact_all`: one level of about 40
+//!   tables, `index_levels` 2. Built once per test binary on a `SimFs`; each
+//!   test opens a [`SimFs::fork`] of it. (A 1 MiB table of this shape has
+//!   fewer than 256 key pages, so its index would be one page, `index_levels`
+//!   1.)
 //! - [`long`]: the long-key variant, 1 KiB keys, `index_levels` at least 3.
 //! - `M`, [`Store::m_full`]: `metadata.live` with an unlimited share once
 //!   every table is loaded, less the page cache's staging slots
-//!   ([`STAGING`], slice 058), which is the sum of the Full charges.
-//! - Shares ([`Share`]): `TwoX` (`M / 2`), `ShellsOnly` (the sum of the
-//!   shell charges + 64 KiB) and `BelowShells` (the sum of the shell
-//!   charges / 2), each plus the staging slots where the store has them
-//!   ([`staging`]: slice 058 charges them to metadata at open, before any
-//!   table loads, so the tables' room is the share as named). A shell's charge is read once from `Db::table_charges`
-//!   of a store at `TwoX` ([`shell_charge`]); every shell of one fixture
-//!   has the same charge (equal key lengths), which is asserted.
+//!   ([`STAGING`]), which is the sum of the Full charges.
+//! - Shares ([`Share`]): `TwoX` (`M / 2`), `ShellsOnly` (the sum of the shell
+//!   charges + 64 KiB) and `BelowShells` (the sum of the shell charges / 2),
+//!   each plus the staging slots where the store has them ([`staging`]: they
+//!   are charged to metadata at open, before any table loads, so the tables'
+//!   room is the share as named). A shell's charge is read once from
+//!   `Db::table_charges` of a store at `TwoX` ([`shell_charge`]); every shell
+//!   of one fixture has the same charge (equal key lengths), which is
+//!   asserted.
 //! - Block caches ([`Cache`]): 8 MiB (warm), 64 pages (cold) and off.
 //!
 //! # Reads
@@ -638,8 +638,8 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// A table's geometry, decoded from its footer page's bytes (design 03
-/// §1.5 offsets), independent of the engine.
+/// A table's geometry, decoded from its footer page's bytes (FORMAT.md
+/// section 5.2), independent of the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableInfo {
     pub number: u64,
@@ -755,8 +755,9 @@ impl TableInfo {
     }
 
     /// The Full charge the footer implies before the region is read
-    /// (`Table2::implied_bytes`), plus the footer's keys: what F1 compares
-    /// with the free room, less the fixed per-table overhead.
+    /// (`Table2::implied_bytes`), plus the footer's keys: what the rule for
+    /// loading Full compares with the free room, less the fixed per-table
+    /// overhead.
     pub fn implied(&self) -> u64 {
         let f = gluon_storage::table2::Footer {
             object_id: 0,
@@ -901,8 +902,8 @@ impl Cache {
     }
 }
 
-/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
-/// `SLOTS` x `SLOT_BYTES`, 256 KiB), charged to metadata at open.
+/// The page cache's packed staging slots (`StagingSlots`, `SLOTS` x
+/// `SLOT_BYTES`, 256 KiB), charged to metadata at open.
 pub const STAGING: u64 = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
 
 /// The staging slots a store opened with `o` charges to metadata:
@@ -1028,9 +1029,8 @@ impl Store {
         (open(fs.arc(), o), fs)
     }
 
-    /// The metadata limit of `share` with cache `cache`: a named share
-    /// plus the staging slots the store holds with `cache` (slice 058);
-    /// `Bytes` as given.
+    /// The metadata limit of `share` with cache `cache`: a named share plus
+    /// the staging slots the store holds with `cache`; `Bytes` as given.
     pub fn limit(&self, share: Share, cache: Cache) -> Option<u64> {
         let staging = cache.staging();
         match share {
@@ -1166,7 +1166,7 @@ pub fn build(
 }
 
 /// `M` of an open store with cache `cache` and every table loaded at an
-/// unlimited share: `metadata.live` less the staging slots (slice 058).
+/// unlimited share: `metadata.live` less the staging slots.
 pub fn m_of(db: &Db, cache: Cache, name: &str) -> u64 {
     let live = db.memory_usage().metadata.live;
     live.checked_sub(cache.staging()).unwrap_or_else(|| {
@@ -1365,7 +1365,7 @@ pub fn uniform(s: &Store, seed: u64, n: usize) -> Vec<u64> {
     (0..n).map(|_| rng.below(s.n)).collect()
 }
 
-/// The measurement phase of acceptance 1: one warm-up scan of every key,
+/// The measurement phase of the reads tests: one warm-up scan of every key,
 /// then `warm` uniform gets of present keys.
 pub fn warm_up(s: &Store, db: &Db, warm: usize, ctx: &str) {
     let all = db

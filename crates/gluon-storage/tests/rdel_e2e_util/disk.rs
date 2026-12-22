@@ -53,7 +53,8 @@ fn varint_len(mut v: u64) -> u64 {
     n
 }
 
-/// A fragment's record bytes in the section stream (design 05 §2.2).
+/// A fragment's record bytes in the section stream (FORMAT.md section
+/// 5.9).
 pub fn record_bytes(f: &Frag) -> u64 {
     let el = f.end.as_ref().map_or(0, Vec::len) as u64;
     varint_len(f.start.len() as u64)

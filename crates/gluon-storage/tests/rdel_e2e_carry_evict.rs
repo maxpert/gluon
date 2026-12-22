@@ -1,7 +1,6 @@
-//! Slice 049d, the M-B conflict ruling (c) (added by the implementer): the
-//! carry's borrow evicts unpinned table-cache residents nobody holds, the
-//! way any metadata growth makes room, and the carry succeeds where it
-//! fits only by evicting.
+//! The carry's borrow evicts unpinned table-cache residents nobody holds, the
+//! way any metadata growth makes room, and the carry succeeds where it fits
+//! only by evicting.
 //!
 //! `carry_borrow_evicts_idle_residents`: `Manual`, a snapshot (below), a 10 MiB
 //! metadata share. L1 holds 3,000,000 small keys, whose tables' Full
@@ -17,11 +16,10 @@
 //! share within its limit and the total within the budget. Every read path
 //! then matches the model.
 //!
-//! Slice 049e (§5.10 and §13, option B): a snapshot is held below every
-//! delete (taken after the puts). With none, the compaction into the
-//! bottom drops every floor (nothing lies beneath), and `carried >= N`
-//! would no longer hold; with one, GC drops nothing and the carry is
-//! 049d's.
+//! A snapshot is held below every delete (taken after the puts), so the
+//! compaction drops nothing and carries every fragment. Without one, the
+//! compaction into the bottom level drops the tombstones (nothing lies
+//! beneath), and `carried >= N` would not hold.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_carry_evict`.
 
@@ -273,7 +271,7 @@ fn opts() -> Options {
 /// The (c) case: see the module docs.
 #[test]
 fn carry_borrow_evicts_idle_residents() {
-    let name = "M-B (c): the carry's borrow evicts idle residents";
+    let name = "the carry's borrow evicts idle residents";
     watch(name, Duration::from_secs(120), move || {
         let ctx = name;
         let o = opts();
@@ -336,7 +334,7 @@ fn carry_borrow_evicts_idle_residents() {
                 ctx,
             );
         }
-        // Slice 049e (§5.10): held to the end of the case.
+        // Held to the end of the case.
         let _snap = db.snapshot();
         for (j, i) in interleaved(N).into_iter().enumerate() {
             write(

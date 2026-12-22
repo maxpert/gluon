@@ -1,4 +1,4 @@
-//! Slice 050, acceptance 7: **allocation.**
+//! **Allocation** with paged table metadata.
 //!
 //! - Warm gets on shells (shells only, 8 MiB cache, warmed) allocate as
 //!   the resident path does: 1 per hit (the result), 0 per absent key or

@@ -1,4 +1,4 @@
-//! Slice 028 (one memory budget, phase 1), acceptance 1: validation.
+//! Validation of the memory budget at open.
 //!
 //! - A budget below 256 MiB is refused, whatever the shares.
 //! - Every way the shares can overflow the budget is refused with
@@ -6,14 +6,13 @@
 //!   the memtables (`memtable_bytes`, `max_imms`), the block cache, the
 //!   background reserve, and the 16 MiB metadata floor. Overflowing
 //!   arithmetic is a refusal, never a panic.
-//! - The defaults open, with the shares the slice states.
-//! - The 2.5 GiB-cache configuration of the head-to-heads
-//!   (bench defaults,
-//!   `--block-cache 2560M --gluon-background threads`) opens with a
-//!   matching budget, and is refused one byte below it.
+//! - The defaults open, with the shares computed in `the_defaults_open`.
+//! - The 2.5 GiB-cache configuration (bench defaults, `--block-cache 2560M
+//!   --gluon-background threads`) opens with a matching budget, and is
+//!   refused one byte below it.
 //!
-//! The background formula is the implementer's; the boundary tests read
-//! it back with `memory_budget_util::background_limit`.
+//! The boundary tests read the value of the background formula back with
+//! `memory_budget_util::background_limit`.
 
 mod memory_budget_util;
 
@@ -61,12 +60,12 @@ fn exactly_256_mib_opens() {
 /// The defaults open: 64 MiB memtables × (2 + 1) = 192 MiB, an 8 MiB
 /// cache, and the background reserve and metadata in the other 56 MiB. A
 /// new store holds nothing, so every share's live bytes are 0, but for the
-/// I/O controller's state, charged to metadata at open while
-/// `adaptive_io` is on (slice 046, ruling 9): `CONTROL_CHARGE`, and 0 with
-/// `adaptive_io` off. Slice 058: metadata also holds the page cache's
-/// staging slots (`StagingSlots`, `SLOTS` x `SLOT_BYTES`), charged at open
-/// while the cache has a frame arena (the defaults: an 8 MiB cache and
-/// `wire_frames`), with `adaptive_io` on or off.
+/// I/O controller's state, charged to metadata at open while `adaptive_io`
+/// is on: `CONTROL_CHARGE`, and 0 with `adaptive_io` off. Metadata also
+/// holds the page cache's staging slots (`StagingSlots`, `SLOTS` x
+/// `SLOT_BYTES`), charged at open while the cache has a frame arena (the
+/// defaults: an 8 MiB cache and `wire_frames`), with `adaptive_io` on or
+/// off.
 #[test]
 fn the_defaults_open() {
     let staging = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
@@ -197,11 +196,11 @@ fn a_u64_max_budget_does_not_overflow() {
     }
 }
 
-/// The background reserve alone overflows: with 1 GiB blocks (the
-/// largest `block_bytes`) and 1 GiB tables, a flush or a compaction
-/// builds a block of up to 1 GiB in memory, so any reserve that covers a
-/// job's working buffers exceeds a 256 MiB budget. (Assumption, see the
-/// report: the formula covers at least one block per job.)
+/// The background reserve alone overflows: with 1 GiB blocks (the largest
+/// `block_bytes`) and 1 GiB tables, a flush or a compaction builds a block
+/// of up to 1 GiB in memory, so any reserve that covers a job's working
+/// buffers exceeds a 256 MiB budget. This assumes the reserve covers at
+/// least one block per job.
 #[test]
 fn background_share_overflow_is_refused() {
     for mode in MODES {
@@ -248,7 +247,7 @@ fn the_16_mib_metadata_floor_is_exact() {
             let ctx = format!("{mode:?}, block {block}, table {table}, memtable {mem} × {imms}");
             let bg = background_limit(&o);
             let mem_share = memtables_share(&o).unwrap();
-            // Slice CC (C7, m5): the decoder pool's term is fixed too.
+            // The decoder pool's term is fixed too.
             let pool = gluon_storage::budget::decoder_pool_bytes(&o);
             let fixed = mem_share + bg + pool + MIN_METADATA;
             assert!(
@@ -280,7 +279,7 @@ fn the_16_mib_metadata_floor_is_exact() {
                     ("background", &[bg]),
                     ("decoder pool", &[pool]),
                     // Its floor, or what the other shares leave of the
-                    // budget: the slice does not say which.
+                    // budget: either is accepted.
                     ("metadata", &[MIN_METADATA, MIN_METADATA - 1]),
                 ],
                 &format!("{ctx}, +1 B"),
@@ -324,10 +323,10 @@ fn one_byte_short_of_the_shares_is_refused() {
     }
 }
 
-/// The 2.5 GiB-cache head-to-head configuration: bench defaults with a
-/// 2,560 MiB block cache in `Threads` mode. Refused at the default
-/// budget; opens with the matching budget (memtables + cache + background
-/// + 16 MiB), and not one byte below it. Also in the other two modes.
+/// The 2.5 GiB-cache configuration: bench defaults with a 2,560 MiB block
+/// cache in `Threads` mode. Refused at the default budget; opens with the
+/// matching budget (memtables + cache + background + 16 MiB), and not one
+/// byte below it. Also in the other two modes.
 #[test]
 fn the_2_5_gib_cache_configuration_opens_with_a_matching_budget() {
     for mode in [Background::Threads, Background::Inline, Background::Manual] {

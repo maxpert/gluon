@@ -1,5 +1,5 @@
-//! Slice MEM-2, part A: how a compaction's `finish` copies the large values
-//! it left in its inputs, beyond what `mem2_compaction.rs` checks.
+//! How a compaction's `finish` copies the large values it left in its
+//! inputs, beyond what `mem2_compaction.rs` checks.
 //!
 //! - `finish_copies_in_pieces`: no read of an input and no append to an
 //!   output is over 1 MiB, and values up to 64 MiB come out whole;

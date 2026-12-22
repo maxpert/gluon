@@ -1,8 +1,7 @@
-//! Slice 049d, re-review ruling on the flush term (added by the
-//! implementer): a flush's range tombstone work (`flush_range_dels`, the
-//! flat copy of the memtable's list and the two lists derived from it) is
-//! covered by the flush term at the configured list cap, up to its
-//! maximum (16 MiB); the defaults' terms are unchanged.
+//! A flush's range tombstone work (`flush_range_dels`, the flat copy of the
+//! memtable's list and the two lists derived from it) is covered by the
+//! flush term at the configured list cap, up to its maximum (16 MiB); the
+//! defaults' terms are unchanged.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_flush_term`.
 

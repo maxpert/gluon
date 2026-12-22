@@ -1,5 +1,4 @@
-//! Slice RPR-1, item 5: whoever sees `Poisoned` finds the cause in
-//! `Db::background_error`.
+//! Whoever sees `Poisoned` finds the cause in `Db::background_error`.
 //!
 //! A manifest append that fails poisons the manifest under the state lock.
 //! The other background step can meet that poisoned manifest, and poison the

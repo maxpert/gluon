@@ -1,8 +1,6 @@
-//! Slice 050, "Speed and memory proof" 1: the targeted microbenchmark of
-//! paged metadata (`#[ignore]`; not a red test; a long benchmark: run it
-//! by hand). Builds against `main`'s API plus the red commit's
-//! `Options::metadata_limit` and `meta_page_share`, so the `resident` cells
-//! build A (`main` with the red commit's stubs) and B (the slice head).
+//! A targeted microbenchmark of paged metadata (`#[ignore]`: it is long, so
+//! run it by hand). It compares two builds, A (the base) and B (the change);
+//! both need `Options::metadata_limit` and `meta_page_share`.
 //!
 //! Store: `GLUON_META_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //! 100 B values, `table_bytes` 16 MiB, `compact_all` (about 8 tables in
@@ -18,7 +16,7 @@
 //!
 //! | Cell | File system | Metadata limit | Cache |
 //! |---|---|---|---|
-//! | `resident_cpu` | `MemReadFs` (047's: tables in memory, CPU only) | unlimited | 8 MiB |
+//! | `resident_cpu` | `MemReadFs` (tables in memory, CPU only) | unlimited | 8 MiB |
 //! | `resident_dev` | `StdFs::uncached()` | unlimited | 8 MiB |
 //! | `paged_2x` | `MemReadFs` | `M / 2` | 8 MiB |
 //! | `paged_shells` | `MemReadFs` | `S + 64 KiB` | 8 MiB |
@@ -34,9 +32,9 @@
 //! timed pass. Peak RSS: run each cell alone under `/usr/bin/time -l`
 //! (the test binary holds no other store).
 //!
-//! The open time of `g3a_open`-style opens (item T's keep rule) is cell
-//! `open`: `Db::open` plus `check_table_cache` of the store at an unlimited
-//! share, `GLUON_META_BENCH_OPS / 1000` times (at least 5), median ns.
+//! The open time of `g3a_open`-style opens is cell `open`: `Db::open` plus
+//! `check_table_cache` of the store at an unlimited share,
+//! `GLUON_META_BENCH_OPS / 1000` times (at least 5), median ns.
 //!
 //! ```sh
 //! GLUON_META_BENCH_CELLS=load $B --ignored --nocapture --exact meta_bench_cells
@@ -191,9 +189,9 @@ impl Cfg {
     }
 }
 
-/// The spec's store: 16 MiB tables, an 8 MiB cache (or `cache`),
-/// `meta_page_share` 50, entry cache off; the metadata share capped at
-/// `limit` (`Options::metadata_limit`, slice 050).
+/// The store: 16 MiB tables, an 8 MiB cache (or `cache`), `meta_page_share`
+/// 50, entry cache off; the metadata share capped at `limit`
+/// (`Options::metadata_limit`).
 fn options(cache: u64, limit: Option<u64>) -> Options {
     let mut o = Options::legacy_runs();
     o.memtable_bytes = 64 << 20;

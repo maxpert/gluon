@@ -1,17 +1,16 @@
-//! Slice IL6 (design 06 revision 7, §I.3.2, §I.4.3, §I.8 IL6): the reads
-//! of scans over ILV tables.
+//! The reads of scans over interleaved (ILV) tables.
 //!
-//! - `forward_scan_reads_spans_from_the_carried_page`: the uniform
-//!   fixture (`tests/ilv_path_util`, 30 groups, every range after the
-//!   first continuing the page before its key page), no block cache: a
-//!   full forward `DbIter` scan makes exactly the reads of slice 041's
-//!   adaptive rule (1 group, then twice as many, at most 64 pages of
+//! - `forward_scan_reads_spans_from_the_carried_page`: the uniform fixture
+//!   (`tests/ilv_path_util`, 30 groups, every range after the first
+//!   continuing the page before its key page), no block cache: a full
+//!   forward `DbIter` scan makes exactly the reads of the adaptive
+//!   read-ahead rule (1 group, then twice as many, at most 64 pages of
 //!   groups), each one contiguous span from its first group's carried page
-//!   (level 0's walk) through its last group's own pages: `(0, 6)`,
-//!   `(5, 11)`, `(15, 21)`, ... No carried page is read apart.
+//!   (level 0's walk) through its last group's own pages: `(0, 6)`, `(5,
+//!   11)`, `(15, 21)`, ... No carried page is read apart.
 //! - `reverse_scan_reads_spans_from_the_carried_page`: the same, in
 //!   reverse from the last key (each read one ascending block ending at
-//!   the group needed, slice 048b R4).
+//!   the group needed).
 //! - `shell_reads_its_carried_page_apart_and_counts_it`: the uniform
 //!   fixture with 600 groups (several index pages) held as a shell, no
 //!   block cache: a full forward scan reads some carried pages apart (a
@@ -20,21 +19,21 @@
 //!   exactly those reads. The same store held Full reads none apart.
 //! - `compaction_input_checks_i6_at_a_span_start`: a compaction input
 //!   (direct 64-page spans) whose second span's first group (K12) starts
-//!   one byte before the end of the range before it (I6), every page
-//!   passing its page-in rules: `compact_all` is `Corruption`, writes no
-//!   output and isolates the table (IL4's check, kept under span reads that
-//!   start at the carried page).
+//!   one byte before the end of the range before it (verify rule I6),
+//!   every page passing its page-in rules: `compact_all` is `Corruption`,
+//!   writes no output and isolates the table (the check must hold for
+//!   spans that start at the carried page).
 //! - `user_iterator_holds_no_copy_of_a_group`: the uniform fixture, every
 //!   page cached: after a `seek` to a value that crosses two value pages,
 //!   the iterator's metadata charge is at most a runs-table iterator's on
-//!   the same entries plus §I.4.3's per-iterator ILV items (memo 2 × 32 B,
-//!   hole mask 8 B, seek key 1,024 B, carried-page buffer 4,096 B): the
-//!   `ilv` copy of a group's covered pages is gone.
+//!   the same entries plus the per-iterator items of the interleaved
+//!   layout (memo 2 × 32 B, hole mask 8 B, seek key 1,024 B, carried-page
+//!   buffer 4,096 B), so it holds no copy of a group's covered pages.
 //!
-//! Ambiguity (written down, not decided here): whether the carried page
-//! counts toward a span's 64 pages. The fixtures make both readings give
-//! the same spans (5- and 6-page groups: 12 groups are 60 or 61 pages, 13
-//! are 65 or more).
+//! Not settled by these tests: whether the carried page counts toward a
+//! span's 64 pages. The fixtures make both readings give the same spans
+//! (5- and 6-page groups: 12 groups are 60 or 61 pages, 13 are 65 or
+//! more).
 //!
 //! Run: `cargo test -p gluon-storage --release --test ilv_scan_reads`.
 
@@ -225,12 +224,13 @@ fn user_iterator_holds_no_copy_of_a_group() {
         charge_after_seek(&ilv, &key),
         charge_after_seek(&runs, &key),
     );
-    // §I.4.3: the memo (2 × 32 B), the hole mask (8 B), the seek key (up
-    // to 1,024 B) and the carried-page buffer (4 KiB).
+    // The iterator's own items on an interleaved table: the memo (2 × 32
+    // B), the hole mask (8 B), the seek key (up to 1,024 B) and the
+    // carried-page buffer (4 KiB).
     let items = 2 * 32 + 8 + 1024 + 4096;
     assert!(
         c_ilv <= c_runs + items,
         "an ILV user iterator holds {c_ilv} B after the seek, a runs one {c_runs} B: more than \
-         §I.4.3's per-iterator items ({items} B) apart (a copy of the group's covered pages?)"
+         the per-iterator items ({items} B) apart (a copy of the group's covered pages?)"
     );
 }

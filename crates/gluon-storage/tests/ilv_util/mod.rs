@@ -1,9 +1,8 @@
-//! Slices IL3 and IL4 (design 06 revision 7, §I.2, §I.4.1, §I.4.3):
-//! shared support for `tests/ilv_builder.rs`, `tests/ilv_builder_bytes.rs`,
-//! `tests/ilv_read_model.rs`, `tests/ilv_read_corrupt.rs` and
-//! `tests/ilv_canary.rs`.
+//! Shared support for the interleaved (ILV) table tests: for `tests/ilv_builder.rs`,
+//! `tests/ilv_builder_bytes.rs`, `tests/ilv_read_model.rs`,
+//! `tests/ilv_read_corrupt.rs` and `tests/ilv_canary.rs`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::page
@@ -12,48 +11,47 @@
 //! gluon_storage::Options { .., value_layout }  default Runs; checked at open (InvalidArgument)
 //! gluon_storage::table2
 //!   Table2Builder::page_buffer() -> PageBufferStats { len, capacity, peak }   (test hook, pages)
-//!   Table2Builder under Interleaved writes an ILV table (§I.2): FLAG_ILV key pages,
+//!   Table2Builder under Interleaved writes an ILV table: FLAG_ILV key pages,
 //!   the value stream, the get map, footer ILV_TABLE and ilv_map_pages
 //! gluon_storage::budget::reserve_terms: each term + ilv_held(o) = (130 + max_back) × 4,096 B
 //! ```
 //!
 //! # The independent reference writer ([`ref_ilv`])
 //!
-//! Written from the spec, calling no builder code:
+//! Written from the format description (FORMAT.md), calling no builder code:
 //!
-//! - **Placement (§I.4.1 step 1):** a tombstone is kind 1; a value above
-//!   65,536 B raw goes to the large region (R17), whatever else; a value
-//!   of 0 B, or at most `C` (`O` for an older version of the same key),
-//!   is inline; every other value goes to the stream. (Codec 0: the
-//!   stored length is the raw length.)
-//! - **Key-page closes (§I.4.1 step 4, D04 §1.4):** rules 1 to 5 as G1's
-//!   oracle states them, with rule 1's layout the ILV layout (the 8-byte
-//!   head, `covered` `rhash` entries with `covered = ceil((head + rend[n−1])
-//!   / 4,096)`), rule 4 as "`head + rend[n−1]` past 64 pages", and rule 5
-//!   and the tie rule's run share counted on the key page's range bytes
+//! - **Placement:** a tombstone is kind 1; a value above 65,536 B raw goes to
+//!   the large region, whatever else; a value of 0 B, or at most `C` (`O` for
+//!   an older version of the same key), is inline; every other value goes to
+//!   the stream. (Codec 0: the stored length is the raw length.)
+//! - **Key-page closes:** rules 1 to 5 as the reference builder of `g1_util`
+//!   states them, with rule 1's layout the ILV layout (the 8-byte head,
+//!   `covered` `rhash` entries with `covered = ceil((head + rend[n−1]) /
+//!   4,096)`), rule 4 as "`head + rend[n−1]` past 64 pages", and rule 5 and
+//!   the tie rule's run share counted on the key page's range bytes
 //!   (`rend[n−1]`, not the head).
-//! - **The head a key page gets** is the stream's offset in its partial
-//!   page **after** the eager `max_back` close (§I.2.2): when a key page
-//!   opens at `q` and the partial page is `c`, `q − c > max_back` closes it
-//!   first, so the head is 0. The same test runs as each key page closes.
-//! - The stream bytes, the key pages, the map, the filter, the index and
-//!   the footer are IL1's and IL2's test encoders (`ilv_page_util::encode`,
-//!   `ilv_map_util::{place, record_of, pack, seal_map, footer_payload}`)
-//!   and slice 038's reference (`g3a_util::reference`), with the large
-//!   region written here as G1's oracle writes it.
+//! - **The head a key page gets** is the stream's offset in its partial page
+//!   **after** the eager `max_back` close: when a key page opens at `q` and the
+//!   partial page is `c`, `q − c > max_back` closes it first, so the head is 0. The
+//!   same test runs as each key page closes.
+//! - The stream bytes, the key pages, the map, the filter, the index and the footer
+//!   are the test encoders (`ilv_page_util::encode`, `ilv_map_util::{place,
+//!   record_of, pack, seal_map, footer_payload}`) and the reference table writer
+//!   (`g3a_util::reference`), with the large region written here as `g1_util`'s
+//!   reference builder writes it.
 //!
 //! # The independent reference reader ([`ref_read`])
 //!
-//! Reads a whole table from its bytes alone (its own key-page decoder),
-//! and checks I2 (with `p − base ≤ max_back` when the writer's `max_back`
-//! is given), I4, I5 (each `rhash[j]` is the XXH3 of the page it maps to),
-//! I6 (each `head > 0` continues exactly where the previous range ended,
-//! mid-page), I7 (the bytes after the last range's end in a page no later
-//! range continues are zero), I8 (implied by I5 on every covering key
-//! page; the covering counts are returned), M7 (the records recomputed
-//! from the key pages and packed greedily equal the map section, page by
-//! page), the footer's `ILV_TABLE` and `ilv_map_pages`, and the level-0
-//! tiling `p + 1 + run_pages`. It returns every entry with its value.
+//! Reads a whole table from its bytes alone (its own key-page decoder), and checks
+//! these rules of `Db::verify`: I2 (with `p − base ≤ max_back` when the writer's
+//! `max_back` is given), I4, I5 (each `rhash[j]` is the XXH3 of the page it maps
+//! to), I6 (each `head > 0` continues exactly where the previous range ended,
+//! mid-page), I7 (the bytes after the last range's end in a page no later range
+//! continues are zero), I8 (implied by I5 on every covering key page; the covering
+//! counts are returned), M7 (the records recomputed from the key pages and packed
+//! greedily equal the map section, page by page), the footer's `ILV_TABLE` and
+//! `ilv_map_pages`, and the level-0 tiling `p + 1 + run_pages`. It returns every
+//! entry with its value.
 //!
 //! Seeds: `GLUON_ILV3_SEED` replays one; otherwise `0..GLUON_ILV3_SEEDS`
 //! (default per test). Every failure names its seed.
@@ -81,17 +79,18 @@ pub use gluon_storage::table2::{
 
 // ───────────────────────────── constants ─────────────────────────────
 
-/// §I.4.3: the page buffer's exact capacity.
+/// The page buffer's exact capacity.
 pub fn capacity_pages(max_back: u32) -> usize {
     97 + max_back as usize
 }
 
-/// §I.4.3: `ilv_held(o) = (130 + max_back) × 4,096 B`.
+/// The bytes a builder reserves for its page buffer: `ilv_held(o) = (130 + max_back)
+/// × 4,096 B`.
 pub fn ilv_held(max_back: u32) -> u64 {
     (130 + u64::from(max_back)) * 4096
 }
 
-/// Footer offsets (D03 §1.5, §I.2.5).
+/// Footer offsets (FORMAT.md section 5.2).
 const F_FLAGS: usize = 0x0C;
 const F_KEY_PAGES: usize = 0x34;
 const F_GROUP_PAGES: usize = 0x38;
@@ -206,7 +205,7 @@ impl RefCfg {
 
 // ───────────────────────────── placement ─────────────────────────────
 
-/// What step 1 makes of an entry (the value bytes kept for large ones).
+/// Where an entry's value goes (the value bytes kept for large ones).
 #[derive(Debug, Clone)]
 pub struct Placed {
     pub ent: Ent,
@@ -214,7 +213,7 @@ pub struct Placed {
     pub large: Option<Vec<u8>>,
 }
 
-/// §I.4.1 step 1, with `SAME_KEY` from the entry before.
+/// Decides where each entry's value goes, with `SAME_KEY` from the entry before.
 pub fn place_entries(ins: &[In], rc: &RefCfg) -> Vec<Placed> {
     let mut out: Vec<Placed> = Vec::with_capacity(ins.len());
     for (i, e) in ins.iter().enumerate() {
@@ -250,9 +249,9 @@ pub fn place_entries(ins: &[In], rc: &RefCfg) -> Vec<Placed> {
     out
 }
 
-/// G1's large extent of `value` at `first` of the large region: its pages
-/// (directory pages unsealed, then the padded segments) and its reference
-/// `(first_page, len, check)`.
+/// The large extent of `value` at `first` of the large region: its pages (directory
+/// pages unsealed, then the padded segments) and its reference `(first_page, len,
+/// check)`.
 fn large_extent(value: &[u8], first: u32) -> (Vec<PageBuf>, (u32, u32, u64)) {
     let segs: Vec<&[u8]> = value.chunks(SEGMENT_SIZE).collect();
     let mut padded: Vec<PageBuf> = Vec::new();
@@ -296,8 +295,8 @@ fn rule5_live(open: &[Ent], rc: &RefCfg) -> bool {
     rc.s > 0 && runs.peek().is_some() && runs.all(|e| e.v.run_len() <= rc.s)
 }
 
-/// D04 §1.4's fill shares of the open page (payload, run, n), the run
-/// share on its range bytes.
+/// Whether the open page has reached the tie rule's fill share, for each of payload,
+/// run and entry count; the run share on its range bytes.
 fn fill_shares(open: &[Ent], head: usize, rc: &RefCfg) -> [bool; 3] {
     let p = usize::from(rc.tie);
     let lo = il1::layout(&spec_of(open, head, rc.lean));
@@ -317,8 +316,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// The rule that closes the open key page (range head `head`) before
-/// `next`, if any (§I.4.1 step 4).
+/// The rule that closes the open key page (range head `head`) before `next`, if any.
 pub fn close_reason(open: &[Ent], next: &Ent, head: usize, rc: &RefCfg) -> Option<&'static str> {
     let mut with = open.to_vec();
     with.push(next.clone());
@@ -355,9 +353,9 @@ pub fn close_reason(open: &[Ent], next: &Ent, head: usize, rc: &RefCfg) -> Optio
     None
 }
 
-/// The key-page partition of §I.4.1 with the stream state (the partial
-/// page and its fill) followed page by page; returns each key page's
-/// entries, the head it got, and the rule that closed it.
+/// The partition into key pages, with the stream state (the partial page and its
+/// fill) followed page by page; returns each key page's entries, the head it got,
+/// and the rule that closed it.
 pub fn partition(es: &[Ent], rc: &RefCfg) -> Vec<(Vec<Ent>, usize, &'static str)> {
     let mb = rc.max_back;
     let mut out = Vec::new();
@@ -929,7 +927,7 @@ pub fn ref_read(pages: &[PageBuf], seed: u64, max_back: Option<u32>) -> Result<R
                     "I2: key page {p}: run_pages {run_pages}, covered {covered}"
                 ));
             }
-            // I6.
+            // Rule I6: the range continues where the one before it ended.
             if head > 0 {
                 match prev_end {
                     Some((pg, off)) if pg == base && off == head && off < PAGE => {}
@@ -993,8 +991,8 @@ pub fn ref_read(pages: &[PageBuf], seed: u64, max_back: Option<u32>) -> Result<R
             let valid = 4 - usize::from((kb >> 3) & 7).min(4);
             let kend = le16(b, go + 0x50 + 2 * li);
             let mut key = prefix.clone();
-            // Design 01 §6.1: the stored head is the big-endian head with
-            // its top bit flipped, as a little-endian i32.
+            // The stored head is the big-endian head with its top bit flipped, as a
+            // little-endian i32.
             let h = (u32::from_le_bytes(h4.try_into().unwrap()) ^ 0x8000_0000).to_be_bytes();
             key.extend_from_slice(&h[..valid]);
             key.extend_from_slice(&b[kheap_off + kprev..kheap_off + kend]);
@@ -1070,7 +1068,7 @@ pub fn ref_read(pages: &[PageBuf], seed: u64, max_back: Option<u32>) -> Result<R
                 value_pages: vpages,
             });
         }
-        // M7: the record.
+        // Rule M7: the map record this key page gives.
         let rec = if !has_run {
             il2::Rec::Zero
         } else if pairs.len() > 254 {
@@ -1090,13 +1088,13 @@ pub fn ref_read(pages: &[PageBuf], seed: u64, max_back: Option<u32>) -> Result<R
             "tiling: the key pages end at {p}, group_pages {group_pages}"
         ));
     }
-    // I7.
+    // Rule I7: a page's bytes after its last value are zero.
     for (&pg, &(end, continued)) in &ends {
         if !continued && end < PAGE && pages[pg as usize][end..].iter().any(|&x| x != 0) {
             return Err(format!("I7: page {pg}: non-zero pad after byte {end}"));
         }
     }
-    // M7: the greedy packing of the recomputed records equals the section.
+    // Rule M7: the greedy packing of the recomputed records equals the section.
     let packed = il2::pack(&records);
     if packed.pages.len() as u32 != map_pages {
         return Err(format!(
@@ -1154,9 +1152,9 @@ pub fn read_back(pages: &[PageBuf], ins: &[In], max_back: u32, what: &str) -> Re
 
 // ───────────────────────────── fixtures ─────────────────────────────
 
-/// Key `i` of group `g` (§ the tie lever: with `tie_min_fill` 0 a key page
-/// closes at each group of 16 keys, whose common prefix drops by more
-/// than 4 bytes at the next group).
+/// Key `i` of group `g` (the tie lever: with `tie_min_fill` 0 a key page closes at
+/// each group of 16 keys, whose common prefix drops by more than 4 bytes at the next
+/// group).
 pub fn gkey(g: usize, i: usize) -> Vec<u8> {
     format!("g{g:04}/ilv3-fixture/e{i:02}").into_bytes()
 }
@@ -1191,7 +1189,7 @@ pub fn inline_groups(n: usize) -> Vec<Vec<(usize, usize)>> {
 /// A golden that [`check_golden`] does not check (the canaries').
 pub const SKIP_GOLDEN: u64 = u64::MAX;
 
-/// The golden check: the reference's hash must be `want` (frozen);
+/// The golden check: the reference's hash must be `want` (checked in);
 /// `GLUON_ILV3_BLESS=1` prints the hash instead of failing.
 #[track_caller]
 pub fn check_golden(name: &str, t: &RefIlv, want: u64) {
@@ -1205,6 +1203,6 @@ pub fn check_golden(name: &str, t: &RefIlv, want: u64) {
     }
     assert_eq!(
         got, want,
-        "{name}: the reference table's XXH3 is {got:#018x}, the frozen golden {want:#018x}"
+        "{name}: the reference table's XXH3 is {got:#018x}, the checked-in golden {want:#018x}"
     );
 }

@@ -1,11 +1,10 @@
-//! Slice 060 §4.4:
-//! **old pages parse identically** (ruling R1 (A): `NO_VEND` is page-level
-//! only; a key page with `NO_VEND` clear and `vheap_len` 0 stays valid).
+//! **Key pages with an empty value heap and a `vend` column of zeros still
+//! parse.** `NO_VEND` is the writer's choice per page, so a key page with
+//! `NO_VEND` clear and `vheap_len` 0 stays valid.
 //!
-//! `tests/golden/gtb2-v0/` holds byte copies of every `tests/golden/gtb2/
-//! *.gtb` as it was on `main` at the slice's red commit. They are frozen:
-//! never reblessed (§5), so they stay the pre-slice format after the
-//! implementer reblesses `gtb2/`. Each file:
+//! `tests/golden/gtb2-v0/` holds copies of the `tests/golden/gtb2/*.gtb`
+//! files written before `NO_VEND` existed (the legacy encoding). They are
+//! never regenerated, whatever happens to `gtb2/`. Each file:
 //!
 //! - opens under its recorded identity, at every SIMD level;
 //! - passes the table checks a reader runs (`Table2::open`: footer,
@@ -21,7 +20,7 @@
 //! Not checked here: `table2::verify_table` itself. It is `pub(crate)` and
 //! reached only through `Db::verify` on a store whose manifest names the
 //! table; the checks above are what it runs on the key, run and index
-//! pages (reported in the red-commit report).
+//! pages.
 //!
 //! Run: `cargo test -p gluon-storage --release --test novend_legacy`.
 
@@ -53,7 +52,7 @@ fn e200() -> Model {
     m
 }
 
-/// Every frozen file: `(name, identity, input, (C, O))`.
+/// Every legacy file: `(name, identity, input, (C, O))`.
 fn cases() -> Vec<(&'static str, ObjectIdentity, Model, BuilderConfig)> {
     let c0 = cfg(0, 0, 75, 128, 2);
     vec![
@@ -131,7 +130,7 @@ fn every_frozen_file_has_a_case() {
     assert_eq!(files, names, "gtb2-v0/ files and the cases");
 }
 
-/// Checks one frozen file; see the module docs.
+/// Checks one legacy file; see the module docs.
 fn check_frozen(name: &str, id: ObjectIdentity, m: &Model, c: &BuilderConfig) {
     let path = v0_path(name);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {}: {e}", path.display()));
@@ -186,12 +185,12 @@ fn check_frozen(name: &str, id: ObjectIdentity, m: &Model, c: &BuilderConfig) {
                 assert_eq!(
                     h.flags & NO_VEND,
                     0,
-                    "{ctx}: page {}: a pre-slice page with an empty heap has NO_VEND set",
+                    "{ctx}: page {}: a legacy page with an empty heap has NO_VEND set",
                     g.page
                 );
                 assert_ne!(
                     h.vend_off, 0,
-                    "{ctx}: page {}: a pre-slice page has its vend column",
+                    "{ctx}: page {}: a legacy page has its vend column",
                     g.page
                 );
             }
@@ -232,21 +231,22 @@ frozen!(v0_g_rdel_only, "g-rdel-only");
 frozen!(v0_g_rdel_span, "g-rdel-span");
 
 /// Legacy and lean encodings of the same entries read back the same: the
-/// frozen `g-keyonly`'s key pages with an empty heap, re-encoded by the
-/// spec oracle with `lean_pages` (`NO_VEND`, no column), parse to the same
-/// entries as the frozen page (inline values compared by bytes, not by
-/// page-absolute location: [`ByBytes`]). Red until the parsers know bit 8.
+/// legacy `g-keyonly`'s key pages with an empty heap, re-encoded by the
+/// reference encoder with `lean_pages` (`NO_VEND`, no column), parse to
+/// the same entries as the legacy page (inline values compared by bytes,
+/// not by page-absolute location: [`ByBytes`]).
 #[test]
 fn legacy_and_lean_pages_parse_to_the_same_entries() {
     let c0 = cfg(0, 0, 75, 128, 2);
     let m = keyonly_input();
     let legacy = oracle_region(&m, &c0, GOLDEN_ID);
     let bytes = std::fs::read(v0_path("g-keyonly")).expect("g-keyonly");
-    // The oracle at lean off is the frozen file's group region.
+    // The reference encoder with lean pages off gives the legacy file's
+    // group region.
     for (p, pg) in legacy.pages.iter().enumerate() {
         assert!(
             pg[..] == bytes[p * PAGE_SIZE..(p + 1) * PAGE_SIZE],
-            "test bug: the oracle differs from frozen g-keyonly at page {p}"
+            "test bug: the reference encoder differs from the legacy g-keyonly at page {p}"
         );
     }
     let ctx = ctx_of_oracle(&legacy, &c0);
@@ -300,9 +300,9 @@ fn legacy_and_lean_pages_parse_to_the_same_entries() {
 /// An entry with its inline value as bytes (`page[start..end]`) instead of
 /// its location. `ValueLoc::Inline` is page-absolute and `NO_VEND` moves
 /// the value heap (`vheap_off`), so an empty inline value has a different
-/// location in a legacy page and in a `NO_VEND` page of the same entries
-/// (slice 060 ruling B). The engine's location semantics stay as they are
-/// (`g42_hostile`, `g42_differential`); two layouts compare by bytes.
+/// location in a legacy page and in a `NO_VEND` page of the same entries.
+/// `g42_hostile` and `g42_differential` pin the locations; two layouts
+/// compare by bytes.
 #[derive(Debug, PartialEq, Eq)]
 struct ByBytes {
     key: Vec<u8>,

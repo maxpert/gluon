@@ -1,10 +1,9 @@
-//! Slice 059b §4 test 5,
-//! the deterministic case: after a failed job (a corrupt input read after
-//! the job created outputs), no output of that job remains (the creates it
-//! made are gone, and the directory lists only the tables the manifest
-//! names), the WAL is intact, and a reopen recovers every acknowledged
-//! write (`isolate_util::named::failed_job_leaves_no_output`). The crash
-//! test over the same path is `tests/isolate_crash.rs`.
+//! After a failed job (a corrupt input read after the job created
+//! outputs), no output of that job remains (the creates it made are gone,
+//! and the directory lists only the tables the manifest names), the WAL is
+//! intact, and a reopen recovers every acknowledged write
+//! (`isolate_util::named::failed_job_leaves_no_output`). The crash test
+//! over the same path is `tests/isolate_crash.rs`.
 
 mod audit_util;
 mod bg_util;

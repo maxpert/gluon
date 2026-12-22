@@ -1,9 +1,9 @@
-//! Slice 059b §4 test 1:
-//! the POC as a test. One flipped key-page byte in an L1 table makes
-//! `compact_all` fail with `Corruption` naming the table, and the store is
-//! not poisoned: `put`, a `get` of an unaffected key, `flush` and `close`
-//! succeed; `bad_tables()` lists the table; reopening and compacting again
-//! isolates it again (`isolate_util::named::poc_compact_all_isolates`).
+//! A corrupt compaction input isolates its table and does not poison the
+//! store. One flipped key-page byte in an L1 table makes `compact_all`
+//! fail with `Corruption` naming the table, and the store is not poisoned:
+//! `put`, a `get` of an unaffected key, `flush` and `close` succeed;
+//! `bad_tables()` lists the table; reopening and compacting again isolates
+//! it again (`isolate_util::named::poc_compact_all_isolates`).
 //!
 //! Also: `verify` does not isolate (only a compaction's read does), and a
 //! clean store's `compact_all` lists nothing bad.
@@ -33,7 +33,7 @@ fn clean_compact_all_lists_nothing() {
 }
 
 /// `verify` reports a corrupt table but does not isolate it: only a
-/// compaction that reads it as an input does (§2.1, §2.5).
+/// compaction that reads it as an input does.
 #[test]
 fn verify_alone_isolates_nothing() {
     let fs = fresh();

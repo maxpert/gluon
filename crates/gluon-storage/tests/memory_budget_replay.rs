@@ -1,4 +1,4 @@
-//! Slice 028, implementer tests: WAL replay within the memory budget.
+//! WAL replay within the memory budget.
 //!
 //! Replay streams the log one segment at a time into one memtable and, at
 //! a segment end, flushes it to an L0 table when the memtables would pass
@@ -274,10 +274,10 @@ fn wal_segments(fs: &SimFs) -> Vec<String> {
     v
 }
 
-/// Review F4: a flushing replay raises the WAL floor. The segments it
-/// flushed are deleted after open's manifest, a second reopen replays only
-/// what is above the floor (it flushes no table again), and L0 holds no
-/// table twice.
+/// A flushing replay raises the WAL floor. The segments it flushed are
+/// deleted after open's manifest, a second reopen replays only what is
+/// above the floor (it flushes no table again), and L0 holds no table
+/// twice.
 #[test]
 fn a_flushing_replay_raises_the_floor() {
     let (base, m) = session_one();
@@ -307,10 +307,10 @@ fn a_flushing_replay_raises_the_floor() {
     assert_eq!(numbers.len(), l0, "tables on disk: {numbers:?}");
 }
 
-/// Review F5: a log whose records all sit in its tail segment (one large
-/// segment, no segment end before the tail's) is checked against the
-/// budget at the tail's end too: the replay flushes, and the memtables and
-/// metadata end within their shares plus the tail's records.
+/// A log whose records all sit in its tail segment (one large segment, no
+/// segment end before the tail's) is checked against the budget at the
+/// tail's end too: the replay flushes, and the memtables and metadata end
+/// within their shares plus the tail's records.
 #[test]
 fn a_replay_checks_the_budget_at_the_tail_end() {
     let (base, m) = tail_only();
@@ -326,8 +326,8 @@ fn a_replay_checks_the_budget_at_the_tail_end() {
     );
     check(&db, &m, "after the replay");
     drop(db);
-    // Review round 2, M1: the tail's flush moved the floor to the segment
-    // the open created, so a second open replays nothing again.
+    // The tail's flush moved the floor to the segment the open created, so
+    // a second open replays nothing again.
     let segs = wal_segments(&fs);
     let newest = segs.iter().map(|n| segment_number(n)).max().unwrap();
     assert_eq!(
@@ -341,11 +341,11 @@ fn a_replay_checks_the_budget_at_the_tail_end() {
     assert_eq!(tables_on_disk(&fs), l0);
 }
 
-/// Review round 2, M1: a power loss or process crash at every step of the
-/// open that flushes a log's only segment (its tail) at the tail's end,
-/// then a clean reopen: the data is the model's, L0 holds what a clean
-/// open's does and every table on disk is in it, the floor is at least
-/// the clean open's, and a second reopen flushes nothing.
+/// A power loss or process crash at every step of the open that flushes a
+/// log's only segment (its tail) at the tail's end, then a clean reopen:
+/// the data is the model's, L0 holds what a clean open's does and every
+/// table on disk is in it, the floor is at least the clean open's, and a
+/// second reopen flushes nothing.
 ///
 /// The open takes a few thousand steps (the table's appends); the test
 /// cuts at the first and last ones and at points spread through the

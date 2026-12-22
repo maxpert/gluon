@@ -1,6 +1,5 @@
-//! Fix F2, requirement 1: a
-//! read pins the current version without taking a lock that the writer
-//! path holds.
+//! A read pins the current version without taking a lock that the writer path
+//! holds.
 //!
 //! # How this is observed through the public API
 //!
@@ -14,10 +13,10 @@
 //!
 //! The writer runs puts that force a memtable switch, a flush and a
 //! compaction, then an explicit `flush` and `compact`, so it is stalled at
-//! every allocation of every version install. If `pin` takes a lock that
-//! the writer holds across any of those allocations (today: the `current`
-//! mutex, held while the next `SuperVersion` is built and boxed), the
-//! readers stop and the test fails, naming the stall.
+//! every allocation of every version install. If `pin` takes a lock that the
+//! writer holds across any of those allocations (say, a mutex around the
+//! current version, held while the next `SuperVersion` is built and boxed),
+//! the readers stop and the test fails, naming the stall.
 //!
 //! The writer is never stalled inside an `Fs` call (the test wraps the
 //! `SimFs` and marks those calls): `SimFs` has its own internal locks,

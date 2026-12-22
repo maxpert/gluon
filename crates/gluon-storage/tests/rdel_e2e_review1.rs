@@ -1,43 +1,39 @@
-//! Slice 049d, review 1 (§10, "Review 1 rulings"): the regression tests, red
-//! on `4811241`.
+//! Regression tests for range deletes: a fragment larger than the section
+//! cap, a refused compaction that must be retried, and the memory charges of
+//! a write and of a compaction.
 //!
-//! - **H1, the section cap loops forever** (design 05 §6.4): a carried
-//!   fragment whose record alone passes `table_range_del_bytes`, with
-//!   another fragment after it. `h1_*`: the reviewer's case (600 ×
+//! - **A fragment larger than the section cap** (`h1_*`). A carried fragment
+//!   whose record alone passes `table_range_del_bytes`, with another fragment
+//!   after it, must not make the compaction loop forever. The case (600 ×
 //!   `delete_range(k, k\0)` under a snapshot, then `[z, inf)`, cap 4 KiB)
-//!   with ends `k\0` and with start `a`, under `Manual` and `Threads`
-//!   (writes go on past L0's stop trigger). Each finishes within its
-//!   watchdog, the over-cap fragment is written whole in one output, and
-//!   every read equals the model. Controls (10 deletes; 600 deletes with a
-//!   16 MiB cap) pass on `4811241`.
-//! - **Test gap (`wait_for_l0`'s `work.notify_all()`):**
-//!   `refusal_ended_by_snapshot_drop_wakes_worker`, `Threads`: the refused
-//!   L0 pick at the stop trigger (a write returns `OverBudget`, decision
-//!   3); the snapshot drops; the next write stalls on L0 and completes
-//!   with no `compact()`, `compact_all()` or `run_background_once()` call:
-//!   only the stalled writer can ask the worker to retry the pick.
-//! - **L1, list growth admitted** (decision 2): `l1_growth_admitted_*`: a
-//!   memtables share nearly full; a range op whose entry charge fits the
-//!   headroom but whose list growth does not. The batch must not be
-//!   applied over the share: `memory_usage().memtables` stays within its
-//!   limit after it, in `Manual` and in `Threads` (flushes parked at a gate
-//!   in the test's file system, so the share stays full).
-//! - **L2, clip pieces within the admitted charge:**
+//!   with ends `k\0` and with start `a`, under `Manual` and `Threads` (writes
+//!   go on past L0's stop trigger). Each finishes within its watchdog, the
+//!   over-cap fragment is written whole in one output, and every read equals
+//!   the model. Controls (10 deletes; 600 deletes with a 16 MiB cap) never
+//!   pass the cap.
+//! - **The stalled writer wakes the worker:**
+//!   `refusal_ended_by_snapshot_drop_wakes_worker`, `Threads`: the refused L0
+//!   pick at the stop trigger (a write returns `OverBudget`); the snapshot
+//!   drops; the next write stalls on L0 and completes with no `compact()`,
+//!   `compact_all()` or `run_background_once()` call: only the stalled writer
+//!   can ask the worker to retry the pick.
+//! - **A range delete's list growth is admitted before it is applied:**
+//!   `l1_growth_admitted_*`: a memtables share nearly full; a range op whose
+//!   entry charge fits the headroom but whose list growth does not. The batch
+//!   must not be applied over the share: `memory_usage().memtables` stays
+//!   within its limit after it, in `Manual` and in `Threads` (flushes parked
+//!   at a gate in the test's file system, so the share stays full).
+//! - **The pieces of a carried list stay within the admitted charge:**
 //!   `l2_clip_pieces_within_background_share`: a carry of about 60% of the
-//!   background share, clipped into one output piece; the background share
-//!   is sampled at every create and append of a table file during
-//!   `compact_all` (a wrapper `Fs`, no engine hook). It never passes its
-//!   limit: the job either fits or is refused before any output (decision
-//!   3's `OverBudget`, store not poisoned).
+//!   background share, clipped into one output piece; the background share is
+//!   sampled at every create and append of a table file during `compact_all`
+//!   (a wrapper `Fs`, no engine hook). It never passes its limit: the job
+//!   either fits or is refused before any output (`OverBudget`, store not
+//!   poisoned).
 //!
-//! **Slice 049e (§5.10 and §13, ruling 2 amended)** added a snapshot below
-//! every delete to the L2 cases (`l2_clip_pieces_within_background_share`,
-//! `l2_reserve_case_with`, and so the two L2 extended cases) and to
-//! `carry_borrows_unused_headroom_at_defaults`: with none, the compaction
-//! into the bottom drops every floor (nothing lies beneath) and the carry
-//! these tests measure is gone. Under option B (049d's whole-list carry
-//! and its refusal kept) every other case, the refusal ones included, is
-//! unchanged: their snapshot is below every delete already.
+//! The carry tests hold a snapshot below every delete. Without one, the
+//! compaction into the bottom level drops the tombstones (nothing lies
+//! beneath), and the carry these tests measure is gone.
 //!
 //! Every test body runs under a watchdog (a spawned thread and a channel's
 //! `recv_timeout`, no sleeps) that names the step that hung. A hung body's
@@ -340,13 +336,13 @@ fn put_op(db: &Db, m: &mut Model, k: &[u8], v: &[u8], ctx: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// H1: an over-cap single fragment, with another fragment after it
+// An over-cap single fragment, with another fragment after it
 
-/// The watchdog of an H1 case: every step of the fixed case takes far
-/// below a second once the loop is gone.
+/// The watchdog of a section-cap case: every step takes far below a second
+/// unless the compaction loops.
 const H1_WATCHDOG: Duration = Duration::from_secs(10);
 
-/// The H1 options: 049a's `store::opts()` (`compact_all` moves everything
+/// The section-cap options: `store::opts()` (`compact_all` moves everything
 /// into L1 in one step) in `mode`, with the section cap `cap`.
 fn h1_opts(mode: Background, cap: u64) -> Options {
     let mut o = store::opts();
@@ -355,10 +351,10 @@ fn h1_opts(mode: Background, cap: u64) -> Options {
     o
 }
 
-/// The checks after the H1 store's last `compact_all`: the outputs' sections
-/// (`check_outputs`, when every table is in one level), the big fragment
-/// written whole in one output, every section within `cap` unless it holds
-/// one fragment alone, and every read against the model.
+/// The checks after the section-cap store's last `compact_all`: the outputs'
+/// sections (`check_outputs`, when every table is in one level), the big
+/// fragment written whole in one output, every section within `cap` unless it
+/// holds one fragment alone, and every read against the model.
 fn h1_check(fs: &SimFs, db: &Db, m: &Model, snap: &gluon_storage::Snapshot, cap: u64, ctx: &str) {
     let want = expected(&model_tombs(m, 0), snap.seq());
     let big = want[0].clone();
@@ -385,7 +381,7 @@ fn h1_check(fs: &SimFs, db: &Db, m: &Model, snap: &gluon_storage::Snapshot, cap:
         holders.len(),
         1,
         "{ctx}: the fragment [{}, {}) with its {} sequences is written whole in exactly one \
-         output (design 05 §6.4); tables holding it whole: {holders:?}; sections: {:?}",
+         output; tables holding it whole: {holders:?}; sections: {:?}",
         show(&big.start),
         big.end.as_deref().map_or_else(|| "inf".into(), show),
         big.seqs.len(),
@@ -406,9 +402,9 @@ fn h1_check(fs: &SimFs, db: &Db, m: &Model, snap: &gluon_storage::Snapshot, cap:
     check::full(db, m, At::latest(db), &format!("{ctx}: latest"));
 }
 
-/// The reviewer's case, `Manual`: `put(k)`, a snapshot, `n` ×
-/// `delete_range(start, k\0)` (one fragment of `n` sequences, all kept by
-/// the snapshot), `delete_range(z, None)`, `flush`, `compact_all`.
+/// The section-cap case, `Manual`: `put(k)`, a snapshot, `n` ×
+/// `delete_range(start, k\0)` (one fragment of `n` sequences, all kept by the
+/// snapshot), `delete_range(z, None)`, `flush`, `compact_all`.
 fn h1_manual(name: &str, start: &'static [u8], n: u64, cap: u64, over_cap: bool) {
     let name = name.to_owned();
     watch(&name.clone(), H1_WATCHDOG, move |step| {
@@ -432,7 +428,7 @@ fn h1_manual(name: &str, start: &'static [u8], n: u64, cap: u64, over_cap: bool)
         );
         step.at("flush");
         db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
-        step.at("compact_all (H1: the section cap loop)");
+        step.at("compact_all (the section cap loop)");
         db.compact_all()
             .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
         step.at("checks");
@@ -440,12 +436,12 @@ fn h1_manual(name: &str, start: &'static [u8], n: u64, cap: u64, over_cap: bool)
     });
 }
 
-/// H1, the reviewer's reproduction: `[k, k\0)` of 600 sequences (a 4.8 KB
-/// record) over a 4 KiB cap, then `[z, inf)`.
+/// `[k, k\0)` of 600 sequences (a 4.8 KB record) over a 4 KiB cap, then `[z,
+/// inf)`.
 #[test]
 fn h1_single_key_fragment_over_cap_manual() {
     h1_manual(
-        "H1 [k, k\\0) x600, cap 4 KiB (Manual)",
+        "section cap: [k, k\\0) x600, cap 4 KiB (Manual)",
         b"k",
         600,
         4096,
@@ -453,11 +449,11 @@ fn h1_single_key_fragment_over_cap_manual() {
     );
 }
 
-/// H1 with start `a`: `[a, k\0)` of 600 sequences holds the point key `k`.
+/// With start `a`: `[a, k\0)` of 600 sequences holds the point key `k`.
 #[test]
 fn h1_wide_fragment_over_cap_manual() {
     h1_manual(
-        "H1 [a, k\\0) x600, cap 4 KiB (Manual)",
+        "section cap: [a, k\\0) x600, cap 4 KiB (Manual)",
         b"a",
         600,
         4096,
@@ -465,17 +461,17 @@ fn h1_wide_fragment_over_cap_manual() {
     );
 }
 
-/// Control: 10 deletes, under the cap. Passes on `4811241`.
+/// Control: 10 deletes, under the cap.
 #[test]
 fn h1_control_under_cap() {
-    h1_manual("H1 control [k, k\\0) x10, cap 4 KiB", b"k", 10, 4096, false);
+    h1_manual("control: [k, k\\0) x10, cap 4 KiB", b"k", 10, 4096, false);
 }
 
-/// Control: 600 deletes, 16 MiB cap. Passes on `4811241`.
+/// Control: 600 deletes, 16 MiB cap.
 #[test]
 fn h1_control_large_cap() {
     h1_manual(
-        "H1 control [k, k\\0) x600, cap 16 MiB",
+        "control: [k, k\\0) x600, cap 16 MiB",
         b"k",
         600,
         16 * MIB,
@@ -483,10 +479,10 @@ fn h1_control_large_cap() {
     );
 }
 
-/// H1 under `Threads`: the same fragments, then writes and flushes go on
-/// past L0's stop trigger (4) while the triggered compactions (trigger 2)
-/// carry the over-cap fragment. Every write and flush returns; then
-/// `compact_all`; then the checks.
+/// The section-cap case under `Threads`: the same fragments, then writes and
+/// flushes go on past L0's stop trigger (4) while the triggered compactions
+/// (trigger 2) carry the over-cap fragment. Every write and flush returns;
+/// then `compact_all`; then the checks.
 fn h1_threads(name: &str, start: &'static [u8]) {
     let name = name.to_owned();
     watch(&name.clone(), H1_WATCHDOG, move |step| {
@@ -524,7 +520,7 @@ fn h1_threads(name: &str, start: &'static [u8]) {
 #[test]
 fn h1_single_key_fragment_over_cap_threads() {
     h1_threads(
-        "H1 [k, k\\0) x600, cap 4 KiB (Threads, past the L0 stop)",
+        "section cap: [k, k\\0) x600, cap 4 KiB (Threads, past the L0 stop)",
         b"k",
     );
 }
@@ -532,7 +528,7 @@ fn h1_single_key_fragment_over_cap_threads() {
 #[test]
 fn h1_wide_fragment_over_cap_threads() {
     h1_threads(
-        "H1 [a, k\\0) x600, cap 4 KiB (Threads, past the L0 stop)",
+        "section cap: [a, k\\0) x600, cap 4 KiB (Threads, past the L0 stop)",
         b"a",
     );
 }
@@ -541,14 +537,14 @@ fn h1_wide_fragment_over_cap_threads() {
 // Test gap: the refusal ends by a snapshot drop; the stalled writer wakes
 // the worker
 
-/// `Threads`, decision 3's store (`carry_cases::refusal_fixture`): L0's
-/// pick refused while the snapshot holds, L0 at its stop trigger (4), a
-/// write returns `OverBudget`. The snapshot drops: nothing else runs (no
-/// `compact()`, `compact_all()` or `run_background_once()` from here; a
-/// snapshot's drop wakes no worker). The next write finds L0 at the stop
-/// trigger and the refusal no longer holding (`oldest` rose), so it must
-/// ask the worker to retry the pick (`wait_for_l0`'s `work.notify_all()`),
-/// and completes once the compaction frees L0.
+/// `Threads`, the store of `carry_cases::refusal_fixture`: L0's pick refused
+/// while the snapshot holds, L0 at its stop trigger (4), a write returns
+/// `OverBudget`. The snapshot drops: nothing else runs (no `compact()`,
+/// `compact_all()` or `run_background_once()` from here; a snapshot's drop
+/// wakes no worker). The next write finds L0 at the stop trigger and the
+/// refusal no longer holding (`oldest` rose), so it must ask the worker to
+/// retry the pick (`wait_for_l0`'s `work.notify_all()`), and completes once
+/// the compaction frees L0.
 #[test]
 fn refusal_ended_by_snapshot_drop_wakes_worker() {
     let name = "refusal ended by a snapshot drop (Threads)";
@@ -587,7 +583,7 @@ fn refusal_ended_by_snapshot_drop_wakes_worker() {
         let r = db.put(b"refused", b"v");
         assert!(
             is_over_budget(&r),
-            "{ctx}: a write behind the refused L0 pick returns OverBudget (decision 3): {r:?}"
+            "{ctx}: a write behind the refused L0 pick returns OverBudget: {r:?}"
         );
         drop(snap);
         let l0 = db.shape().tables.first().copied();
@@ -608,7 +604,7 @@ fn refusal_ended_by_snapshot_drop_wakes_worker() {
 }
 
 // ---------------------------------------------------------------------------
-// L1: a range batch's list growth is admitted against the memtables share
+// A range batch's list growth is admitted against the memtables share
 
 /// The L1 store: 1 MiB memtables, `max_imms` 2 (a 3 MiB share), a 128 KiB
 /// list cap; no compaction.
@@ -643,22 +639,22 @@ const SPAN: (&[u8], &[u8]) = (b"f", b"g");
 /// by a snapshot. A `Manual` twin store, far from its share.
 fn l1_growth(frags: bool) -> u64 {
     let fs = SimFs::new();
-    let db = open_ok(&fs, &l1_opts(Background::Manual), "L1 twin");
+    let db = open_ok(&fs, &l1_opts(Background::Manual), "the twin");
     let mut m = Model::default();
-    put_op(&db, &mut m, b"a", b"v", "L1 twin");
+    put_op(&db, &mut m, b"a", b"v", "the twin");
     let _snap = db.snapshot();
     if frags {
         for i in 0..L1_FRAGS {
             let (s, e) = l1_frag(i);
-            range_op(&db, &mut m, &s, Some(&e), "L1 twin");
+            range_op(&db, &mut m, &s, Some(&e), "the twin");
         }
     }
     let before = db.memory_usage().memtables.live;
-    range_op(&db, &mut m, SPAN.0, Some(SPAN.1), "L1 twin");
+    range_op(&db, &mut m, SPAN.0, Some(SPAN.1), "the twin");
     db.memory_usage().memtables.live - before
 }
 
-/// The L1 case in `mode`:
+/// The list-growth case in `mode`:
 ///
 /// 1. one put of about `limit - memtable_bytes / 2`, which the next write
 ///    seals (in `Threads` its flush waits at the gate, so its bytes stay);
@@ -666,14 +662,14 @@ fn l1_growth(frags: bool) -> u64 {
 /// 3. puts until the share's headroom is halfway between the spanning op's
 ///    charge on an empty list (`small`) and on this list (`big`);
 /// 4. the spanning op. Its entry charge fits; its growth on this list does
-///    not. Applied as is (red on `4811241`), the share passes its limit;
-///    admitted (sealing first, as a point batch over the share would), it
-///    lands on an empty list and fits.
+///    not. Applied as is, the share passes its limit; admitted (sealing
+///    first, as a point batch over the share would), it lands on an empty
+///    list and fits.
 ///
 /// After it, `memory_usage().memtables.live <= limit`, and every read
 /// equals the model.
 fn l1_case(mode: Background) {
-    let name = format!("L1 range batch growth admitted ({mode:?})");
+    let name = format!("range batch growth admitted ({mode:?})");
     watch(&name.clone(), Duration::from_secs(30), move |step| {
         let ctx = name.as_str();
         step.at("twin stores");
@@ -741,7 +737,7 @@ fn l1_case(mode: Background) {
             u.live <= u.limit,
             "{ctx}: the memtables share holds {} B after the range batch, over its {} B limit: \
              the list growth ({big} B on the open memtable's list, headroom {room} B) was \
-             applied without being admitted (decision 2: the growth joins the batch's charge)",
+             applied without being admitted (the growth is part of the batch's charge)",
             u.live,
             u.limit
         );
@@ -763,7 +759,7 @@ fn l1_growth_admitted_threads() {
 }
 
 // ---------------------------------------------------------------------------
-// L2: the carry's clip pieces within the background share
+// The carry's clip pieces within the background share
 
 /// 1,000-byte bounds, so few ops make a large list.
 const L2_KEY: usize = 1000;
@@ -789,17 +785,16 @@ fn l2_opts() -> Options {
     o
 }
 
-/// L2: about 60% of the background share in single-sequence disjoint
-/// fragments over several L0 tables, then `compact_all`. The carry's
-/// merged list is admitted (it fits); writing its one output piece takes
-/// a second charge of about the list's size (`Sections::take`'s `set`,
-/// red on `4811241`). Sampled at every create, append and sync of a table
-/// file during `compact_all`, the background share never passes its
-/// limit. Either the job fits or it is refused before any output
-/// (`OverBudget`, decision 3: not poisoned, the refusal counted).
+/// About 60% of the background share in single-sequence disjoint fragments
+/// over several L0 tables, then `compact_all`. The carry's merged list is
+/// admitted (it fits); writing its one output piece takes a second charge of
+/// about the list's size (`Sections::take`'s `set`). Sampled at every create,
+/// append and sync of a table file during `compact_all`, the background share
+/// never passes its limit. Either the job fits or it is refused before any
+/// output (`OverBudget`: not poisoned, the refusal counted).
 #[test]
 fn l2_clip_pieces_within_background_share() {
-    let name = "L2 clip pieces within the background share (Manual)";
+    let name = "clip pieces within the background share (Manual)";
     watch(name, Duration::from_secs(30), move |step| {
         let ctx = name;
         let o = l2_opts();
@@ -807,8 +802,8 @@ fn l2_clip_pieces_within_background_share() {
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
         let _opener = Opener(Arc::clone(&probe));
-        // Slice 049e (§5.10): a snapshot below every delete keeps the carry
-        // (with none, the bottom drops every floor).
+        // A snapshot below every delete keeps the carry (with none, the
+        // bottom drops the tombstones).
         let _snap = db.snapshot();
         let limit = db.memory_usage().background.limit;
         // Fragments whose list columns are about 60% of the share.
@@ -846,7 +841,7 @@ fn l2_clip_pieces_within_background_share() {
         );
         assert!(
             r.is_ok() || is_over_budget(&r),
-            "{ctx}: compact_all fits or is refused (decision 3): {r:?}"
+            "{ctx}: compact_all fits or is refused: {r:?}"
         );
         assert!(
             peak <= limit,
@@ -875,10 +870,8 @@ fn l2_clip_pieces_within_background_share() {
 }
 
 // ---------------------------------------------------------------------------
-// Added by the implementer (review 1 fix round; test answer 4, "L2
-// extended"): the carry's up-front admission covers the output builder's
-// reserve, so the held list, its pieces and the builder never pass the
-// background share.
+// The carry's up-front admission covers the output builder's reserve, so the
+// held list, its pieces and the builder never pass the background share.
 
 /// `n` disjoint single-sequence fragments with 1,000-byte bounds over at
 /// least two L0 tables (`l2_opts`), then a sampled `compact_all`. Returns
@@ -924,9 +917,8 @@ fn l2_reserve_case_with(
     let probe = Arc::new(Probe::default());
     let db = open_probed(&fs, &probe, &o, ctx);
     let _opener = Opener(Arc::clone(&probe));
-    // Slice 049e (§5.10): a snapshot below every delete keeps the carry
-    // (with none, the bottom drops every floor). Held until `compact_all`
-    // has returned.
+    // A snapshot below every delete keeps the carry (with none, the bottom
+    // drops the tombstones). Held until `compact_all` has returned.
     let snap = db.snapshot();
     let limit = db.memory_usage().background.limit;
     let per = FragList::column_bytes(1, 1, 2 * L2_KEY as u64);
@@ -963,16 +955,15 @@ fn l2_reserve_case_with(
     (r, peak, limit, builder, counted, db, m)
 }
 
-/// A carry whose columns lie between `(limit - builder) / 2` and
-/// `limit / 2`: the list and its largest piece fit the share, but not with
-/// the builder's reserve beside them. The metadata share is capped at 1 B
-/// (`metadata_limit`), so it has no unused bytes the carry could borrow
-/// (ruling "Fix 4": the borrow comes from the metadata share's unused
-/// bytes). Refused up front (decision 3's `OverBudget`, counted, not
-/// poisoned), never written over the share.
+/// A carry whose columns lie between `(limit - builder) / 2` and `limit / 2`:
+/// the list and its largest piece fit the share, but not with the builder's
+/// reserve beside them. The metadata share is capped at 1 B
+/// (`metadata_limit`), so it has no unused bytes the carry could borrow (the
+/// borrow comes from the metadata share's unused bytes). Refused up front
+/// (`OverBudget`, counted, not poisoned), never written over the share.
 #[test]
 fn l2_carry_refused_when_builder_reserve_does_not_fit() {
-    let name = "L2 extended: list + piece fit, builder reserve does not, no headroom (Manual)";
+    let name = "clip pieces: list + piece fit, builder reserve does not, no headroom (Manual)";
     watch(name, Duration::from_secs(30), move |step| {
         let ctx = name;
         let mut o = l2_opts();
@@ -1038,7 +1029,7 @@ fn l2_carry_refused_when_builder_reserve_does_not_fit() {
 /// and the builder's reserve; the job runs, within the share.
 #[test]
 fn l2_carry_fits_with_builder_reserve() {
-    let name = "L2 extended control: list + piece + builder reserve fit (Manual)";
+    let name = "clip pieces, control: list + piece + builder reserve fit (Manual)";
     watch(name, Duration::from_secs(30), move |step| {
         let ctx = name;
         let mut cols = 0;
@@ -1068,11 +1059,10 @@ fn l2_carry_fits_with_builder_reserve() {
 }
 
 // ---------------------------------------------------------------------------
-// Added by the implementer (speed-fix round; "Review 1 fix round" ruling on
-// decision 1): the carry's admission may borrow the budget's unused
-// headroom, the way `memtables_headroom` borrows the metadata share's
-// unused bytes. The builder reserve stays free, and no share passes its
-// limit, so the live bytes stay within the budget.
+// The carry's admission may borrow the budget's unused headroom, the way
+// `memtables_headroom` borrows the metadata share's unused bytes. The builder
+// reserve stays free, and no share passes its limit, so the live bytes stay
+// within the budget.
 
 /// Every share within its limit, and their sum within the budget.
 fn within_budget(db: &Db, at: &str) {
@@ -1098,18 +1088,18 @@ fn within_budget(db: &Db, at: &str) {
     );
 }
 
-/// Default options (`Inline`), a snapshot taken after the puts and held
-/// below every delete (slice 049e, §5.10: with none, the bottom would drop
-/// every fragment and the carry would stay small): 50,000 disjoint range
-/// deletes, each its own write, flushed as their lists reach the cap and compacted
-/// inline as L0 fills, then `flush` and `compact_all`. The carried list
-/// (no fragment is ever dropped in 049d) grows past what the background
-/// share holds beside the builder's reserve (about 0.7 MiB at the
-/// defaults), so it borrows. No write, flush or compaction is refused,
-/// the background share never passes its limit (sampled at every table
-/// file create, append and sync during `compact_all`), and every share
-/// stays within its limit. Red on `00b89ad`: the carry is refused, L0
-/// fills, and a write returns `OverBudget`.
+/// Default options (`Inline`), a snapshot taken after the puts and held below
+/// every delete (with none, the bottom would drop every fragment and the
+/// carry would stay small): 50,000 disjoint range deletes, each its own
+/// write, flushed as their lists reach the cap and compacted inline as L0
+/// fills, then `flush` and `compact_all`. The carried list (the snapshot
+/// keeps every fragment) grows past what the background share holds beside
+/// the builder's reserve (about 0.7 MiB at the defaults), so it borrows. No
+/// write, flush or compaction is refused, the background share never passes
+/// its limit (sampled at every table file create, append and sync during
+/// `compact_all`), and every share stays within its limit. Without the borrow
+/// the carry would be refused, L0 would fill, and a write would return
+/// `OverBudget`.
 #[test]
 fn carry_borrows_unused_headroom_at_defaults() {
     let name = "carry headroom: 50,000 disjoint range deletes, default options";
@@ -1135,7 +1125,7 @@ fn carry_borrows_unused_headroom_at_defaults() {
             db.put(format!("d{i:08}c").as_bytes(), b"live")
                 .unwrap_or_else(|e| panic!("{ctx}: put: {e}"));
         }
-        // Slice 049e (§5.10): held to the end of the case.
+        // Held to the end of the case.
         let _snap = db.snapshot();
         step.at("range deletes");
         for i in 0..N {

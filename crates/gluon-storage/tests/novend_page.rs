@@ -1,13 +1,11 @@
-//! Slice 060 §3 and §4.4:
 //! `NO_VEND` key pages, at the builder, the parser (`parse_key_page`) and
 //! the view (`validate_key_page`, `KeyPageView::parse_with_kernels`,
 //! `KeyPageView::trusted`) at every SIMD level this CPU has.
 //!
-//! # The rule (§0 item 1, §3, ruling R1 (A))
+//! # The rule (FORMAT.md section 5.4)
 //!
-//! - `NO_VEND` is key-page header flag bit 8. Bit 7 is design 06's
-//!   `FLAG_REGION` and stays an unknown bit until VR1; bit 9 and above stay
-//!   unknown. The known mask of a key page becomes 0x17F.
+//! - `NO_VEND` is key-page header flag bit 8. Bit 7 is `ILV`, valid only in an
+//!   interleaved table, which these are not; bit 9 and above are unknown.
 //! - With `BuilderConfig::lean_pages`, the builder sets `NO_VEND` exactly
 //!   when `vheap_len` = 0 and then omits the `vend` column: `vend_off` = 0,
 //!   and the section after the seq column (or the groups, at `seq_w` 0)
@@ -20,14 +18,11 @@
 //! - `NO_VEND` clear: the rules are unchanged, including `vheap_len` 0
 //!   with a (zero) column present: old pages parse identically.
 //!
-//! The expected bytes come from the spec oracle (`tests/g1_util`, which
-//! this slice's red commit taught `NO_VEND`: `layout_lean`,
-//! `encode_key_page_lean`, `oracle_region` under `lean_pages`). Hostile
-//! pages are built from the oracle's lean pages, so they do not depend on
-//! the builder; every checksum is recomputed. Each hostile test first
-//! checks that its unbroken page is accepted by every parser: at the red
-//! commit that control fails (bit 8 is unknown), which is the reason these
-//! tests are red.
+//! The expected bytes come from the reference encoder (`tests/g1_util`:
+//! `layout_lean`, `encode_key_page_lean`, `oracle_region` under
+//! `lean_pages`). Hostile pages are built from its lean pages, so they do
+//! not depend on the builder; every checksum is recomputed. Each hostile
+//! test first checks that its unbroken page is accepted by every parser.
 //!
 //! The cases are in `novend_page_util/mod.rs`.
 //!

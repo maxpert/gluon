@@ -1,4 +1,4 @@
-//! IL3's named test bodies, shared by `tests/ilv_builder_bytes.rs`,
+//! The named builder test bodies, shared by `tests/ilv_builder_bytes.rs`,
 //! `tests/ilv_builder.rs` and the canaries (`tests/ilv_canary.rs`).
 //!
 //! Every fixture uses the tie lever of [`super::gkey`] (`tie_min_fill` 0,
@@ -12,15 +12,15 @@ pub fn lever(max_back: u32) -> RefCfg {
     RefCfg::new(0, max_back)
 }
 
-/// Builds `ins` with the reference, checks its golden, and runs the
-/// reference reader and IL2's open checks on it. Returns the reference;
-/// the caller checks the fixture's shape, then [`engine_matches`].
+/// Builds `ins` with the reference, checks its golden, and runs the reference
+/// reader and the engine's open checks on it. Returns the reference; the caller
+/// checks the fixture's shape, then [`engine_matches`].
 #[track_caller]
 pub fn golden_case(name: &str, ins: &[In], rc: &RefCfg, golden: u64) -> RefIlv {
     let t = ref_ilv(ins, rc);
     check_golden(name, &t, golden);
     read_back(&t.pages, ins, rc.max_back, &format!("{name}: reference"));
-    let _ = crate::ilv_map_util::open_ok(&t.pages, &format!("{name}: reference, IL2 open"));
+    let _ = crate::ilv_map_util::open_ok(&t.pages, &format!("{name}: reference, open checks"));
     t
 }
 
@@ -44,7 +44,7 @@ fn tag(key: &[u8]) -> u8 {
 
 // ───────────────────────────── goldens ─────────────────────────────
 
-/// Values that end exactly on a page boundary (§I.2.4, m2: `x` names the
+/// Values that end exactly on a page boundary (in the get map, `x` names the
 /// page the value fills).
 ///
 /// ```text
@@ -85,8 +85,8 @@ pub fn page_boundary(golden: u64) {
     engine_matches("page_boundary", &ins, &lever(4), &t);
 }
 
-/// The `max_back` close at `m` (§I.2.2): a range continues a partial page
-/// `m` pages back, and one `m + 1` back is closed.
+/// The `max_back` close at `m`: a range continues a partial page `m` pages
+/// back, and one `m + 1` back is closed.
 ///
 /// ```text
 /// K0       5,000 B: pages 1, 2; page 2 partial (904 B)
@@ -177,8 +177,8 @@ pub fn range_64(golden: u64) {
     engine_matches("range_64", &ins, &lever(4), &t);
 }
 
-/// A table with no out-of-line value under `Interleaved`: 4,065 key pages,
-/// so its map is `ceil(4,065 / 4,064)` = 2 pages of `0x00` records.
+/// A table with no out-of-line value under `Interleaved`: 4,065 key pages, so
+/// its map is `ceil(4,065 / 4,064)` = 2 pages of `0x00` records.
 pub fn no_out_of_line(golden: u64) {
     let ins = groups(&inline_groups(4065), 0x113_0005);
     let t = golden_case("no_out_of_line", &ins, &lever(4), golden);
@@ -244,11 +244,11 @@ pub fn shared_by_max_back_plus_one(golden: u64) {
     engine_matches("shared_by_max_back_plus_one", &ins, &lever(4), &t);
 }
 
-/// §I.2.2 "Bytes": a key page that opens more than `max_back` pages past
-/// the partial page computes its fit with the head after the close (0).
-/// Its last entry (an inline filler) fits only with `head` 0: with the
-/// partial page's stale head (904), its range would cover one more page
-/// and the page would need one more `rhash` entry (8 B).
+/// A key page that opens more than `max_back` pages past the partial page
+/// computes its fit with the head after the close (0). Its last entry (an
+/// inline filler) fits only with `head` 0: with the partial page's stale head
+/// (904), its range would cover one more page and the page would need one more
+/// `rhash` entry (8 B).
 pub fn post_close_head(golden: u64) {
     let rc = lever(4);
     let mut ins = groups(
@@ -307,12 +307,12 @@ pub fn post_close_head(golden: u64) {
     engine_matches("post_close_head", &ins, &rc, &t);
 }
 
-/// The placement order (§I.4.1 step 1, m3): a value above 65,536 B raw
-/// goes to the large region; one of exactly 65,536 B to the stream.
+/// The placement order: a value above 65,536 B raw goes to the large region;
+/// one of exactly 65,536 B to the stream.
 ///
-/// The spec's case is a value above 65,536 B raw whose **stored** length
-/// would be under `inline_value_max`; with codec 0 (before C3) the stored
-/// length is the raw length, so this pins the raw-length test only.
+/// The format decides by the **raw** length, even if the value's stored length
+/// would be under `inline_value_max`. Without compression the stored length is
+/// the raw length, so this pins the raw-length test only.
 pub fn placement_order(golden: u64) {
     let mut mix = Mix(0x113_0011);
     let ins = vec![
@@ -337,10 +337,10 @@ pub fn placement_order(golden: u64) {
     engine_matches("placement_order", &ins, &lever(4), &t);
 }
 
-/// Rule 5 on an ILV table (M1): `C` = 64, `S` = 128, `R` = 2; 100-byte
-/// stream values. The cap closes K0 at 81 values (8,100 B); K1 continues
-/// at head 4,004 and also holds 81: the cap counts the range bytes, not
-/// the head.
+/// Rule 5 (the cap on a key page's run bytes) on an ILV table: `C` = 64, `S` =
+/// 128, `R` = 2; 100-byte stream values. The cap closes K0 at 81 values (8,100
+/// B); K1 continues at head 4,004 and also holds 81: the cap counts the range
+/// bytes, not the head.
 pub fn rule5_closes(golden: u64) {
     let rc = RefCfg {
         c: 64,
@@ -369,12 +369,11 @@ pub fn rule5_closes(golden: u64) {
     engine_matches("rule5_closes", &ins, &rc, &t);
 }
 
-/// The tie rule's run share on an ILV table (M1): `C` = 64, `S` = 128,
-/// `R` = 2, tie 75, 100-byte stream values, three key prefixes of 70, 40
-/// and 30 keys. At the second prefix K0's range (7,000 B) reaches 75% of
-/// `R × 4,096` and the tie rule closes it. At the third, K1's range is
-/// 4,000 B (under 6,144 B; with its head of 2,904 it would be over): no
-/// close.
+/// The tie rule's run share on an ILV table: `C` = 64, `S` = 128, `R` = 2, tie
+/// 75, 100-byte stream values, three key prefixes of 70, 40 and 30 keys. At the
+/// second prefix K0's range (7,000 B) reaches 75% of `R × 4,096` and the tie
+/// rule closes it. At the third, K1's range is 4,000 B (under 6,144 B; with its
+/// head of 2,904 it would be over): no close.
 pub fn tie_run_share(golden: u64) {
     let rc = RefCfg {
         c: 64,
@@ -413,7 +412,7 @@ pub fn tie_run_share(golden: u64) {
     engine_matches("tie_run_share", &ins, &rc, &t);
 }
 
-// ───────────────────────────── the eager close (B1) ─────────────────────────────
+// ───────────────────────────── the eager close ─────────────────────────────
 
 /// What a [`super::RecSink`]-like sink records, shared with the test.
 #[derive(Debug, Default)]
@@ -450,19 +449,18 @@ impl PageSink for LogSink {
     }
 }
 
-/// Everything but the builder's page buffer that `buffered_bytes` may
-/// count on the B1 lists (filter hashes, one 64 KiB chunk and the next;
-/// level 0; the open page's keys, values and entries; the staging page):
-/// an allowance, not a measurement.
+/// Everything but the builder's page buffer that `buffered_bytes` may count on
+/// the memory tests' lists (filter hashes, one 64 KiB chunk and the next; level
+/// 0; the open page's keys, values and entries; the staging page): an
+/// allowance, not a measurement.
 pub const OTHER_BUFFERS: u64 = 256 << 10;
 
-/// B1, adversarial memory (§I.2.2, §I.4.3): one out-of-line value leaves
-/// a partial page, then `130 + m + DRAIN_PAGES + 16` key pages hold only
-/// inline values. The eager close is observed at the sink: the partial
-/// page and the key pages after it reach the sink before `finish`, and
-/// after every `add` at most `97 + m` pages have been made and not yet
-/// appended (the pages made are at least the logical page of the key page
-/// that took the entry, plus one). `buffered_bytes` stays within
+/// Adversarial memory: one out-of-line value leaves a partial page, then `130 +
+/// m + DRAIN_PAGES + 16` key pages hold only inline values. The eager close is
+/// observed at the sink: the partial page and the key pages after it reach the
+/// sink before `finish`, and after every `add` at most `97 + m` pages have been
+/// made and not yet appended (the pages made are at least the logical page of
+/// the key page that took the entry, plus one). `buffered_bytes` stays within
 /// `ilv_held(o)` plus the other buffers after every `add`.
 pub fn adversarial_memory(m: u32) {
     let rc = lever(m);
@@ -525,11 +523,11 @@ pub fn adversarial_memory(m: u32) {
     assert_same(&sink.pages, &t, &what);
 }
 
-/// §I.4.3's entry list that fills the page buffer: 15 one-page groups, a
-/// key page with a 64-page range that ends in a partial page, `m`
-/// inline-only key pages, then a 65,536-byte value that closes the last
-/// of them (its add closes that key page, pads the partial page, opens a
-/// key page and appends 16 pages, before the drain).
+/// The entry list that fills the page buffer: 15 one-page groups, a key page
+/// with a 64-page range that ends in a partial page, `m` inline-only key pages,
+/// then a 65,536-byte value that closes the last of them (its add closes that
+/// key page, pads the partial page, opens a key page and appends 16 pages,
+/// before the drain).
 pub fn capacity_list(m: u32) -> Vec<In> {
     let big = 65_536;
     let mut spec = inline_groups(15);
@@ -544,10 +542,10 @@ pub fn capacity_list(m: u32) -> Vec<In> {
     groups(&spec, 0x113_0030 + u64::from(m))
 }
 
-/// The capacity pin (§I.4.3): the page buffer's capacity is exactly
-/// `97 + m` pages when the builder is created, after every `add` and
-/// before `finish`; its length reaches the capacity on
-/// [`capacity_list`]; the build succeeds with the reference's bytes.
+/// The page buffer's capacity is exactly `97 + m` pages when the builder is
+/// created, after every `add` and before `finish`; its length reaches the
+/// capacity on [`capacity_list`]; the build succeeds with the reference's
+/// bytes.
 pub fn capacity(m: u32) {
     let rc = lever(m);
     let ins = capacity_list(m);

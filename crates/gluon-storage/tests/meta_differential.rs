@@ -1,5 +1,5 @@
-//! Slice 050, acceptance 2: **equivalence.** A store that pages its
-//! metadata answers exactly as the resident store and a `BTreeMap` model.
+//! **Equivalence.** A store that pages its metadata answers exactly as the
+//! resident store and a `BTreeMap` model.
 //!
 //! Per seed, the data (`meta_util::named::diff_build`): plain keys with
 //! inline, run and large values (flushed to L0, then compacted); two hot
@@ -24,9 +24,8 @@
 //! way. `scalar_level_matches` reruns one case in a child with
 //! `GLUON_SIMD=scalar`.
 //!
-//! Not testable yet: `seek_for_prev`, `seek_to_last` and `prev` have no
-//! public API before slice 048b (the reverse iterator); forward `seek` and
-//! `next` are exercised through `Db::scan` and `Db::scan_at`.
+//! Not covered: `seek_for_prev`, `seek_to_last` and `prev`; forward `seek`
+//! and `next` are exercised through `Db::scan` and `Db::scan_at`.
 //!
 //! Seeds: `GLUON_META_SEEDS` (default 10), `GLUON_META_SEED` replays one.
 //!

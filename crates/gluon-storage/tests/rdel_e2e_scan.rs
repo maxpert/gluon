@@ -1,16 +1,15 @@
-//! Slice 049d §4.5
-//! (design 05 §5.4, §5.6, §5.7): scans and iterators under range
-//! tombstones.
+//! Scans and iterators under range tombstones.
 //!
-//! - **The trap** (`trap_cases_both_ways`): §5.7's fixed cases, forward
-//!   and reverse — a level table whose fragment starts before its first
-//!   entry, with covered keys deeper; the point cursor still in the table
-//!   before `T`; a fragment past `T`'s last entry while the merge is
-//!   inside it; an unbounded fragment at a level's last table (and two
-//!   more: an entry-free `["", inf)` table, and nested fragments in two
-//!   levels). Full and shell tables, `max_open_files = 4`. Direction
-//!   switches inside covered spans and at their edges; scan and iterator
-//!   bounds inside a span.
+//! - **The trap** (`trap_cases_both_ways`): fixed cases, forward and
+//!   reverse, where looking for tombstones only in the table under the
+//!   point cursor gives a wrong answer — a level table whose fragment
+//!   starts before its first entry, with covered keys deeper; the point
+//!   cursor still in the table before `T`; a fragment past `T`'s last
+//!   entry while the merge is inside it; an unbounded fragment at a
+//!   level's last table (and two more: an entry-free `["", inf)` table,
+//!   and nested fragments in two levels). Full and shell tables,
+//!   `max_open_files = 4`. Direction switches inside covered spans and at
+//!   their edges; scan and iterator bounds inside a span.
 //! - **Laziness** (`laziness`): a 100-key scan loads every marked table
 //!   its walk crosses and no unmarked table beyond it, by the load counts
 //!   after the cache is emptied; forward and reverse.

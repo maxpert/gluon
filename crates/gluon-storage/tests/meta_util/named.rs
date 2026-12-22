@@ -1,5 +1,5 @@
-//! Slice 050: test bodies shared by the `meta_*` test files and
-//! `meta_canary.rs` (each canary must fail one of these).
+//! Test bodies shared by the `meta_*` test files and `meta_canary.rs` (each
+//! canary must fail one of these).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use gluon_storage::{Db, Snapshot, WriteBatch};
 use super::*;
 
 // ---------------------------------------------------------------------------
-// Acceptance 1: reads per get
+// Reads per get
 
 /// What one measured phase saw.
 #[derive(Debug, Clone)]
@@ -65,9 +65,9 @@ pub fn run_gets(s: &Store, db: &Db, fs: &LogFs, keys: &[u64], present: bool, ctx
     }
 }
 
-/// Opens `s` at `share` and `cache`, runs acceptance 1's warm-up (one
-/// scan, `measured_gets()` uniform gets), then measures `measured_gets()`
-/// more (present keys, or the absent key before each).
+/// Opens `s` at `share` and `cache`, runs the warm-up (one scan,
+/// `measured_gets()` uniform gets), then measures `measured_gets()` more
+/// (present keys, or the absent key before each).
 pub fn phase(s: &Store, share: Share, cache: Cache, present: bool, ctx: &str) -> Phase {
     let (db, fs) = s.open(share, cache);
     fs.set_logging(false);
@@ -95,7 +95,7 @@ pub fn assert_no_long_meta_read(p: &Phase, ctx: &str) {
     );
 }
 
-/// Acceptance 1, the bounds of a warm phase against the reference.
+/// The bounds of a warm phase against the reference.
 #[track_caller]
 pub fn assert_warm(p: &Phase, r: &Phase, ctx: &str) {
     assert_no_long_meta_read(p, ctx);
@@ -126,8 +126,7 @@ pub fn assert_warm(p: &Phase, r: &Phase, ctx: &str) {
     );
 }
 
-/// Acceptance 1, 2× warm: the cliff is gone. Red on `main`: the table
-/// cache reloads evicted tables whole.
+/// 2× warm: a get never reloads an evicted table whole.
 pub fn reads_2x_warm() {
     let s = big();
     let r = phase(s, Share::Unlimited, Cache::Warm, true, "reference, warm");
@@ -143,9 +142,9 @@ pub fn reads_2x_warm() {
     assert_warm(&p, &r, "2x, warm");
 }
 
-/// Acceptance 1, a cold (64 pages) or absent cache at 2×: every metadata
-/// read is one page, at most `index_levels − 1 + filter_planes` a get, no
-/// region read; reads/get at most the reference + 2.0.
+/// A cold (64 pages) or absent cache at 2×: every metadata read is one page,
+/// at most `index_levels − 1 + filter_planes` a get, no region read;
+/// reads/get at most the reference + 2.0.
 pub fn reads_2x_cold(cache: Cache) {
     let s = big();
     let ctx = format!("2x, cache {cache:?}");
@@ -174,7 +173,7 @@ pub fn reads_2x_cold(cache: Cache) {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: equivalence
+// Equivalence
 
 /// One version of a key in the model: its seq and value (`None`: a
 /// tombstone).
@@ -467,11 +466,11 @@ pub fn diff_check(run: &DiffRun, seed: u64, ctx: &str) {
     }
 }
 
-/// The metadata limits of the differential shares for data `shape` at
-/// `seed`: `(M, the largest shell charge, the table count)`, from a store built at an unlimited
-/// share (checked against the model as the resident reference) and a fork
-/// of it opened at `M / 2`. `M` excludes the staging slots (slice 058);
-/// a share built from it adds `cache.staging()`.
+/// The metadata limits of the differential shares for data `shape` at `seed`:
+/// `(M, the largest shell charge, the table count)`, from a store built at an
+/// unlimited share (checked against the model as the resident reference) and
+/// a fork of it opened at `M / 2`. `M` excludes the staging slots; a share
+/// built from it adds `cache.staging()`.
 pub fn diff_reference(seed: u64, shape: DiffShape, cache: Cache) -> (u64, u64, u64) {
     let run = diff_build(seed, shape, options(None, cache));
     diff_check(&run, seed, &format!("seed {seed}: the resident reference"));
@@ -513,8 +512,8 @@ pub fn differential(seed: u64, shape: DiffShape, share: Share, cache: Cache) {
     if share == Share::Unlimited {
         return;
     }
-    // The table count is the reference's: the data is the same. A named
-    // share holds the staging slots on top (slice 058).
+    // The table count is the reference's: the data is the same. A named share
+    // holds the staging slots on top.
     let limit = match share {
         Share::TwoX => cache.staging() + m / 2,
         Share::ShellsOnly => cache.staging() + n * shell + 64 * KIB,
@@ -542,15 +541,15 @@ pub fn differential_2x_cache_off() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 4: charges
+// Charges
 
 /// At quiescence: every loaded table's charge, the sum (plus the staging
-/// slots of a store opened with `cache`, slice 058), and the shells'
-/// exact charge. A shell charges `SHELL_OVERHEAD + PAGE_CHARGE` (the root
-/// frame) + its footer's two keys; `SHELL_OVERHEAD` is the same for every
-/// shell and is more than 0 and below 2 KiB. A Full table charges what it
-/// did at an unlimited share. `metadata_wanted` is the sum of the tables'
-/// `wanted`, which is their charge when Full.
+/// slots of a store opened with `cache`), and the shells' exact charge. A
+/// shell charges `SHELL_OVERHEAD + PAGE_CHARGE` (the root frame) + its
+/// footer's two keys; `SHELL_OVERHEAD` is the same for every shell and is
+/// more than 0 and below 2 KiB. A Full table charges what it did at an
+/// unlimited share. `metadata_wanted` is the sum of the tables' `wanted`,
+/// which is their charge when Full.
 pub fn assert_charges_exact(s: &Store, db: &Db, cache: Cache, ctx: &str) {
     let cs = db.table_charges();
     let u = db.memory_usage();
@@ -621,8 +620,8 @@ pub fn assert_charges_exact(s: &Store, db: &Db, cache: Cache, ctx: &str) {
     }
 }
 
-/// Acceptance 4's exact charges on the big fixture at 2×, every table
-/// loaded (the canary "the shell charge omits the root frame" fails it).
+/// The exact charges on the big fixture at 2×, every table loaded (the canary
+/// "the shell charge omits the root frame" fails it).
 pub fn charges_exact_2x() {
     let s = big();
     let (db, _fs) = s.open(Share::TwoX, Cache::Warm);
@@ -644,7 +643,7 @@ pub fn charges_exact_2x() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 5: a promotion never evicts
+// A promotion never evicts
 
 /// Full tables not pinned, by number.
 pub fn unpinned_full(db: &Db) -> Vec<u64> {
@@ -670,11 +669,10 @@ pub fn key_in(s: &Store, number: u64) -> u64 {
     (lo + hi) / 2
 }
 
-/// Acceptance 5: at 2× with every table loaded, three Full tables are
-/// demoted (the hook), then gets go round the shells. Promotions happen
-/// (room was made), and none evicts or demotes anything: `evicted`,
-/// `demotions` and `shell_evictions` stay as they were after the hook,
-/// and every table stays loaded.
+/// At 2× with every table loaded, three Full tables are demoted (the hook),
+/// then gets go round the shells. Promotions happen (room was made), and none
+/// evicts or demotes anything: `evicted`, `demotions` and `shell_evictions`
+/// stay as they were after the hook, and every table stays loaded.
 pub fn promotion_never_evicts() {
     let s = big();
     let (db, _fs) = s.open(Share::TwoX, Cache::Warm);

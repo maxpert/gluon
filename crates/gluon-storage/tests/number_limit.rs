@@ -1,5 +1,5 @@
-//! Slice FMT-D: every file number is below 2^63 − 1. A larger one in a manifest or a segment
-//! header is `Corruption` before anything is written; a file whose name holds one is not Gluon's.
+//! Every file number is below 2^63 − 1. A larger one in a manifest or a segment header is
+//! `Corruption` before anything is written; a file whose name holds one is not Gluon's.
 
 mod audit_util;
 mod verify_util;

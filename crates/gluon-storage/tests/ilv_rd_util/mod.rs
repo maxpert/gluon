@@ -1,19 +1,19 @@
-//! Slice IL2, review round 1: a store holding an ILV table with range
-//! tombstones, for `tests/ilv_map_format.rs`, `tests/ilv_verify.rs` and
+//! A store holding an interleaved (ILV) table with range tombstones, for
+//! `tests/ilv_map_format.rs`, `tests/ilv_verify.rs` and
 //! `tests/ilv_repair.rs`.
 //!
-//! The store is made as slice 049a's engine tests make theirs
-//! (`rdel_fmt_util::store`): an empty store from `Db::open`, then table
-//! files written by the tests' own encoders and one hand-written manifest
-//! edit that adds them (tag 8 for the ILV table, tag 7 for the other):
+//! The store is made as `rdel_fmt_util::store` makes its own: an empty
+//! store from `Db::open`, then table files written by the tests' own
+//! encoders and one hand-written manifest edit that adds them (tag 8 for
+//! the ILV table, tag 7 for the other):
 //!
 //! - table [`ILV_N`] at L1: the golden ILV table (`ilv_map_util::golden_spec`,
 //!   4 key pages, keys `ilv2/..`, sequences 1,000..1,008) with a
 //!   range-tombstone section between its filter and its map
 //!   (`ilv_map_util::with_rd`), as the store's object [`ILV_N`];
-//! - table [`DEEP_N`] at L2: slice 049a's `E200` (keys `k0000..k0199`,
-//!   16-byte values, sequences 1,000..1,199), a runs table by slice 038's
-//!   reference writer.
+//! - table [`DEEP_N`] at L2: `E200` of the range-delete format tests
+//!   (keys `k0000..k0199`, 16-byte values, sequences 1,000..1,199), a
+//!   runs table by the reference writer of `g3a_util`.
 //!
 //! The fragments' sequences are above every point's, so a key of `E200`
 //! that a fragment covers reads as deleted. `LastSeq` is the largest

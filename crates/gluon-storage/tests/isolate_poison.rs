@@ -1,7 +1,6 @@
-//! Slice 059b §4 test 4:
-//! no poison only for input corruption. During a `compact_all` step over
-//! the clean fixture (`verify_util`), with `SimFs` fault injection
-//! (`SimFs::fail_next`):
+//! Every failure of a compaction but a corrupt input still poisons the
+//! store. During a `compact_all` step over the clean fixture
+//! (`verify_util`), with `SimFs` fault injection (`SimFs::fail_next`):
 //!
 //! - a write error on an output (its first `append`),
 //! - a sync error on an output,
@@ -19,8 +18,8 @@
 //! Each case then reopens (faults cleared) and reads the data back: a
 //! poisoned job changed nothing durable that recovery cannot use.
 //!
-//! Not covered: a panic inside the job (§2.1 lists it): no seam injects
-//! one without a planted bug.
+//! Not covered: a panic inside the job, which also poisons. Nothing
+//! injects one without a planted bug.
 
 mod audit_util;
 mod bg_util;
@@ -59,7 +58,7 @@ fn new_table(existing: &BTreeSet<String>) -> impl Fn(&Path) -> bool + Send + Syn
 
 fn poisoned_by(fault: Fault) {
     let fs = fresh();
-    let ctx = format!("test 4, {fault:?}");
+    let ctx = format!("{fault:?}");
     let hook = HookFs::over(&fs);
     let db = {
         let f: Arc<dyn Fs> = hook.clone();

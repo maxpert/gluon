@@ -1,27 +1,25 @@
-//! Slice 049d §4.6
-//! (design 05 §6.1, §6.2 step 1, §6.4; decisions 3 and 4): flush and the
-//! compaction carry.
+//! Range tombstones through a flush and through a compaction, which
+//! carries them into its outputs.
 //!
-//! - `compaction_carries_fragments` (049a low 1): test-made tag 8 tables
-//!   at L0 and L1 compacted; each output section is
+//! - `compaction_carries_fragments`: test-made tag 8 tables at L0 and L1
+//!   compacted; each output section is
 //!   `clip(canonical(prune(merge(inputs), oldest)), cut[i-1], cut[i])`,
-//!   and the union equals the inputs'. Fails on `main`.
+//!   and the union equals the inputs'.
 //! - `outputs_are_tag8_with_extended_bounds`: engine-made inputs; tag 8
-//!   outputs with §2.4's extended bounds, `rd_covered = 0`, disjoint
-//!   bounds where a cut clips a fragment, `check_version` on reopen.
+//!   outputs with extended bounds (FORMAT.md section 3.3), `rd_covered =
+//!   0`, disjoint bounds where a cut clips a fragment, `check_version` on
+//!   reopen.
 //! - `entry_free_outputs`: every entry dropped; nothing left; a run of
 //!   fragments past the cap.
 //! - `section_cap`: `table_range_del_bytes = 4 KiB`.
 //! - `snapshots_keep_lists`: a snapshot below a range delete, at flush and
 //!   at compaction.
-//! - `no_gc` is retired by slice 049e (§5.10, ruling 2), replaced by
-//!   `rdel_gc_drop::gc_drops_covered_versions`.
-//! - Decision 3: `carry_refusal_does_not_poison_or_loop` and
+//! - A refused carry: `carry_refusal_does_not_poison_or_loop` and
 //!   `refused_l0_pick_write_returns_over_budget` (every call under a
 //!   watchdog; no sleeps).
 //!
-//! Decision 4 (flush's `TooLarge` poisons, no panic) is a lib test:
-//! `range_del::e2e_tests`.
+//! That a flush's `TooLarge` poisons the store and does not panic is a lib
+//! test: `range_del::e2e_tests`.
 //!
 //! The bodies live in `rdel_e2e_util/carry_cases.rs`, shared with
 //! `rdel_e2e_canary.rs`. Seeds: `GLUON_RDEL_SEEDS`, `GLUON_RDEL_SEED=n`.

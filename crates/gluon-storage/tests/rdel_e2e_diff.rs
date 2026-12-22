@@ -1,5 +1,4 @@
-//! Slice 049d §4.2:
-//! the **differential** test of every read path against the model, with
+//! The **differential** test of every read path against the model, with
 //! range deletes.
 //!
 //! Per seed, a random workload:
@@ -18,7 +17,7 @@
 //! walks with random bounds, and a random walk with direction switches,
 //! `seek`, `seek_for_prev`, `seek_to_first` and `seek_to_last`); every
 //! sixth step the same at every live snapshot (`get_at`, `scan_at`,
-//! `DbIter` at the snapshot). Reverse must equal reversed forward (§5.6).
+//! `DbIter` at the snapshot). Reverse must equal reversed forward.
 //!
 //! **Concurrency:** one writer and 4 readers, no sleeps. Each reader takes
 //! a snapshot `S`, waits (on a condition) until the model holds every
@@ -26,9 +25,8 @@
 //! model at `S`; and a plain `get` against the model at some sequence
 //! between the visible sequences loaded before and after it.
 //!
-//! Seeds: `GLUON_RDEL_SEEDS` (default 50; Medium 1,000),
-//! `GLUON_RDEL_SEED=n` replays one. A failure names its seed, the step,
-//! the key, `S` and the read path.
+//! Seeds: `GLUON_RDEL_SEEDS` (default 50), `GLUON_RDEL_SEED=n` replays one.
+//! A failure names its seed, the step, the key, `S` and the read path.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_diff`.
 
@@ -154,8 +152,7 @@ fn run_seed(seed: u64) {
     );
 }
 
-/// §4.2: every read path equals the model, at every step and every live
-/// snapshot.
+/// Every read path equals the model, at every step and every live snapshot.
 #[test]
 fn every_read_path_matches_the_model() {
     for_each_seed(
@@ -330,7 +327,7 @@ fn run_concurrent(seed: u64) {
     check::full(&db, &m, At::latest(&db), &format!("seed {seed}: end"));
 }
 
-/// §4.2 concurrency: one writer and 4 readers, with no sleeps.
+/// One writer and 4 readers, with no sleeps.
 #[test]
 fn one_writer_four_readers() {
     for_each_seed(

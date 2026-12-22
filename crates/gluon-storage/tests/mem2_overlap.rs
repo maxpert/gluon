@@ -1,19 +1,15 @@
-//! Slice MEM-2, acceptance 1, **parts A and B together**: a flush and a
-//! compaction of only large values at the same time stay within the
-//! background share, and every charge together within `memory_budget`; the
-//! real heap too, within [`ALLOWANCE`].
-//!
-//! Neither part turns these green alone: today each job holds its whole
-//! large region.
+//! A flush and a compaction of only large values at the same time stay
+//! within the background share, and every charge together within
+//! `memory_budget`; the real heap too, within [`ALLOWANCE`].
 //!
 //! # The overlap
 //!
 //! No timing. The store is `Background::Manual`, so each job runs on a
 //! thread of the test's. The flush is held at the second append to its
-//! table, inside `finish` (today the first append is the group region and
-//! the second the whole large region); then the compaction is started and
-//! held at the second append to its first output; the ledger is read with
-//! both held. Then one runs to its end while the other stays held, then the
+//! table, inside `finish` (the first append is the group region and the
+//! second the whole large region); then the compaction is started and held
+//! at the second append to its first output; the ledger is read with both
+//! held. Then one runs to its end while the other stays held, then the
 //! other. So one job at a time moves, and each of its file operations
 //! samples the ledger and the heap together ([`mem2_util::Watch`]). The
 //! memtables share is full meanwhile (two sealed memtables and a full one).

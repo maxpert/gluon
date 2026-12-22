@@ -1,13 +1,13 @@
-//! Slice 028, review 1 regression tests.
+//! Regression tests for the memory budget:
 //!
-//! - F1: open holds a bounded number of WAL files open, whatever the
-//!   number of segments.
-//! - F2: a batch whose memtable charge passes the memtables share plus the
+//! - Open holds a bounded number of WAL files open, whatever the number of
+//!   segments.
+//! - A batch whose memtable charge passes the memtables share plus the
 //!   metadata share is refused, and nothing reaches the WAL.
-//! - F3: the background reserve covers a flush and a compaction at once in
-//!   every mode; `Manual` runs both at once from two threads.
-//! - F6: a compaction of tiny entries keeps `background.live` within its
-//!   limit (outputs are cut by key count too).
+//! - The background reserve covers a flush and a compaction at once in every
+//!   mode; `Manual` runs both at once from two threads.
+//! - A compaction of tiny entries keeps `background.live` within its limit
+//!   (outputs are cut by key count too).
 //! - Wake on drop: a writer waiting for room in the memtables share goes
 //!   on once a flush drops a memtable.
 
@@ -232,7 +232,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        let p = std::env::temp_dir().join(format!("gluon-028v-{}-{name}", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("gluon-budget-review-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
@@ -257,8 +258,8 @@ fn wal_bytes(fs: &SimFs, dir: &Path) -> u64 {
 // ---------------------------------------------------------------------------
 // F1
 
-/// Review F1: a store of 600 WAL segments opens through a file system that
-/// allows only 64 open files: recovery holds no file per segment.
+/// A store of 600 WAL segments opens through a file system that allows only
+/// 64 open files: recovery holds no file per segment.
 #[test]
 fn open_holds_a_bounded_number_of_wal_files() {
     let scratch = Scratch::new("f1");
@@ -290,10 +291,10 @@ fn open_holds_a_bounded_number_of_wal_files() {
 // ---------------------------------------------------------------------------
 // F2
 
-/// Review F2: 3.6 million deletes of the empty key encode to about 10.8 MB,
-/// well within `max_batch_bytes`, but charge the memtables about 288 MB,
-/// more than the memtables and metadata shares together: refused with
-/// `InvalidArgument`, and the WAL is unchanged.
+/// 3.6 million deletes of the empty key encode to about 10.8 MB, well within
+/// `max_batch_bytes`, but charge the memtables about 288 MB, more than the
+/// memtables and metadata shares together: refused with `InvalidArgument`,
+/// and the WAL is unchanged.
 #[test]
 fn a_batch_charging_more_than_the_shares_is_refused() {
     let fs = SimFs::new();
@@ -330,7 +331,7 @@ fn a_batch_charging_more_than_the_shares_is_refused() {
 // ---------------------------------------------------------------------------
 // F3
 
-/// Review F3: the reserve is a flush's plus a compaction's in every mode.
+/// The reserve is a flush's plus a compaction's in every mode.
 #[test]
 fn the_reserve_covers_a_flush_and_a_compaction_in_every_mode() {
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
@@ -344,9 +345,9 @@ fn the_reserve_covers_a_flush_and_a_compaction_in_every_mode() {
     }
 }
 
-/// Review F3: in `Manual` mode two threads calling `run_background_once`
-/// run a flush and a compaction at once. Both are held while they write
-/// their tables, and `background.live` is within its limit then.
+/// In `Manual` mode two threads calling `run_background_once` run a flush and
+/// a compaction at once. Both are held while they write their tables, and
+/// `background.live` is within its limit then.
 #[test]
 fn manual_runs_a_flush_and_a_compaction_at_once_within_the_reserve() {
     let fs = HookFs::new(Arc::new(SimFs::new()), u64::MAX);
@@ -424,10 +425,10 @@ fn manual_runs_a_flush_and_a_compaction_at_once_within_the_reserve() {
 // ---------------------------------------------------------------------------
 // F6
 
-/// Review F6: a compaction of tiny entries (3-byte keys, empty values and
-/// tombstones) keeps `background.live` within its limit, sampled at every
-/// table append: an output is cut once its filter hashes would pass the
-/// reserve's hash term.
+/// A compaction of tiny entries (3-byte keys, empty values and tombstones)
+/// keeps `background.live` within its limit, sampled at every table append:
+/// an output is cut once its filter hashes would pass the reserve's hash
+/// term.
 #[test]
 fn a_compaction_of_tiny_entries_stays_within_the_reserve() {
     let fs = HookFs::new(Arc::new(SimFs::new()), u64::MAX);

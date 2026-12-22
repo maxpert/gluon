@@ -1,5 +1,4 @@
-//! Slice 059b §4 test 3:
-//! other levels keep compacting. A bad table in L2 does not stop L0 → L1
+//! Other levels keep compacting. A bad table in L2 does not stop L0 → L1
 //! compactions, whose picks exclude it.
 //!
 //! The store: 2,000 keys merged by `compact_all` into one L2 table (L1's
@@ -72,7 +71,7 @@ fn bad_l2_table_leaves_l0_compacting() {
     assert_eq!(t.level, 2, "test bug: the table is in L2");
     let p = key_page_near(&t, 0.5);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("test 3: {rot:?}: key page {p} of L2 table {}", t.name);
+    let ctx = format!("{rot:?}: key page {p} of L2 table {}", t.name);
 
     let db = open_with(&fs, opts3()).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
     let mut newest: Vec<Option<Vec<u8>>> = vec![None; KEYS as usize];

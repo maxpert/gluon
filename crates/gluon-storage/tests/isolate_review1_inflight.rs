@@ -1,7 +1,7 @@
-//! Slice 059b review 1, L2 (§9): no false stop-trigger error while an L0
-//! compaction is in flight. While an L0 compaction is claimed, a write at the
-//! stop trigger keeps waiting; the bad-table error is reported only when no
-//! compaction that could shrink L0 is running.
+//! No false stop-trigger error while an L0 compaction is in flight. While
+//! an L0 compaction is claimed, a write at the stop trigger keeps waiting;
+//! the bad-table error is reported only when no compaction that could
+//! shrink L0 is running.
 //!
 //! The store (`isolate_review1_util`, `Threads`, L0 triggers 2 and 4): the
 //! middle L1 table `T` rots one key page at rest.
@@ -22,23 +22,22 @@
 //! 6. Once `W` is seen waiting, the job is released; it installs, L0 holds
 //!    2, and `W`'s write succeeds.
 //!
-//! **Seeing `W` wait, deterministically.** A writer that waits on L0
-//! raises the store's stall flag (slice 046, "stall promotion": it raises
-//! it on entering `wait_for_l0`, before its first check), and while the
-//! flag is up every background-class table read counts in
-//! `IoStats::promotions`. The test probes with a background-class `get`
-//! (`fs::gate::with_class`) of a key in the first L1 table (no block cache,
-//! so it reads the table) until either `W` has returned or the count has
-//! risen. Nothing else stalls in the store, and no other background read
-//! runs (the flush worker is idle, the compaction worker held), so a rise
-//! is `W` waiting.
+//! **Seeing `W` wait, deterministically.** A writer that waits on L0 raises
+//! the store's stall flag (it raises it on entering `wait_for_l0`, before
+//! its first check), and while the flag is up every background-class table
+//! read counts in `IoStats::promotions`. The test probes with a
+//! background-class `get` (`fs::gate::with_class`) of a key in the first L1
+//! table (no block cache, so it reads the table) until either `W` has
+//! returned or the count has risen. Nothing else stalls in the store, and
+//! no other background read runs (the flush worker is idle, the compaction
+//! worker held), so a rise is `W` waiting.
 //!
-//! Today `W` returns `Corruption` at once (the pick of the current version
-//! includes `T`): the test fails there. The one schedule this cannot rule
-//! out is the released job running to its install inside the few
-//! instructions between `W` raising the flag and taking the state lock for
-//! its first check; then `W` would see L0 below the stop trigger under
-//! either code (a missed red, never a false failure of correct code).
+//! The error would be false if `W` judged by the pick of the current
+//! version, which includes `T`: `W` would return `Corruption` at once. One
+//! schedule can hide that mistake: the released job runs to its install
+//! inside the few instructions between `W` raising the flag and taking the
+//! state lock for its first check, so `W` sees L0 below the stop trigger.
+//! The test then passes on wrong code; it never fails on correct code.
 
 mod audit_util;
 mod bg_util;
@@ -100,7 +99,7 @@ fn body() {
     let (lo, hi) = index_range(&t);
     let probe = index_range(&ts[0]).0 + 1;
     let ctx = format!(
-        "L2 (Threads): {rot:?}: key page {p} of L1 table {} (keys {lo}..={hi})",
+        "Threads: {rot:?}: key page {p} of L1 table {} (keys {lo}..={hi})",
         t.name
     );
 

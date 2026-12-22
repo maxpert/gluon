@@ -1,8 +1,8 @@
-//! Concurrency tests for the skiplist memtable (F1 review finding L1).
+//! Concurrency tests for the skiplist memtable.
 //!
 //! Catches `max_seq` being published before the map insert, or with relaxed
 //! ordering: a `max_seq()` read before `iter()`/`range()` must be covered by
-//! what they yield. Written by the F1 reviewer; adopted as an added test.
+//! what they yield.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;

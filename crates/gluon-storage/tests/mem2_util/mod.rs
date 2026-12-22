@@ -1,15 +1,13 @@
-//! Shared support for slice MEM-2's tests (`tests/mem2_*.rs`):
-//! a table build holds no large
-//! value (over 65,536 B) in RAM. Binaries that include this module also
-//! include `bg_util`.
+//! Shared support for the `tests/mem2_*.rs` tests: a table build holds no large value
+//! (over 65,536 B) in RAM. Binaries that include this module also include `bg_util`.
 //!
-//! | File | Part | |
-//! |---|---|---|
-//! | `mem2_compaction.rs` | A | a compaction's memory; a damaged large value; the input reads of `finish` |
-//! | `mem2_flush.rs` | B | a flush's memory; the memtable cursor; the WAL record buffer |
-//! | `mem2_overlap.rs` | A and B | a flush and a compaction at once, ledger and heap |
-//! | `mem2_guards.rs` | both keep it green | table bytes, versions |
-//! | `mem2_crash.rs` | both keep it green | power cuts while `finish` copies |
+//! | File | What it covers |
+//! |---|---|
+//! | `mem2_compaction.rs` | a compaction's memory; a damaged large value; the input reads of `finish` |
+//! | `mem2_flush.rs` | a flush's memory; the memtable cursor; the WAL record buffer |
+//! | `mem2_overlap.rs` | a flush and a compaction at once, ledger and heap |
+//! | `mem2_guards.rs` | table bytes, versions |
+//! | `mem2_crash.rs` | power cuts while `finish` copies |
 //!
 //! # What is observed, and when
 //!

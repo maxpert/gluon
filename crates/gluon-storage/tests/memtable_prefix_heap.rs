@@ -1,6 +1,5 @@
-//! Slice 016, report only: the memtable's real heap
-//! bytes per entry against its charge (`approximate_bytes`), which sets the
-//! flush cadence.
+//! A report: the memtable's real heap bytes per entry against its charge
+//! (`approximate_bytes`), which sets the flush cadence.
 //!
 //! A counting `GlobalAlloc` that forwards to `System` (allowed in test
 //! binaries) tracks live heap bytes. The test builds

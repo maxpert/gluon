@@ -1,8 +1,8 @@
-//! IL4 support (design 06 §I.3, §I.8 IL4): stores holding ILV tables,
-//! written by the engine under `value_layout: Interleaved`, read back
-//! through `Db` against a `BTreeMap` model, and located page by page with
-//! the reference reader of `ilv_util::ref_read`. Binaries that include
-//! this module also include `verify_util` and `audit_util`.
+//! Support for the interleaved-table read tests: stores holding interleaved (ILV)
+//! tables, written by the engine under `value_layout: Interleaved`, read back
+//! through `Db` against a `BTreeMap` model, and located page by page with the
+//! reference reader of `ilv_util::ref_read`. Binaries that include this module
+//! also include `verify_util` and `audit_util`.
 
 #![allow(dead_code, unused_imports)]
 
@@ -264,7 +264,8 @@ pub fn check_reads(db: &Db, model: &Model, snap: Option<&Snapshot>, probe: &[Vec
     }
 }
 
-/// The boundary fixture read back (the first IL4 test, and the canary's).
+/// The boundary fixture read back (`ilv_read_model::boundary_fixture_reads`, and
+/// the canary's).
 pub fn boundary_reads() {
     let (fs, model) = boundary_store();
     let db = open(&fs, opts(ilv(4))).expect("open");

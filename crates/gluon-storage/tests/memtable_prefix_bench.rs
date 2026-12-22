@@ -1,8 +1,6 @@
-//! Slice 016, acceptance 3:
-//! memtable get and insert ns/op at 1M entries, before and after. Reported,
-//! not a pass/fail gate, so every test here is `#[ignore]` and the gate
-//! never runs them. They read the wall clock, which the gated tests never
-//! do.
+//! Memtable get and insert ns/op at 1M entries. These are reports with no
+//! pass or fail, and they read the wall clock, so every test here is
+//! `#[ignore]`.
 //!
 //! Run in release only (debug numbers are meaningless; debug inserts also
 //! run a duplicate check):
@@ -19,11 +17,11 @@
 //! - `tied`: `b"gluon:k:"` then big-endian `2 * i`, where every compare
 //!   ties on the prefix and falls back to the full key; its worst case.
 //!
-//! `get_hit` probes every inserted key in another random order;
-//! `get_miss` probes keys between them (odd `i`). `hot_get` measures gets
-//! of one key from 1, 2 and 4 threads: with a reference count per node
-//! visited, the threads write the same cache lines and the per-thread cost
-//! grows with the thread count (requirement 2).
+//! `get_hit` probes every inserted key in another random order; `get_miss`
+//! probes keys between them (odd `i`). `hot_get` measures gets of one key
+//! from 1, 2 and 4 threads: with a reference count per node visited, the
+//! threads write the same cache lines and the per-thread cost grows with
+//! the thread count.
 //!
 //! Knobs: `GLUON_MEMTABLE_BENCH_N` (default 1,000,000 entries),
 //! `GLUON_MEMTABLE_BENCH_VALUE` (value bytes, default 100),

@@ -1,4 +1,4 @@
-//! Slice 028 (one memory budget, phase 1), acceptance 3: a real bound.
+//! The memory budget bounds the real heap.
 //!
 //! A counting global allocator tracks the live heap of the whole process
 //! (every thread: the test's, the harness's and the `Db`'s workers). A
@@ -19,7 +19,7 @@
 //!
 //! Tests in this binary take [`SERIAL`] for their whole run, so only one
 //! store allocates at a time. Each uses its own scratch directory,
-//! `$TMPDIR/gluon-028-<pid>-<test>`, removed when it ends.
+//! `$TMPDIR/gluon-budget-bound-<pid>-<test>`, removed when it ends.
 //!
 //! Debug builds write a quarter of the data (the bound still holds, but
 //! the shares are less full); `GLUON_BUDGET_FULL=1` runs the full size.
@@ -159,7 +159,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(test: &str) -> Scratch {
-        let p = env::temp_dir().join(format!("gluon-028-{}-{test}", process::id()));
+        let p = env::temp_dir().join(format!("gluon-budget-bound-{}-{test}", process::id()));
         let _ = std::fs::remove_dir_all(&p);
         Scratch(p)
     }
@@ -290,10 +290,10 @@ fn open_std(dir: &Path, o: Options) -> Db {
     Db::open(fs, dir, o).unwrap_or_else(|e| panic!("open {}: {e}", dir.display()))
 }
 
-/// The shares of the workload: 24 MiB memtables (72 MiB with two sealed),
-/// 4 KiB blocks and 4 MiB tables, metadata at its 16 MiB floor, the
-/// decoder pool (slice CC, C7, m5: taken from the metadata share), and the
-/// block cache the rest of 256 MiB.
+/// The shares of the workload: 24 MiB memtables (72 MiB with two sealed), 4
+/// KiB blocks and 4 MiB tables, metadata at its 16 MiB floor, the decoder
+/// pool (taken from the metadata share), and the block cache the rest of 256
+/// MiB.
 fn workload_opts(mode: Background) -> Options {
     let mut o = Options::legacy_runs();
     o.memtable_bytes = 24 << 20;
@@ -433,8 +433,8 @@ fn wal_replay_stays_within_the_budget() {
     let bg = background_limit(&o);
     let s = scale();
     // Three memtables in what the budget leaves after the reserve, the
-    // metadata floor and a 1 MiB cache, in whole MiB.
-    // Slice CC (C7, m5): the decoder pool's fixed term too.
+    // metadata floor and a 1 MiB cache, in whole MiB. The decoder pool's
+    // fixed term too.
     let pool = gluon_storage::budget::decoder_pool_bytes(&o);
     let mem = ((MIN_BUDGET - bg - pool - MIN_METADATA - MIB) / 3) & !(MIB - 1);
     o.memtable_bytes = (mem / s) as usize;

@@ -1,17 +1,16 @@
-//! Slice 049d, narrow re-review, M1 (added by the implementer): a refusal
-//! for lack of room is retried only once the room is back, never on an
-//! unchanged ledger (no busy loop), and the worker's pick re-evaluates it
-//! on its own.
+//! A refusal for lack of room is retried only once the room is back,
+//! never on an unchanged ledger (no busy loop), and the worker's pick
+//! re-evaluates it on its own.
 //!
-//! The fixture is `rdel_e2e_review3`'s M1 case (the reviewer's latch
-//! case): L1 holds 3,000,000 small keys, an iterator is positioned in
-//! every L1 table, and disjoint range deletes fill L0 to its stop trigger,
-//! where the L0 pick is refused for lack of the room the readers hold.
-//! Slice 049e (§5.10 and §13, option B): a snapshot is held below every
-//! delete, to the end of the case. With none, the compaction into the
-//! bottom drops every floor (nothing lies beneath), the carry stays small
-//! and the refusal this file pins would not arise; with one, GC drops
-//! nothing and the carry is 049d's.
+//! The fixture is that of `rdel_e2e_review3`'s `m1_transient_refusal_*`:
+//! L1 holds 3,000,000 small keys, an iterator is positioned in every L1
+//! table, and disjoint range deletes fill L0 to its stop trigger, where
+//! the L0 pick is refused for lack of the room the readers hold. A
+//! snapshot is held below every delete, to the end of the case. With
+//! none, the compaction into the bottom drops the tombstones (nothing
+//! lies beneath), the carry stays small and the refusal this file pins
+//! would not arise; with one, nothing is dropped and the carry holds
+//! every fragment.
 //!
 //! - `room_short_*`: while the readers are held, every write returns
 //!   `OverBudget` naming the shortage as transient, the pick is not run
@@ -69,7 +68,7 @@ fn dkey(i: u64, c: u8) -> Vec<u8> {
     k
 }
 
-/// `rdel_e2e_review3`'s M1 options.
+/// The options of `rdel_e2e_review3`'s `m1_transient_refusal_*`.
 fn opts(mode: Background) -> Options {
     let mut o = Options::legacy_runs();
     o.background = mode;
@@ -87,7 +86,7 @@ fn opts(mode: Background) -> Options {
 }
 
 fn case(mode: Background) {
-    let name = format!("M1 room: no retry while short, a retry once back ({mode:?})");
+    let name = format!("carry room: no retry while short, a retry once back ({mode:?})");
     let ctx_name = name.clone();
     watch(&name, Duration::from_secs(90), move || {
         let ctx = ctx_name.as_str();
@@ -125,7 +124,7 @@ fn case(mode: Background) {
                 .unwrap_or_else(|e| panic!("{ctx}: seek: {e}"));
             its.push(it);
         }
-        // Slice 049e (§5.10): held to the end of the case.
+        // Held to the end of the case.
         let snap = db.snapshot();
         let mut refused = None;
         for j in 0..60_000u64 {
