@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bg_util::{Ev, HookFs, is_log};
 use gluon_storage::Db;
 use gluon_storage::budget::reserve_terms;
+use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{SimFs, StdFs};
 use gluon_storage::key::Kind;
 use gluon_storage::memtable::Memtable;
@@ -79,6 +80,38 @@ fn values_at_the_edges_flush_within_the_reserve() {
     let r = db.verify().expect("verify");
     assert!(r.is_clean(), "{:?}", r.problems);
     close(db, "values at the edges");
+}
+
+/// Run values of 40 KiB and a value of 2 MiB at every 40th key, value runs
+/// and no codec: `finish` holds the last groups' pages, then the copy
+/// buffer, never both.
+#[test]
+fn a_flush_of_run_and_large_values_stays_in_its_reserve() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let ctx = "flush of run and large values";
+    let dir = Scratch::new("runs-flush");
+    let fs = HookFs::new(Arc::new(StdFs));
+    let mut o = opts();
+    o.value_layout = ValueLayout::Runs;
+    let db = open(&fs, &dir.db(), &o);
+    let mut m = Model::new();
+    for i in 0.. {
+        if db.shape().imms > 0 {
+            break;
+        }
+        let len = if i % 40 == 0 { 2 << 20 } else { 40 << 10 };
+        db.put(&key(i), &noise(i, len)).expect("put");
+        m.insert(i, (i, len));
+    }
+    let term = reserve_terms(&o).0;
+    println!("{ctx}: {} values, a term of {term} B", m.len());
+    check_job(&fs, &db, term, ctx, |db| {
+        assert!(db.run_background_once()?, "a flush was due");
+        Ok(())
+    });
+    assert_eq!(l0(&db), 1, "{ctx}: fixture: one table");
+    check_gets(&db, &m, ctx);
+    close(db, ctx);
 }
 
 // ───────────────────────────── the cursor ─────────────────────────────

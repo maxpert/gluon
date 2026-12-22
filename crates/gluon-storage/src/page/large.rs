@@ -420,7 +420,7 @@ impl LargeRegion {
     }
 
     /// Bytes held, by capacity.
-    pub(super) fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         self.held + self.extents.capacity() * size_of::<Extent>()
     }
 

@@ -253,6 +253,135 @@ fn a_damaged_large_value_is_isolated() {
     }
 }
 
+// ───────────────────────────── a forged reference ─────────────────────────────
+
+#[derive(Debug, Clone, Copy)]
+enum Forge {
+    /// One bit of the reference's `check` is wrong.
+    Check,
+    /// The reference names the extent of the table's next value: sealed, of
+    /// the same length and under its own directory, but another value.
+    Extent,
+}
+
+/// Forges the reference of `t`'s extent `j` in its key page, which is sealed
+/// again, so that only `check` against the directory tells.
+#[track_caller]
+fn forge_reference(fs: &SimFs, t: &TableInfo, j: usize, how: Forge) {
+    let first = j as u32 * EXTENT;
+    // `first_page`, `len`, `check` (§1.5).
+    let mut head = first.to_le_bytes().to_vec();
+    head.extend_from_slice(&(LEN as u32).to_le_bytes());
+    let mut bytes = t.bytes.clone();
+    let mut found = 0;
+    for (p, _) in t.key_pages() {
+        let at = p as usize * PAGE as usize;
+        let page = &mut bytes[at..at + PAGE as usize];
+        let hits: Vec<usize> = (0..page.len() - 16)
+            .filter(|&i| page[i..].starts_with(&head))
+            .collect();
+        for &i in &hits {
+            match how {
+                Forge::Check => page[i + 8] ^= 1,
+                Forge::Extent => page[i..i + 4].copy_from_slice(&(first + EXTENT).to_le_bytes()),
+            }
+        }
+        if !hits.is_empty() {
+            verify_util::reseal(page, t.identity().seed());
+        }
+        found += hits.len();
+    }
+    assert_eq!(found, 1, "test bug: references of extent {j} in {}", t.name);
+    verify_util::rewrite(fs, &t.path, &bytes);
+}
+
+/// A key page that is sealed correctly but whose reference does not match
+/// its directory: the compaction must not reseal it into an output that
+/// looks valid and then delete the input. Outcome as for a damaged value.
+#[test]
+fn a_reference_that_does_not_match_its_directory_is_isolated() {
+    let base = damage_store();
+    let ts = sim_tables(&base);
+    let l0 = ts.iter().find(|t| t.level == 0).expect("an L0 table");
+    let last = ts.iter().rfind(|t| t.level == 1).expect("an L1 table");
+    for (t, how) in [
+        (l0, Forge::Check),
+        (last, Forge::Check),
+        (l0, Forge::Extent),
+        (last, Forge::Extent),
+    ] {
+        let fs = base.fork();
+        // Extent 0 is kept by the compaction: L0's is the newest version,
+        // and the last L1 table's first key is not written again.
+        let bad = extent_keys(t)[0];
+        assert!(
+            t.level == 0 || !AGAIN.contains(&bad),
+            "test bug: key {bad} is dropped"
+        );
+        forge_reference(&fs, t, 0, how);
+        let input = fs.read_all(&t.path).expect("read");
+        let ctx = format!("{how:?} of key {bad} in {} (L{})", t.name, t.level);
+
+        let hook = HookFs::over(&fs);
+        let started = Arc::new(AtomicU64::new(0));
+        let db = Db::open(
+            Arc::clone(&hook) as Arc<dyn Fs>,
+            verify_util::dir(),
+            verify_util::opts(),
+        )
+        .unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
+        let n = Arc::clone(&started);
+        hook.set_hook(move |ev| {
+            if let Ev::Append { path, .. } = ev
+                && is_build(path)
+            {
+                n.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let r = db.compact();
+        hook.clear_hook();
+        let e = r.expect_err(&format!("{ctx}: the compaction resealed the value"));
+        assert!(is_corruption(&e), "{ctx}: want Corruption, got {e:?}");
+        assert!(
+            names_table(&e.to_string(), t.meta.number),
+            "{ctx}: the error does not name the table: {e}"
+        );
+        assert_eq!(bad_numbers(&db), vec![t.meta.number], "{ctx}: isolated");
+        assert_bad(&db, t.meta.number, t.level, &ctx);
+        assert!(
+            started.load(Ordering::SeqCst) > 0,
+            "test bug: {ctx}: no output was begun"
+        );
+        assert_eq!(
+            build_files(&fs, verify_util::dir()),
+            Vec::<String>::new(),
+            "{ctx}: outputs of the failed job remain"
+        );
+        assert_no_stray_tables(&fs, &ctx);
+        assert!(
+            fs.read_all(&t.path).expect("read") == input,
+            "{ctx}: the input was changed or deleted"
+        );
+        assert_writable(&db, b"mem2/after", &ctx);
+        for i in 0..KEYS {
+            let got = db.get(&key(i));
+            if i == bad {
+                assert!(
+                    matches!(&got, Err(e) if is_corruption(e)),
+                    "{ctx}: the forged value reads as {:?}",
+                    got.map(|v| v.map(|v| v.len()))
+                );
+                continue;
+            }
+            let want = noise(tag(i, u64::from(AGAIN.contains(&i))), LEN);
+            let got = got.unwrap_or_else(|e| panic!("{ctx}: get {i}: {e}"));
+            assert!(got.as_deref() == Some(&want[..]), "{ctx}: key {i}");
+        }
+        db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
+    }
+}
+
 // ───────────────────────────── the inputs while finish reads ─────────────────────────────
 
 /// L1 in several tables and one L0 table over all of them, `Manual`. The

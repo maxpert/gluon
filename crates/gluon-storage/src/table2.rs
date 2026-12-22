@@ -2743,11 +2743,20 @@ impl<S: PageSink> Table2Builder<S> {
         let (id, seed) = (self.identity, self.seed);
 
         // The last groups, then the large region: owned values from their
-        // own pieces (the charge still holds both), those left in an input
-        // table or a memtable through one buffer, charged before it exists.
-        let (region, large, ilv_map) = groups.finish_split()?;
+        // own pieces, those left in an input table or a memtable through
+        // one buffer. The groups' pages are freed once written, and the
+        // charge falls to what is still held, plus that buffer, before the
+        // buffer exists.
+        let (mut region, large, ilv_map) = groups.finish_split()?;
         sink.append_pages(&region.pages)?;
-        let with_buffer = self.charged + large.copy_buffer_bytes() as u64;
+        region.pages = Vec::new();
+        let ref_keys: usize = region.refs.iter().map(|r| r.last_key.capacity()).sum();
+        let with_buffer = self.buffered_bytes()
+            + (region.refs.capacity() * size_of::<GroupRef>()
+                + ref_keys
+                + ilv_map.capacity()
+                + large.memory_bytes()
+                + large.copy_buffer_bytes()) as u64;
         set_charge(&mut self.charge, &mut self.charged, with_buffer);
         large.write(region.group_pages, id.object_id, seed, k, &mut |p| {
             sink.append_pages(p)
