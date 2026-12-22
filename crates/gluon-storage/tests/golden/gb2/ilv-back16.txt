@@ -1,6 +1,6 @@
 # gluon GB2 golden file, ILV key pages (slice IL1, design 06 §I.2.3). Written by the
-# test's own encoder (tests/ilv_page_util); GLUON_BLESS=1 rewrites it. Only an
-# maintainer commit that names the format change may change it.
+# test's own encoder (tests/ilv_page_util); GLUON_BLESS=1 rewrites it. Only a
+# commit that names the format change may change it.
 case ilv-back16
 object store_uuid=676c756f6e2d696c312d757569642d21 origin_shard=11 object_id=0x0000000000110001 nonce=0x0a0b0c0d0e0f1011
 cutoffs C=512 O=0

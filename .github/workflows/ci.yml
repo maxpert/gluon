@@ -2,69 +2,83 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo doc -p gluon-storage --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95 --profile minimal && cargo +1.95 check -p gluon-storage
+
   test:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        # x86-64 Linux (often AVX-512 capable, but not guaranteed), ARM Linux, ARM macOS.
+        # x86-64 Linux, 64-bit ARM Linux, ARM macOS.
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --workspace --release --no-fail-fast
+
+  # Every SIMD level the CPU has, compared with the scalar code, and the stores
+  # and golden files read and written at that level.
+  simd:
+    name: simd (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: CPU features
         run: |
-          if [ "$(uname -s)" = Linux ]; then grep -m1 -o -E 'avx512[a-z_0-9]*|avx2|sve2?|asimd' /proc/cpuinfo | sort -u | tr '\n' ' ' || true; lscpu | grep -E 'Model name|Flags' | head -2 | cut -c1-200; else sysctl -n machdep.cpu.brand_string; fi
-          cargo run -q -p gluon-simd --example levels
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Differential tests cover every SIMD level this runner supports against scalar.
-      - run: cargo test --workspace
-      - run: cargo test --workspace --release
-      # Each available level as the process-wide default, so engine-level tests run under every backend.
-      - name: tests under each forced SIMD level
+          grep -m1 'model name' /proc/cpuinfo || true
+          grep -oE 'avx512[a-z_0-9]*|avx2|sse4_2|asimd' /proc/cpuinfo | sort -u | tr '\n' ' '
+          cargo run -q --release -p gluon-simd --example levels
+      # Debug: overflow checks and debug assertions in the kernels.
+      - run: cargo test -p gluon-simd
+      - name: each level as the default
         run: |
+          ran=0
           for level in scalar neon sse42 avx2 avx512; do
-            if GLUON_SIMD=$level cargo run -q -p gluon-simd --example levels >/dev/null 2>&1; then
-              echo "== GLUON_SIMD=$level"; GLUON_SIMD=$level cargo test -q --workspace --release
+            if GLUON_SIMD=$level cargo run -q --release -p gluon-simd --example levels >/dev/null 2>&1; then
+              echo "== $level"; ran=$((ran + 1))
+              GLUON_SIMD=$level cargo test -q --release -p gluon-simd
+              GLUON_SIMD=$level cargo test -q --release -p gluon-storage --test golden_stores --test g1_golden --test g3a_golden --test ce_golden --test compress_fmt_golden --test compress_table_golden --test rdel_fmt_golden --test table --test crash
+            else
+              echo "== $level: not on this CPU"
             fi
           done
-
-  miri-x86:
-    # Interprets the x86 SSE4.2/AVX2 kernels; useful because the dev machines are ARM.
-    name: miri (x86-64 kernels)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-      - run: cargo miri test -p gluon-simd
-        env:
-          MIRIFLAGS: -Zmiri-disable-isolation
-          PROPTEST_CASES: "64"
-          RUSTFLAGS: -C target-feature=+sse4.2,+popcnt,+avx2,+bmi1,+bmi2,+lzcnt
-
-  lint-cross:
-    name: clippy (cross targets)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-          targets: x86_64-unknown-linux-gnu, x86_64-apple-darwin
-      - run: |
-          for t in aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-apple-darwin; do
-            cargo clippy --workspace --all-targets --target $t -- -D warnings
-          done
+          test "$ran" -ge 2

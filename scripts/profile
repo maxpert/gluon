@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# CPU profile of one benchmark workload (slice 007).
+# CPU profile of one benchmark workload.
 #
 #   scripts/profile <workload> [gluon-bench run options]
-#   e.g. scripts/profile ycsb-c --dir /Volumes/gluon-ram/db --ops 5000000 --readers 4
+#   e.g. scripts/profile ycsb-c --dir /tmp/db --ops 5000000 --readers 4
 #
 # Runs `gluon-bench run <workload> ...` under a sampling profiler, converts
 # the profile to folded stacks, and prints the top 5 frames by self time and
@@ -16,7 +16,7 @@
 #
 # Environment:
 #   GLUON_BENCH          the gluon-bench binary (default target/release/gluon-bench)
-#   PROFILE_OUT          output directory (default the design notes<workload>-<time>)
+#   PROFILE_OUT          output directory (default target/profiles/<workload>-<time>)
 #   PROFILE_INTERVAL_MS  sampling interval of `sample` in ms (default 1)
 #   PROFILE_MAX_SECONDS  longest `sample` capture (default 300)
 #   PROFILE_HZ           perf sampling frequency (default 999)
@@ -42,10 +42,10 @@ done
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 BENCH="${GLUON_BENCH:-$root/target/release/gluon-bench}"
-[ -x "$BENCH" ] || die "$BENCH not found; build it: scripts/heavy cargo build --release -p gluon-bench"
+[ -x "$BENCH" ] || die "$BENCH not found; build it: cargo build --release -p gluon-bench"
 
 stamp=$(date +%Y%m%d-%H%M%S)
-OUT="${PROFILE_OUT:-$root/the design notes$workload-$stamp}"
+OUT="${PROFILE_OUT:-$root/target/profiles/$workload-$stamp}"
 mkdir -p "$OUT"
 interval_ms="${PROFILE_INTERVAL_MS:-1}"
 max_s="${PROFILE_MAX_SECONDS:-300}"

@@ -1,5 +1,5 @@
 # gluon GB2 golden file, page level (slice 034). GLUON_BLESS=1 rewrites it;
-# only an maintainer commit that names the format change may change it.
+# only a commit that names the format change may change it.
 case g-close-tie75
 writer C=0 O=0 tie_min_fill=75 S=128 R=2
 object store_uuid=676f6c64656e2d6762322d7575696421 origin_shard=3 object_id=0x0000000006b20001 nonce=0x0123456789abcdef

@@ -76,7 +76,7 @@ fn hash_list(name: &str, m: &Model, c: &BuilderConfig, t: &RefTable, pages: &[Pa
     .unwrap();
     writeln!(
         s,
-        "# rewrites it; only an maintainer commit that names the format change may"
+        "# rewrites it; only a commit that names the format change may"
     )
     .unwrap();
     writeln!(s, "# change it.").unwrap();

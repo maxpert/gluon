@@ -307,7 +307,7 @@ fn golden_text(name: &str, m: &Model, c: &BuilderConfig, r: &GroupRegion) -> Str
     .unwrap();
     writeln!(
         s,
-        "# only an maintainer commit that names the format change may change it."
+        "# only a commit that names the format change may change it."
     )
     .unwrap();
     writeln!(s, "case {name}").unwrap();
