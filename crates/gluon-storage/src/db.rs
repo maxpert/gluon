@@ -4865,7 +4865,7 @@ impl Db {
                 .iter()
                 .flatten()
                 .filter_map(|t| t.wanted())
-                .sum(),
+                .fold(0, u64::saturating_add),
             // Slice 049d (decision 3): the implementer counts the carry's
             // refusals.
             carry_refusals: self.core.carry_refusals.load(Ordering::Relaxed),

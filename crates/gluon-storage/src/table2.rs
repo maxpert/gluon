@@ -114,7 +114,7 @@
 //! - The footer's `tcp_len` must equal the common prefix of `smallest` and
 //!   `largest`, `largest` must equal index level 0's last separator, and
 //!   `key_pages ≤ entries ≤ 256 × key_pages`, `1 ≤ distinct_keys ≤
-//!   entries`, `tombstones ≤ entries`.
+//!   entries`, `tombstones ≤ entries`, `raw_key_bytes ≤ entries × 1,024`.
 //! - The cache-hit path and the iterator count no page check; open counts
 //!   one per page it verifies (footer, filter, index).
 
@@ -1745,6 +1745,11 @@ pub(crate) fn parse_footer_ruled(
             Rule::P4,
             "entries, distinct_keys or tombstones out of range",
         );
+    }
+    // The builder adds each entry's key length. `table_cache::full_estimate`
+    // sizes a table by the mean, `raw_key_bytes / entries`.
+    if f.raw_key_bytes > f.entries.saturating_mul(MAX_KEY_LEN as u64) {
+        return bad(Rule::P4, "raw_key_bytes above entries x 1,024");
     }
     // Keys and seqs.
     if f.smallest > f.largest {

@@ -155,9 +155,12 @@ fn use_fields(page: &PageBuf, pages: u32, f: &Footer) {
         implied <= 5 * file + 1024,
         "{implied} for {file} bytes: {f:?}"
     );
-    // Not checked, a known finding: `raw_key_bytes` has no bound against `entries`, though a key
-    // has at most 1,024 bytes, so `table_cache::full_estimate` (mean key length x `key_pages`)
-    // can reach 2^64 - 1. Once `parse_footer` bounds it, assert it here.
+    // `table_cache::full_estimate` charges `key_pages` keys of the mean length: at most 1,024
+    // bytes each.
+    assert!(
+        u128::from(f.raw_key_bytes) <= u128::from(f.entries) * 1024,
+        "{f:?}"
+    );
 }
 
 fuzz_target!(

@@ -312,6 +312,38 @@ fn hostile_footers() {
     );
 }
 
+/// `raw_key_bytes ≤ entries × 1,024` (`MAX_KEY_LEN`, written out to pin
+/// the limit): the table cache sizes a table's metadata by the mean key
+/// length.
+#[test]
+fn footer_raw_key_bytes_bound() {
+    for (name, base) in [("mixed", base_mixed().1), ("inline", base_inline().1)] {
+        let pages = base.n_pages();
+        let max = base.footer.entries * 1024;
+        let parse = |raw_key_bytes: u64| {
+            let f = Footer {
+                raw_key_bytes,
+                ..base.footer.clone()
+            };
+            let mut b = encode_footer_raw(&f);
+            seal_page(&mut b, &ID, pages - 1, PAGE_TYPE_FOOTER);
+            let r = no_panic(|| parse_footer(&b, pages, &ID))
+                .unwrap_or_else(|p| panic!("{name}: raw_key_bytes {raw_key_bytes}: panicked: {p}"));
+            (f, r)
+        };
+        let (f, r) = parse(max);
+        let got = r.unwrap_or_else(|e| panic!("{name}: raw_key_bytes at the bound: {e}"));
+        assert_eq!(got, f, "{name}: decoded footer");
+        for over in [max + 1, u64::MAX] {
+            let (_, r) = parse(over);
+            assert!(
+                is_corruption(&r),
+                "{name}: raw_key_bytes {over} (bound {max}): not Corruption: {r:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn hostile_footer_trailers() {
     let (_, base) = base_mixed();
