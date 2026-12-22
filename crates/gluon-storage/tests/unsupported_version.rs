@@ -19,13 +19,15 @@ mod verify_util;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use audit_util::{
-    WAL_CHECKSUM_AT, WAL_HEAD_CHECK_AT, WAL_HEAD_SEED, WAL_HEADER_LEN, WAL_LINK_LEN,
-    WAL_RECORD_HEADER_LEN, WAL_SEED, wal_segment_number, wal_synced_end,
+    WAL_CHECKSUM_AT, WAL_HEADER_LEN, WAL_KEY_AT, WAL_LINK_LEN, WAL_RECORD_HEADER_LEN, tree,
+    wal_header_key, wal_rekey, wal_reseal as seal_segment, wal_segment_number, wal_store_key,
+    wal_synced_end, wal_v2_record,
 };
 use gluon_storage::db::Background;
-use gluon_storage::fs::{Fs, SimFs};
+use gluon_storage::fs::{Fs, SimFs, SimOp};
 use gluon_storage::manifest::{ManifestWriter, VersionEdit, manifest_path};
 use gluon_storage::repair::{RepairOptions, repair};
 use gluon_storage::verify::ProblemKind;
@@ -140,24 +142,6 @@ fn flushing() -> Options {
 
 // ───────────────────────────── resealing ─────────────────────────────
 
-/// Recomputes every checksum of the segment at `path`: the header's, and
-/// each record's `head_check`, checksum and link.
-fn seal_segment(path: &Path, b: &mut [u8]) {
-    let n = wal_segment_number(path);
-    let mut link = xxh3(&b[..0x38], WAL_SEED);
-    put64(b, 0x38, link);
-    for (at, end) in wal_records(b) {
-        let head = xxh3(&b[at..at + WAL_HEAD_CHECK_AT], WAL_HEAD_SEED ^ n) as u32;
-        b[at + WAL_HEAD_CHECK_AT..at + WAL_CHECKSUM_AT].copy_from_slice(&head.to_le_bytes());
-        let mut covered = b[at..at + WAL_CHECKSUM_AT].to_vec();
-        covered.extend_from_slice(&b[at + WAL_RECORD_HEADER_LEN..end - WAL_LINK_LEN]);
-        let sum = xxh3(&covered, WAL_SEED ^ n);
-        put64(b, at + WAL_CHECKSUM_AT, sum);
-        link = xxh3(&sum.to_le_bytes(), link);
-        put64(b, end - WAL_LINK_LEN, link);
-    }
-}
-
 /// The start of each manifest frame.
 fn frames(b: &[u8]) -> Vec<usize> {
     let (mut at, mut out) = (64, Vec::new());
@@ -166,6 +150,11 @@ fn frames(b: &[u8]) -> Vec<usize> {
         at += 32 + u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
     }
     out
+}
+
+/// The WAL key of a store that is not the one on `fs` (slice FMT-W).
+fn other_key(fs: &SimFs) -> u64 {
+    !wal_store_key(&state(&arc(fs), dir()).identity.store_uuid)
 }
 
 /// An empty sealed segment of `version`, number `n`, after the tail.
@@ -268,16 +257,29 @@ fn cases(fs: &SimFs) -> Vec<Case> {
         }
     }
 
-    // WAL segment headers.
-    for (what, at, v, found) in [
-        ("version 3", 0x08, 3, Found::Version(3, 2)),
-        ("flag bit 0", 0x0C, 1, Found::Bit(1)),
-        // Ruling 5.
-        ("reserved 1", 0x30, 1, Found::Is(1)),
+    // WAL segment headers. FMT-W ruling 3: whose key a newer one holds does
+    // not matter.
+    let other = Some(other_key(fs));
+    for (what, at, v, key, found) in [
+        ("version 3", 0x08, 3, None, Found::Version(3, 2)),
+        ("flag bit 0", 0x0C, 1, None, Found::Bit(1)),
+        (
+            "version 3 of another store",
+            0x08,
+            3,
+            other,
+            Found::Version(3, 2),
+        ),
     ] {
+        let edit = |raw: &mut [u8]| {
+            raw[at] = v;
+            if let Some(k) = key {
+                put64(raw, WAL_KEY_AT, k);
+            }
+        };
         for (place, seg) in [("the tail", 1), ("the chain", 0)] {
             let (path, mut raw) = segment(fs, seg);
-            raw[at] = v;
+            edit(&mut raw);
             let mut sealed = raw.clone();
             seal_segment(&path, &mut sealed);
             out.push(Case {
@@ -295,7 +297,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
         ] {
             let (path, mut raw) = extra_segment(fs, n, 2);
             assert!(!fs.exists(&path), "build: segment {n} exists");
-            raw[at] = v;
+            edit(&mut raw);
             let mut sealed = raw.clone();
             seal_segment(&path, &mut sealed);
             out.push(Case {
@@ -456,6 +458,7 @@ fn wrong_refusal(e: &Error, c: &Case) -> Option<String> {
         what,
         found,
         supported,
+        ..
     } = e
     else {
         return Some(format!("got {e:?}"));
@@ -678,6 +681,263 @@ fn a_newer_segment_without_current_is_not_wiped() {
     let mut bad = refused_untouched(&fs, &c, "open", |fs| open(fs, opts()));
     bad.extend(repair_checks(&fs, &c));
     report(&bad);
+}
+
+/// The FMT-A review's cases: a newer build's manifest that no `CURRENT`
+/// names is not the leftover of an unfinished first open, and a newer
+/// build's table that no readable manifest lists is not repaired by guess.
+#[test]
+fn a_newer_file_without_current_is_refused_and_untouched() {
+    let mut bad = Vec::new();
+
+    // No table and no record, so that an open would start a new store.
+    let fs = empty_store_without_current();
+    let path = manifest_path(dir(), newest_manifest(&fs));
+    let mut sealed = fs.read_all(&path).expect("the manifest");
+    sealed[0x08] = 2;
+    let sum = xxh3(&sealed[..0x38], SEED_FILE);
+    put64(&mut sealed, 0x38, sum);
+    install(&fs, &path, &sealed);
+    let c = Case {
+        what: "a version 2 manifest without CURRENT".to_owned(),
+        path,
+        sealed,
+        stale: Vec::new(),
+        found: Found::Version(2, 1),
+        twin: Twin::Corrupt,
+    };
+    bad.extend(refused_untouched(&fs, &c, "open", |fs| open(fs, opts())));
+    bad.extend(repair_checks(&fs, &c));
+
+    let base = base();
+    for c in cases(base).into_iter().chain(key_page_cases(base)) {
+        if c.path.extension().is_some_and(|x| x == "gtb") {
+            let fs = base.fork();
+            install(&fs, &c.path, &c.sealed);
+            fs.remove(&dir().join("CURRENT")).expect("remove");
+            bad.extend(repair_checks(&fs, &c));
+        }
+    }
+    report(&bad);
+}
+
+/// A closed store without a table or a WAL record, whose `CURRENT` is gone.
+fn empty_store_without_current() -> SimFs {
+    let fs = SimFs::new();
+    open(&fs, opts()).expect("open").close().expect("close");
+    fs.remove(&dir().join("CURRENT")).expect("remove");
+    fs.sync_dir(dir()).expect("sync_dir");
+    fs
+}
+
+fn newest_manifest(fs: &SimFs) -> u64 {
+    let names = fs.list(dir()).expect("list");
+    let numbers = names.iter().filter_map(|n| n.strip_prefix("MANIFEST-"));
+    let max = numbers.max().expect("a manifest");
+    u64::from_str_radix(max, 16).expect("a manifest number")
+}
+
+/// FMT-A review: a file an open could not read, from its `k`-th read on, is
+/// not known to be garbage: it is left where it is, whatever the open does.
+#[test]
+fn an_open_deletes_nothing_it_could_not_read() {
+    let base = base();
+    let (segment, bytes) = extra_segment(base, 1, 2);
+    let old = base.fork();
+    install(&old, &segment, &bytes);
+    let empty = empty_store_without_current();
+    let manifest = manifest_path(dir(), newest_manifest(&empty));
+    let mut bad = Vec::new();
+    for (what, fs, path) in [
+        ("a segment below the floor", old, segment),
+        ("a manifest without CURRENT", empty, manifest),
+    ] {
+        let clean = fs.read_all(&path).expect("read");
+        let control = fs.fork();
+        open(&control, opts()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(
+            control.read_all(&path).ok().as_ref() != Some(&clean),
+            "fixture: an open that reads {what} keeps it"
+        );
+        let mut fired = 0;
+        for op in [SimOp::Open, SimOp::Read] {
+            for k in 0..4 {
+                let f = fs.fork();
+                let (p, seen) = (path.clone(), AtomicU64::new(0));
+                let pred = move |x: &Path| x == p && seen.fetch_add(1, Ordering::SeqCst) >= k;
+                f.fail_next(op, pred, std::io::ErrorKind::Other, u64::MAX);
+                let r = open(&f, opts()).map(drop);
+                f.clear_faults();
+                if f.faults_fired() == 0 {
+                    continue;
+                }
+                fired += 1;
+                if f.read_all(&path).ok().as_ref() != Some(&clean) {
+                    bad.push(format!(
+                        "{what}: {op:?} fails from {k} on: gone, open {r:?}"
+                    ));
+                }
+            }
+        }
+        assert!(fired > 0, "fixture: no read of {what} failed");
+    }
+    report(&bad);
+}
+
+// ───────────────────────────── another store's segments ─────────────────────────────
+
+const FORGED: &[u8] = b"forged";
+
+/// Segment `n` with one record that continues the tail, a put of
+/// [`FORGED`], sealed with `key`.
+fn linked_segment(fs: &SimFs, n: u64, key: u64) -> (PathBuf, Vec<u8>) {
+    let (path, mut b) = extra_segment(fs, n, 2);
+    let mut body = vec![1, 0, 0, 0, 1, 0, 6, 1];
+    body.extend_from_slice(FORGED);
+    body.push(b'x');
+    b.extend(wal_v2_record(get64(&b, 0x28), 64, &body, n, 0, 0).0);
+    wal_rekey(&path, &mut b, key);
+    (path, b)
+}
+
+/// Opens `fs`: the WAL's keys it holds, and whether [`FORGED`] is there.
+fn opened(fs: &SimFs, o: Options) -> Result<(usize, bool), String> {
+    let db = open(fs, o).map_err(|e| format!("{e:?}"))?;
+    Ok((wal_keys(&db), db.get(FORGED).expect("get").is_some()))
+}
+
+/// FMT-W: a segment of another store is never replayed, wherever it lies
+/// off the chain. A repair moves it to `lost/`, names it in its report, and
+/// loses nothing of this store.
+#[test]
+fn another_stores_segment_is_never_replayed() {
+    let base = base();
+    let next = state(&arc(base), dir()).next_file;
+    let own = wal_header_key(&segment(base, 1).1);
+    let (path, b) = linked_segment(base, next, own);
+    let fs = base.fork();
+    install(&fs, &path, &b);
+    assert_eq!(opened(&fs, opts()), Ok((ALL, true)), "control: own key");
+
+    let mut bad = Vec::new();
+    for (what, n) in [("newer than the tail", next), ("below the floor", 1)] {
+        let (path, b) = linked_segment(base, n, other_key(base));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let fs = base.fork();
+        install(&fs, &path, &b);
+        let mut lax = opts();
+        lax.paranoid_checks = false;
+        for (how, o) in [
+            ("open", opts()),
+            ("open, not paranoid", lax),
+            ("read-only open", ro_opts()),
+        ] {
+            let got = opened(&fs.fork(), o);
+            if got != Ok((ALL, false)) {
+                bad.push(format!("{what}: {how}: {got:?}"));
+            }
+        }
+        for (how, o) in repairs() {
+            let f = fs.fork();
+            let r = match repair(arc(&f), dir(), &o) {
+                Ok(r) => r,
+                Err(e) => {
+                    bad.push(format!("{what}: {how}: {e:?}"));
+                    continue;
+                }
+            };
+            if !r.to_json().contains(name) || r.lost() {
+                bad.push(format!("{what}: {how}: report {}", r.to_json()));
+            }
+            let kept = tree(&f, &dir().join("lost")).values().any(|x| *x == b);
+            if kept == o.dry_run {
+                bad.push(format!("{what}: {how}: in lost/: {kept}"));
+            }
+            let got = opened(&f, opts());
+            if got != Ok((ALL, false)) {
+                bad.push(format!("{what}: {how}, then open: {got:?}"));
+            }
+        }
+    }
+    report(&bad);
+}
+
+/// FMT-W rule 5: with no manifest and no table, the key most segments'
+/// headers hold is the store's.
+#[test]
+fn a_repair_without_manifest_or_table_takes_the_key_most_segments_hold() {
+    let fs = build(false);
+    let k = wal_store_key(&state(&arc(&fs), dir()).identity.store_uuid);
+    let next = state(&arc(&fs), dir()).next_file;
+    let (path, b) = linked_segment(&fs, next, other_key(&fs));
+    install(&fs, &path, &b);
+    fs.remove(&current_manifest(&fs)).expect("remove");
+    fs.remove(&dir().join("CURRENT")).expect("remove");
+    fs.sync_dir(dir()).expect("sync_dir");
+    repair(arc(&fs), dir(), &RepairOptions::new(opts())).unwrap_or_else(|e| panic!("repair: {e}"));
+    assert_eq!(opened(&fs, opts()), Ok((ALL, false)));
+    let new = state(&arc(&fs), dir()).identity.store_uuid;
+    assert_eq!(wal_store_key(&new), k, "the rebuilt store's key");
+}
+
+/// FMT-W rule 4: another store's segment where the chain needs one is
+/// `Corruption` that says so, and nothing changes. The spec does not give
+/// the words; "another store" is this test's.
+#[test]
+fn another_stores_segment_on_the_chain_is_corruption() {
+    let base = base();
+    let (path, mut b) = segment(base, 0);
+    wal_rekey(&path, &mut b, other_key(base));
+    let two = base.fork();
+    install(&two, &path, &b);
+    let floor = two.fork();
+    floor.remove(&segment(base, 1).0).expect("remove");
+    let mut bad = Vec::new();
+    for (what, fs) in [("under the tail", two), ("the only segment", floor)] {
+        let before = image(&fs, dir());
+        let mut lax = opts();
+        lax.paranoid_checks = false;
+        for (how, o) in [
+            ("open", opts()),
+            ("open, not paranoid", lax),
+            ("read-only open", ro_opts()),
+        ] {
+            let f = fs.fork();
+            match open(&f, o) {
+                Err(Error::Corruption(m)) if m.contains("another store") => {}
+                Err(e) => bad.push(format!("{what}: {how}: {e:?}")),
+                Ok(db) => bad.push(format!("{what}: {how}: opened with {}", wal_keys(&db))),
+            }
+            if image(&f, dir()) != before {
+                bad.push(format!("{what}: {how}: the directory changed"));
+            }
+        }
+    }
+    report(&bad);
+}
+
+/// FMT-W rule 4: another store's header over this store's synced records is
+/// damage to this store's segment: the key that judges the records is the
+/// manifest's, not the header's.
+#[test]
+fn another_stores_header_over_this_stores_records_is_damage() {
+    let base = base();
+    let (path, clean) = segment(base, 1);
+    let mut b = clean.clone();
+    wal_rekey(&path, &mut b, other_key(base));
+    b[WAL_HEADER_LEN..].copy_from_slice(&clean[WAL_HEADER_LEN..]);
+    let fs = base.fork();
+    install(&fs, &path, &b);
+    let before = image(&fs, dir());
+    for (how, o) in [("open", opts()), ("read-only open", ro_opts())] {
+        let f = fs.fork();
+        match open(&f, o) {
+            Err(Error::Corruption(_)) => {}
+            Err(e) => panic!("{how}: {e:?}"),
+            Ok(db) => panic!("{how}: opened with {} of {ALL} keys", wal_keys(&db)),
+        }
+        assert!(image(&f, dir()) == before, "{how}: the directory changed");
+    }
 }
 
 /// Rule 2: a damaged record that only a newer build's record proves synced

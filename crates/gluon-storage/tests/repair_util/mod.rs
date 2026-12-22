@@ -354,13 +354,17 @@ pub fn shape(ts: &[TableInfo]) -> String {
 // ───────────────────────────── the store's state ─────────────────────────────
 
 /// The live WAL chain (from the manifest's `log_number`): its record count
-/// and its largest seq.
+/// and its largest seq. Read from the bytes, under the store key each
+/// segment's header holds (slice FMT-W): `wal::recover` knows no store.
 pub fn live_wal(fs: &SimFs) -> (u64, u64) {
-    let a = arc(fs);
-    let st = state(&a, dir());
-    let rec = gluon_storage::wal::recover(&a, dir(), st.log_number)
-        .unwrap_or_else(|e| panic!("test: wal recover: {e}"));
-    (rec.records.len() as u64, rec.max_seq)
+    let (mut records, mut max_seq) = (0, 0);
+    for (name, b) in crate::verify_util::live_segments(&arc(fs), dir()) {
+        let recs = crate::audit_util::wal_verified(&dir().join("wal").join(name), &b);
+        let first_seq = u64::from_le_bytes(b[0x28..0x30].try_into().unwrap());
+        records += recs.len() as u64;
+        max_seq = recs.last().map_or(first_seq - 1, |r| r.1);
+    }
+    (records, max_seq)
 }
 
 /// The highest seq the closed store holds anywhere: the manifest's

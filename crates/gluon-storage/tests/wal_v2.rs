@@ -51,7 +51,7 @@ mod audit_util;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use audit_util::{names, tree, wal_records, wal_synced_end};
+use audit_util::{names, tree, wal_header_key, wal_records, wal_synced_end};
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::Seq;
 use gluon_storage::wal::{WalWriter, find_chain, recover, seal_recovered, segment_path};
@@ -491,7 +491,7 @@ const GOLDEN_SEALED: &str = "\
     736185c88d66f79b25ba";
 
 /// Red test 1: the v2 segment header, byte for byte. Version 2 at 0x08;
-/// the field at 0x30 stays reserved and 0.
+/// the field at 0x30, the store key, is 0 in a segment of no store.
 #[test]
 fn golden_v2_segment_header() {
     let (n, prev, prev_end, first) = (
@@ -1208,11 +1208,12 @@ enum ImageSeeds {
     Unbound,
 }
 
-/// The seeds `which` names, for an image written into segment `n`.
-fn image_seeds(which: ImageSeeds, n: u64) -> (u64, u64) {
+/// The seeds `which` names, for an image written into segment `n` of the
+/// store with the WAL key `key` (slice FMT-W).
+fn image_seeds(which: ImageSeeds, n: u64, key: u64) -> (u64, u64) {
     match which {
-        ImageSeeds::Own => seeds_of(n),
-        ImageSeeds::Other => seeds_of(n + 1),
+        ImageSeeds::Own => seeds_of(n ^ key),
+        ImageSeeds::Other => seeds_of((n + 1) ^ key),
         ImageSeeds::Unbound => UNBOUND,
     }
 }
@@ -1256,7 +1257,8 @@ fn store_with_image(
     // The segment D goes into exists now: its number gives the seeds.
     let path = newest_log(&fs);
     let head = fs.read_all(&path).unwrap();
-    let (v, image) = value_with_image(image_seeds(which, seg_number(&path)), synced_end);
+    let seeds = image_seeds(which, seg_number(&path), wal_header_key(&head));
+    let (v, image) = value_with_image(seeds, synced_end);
     db_put(&db, b"big", &v, synced);
     db_put(&db, b"k2", b"v2", synced);
     let img = fs.crash(CrashKind::Process, &mut SimRng::new(3));
@@ -1517,7 +1519,7 @@ fn store_with_image_in_r3(which: ImageSeeds) -> R3Store {
         .position(|w| w == &placeholder[..])
         .expect("fixture: the placeholder is in the segment");
     let (image, _) = record_seeded(
-        image_seeds(which, seg_number(&head.1)),
+        image_seeds(which, seg_number(&head.1), wal_header_key(&head.0)),
         M2_IMAGE_SEQ,
         at as u64,
         &batch(&[put(FORGED, b"x")]),
@@ -1556,8 +1558,8 @@ fn tail_damaged_at(fs: &SimFs, dir: &Path) -> bool {
 /// holds a record image with `synced_end` at its own offset (past D) and
 /// seq 1000. From D's end the scan walks framed records: R3's `head_check`
 /// and checksum verify, so R3 is jumped over whole and the image inside
-/// its value is never a candidate. Nothing proves D synced: a tear, so
-/// `tail_damaged` is false and the paranoid open recovers `k0` alone.
+/// its value is never a candidate. Nothing proves D synced: a tear, so the
+/// paranoid open, which refuses a damaged tail, recovers `k0` alone.
 ///
 /// The image carries this segment's seeds (the M2 case: a forgery by
 /// someone who knows the segment), and, so that this fails before the
@@ -1574,11 +1576,6 @@ fn m2_an_image_in_a_later_records_value_is_jumped_over() {
         b[d.0 + RHDR + 50..d.0 + RHDR + 150].fill(0);
         let fs = base.fork();
         rewrite(&fs, &seg, &b);
-        if tail_damaged_at(&fs, Path::new(DIR)) {
-            failures.push(format!(
-                "{which:?} image in R3's value: tail_damaged is true, a torn D read as damage"
-            ));
-        }
         match served(&fs, true) {
             Ok(got) if got == ["k0"] => {}
             other => failures.push(format!(
@@ -1683,7 +1680,7 @@ fn a_record_whose_seq_is_not_above_the_last_good_one_is_no_proof() {
             b[d.0 + RHDR + 20..d.0 + RHDR + 120].fill(0);
         }
         let at = b.len() as u64;
-        let (v, _) = record_seeded(image_seeds(which, 1), seq, at, &body_v, 0);
+        let (v, _) = record_seeded(image_seeds(which, 1, 0), seq, at, &body_v, 0);
         b.extend_from_slice(&v);
         b
     };

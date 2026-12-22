@@ -23,6 +23,11 @@ use crate::g3b_util::{self, Tag};
 
 use super::tag8;
 
+// Some binaries that include this module have an `audit_util` of their own.
+#[allow(clippy::duplicate_mod)]
+#[path = "../audit_util/mod.rs"]
+mod audit_util;
+
 /// The store directory (`g3b_util`'s).
 pub fn dir() -> &'static Path {
     g3b_util::dir()
@@ -127,6 +132,31 @@ fn wal_dir() -> PathBuf {
     segment_path(dir(), 1).parent().unwrap().to_path_buf()
 }
 
+/// The store key the store's newest segment names (slice FMT-W): 0 before
+/// it, and without a segment.
+pub fn wal_key(fs: &SimFs) -> u64 {
+    let newest = fs.list(&wal_dir()).unwrap_or_default().into_iter().max();
+    newest.map_or(0, |n| {
+        audit_util::wal_header_key(&fs.read_all(&wal_dir().join(n)).unwrap())
+    })
+}
+
+/// Gives segment `n`, which `WalWriter` wrote without a store, to the store
+/// with the key `key`.
+pub fn rekey_segment(fs: &SimFs, n: u64, key: u64) {
+    let path = segment_path(dir(), n);
+    let mut b = fs.read_all(&path).unwrap();
+    if key == audit_util::wal_header_key(&b) {
+        return;
+    }
+    audit_util::wal_rekey(&path, &mut b, key);
+    fs.remove(&path).unwrap();
+    let mut f = fs.create(&path).unwrap();
+    f.append(&b).unwrap();
+    f.sync().unwrap();
+    fs.sync_dir(&wal_dir()).unwrap();
+}
+
 /// Appends one edit to the store's manifest that adds `tables` (as raw
 /// tags `extra` after them, for hostile records), sets `LastSeq(last_seq)`
 /// and `NextFile` above every number, and points `LogNumber` at the WAL
@@ -135,6 +165,7 @@ pub fn add_tables(fs: &SimFs, tables: &[Placed], extra: &[Vec<u8>], last_seq: Se
     let wal_n = match wal {
         Wal::Empty(n) | Wal::None(n) => n,
     };
+    let key = wal_key(fs);
     for name in fs.list(&wal_dir()).unwrap_or_default() {
         fs.remove(&wal_dir().join(name)).unwrap();
     }
@@ -143,6 +174,7 @@ pub fn add_tables(fs: &SimFs, tables: &[Placed], extra: &[Vec<u8>], last_seq: Se
         let w = WalWriter::create(&g3b_util::dynfs(fs), dir(), n, 0, 0, last_seq + 1)
             .unwrap_or_else(|e| panic!("fixture: WAL segment {n}: {e}"));
         drop(w);
+        rekey_segment(fs, n, key);
     }
     let top = tables
         .iter()

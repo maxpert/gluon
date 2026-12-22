@@ -213,6 +213,7 @@ fn store_with_wal_record(ops: &[Op]) -> SimFs {
     let (fs, _) = store::base_store();
     let fs = fs.fork();
     let last = 0;
+    let key = store::wal_key(&fs);
     store::add_tables(&fs, &[], &[], last, Wal::None(90));
     let dynfs = g3b_util::dynfs(&fs);
     let mut w = WalWriter::create(&dynfs, store::dir(), 90, 0, 0, last + 1)
@@ -220,6 +221,8 @@ fn store_with_wal_record(ops: &[Op]) -> SimFs {
     w.append(last + 1, &op3::body(ops))
         .unwrap_or_else(|e| panic!("fixture: WalWriter refused a well-formed op 3: {e}"));
     w.sync().unwrap();
+    drop(w);
+    store::rekey_segment(&fs, 90, key);
     fs
 }
 

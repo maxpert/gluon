@@ -8874,6 +8874,14 @@ mod tests {
             background: Background::Manual,
             ..Options::legacy_runs()
         };
+        // A store whose UUID is 0, and so its WAL key (slice FMT-W): the
+        // key `find_chain` reads a log with when it is given none.
+        fs.create_dir_all(&dir.join(WAL_DIR)).unwrap();
+        let state = VersionState {
+            next_file: 2,
+            ..VersionState::default()
+        };
+        drop(ManifestWriter::create(&fs, dir, 1, &state).unwrap());
         {
             let db = Db::open(Arc::clone(&fs), dir, o.clone()).unwrap();
             for i in 0..400u32 {

@@ -794,8 +794,71 @@ pub const WAL_CHECKSUM_AT: usize = 0x18;
 pub const WAL_SEED: u64 = u64::from_le_bytes(*b"GLN-WAL-");
 pub const WAL_HEAD_SEED: u64 = u64::from_le_bytes(*b"GLN-WALH");
 
+/// Offset of the store key in a segment header (slice FMT-W).
+pub const WAL_KEY_AT: usize = 0x30;
+
 fn wal_xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
+}
+
+/// Slice FMT-W: the store key K of the store with this UUID, from the spec
+/// and not from the engine: its first 8 bytes, little-endian. For the tests
+/// that must fail when a header holds the wrong key; the helpers below take
+/// the key from the segment's own header ([`wal_header_key`]).
+pub fn wal_store_key(uuid: &[u8; 16]) -> u64 {
+    u64::from_le_bytes(uuid[..8].try_into().unwrap())
+}
+
+/// The store key the segment `seg` names in its header: 0 before slice
+/// FMT-W, and in a raw segment built without a store.
+pub fn wal_header_key(seg: &[u8]) -> u64 {
+    u64::from_le_bytes(seg[WAL_KEY_AT..WAL_KEY_AT + 8].try_into().unwrap())
+}
+
+/// Recomputes every checksum of the segment at `path` under the key its
+/// header holds: the header's, and each record's `head_check`, checksum and
+/// link.
+pub fn wal_reseal(path: &Path, b: &mut [u8]) {
+    let n = wal_segment_number(path) ^ wal_header_key(b);
+    let mut link = wal_xxh3(&b[..0x38], WAL_SEED);
+    b[0x38..0x40].copy_from_slice(&link.to_le_bytes());
+    for (at, end) in wal_records(b) {
+        let head = wal_xxh3(&b[at..at + WAL_HEAD_CHECK_AT], WAL_HEAD_SEED ^ n) as u32;
+        b[at + WAL_HEAD_CHECK_AT..at + WAL_CHECKSUM_AT].copy_from_slice(&head.to_le_bytes());
+        let mut covered = b[at..at + WAL_CHECKSUM_AT].to_vec();
+        covered.extend_from_slice(&b[at + WAL_RECORD_HEADER_LEN..end - WAL_LINK_LEN]);
+        let sum = wal_xxh3(&covered, WAL_SEED ^ n);
+        b[at + WAL_CHECKSUM_AT..at + WAL_RECORD_HEADER_LEN].copy_from_slice(&sum.to_le_bytes());
+        link = wal_xxh3(&sum.to_le_bytes(), link);
+        b[end - WAL_LINK_LEN..end].copy_from_slice(&link.to_le_bytes());
+    }
+}
+
+/// [`wal_reseal`] under `key`, which the header then holds.
+pub fn wal_rekey(path: &Path, b: &mut [u8], key: u64) {
+    b[WAL_KEY_AT..WAL_KEY_AT + 8].copy_from_slice(&key.to_le_bytes());
+    wal_reseal(path, b);
+}
+
+/// The records of the segment at `path` up to the first whose `head_check`
+/// or checksum does not verify under the key its header holds: the seqs of
+/// each one's first and last op.
+pub fn wal_verified(path: &Path, seg: &[u8]) -> Vec<(u64, u64)> {
+    let mut sealed = seg.to_vec();
+    wal_reseal(path, &mut sealed);
+    wal_records(seg)
+        .into_iter()
+        .take_while(|&(at, _)| {
+            let sums = at + WAL_HEAD_CHECK_AT..at + WAL_RECORD_HEADER_LEN;
+            seg[sums.clone()] == sealed[sums]
+        })
+        .map(|(at, _)| {
+            let seq = u64::from_le_bytes(seg[at + WAL_SEQ_AT..][..8].try_into().unwrap());
+            let ops =
+                u32::from_le_bytes(seg[at + WAL_RECORD_HEADER_LEN..][..4].try_into().unwrap());
+            (seq, seq + u64::from(ops) - 1)
+        })
+        .collect()
 }
 
 /// The number N of the WAL segment file at `path`, from its name
@@ -820,14 +883,17 @@ pub fn wal_segment_number(path: &Path) -> u64 {
 /// bits of XXH3-64 of bytes 0x00..0x14, seeded with
 /// `WAL_HEAD_SEED ^ seg_n`), a checksum over bytes 0x00..0x18 and `body`
 /// (seeded with `WAL_SEED ^ seg_n`), and the link chained to `prev_link`.
-/// Returns the bytes and the link.
+/// Both seeds also hold the store key `key` (slice FMT-W; 0 for a segment
+/// of no store). Returns the bytes and the link.
 pub fn wal_v2_record(
     seq: u64,
     synced_end: u64,
     body: &[u8],
     seg_n: u64,
+    key: u64,
     prev_link: u64,
 ) -> (Vec<u8>, u64) {
+    let seg_n = seg_n ^ key;
     let mut h = (body.len() as u32).to_le_bytes().to_vec();
     h.extend_from_slice(&[2, 1, 0, 0]);
     h.extend_from_slice(&seq.to_le_bytes());
@@ -846,12 +912,13 @@ pub fn wal_v2_record(
 
 /// Whether the v2 record header at `at` in `seg`, the bytes of the
 /// segment file at `path`, has a `head_check` that verifies under the
-/// seed of the segment's number (from the file name).
+/// seed of the segment's number (from the file name) and of the key its
+/// header holds.
 pub fn wal_head_check_ok(path: &Path, seg: &[u8], at: usize) -> bool {
     seg.len() >= at + WAL_RECORD_HEADER_LEN
         && wal_xxh3(
             &seg[at..at + WAL_HEAD_CHECK_AT],
-            WAL_HEAD_SEED ^ wal_segment_number(path),
+            WAL_HEAD_SEED ^ wal_segment_number(path) ^ wal_header_key(seg),
         ) as u32
             == u32::from_le_bytes(
                 seg[at + WAL_HEAD_CHECK_AT..at + WAL_HEAD_CHECK_AT + 4]
