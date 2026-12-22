@@ -1,6 +1,5 @@
-//! Slice FMT-W: the WAL's
-//! checksums are keyed by the store, so that no bytes a user stores can
-//! pass for a record of the store's own log.
+//! The WAL's checksums are keyed by the store, so that no bytes a user stores
+//! can pass for a record of the store's own log.
 //!
 //! The key K is computed here from the UUID in the manifest
 //! ([`wal_store_key`]), never by the engine. Every `SimFs` draws the same
@@ -257,9 +256,8 @@ fn torn_stores() -> [(&'static str, Torn); 4] {
     ]
 }
 
-/// The review's sequence: D's first sector, with its header, is lost and
-/// every later one kept. Every open recovers the acknowledged records, and
-/// so does every repair.
+/// D's first sector, with its header, is lost and every later one kept. Every
+/// open recovers the acknowledged records, and so does every repair.
 #[test]
 fn a_torn_value_with_an_image_of_another_log_is_a_tear() {
     let mut bad = Vec::new();
@@ -337,10 +335,10 @@ fn wal_only(opens: usize) -> (SimFs, Pairs) {
     (fs, all)
 }
 
-/// Ruling 2: without `CURRENT`, a segment longer than its header is a
-/// store that lost it, whatever the segment's bytes still prove: every open
-/// is `Corruption` and touches nothing. A segment that is only a header is
-/// the leftover of a first open that never completed.
+/// Without `CURRENT`, a segment longer than its header is a store that lost
+/// it, whatever the segment's bytes still prove: every open is `Corruption`
+/// and touches nothing. A segment that is only a header is the leftover of a
+/// first open that never completed.
 #[test]
 fn no_current_and_more_than_a_header_is_corruption() {
     let (base, _) = wal_only(1);
@@ -416,9 +414,9 @@ fn repaired(fs: &SimFs, rebuild: bool, what: &str) -> RepairReport {
     repair(arc(fs), dir(), &o).unwrap_or_else(|e| panic!("{what}: repair: {e}"))
 }
 
-/// Ruling 1: a repair with no manifest and no table keeps the log's K as
-/// the first half of the new UUID, and draws the other half. The old and
-/// the new segments share one key, so a second loss loses nothing.
+/// A repair with no manifest and no table keeps the log's K as the first half
+/// of the new UUID, and draws the other half. The old and the new segments
+/// share one key, so a second loss loses nothing.
 #[test]
 fn a_rebuilt_store_keeps_the_key_of_its_log() {
     let (fs, mut all) = wal_only(2);
@@ -438,8 +436,8 @@ fn a_rebuilt_store_keeps_the_key_of_its_log() {
     holds(&fs, opts(), &all).unwrap_or_else(|e| panic!("after the second repair: {e}"));
 }
 
-/// Ruling 1: a repair with no manifest and no table, cut by a power loss
-/// at each of its operations, leaves a store the next repair reads whole.
+/// A repair with no manifest and no table, cut by a power loss at each of its
+/// operations, leaves a store the next repair reads whole.
 #[test]
 fn an_interrupted_rebuild_still_reads_its_own_log() {
     let (base, all) = wal_only(1);
@@ -464,9 +462,9 @@ fn an_interrupted_rebuild_still_reads_its_own_log() {
     }
 }
 
-/// Repair with no manifest and no table salvages what it did before the
-/// slice when a segment's header, and the key in it, is destroyed: that
-/// segment is lost, counted and kept in `lost/`, the others are read.
+/// A repair with no manifest and no table, when a segment's header, and the
+/// key in it, is destroyed: that segment is lost, counted and kept in `lost/`,
+/// the others are read.
 #[test]
 fn a_destroyed_header_without_a_manifest_is_reported_lost() {
     for opens in [1, 2] {
@@ -486,7 +484,7 @@ fn a_destroyed_header_without_a_manifest_is_reported_lost() {
     }
 }
 
-// ───────────────────── whose store it is (rulings 6, 7, 10) ─────────────────────
+// ───────────────────── whose store it is ─────────────────────
 
 /// The key and the entries of the other store whose segments
 /// [`add_others`] plants.
@@ -555,8 +553,8 @@ fn dry_run(fs: &SimFs, rebuild: bool) -> RepairReport {
     repair(arc(fs), dir(), &o).unwrap_or_else(|e| panic!("dry run: {e}"))
 }
 
-/// Ruling 6: without a manifest, tables and segments with records count
-/// alike per key; on a tie the key with a table is the store's.
+/// Without a manifest, tables and segments with records count alike per key;
+/// on a tie the key with a table is the store's.
 #[test]
 fn without_a_manifest_the_key_most_files_carry_is_the_stores() {
     let (base, all) = table_and_segment();
@@ -590,7 +588,7 @@ fn without_a_manifest_the_key_most_files_carry_is_the_stores() {
     holds(&fs, opts(), &theirs).unwrap_or_else(|e| panic!("outnumbered: {e}"));
 }
 
-/// Ruling 7: `rebuild_manifest` over a manifest that reads takes the UUID
+/// `rebuild_manifest` over a manifest that reads takes the UUID
 /// from it, however many files of another store there are.
 #[test]
 fn a_rebuild_over_a_readable_manifest_keeps_its_uuid() {
@@ -623,9 +621,9 @@ fn a_header_alone_names_the_store_and_its_damage_is_reported() {
     holds(&fs, opts(), &[]).unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Ruling 10: a read-write open moves another store's segment to `lost/`
-/// and reports it; cut by a power loss at each of its operations, the
-/// segment is in `wal/` or in `lost/`, and the next open reads the store.
+/// A read-write open moves another store's segment to `lost/` and reports it;
+/// cut by a power loss at each of its operations, the segment is in `wal/` or
+/// in `lost/`, and the next open reads the store.
 #[test]
 fn an_open_moves_another_stores_segment_to_lost() {
     let (base, all) = wal_only(1);

@@ -1,15 +1,14 @@
-//! The oracle (slice 049b §4): `Raw`, a plain list of range tombstones,
-//! answering every question by a linear scan.
+//! The oracle: `Raw`, a plain list of range tombstones, answering every
+//! question by a linear scan.
 //!
 //! - [`Raw::cover`]: the largest `seq <= S` among the tombstones with
 //!   `start <= k < end`, or 0.
-//! - [`Raw::fragments`]: the canonical fragment list of the raw set (design
-//!   05 §2.2): split at every tombstone edge, each piece's list the
-//!   descending sequences of the tombstones covering it, empty pieces
-//!   dropped, touching pieces with equal lists joined. It is the unique
-//!   list whose `cover` equals [`Raw::cover`] and that is canonical, so a
-//!   structural compare against it checks `cover` at every key and every
-//!   snapshot at once.
+//! - [`Raw::fragments`]: the canonical fragment list of the raw set: split at
+//!   every tombstone edge, each piece's list the descending sequences of the
+//!   tombstones covering it, empty pieces dropped, touching pieces with equal
+//!   lists joined. It is the unique list whose `cover` equals [`Raw::cover`]
+//!   and that is canonical, so a structural compare against it checks `cover`
+//!   at every key and every snapshot at once.
 
 use gluon_storage::range_del::Seq;
 
@@ -118,8 +117,8 @@ impl Raw {
     }
 }
 
-/// Joins touching fragments with equal lists (design 05 §2.2's canonical
-/// form, computed on plain data).
+/// Joins touching fragments with equal lists (the canonical form, computed on
+/// plain data).
 pub fn canon(frags: Vec<Frag>) -> Vec<Frag> {
     let mut out: Vec<Frag> = Vec::with_capacity(frags.len());
     for f in frags {

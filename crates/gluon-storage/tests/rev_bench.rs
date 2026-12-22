@@ -1,18 +1,17 @@
-//! Slice 048b, §5 "Speed proof": the targeted microbenchmark of reverse
-//! iteration and of the forward paths the slice touches (`#[ignore]`; not
-//! a red test; a long benchmark: run it by hand).
+//! Microbenchmark of reverse iteration and of the forward paths beside it
+//! (`#[ignore]`: a long benchmark, run it by hand).
 //!
-//! **Builds against the base's API too:** built with `RUSTFLAGS='--cfg
-//! gluon_bench_a'` (A: `main` after 048a, with this file copied in) the
-//! cells that need reverse iteration compile out, and `scan_e`, `iter_e`,
-//! `fwd_e`, `fwd_full`, `fwd_mem` and `seek` remain. B is the slice head,
-//! built plainly.
+//! **Comparing two revisions:** B is this tree, built plainly. A is a revision
+//! to compare with, with this file copied in; if it has no reverse iteration,
+//! build it with `RUSTFLAGS='--cfg gluon_bench_a'`: the cells that need
+//! reverse iteration compile out, and `scan_e`, `iter_e`, `fwd_e`, `fwd_full`,
+//! `fwd_mem` and `seek` remain.
 //!
 //! Stores, under `$GLUON_BENCH_DIR` (a RAM disk):
 //!
-//! - 048a's: `GLUON_REV_BENCH_KEYS` (default 1,000,000) keys of 16 B with
-//!   100 B values, loaded once (cell `load`) through `StdFs::uncached()`
-//!   into `rev-<keys>`, flushed and `compact_all`ed; marker `LOADED`;
+//! - on disk: `GLUON_REV_BENCH_KEYS` (default 1,000,000) keys of 16 B with 100
+//!   B values, loaded once (cell `load`) through `StdFs::uncached()` into
+//!   `rev-<keys>`, flushed and `compact_all`ed; marker `LOADED`;
 //! - memtable-resident: `GLUON_REV_BENCH_MEM_KEYS` (default 200,000) of
 //!   the same shape, put into a fresh store per `fwd_mem`/`rev_mem` cell
 //!   with a memtable large enough to hold them (never flushed; the puts
@@ -27,10 +26,9 @@
 //! - **`fwd_e`** / **`rev_e`**: `seek(random)` + 99 × `next`, against
 //!   `seek_for_prev(random)` + 99 × `prev`; ns/op; `StdFs::uncached()`.
 //!   Pass: `rev_e` <= 1.3 × `fwd_e`.
-//! - **`iter_e`**: 048a's cell (the same op as `fwd_e`, kept under its
-//!   name). Pass: B/A <= 1.02. (R6 dropped the `<= 1.05 × scan_e` pass:
-//!   the gap is read-ahead past the 100 entries a bounded walk takes,
-//!   which only a caller's hint can avoid; the hint is a follow-up.)
+//! - **`iter_e`**: the same op as `fwd_e`, under the name `iter_bench` gives
+//!   it. Pass: B/A <= 1.02. (It reads more than `scan_e`: an iterator does not
+//!   know that the walk stops after 100 entries, so it reads ahead past them.)
 //! - **`scan_e`**: `Db::scan(random, None, 100)`, ns/op. Pass: B/A <= 1.02.
 //! - **`fwd_full`** / **`rev_full`**: a full walk per reader, ns/entry,
 //!   over buffered `StdFs` (cached), after one warm walk. Pass: `rev_full`
@@ -268,7 +266,7 @@ fn scan_e(cfg: &Cfg, readers: usize) {
     db.close().unwrap();
 }
 
-/// `seek(random)` + 99 × `next` (`fwd_e`, and 048a's `iter_e`).
+/// `seek(random)` + 99 × `next` (`fwd_e` and `iter_e`).
 fn fwd_e(cfg: &Cfg, readers: usize, cell: &str) {
     let db = open(StdFs::uncached(), &loaded(cfg), cfg.cache);
     let keys = cfg.keys;

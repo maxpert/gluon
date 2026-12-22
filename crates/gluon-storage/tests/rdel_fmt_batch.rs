@@ -1,21 +1,17 @@
-//! Slice 049a §4.1:
-//! batch op 3 at the engine. The byte-level rules (round trip,
-//! `validate_body`'s `InvalidArgument` and `Corruption` cases, `MAX_OPS`)
-//! are unit tests in `src/batch/rdel_tests.rs` (`--lib batch::`); the WAL
-//! level is new functions in `wal_v2.rs` and `wal_crash.rs`.
+//! Batch op 3 (a range delete) at the engine. The byte-level rules (round
+//! trip, `validate_body`'s `InvalidArgument` and `Corruption` cases,
+//! `MAX_OPS`) are unit tests in `src/batch/rdel_tests.rs` (`--lib batch::`);
+//! the WAL level is in `wal_v2.rs` and `wal_crash.rs`.
 //!
 //! Here:
-//! - Since slice 049d (its §3 and decision 8 retire 049a's two refusal
-//!   tests, `db_write_refuses_op3_until_049d` and
-//!   `wal_record_holding_op3_is_corruption_at_open`, and replace them with
-//!   049d §4.1's acceptance): `Db::write` of a batch holding op 3 (alone,
-//!   beside puts, bounded, unbounded, `delete_range("", None)`) commits it,
-//!   with and without `sync`: it returns the batch's last sequence, writes
-//!   the WAL, and every read answers as the batch's ops in order say.
+//! - `Db::write` of a batch holding op 3 (alone, beside puts, bounded,
+//!   unbounded, `delete_range("", None)`) commits it, with and without `sync`:
+//!   it returns the batch's last sequence, writes the WAL, and every read
+//!   answers as the batch's ops in order say.
 //! - The refused `end = Some(b"")` is `InvalidArgument`.
-//! - Since 049d: a WAL record holding a well-formed op 3, written by
-//!   `WalWriter` into a closed store, replays: `Db::open` and a read-only
-//!   open answer as its ops in order say.
+//! - A WAL record holding a well-formed op 3, written by `WalWriter` into a
+//!   closed store, replays: `Db::open` and a read-only open answer as its ops
+//!   in order say.
 
 mod g1_util;
 mod g2_util;
@@ -49,8 +45,7 @@ fn wal_bytes(fs: &SimFs) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-/// The batches of 049a's retired refusal test, each with its ops as
-/// plain data; `Db::write` accepts them since 049d.
+/// Batches holding op 3, each with its ops as plain data.
 fn op3_batches() -> Vec<(&'static str, WriteBatch, Vec<Op>)> {
     let k1024 = vec![0xFF; 1024];
     let mut v = Vec::new();
@@ -151,11 +146,10 @@ const PROBES: [&[u8]; 9] = [
     b"a", b"b", b"b5", b"c", b"d5", b"m", b"p1", b"p2", b"before",
 ];
 
-/// 049d §4.1 (replacing 049a's `db_write_refuses_op3_until_049d`):
 /// `Db::write` commits a batch holding op 3, with and without `sync`: it
-/// returns the batch's last sequence (one per op), the visible sequence
-/// moves to it, the WAL grows, and every read answers as the ops in order
-/// say (a put then a covering range delete: deleted; the reverse: kept).
+/// returns the batch's last sequence (one per op), the visible sequence moves
+/// to it, the WAL grows, and every read answers as the ops in order say (a put
+/// then a covering range delete: deleted; the reverse: kept).
 #[test]
 fn db_write_commits_op3_since_049d() {
     let fs = g3b_util::new_fs();
@@ -191,9 +185,9 @@ fn db_write_commits_op3_since_049d() {
     let db = store::open(&fs, store::opts()).unwrap();
     answers(&db, &want, &PROBES, "reopened");
 }
-/// §4.1: `end = Some(b"")` is a limit (`InvalidArgument`): nothing can
-/// sort below the empty key (op 3 cannot encode it; `end_len = 0` is no
-/// upper bound).
+/// `end = Some(b"")` is refused with `InvalidArgument`: nothing can sort below
+/// the empty key, and op 3 cannot encode it (`end_len = 0` means no upper
+/// bound).
 #[test]
 fn db_write_refuses_an_empty_end() {
     let fs = g3b_util::new_fs();
@@ -226,10 +220,9 @@ fn store_with_wal_record(ops: &[Op]) -> SimFs {
     fs
 }
 
-/// 049d §4.1 (replacing 049a's `wal_record_holding_op3_is_corruption_at_open`):
-/// a WAL record holding a well-formed op 3 replays. `Db::open` and a
-/// read-only open answer as the record's ops in order say; the control,
-/// the same record without op 3, replays as before.
+/// A WAL record holding a well-formed op 3 replays. `Db::open` and a read-only
+/// open answer as the record's ops in order say. The control, the same record
+/// without op 3, replays too.
 #[test]
 fn wal_record_holding_op3_replays_since_049d() {
     let control = store_with_wal_record(&[op3::put(b"k", b"v")]);

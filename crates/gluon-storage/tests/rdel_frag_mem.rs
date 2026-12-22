@@ -1,5 +1,5 @@
-//! Slice 049b, acceptance §4.3: `MemFrags`, the memtable's list as leaves
-//! of 1 to 32 fragments, against the oracle.
+//! `MemFrags`, the memtable's list as leaves of 1 to 32 fragments, against the
+//! oracle.
 //!
 //! - **Sequential:** random tombstones inserted in sequence order. After
 //!   each insert: `to_list()` equals the flat list built by `insert` (so
@@ -103,7 +103,8 @@ fn empty_memfrags() {
     check_mem(&m, "empty");
 }
 
-/// §4.3 sequential.
+/// Random tombstones inserted in sequence order match the oracle after each
+/// insert.
 #[test]
 fn sequential_matches_oracle() {
     for_each_seed("sequential_matches_oracle", &seeds(), |seed| {
@@ -191,11 +192,11 @@ fn meets(leaf: &FragList, s: &[u8], e: Option<&[u8]>) -> bool {
     e.is_none_or(|e| lo < e) && hi.is_none_or(|h| s < h)
 }
 
-/// §4.3 sharing: a narrow insert into a `MemFrags` of 4,000 fragments
-/// (125 or more leaves) leaves every leaf it does not meet `Arc::ptr_eq`
-/// to the old one, in order. The old leaves replaced are exactly the ones
-/// it meets (one neighbour when it meets none); the new leaves number at
-/// most what keeps each met leaf at 32 or fewer after the added fragments.
+/// A narrow insert into a `MemFrags` of 4,000 fragments (125 or more leaves)
+/// leaves every leaf it does not meet `Arc::ptr_eq` to the old one, in order.
+/// The old leaves replaced are exactly the ones it meets (one neighbour when
+/// it meets none); the new leaves number at most what keeps each met leaf at
+/// 32 or fewer after the added fragments.
 #[test]
 fn narrow_insert_shares_untouched_leaves() {
     let seeds = seeds_or(10);
@@ -312,8 +313,8 @@ fn narrow_insert_shares_untouched_leaves() {
     });
 }
 
-/// §4.3 spanning insert: a tombstone over all 4,000 fragments rewrites
-/// every leaf, and the oracle still holds.
+/// A tombstone over all 4,000 fragments rewrites every leaf, and the oracle
+/// still holds.
 #[test]
 fn spanning_insert_rewrites_every_leaf() {
     let seeds = seeds_or(3);
@@ -362,9 +363,8 @@ fn spanning_insert_rewrites_every_leaf() {
 /// One refused insert: what, start, end, sequence.
 type BadInsert<'a> = (&'a str, &'a [u8], Option<&'a [u8]>, Seq);
 
-/// §4.3 errors: `r <= max_seq()`, `r = 0`, `r > MAX_SEQ`, `start >= end`
-/// and a 1,025-byte bound each return `InvalidArgument`, and the value is
-/// unchanged.
+/// `r <= max_seq()`, `r = 0`, `r > MAX_SEQ`, `start >= end` and a 1,025-byte
+/// bound each return `InvalidArgument`, and the value is unchanged.
 #[test]
 fn insert_errors_leave_the_value() {
     let tombs = vec![
@@ -434,7 +434,7 @@ fn insert_errors_leave_the_value() {
 /// answers it got.
 type FirstPass = (Seq, Arc<MemFrags>, Vec<(Vec<u8>, Seq)>);
 
-/// §4.3 one writer, concurrent readers:
+/// One writer, concurrent readers:
 /// - the writer inserts 2,000 tombstones with `r = 1, 2, …`; after each it
 ///   appends the tombstone to a shared log, swaps an `ArcSwap<MemFrags>`,
 ///   then stores `visible = r` (`Release`);

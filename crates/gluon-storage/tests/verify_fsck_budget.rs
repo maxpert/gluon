@@ -1,4 +1,3 @@
-//! Slice 059 review 1, L1 (§8):
 //! `gluon-fsck --memory-budget <bytes>`.
 //!
 //! A store whose WAL tail holds 288 MiB of records (unsynced writes of
@@ -11,7 +10,7 @@
 //! - `gluon-fsck <dir> --memory-budget 2147483648` replays it (2 GiB: the
 //!   metadata share's unused bytes give the room) and exits 0, clean.
 //!
-//! The store is a `StdFs` directory under `$TMPDIR` (the RAM disk).
+//! The store is a `StdFs` directory under `$TMPDIR`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

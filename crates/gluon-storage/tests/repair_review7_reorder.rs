@@ -1,16 +1,15 @@
-//! Slice 059c re-review 6 (§21, §22):
-//! the old WAL segments leave `wal/` after a committed repair one durable
+//! The old WAL segments leave `wal/` after a committed repair one durable
 //! removal at a time, so that no power loss, whatever subset of `wal/`'s
-//! pending directory operations it keeps (G3, `SimFs::crash_keeping_dir_ops`),
-//! lets a repair or an open replay a record past a damaged record of the
-//! old chain. Ported from the reviewer's
-//! scratch test.
+//! pending directory operations it keeps (`SimFs::crash_keeping_dir_ops`),
+//! lets a repair or an open replay a record past a damaged record of the old
+//! chain.
 //!
-//! **Finding 1.** §19's fix removes the segments `T` down to `j` in
-//! descending order and relies on a power loss keeping a prefix of those
-//! removals. Under G3 a lone `remove j` can survive while `j + 1 ..= T`
-//! stay: a `rebuild_manifest` repair then walks `w → T → … → j + 1` and
-//! replays 755 records past the damage. The same holds for open's step 9.
+//! Removing the segments `T` down to `j` in descending order is not enough by
+//! itself: it relies on a power loss keeping a prefix of those removals. A
+//! file system may instead keep a lone `remove j` while `j + 1 ..= T` stay: a
+//! `rebuild_manifest` repair then walks `w → T → … → j + 1` and replays the
+//! records past the damage. The same holds for the segments `Db::open` removes
+//! below its floor.
 //!
 //! The stores are `repair_review6_link`'s (copied here): `wal_store` (the
 //! fixture plus 2,000 synced puts of `zz` keys over WAL segments of
@@ -21,9 +20,11 @@
 //!
 //! 1. [`g3_reordered_post_commit_wal_removals_then_rebuild_matches_the_reference`]:
 //!    the post-commit pass of `retire_old_wal`.
-//! 2. [`g3_reordered_open_step9_wal_removals_then_rebuild_matches_the_reference`]:
-//!    open's step 9, on a store whose committed repair stopped its pass on
-//!    an EIO, for the EIO on each segment of `j..=T` in turn.
+//! 2.
+//!    [`g3_reordered_open_step9_wal_removals_then_rebuild_matches_the_reference`]:
+//!    `Db::open`'s removal of segments below its floor, on a store whose
+//!    committed repair stopped its pass on an EIO, for the EIO on each segment
+//!    of `j..=T` in turn.
 //!
 //! **The sweep** (both tests). The run (the repair, or the open) is first
 //! recorded through a `HookFs` on a fork. Every event that removes or
@@ -51,24 +52,22 @@
 //! Every failure names the store, the cut event, the kept operations and
 //! the seed.
 //!
-//! Decisions the rulings did not settle:
+//! How the sweep is built:
 //!
-//! - **Cut points:** "each removal event" is read as both `a` (the removal
-//!   fails, earlier ones pending) and `a + 1` (it was issued, the next
-//!   event fails), for every post-commit removal or rename away of a
-//!   `wal/` file, not only those of `j..=T`: the moves of the segments
-//!   below `j` are part of the pass too. Event indices come from a
-//!   recorded run of the same code, so the sweep does not depend on the
-//!   fix's extra syncs; each cut checks it hit the recorded event.
-//! - **Which operations vary:** only the pending `wal/` operations (a
-//!   rename out of `wal/` is one, although `SimFs` logs it against its
-//!   target directory). Every other pending operation is kept. Prefixes
-//!   are included when every subset is enumerated (they are G3 images
-//!   too, and cheap).
-//! - **Step 9's store:** a committed repair whose post-commit removal (or
+//! - **Cut points:** both `a` (the removal fails, earlier ones pending) and `a
+//!   + 1` (it was issued, the next event fails), for every post-commit removal
+//!   or rename away of a `wal/` file, not only those of `j..=T`: the moves of
+//!   the segments below `j` are part of the pass too. Event indices come from
+//!   a recorded run of the same code; each cut checks it hit the recorded
+//!   event.
+//! - **Which operations vary:** only the pending `wal/` operations (a rename
+//!   out of `wal/` is one, although `SimFs` logs it against its target
+//!   directory). Every other pending operation is kept. Prefixes are included
+//!   when every subset is enumerated.
+//! - **The store of test 2:** a committed repair whose post-commit removal (or
 //!   move) of `wal/n` fails with EIO, for each `n` in `j..=T`. Under the
-//!   descending order the pass stops there and leaves `n` and every lower
-//!   old segment for open's step 9.
+//!   descending order the pass stops there and leaves `n` and every lower old
+//!   segment for `Db::open` to remove.
 //! - **Seeds:** default [`DEFAULT_SEEDS`]. After the commit every file is
 //!   synced, so the seed only draws the fate of data an open writes; the
 //!   directory operations are chosen by the subset, not by the seed.
@@ -525,7 +524,7 @@ impl Sweep {
         let ats = cut_points(&log);
         assert!(
             !ats.is_empty(),
-            "{what}: the {pass:?} removed or moved no file of wal/ (§2.6 step 4)"
+            "{what}: the {pass:?} removed or moved no file of wal/"
         );
         let want_j = format!("remove {}", wal_dir().join(s.j_name()).display());
         let mut removes_j = false;
@@ -596,7 +595,7 @@ impl Sweep {
         assert!(
             self.failed.is_empty(),
             "{what}: {} of {} images failing, {past} of them replaying records past the damage \
-             (§21 finding 1: each old segment's removal must be \
+             (each old segment's removal must be \
              durable before the next one is issued, so that no subset of wal/'s pending \
              operations lets a repair or an open replay a record past the damaged record; replay \
              a seed with GLUON_CRASH_SEED=n); the first {}:\n{}",
@@ -612,7 +611,7 @@ impl Sweep {
 
 #[test]
 fn g3_reordered_post_commit_wal_removals_then_rebuild_matches_the_reference() {
-    let what = "G3 reorder over the repair's post-commit removals of old WAL segments";
+    let what = "reordering the pending directory operations of the repair's post-commit removals of old WAL segments";
     let all = stores();
     let mut sw = Sweep::default();
     for (s, r) in &all {
@@ -625,7 +624,7 @@ fn g3_reordered_post_commit_wal_removals_then_rebuild_matches_the_reference() {
     sw.finish(what);
 }
 
-// ─────────────────────────────── 2. open's step 9 ───────────────────────────────
+// ─────────────────────────────── 2. the removals of `Db::open` ───────────────────────────────
 
 /// A fork of the store after a repair whose post-commit removal or rename
 /// of `wal/<name>` fails with EIO. The repair must return `Ok`.
@@ -652,24 +651,26 @@ fn eio_after_commit(s: &Store, name: &str, ctx: &str) -> SimFs {
     hook.clear_hook();
     assert!(
         hit.load(Ordering::Relaxed),
-        "{ctx}: the repair never removed or moved wal/{name} after its commit (§2.6 step 4)"
+        "{ctx}: the repair never removed or moved wal/{name} after its commit"
     );
     if let Err(e) = res {
-        panic!("{ctx}: the repair returned Err after its commit (review 1 H1): {e:?}");
+        panic!(
+            "{ctx}: the repair returned Err after its commit (past the commit nothing may fail): {e:?}"
+        );
     }
     fs
 }
 
 #[test]
 fn g3_reordered_open_step9_wal_removals_then_rebuild_matches_the_reference() {
-    let what = "G3 reorder over open's step 9 removals of old WAL segments";
+    let what = "reordering the pending directory operations of open's removals of old WAL segments";
     let all = stores();
     let mut sw = Sweep::default();
     for (s, r) in &all {
         for (n, name) in &s.copied {
             let ctx = format!(
                 "{} (damaged {:#x}, tail {:#x}), EIO on the repair's post-commit removal of \
-                 wal/{name} (segment {n:#x}), then open's step 9",
+                 wal/{name} (segment {n:#x}), then open's removals",
                 s.name, s.j, s.t
             );
             let fs = eio_after_commit(s, name, &ctx);

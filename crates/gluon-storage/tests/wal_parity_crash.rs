@@ -1,4 +1,4 @@
-//! Slice 014 (WAL parity), acceptance 1, over `SimFs`:
+//! Unsynced acknowledged writes survive a process crash, over `SimFs`:
 //!
 //! - with `sync = false`, every acknowledged write survives a `Process`
 //!   crash, across seeds and several crash and recover cycles;
@@ -8,28 +8,26 @@
 //!   present or absent, and every write acknowledged before it is present.
 //!
 //! These rely on `SimFs` modelling bytes that are still in the process
-//! (`wal_parity_sim.rs`): with today's WAL, which never flushes an unsynced
-//! record, a process crash loses acknowledged writes. Until `SimFs` models
-//! that state, `append` reaches the OS at once and these tests pass.
+//! (`wal_parity_sim.rs`): a WAL that never flushed an unsynced record would
+//! lose acknowledged writes to a process crash here.
 //!
 //! Seeds: `GLUON_PARITY_SEEDS` (default 24), `GLUON_PARITY_SEED=n` replays
 //! one. Every failure names its seed.
 //!
-//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`; slice 031),
-//! all off by default, honoured by the seeded harness (`cycles`):
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
+//! default, honoured by the seeded harness (`cycles`):
 //!
 //! - `tears`: zero extension on power loss, partial process writes and
-//!   counted `create_dir_all` (G5, G6, G9);
+//!   counted `create_dir_all`;
 //! - `open-cut`: a reopen may be cut anywhere in the open, crashed and
 //!   retried (`audit_util::cut_opens`); after a cut open the life is
 //!   checked as after a power loss (a valid prefix holding `lo`);
-//! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
-//!   the run (G3, G4, G14);
+//! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of the
+//!   run.
 //!
-//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
-//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
-//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
-//! v2 synced-length watermark tells such a tail from damage by proof.
+//! Every reopen is paranoid, the store's default, and a refusal of a torn or
+//! stale unsynced WAL tail fails the seed: the records' `synced_end` tells
+//! such a tail from damage.
 //!
 //! Not honoured: `evict`: no sync fails in this suite, so a process image
 //! never holds a lost write to evict (its firing counter stays 0).
@@ -384,14 +382,14 @@ fn cycles(seed: u64) -> u64 {
         };
         drop(db);
 
-        // Slice 031 (`open-cut`): the open may be cut and crashed first.
+        // With `open-cut`: the open may be cut and crashed first.
         let cuts = audit_util::cut_opens(&knobs, &mut img, &mut rng, |f| open_on(f, opts.clone()));
         let ctx = if cuts > 0 {
             format!("{ctx}; {cuts} cut opens")
         } else {
             ctx
         };
-        // Slice 033: paranoid, with no WAL v1 tail tolerance.
+        // Paranoid, with no tolerance for a refused torn tail.
         db = open_on(&img, audit_util::paranoid(opts.clone(), true))
             .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
         fs = img;
@@ -430,8 +428,8 @@ fn cycles(seed: u64) -> u64 {
     unsynced_acks_checked
 }
 
-/// Acceptance 1: unsynced acknowledged writes survive process crashes, and
-/// power losses recover a valid prefix, over many seeds and lives.
+/// Unsynced acknowledged writes survive process crashes, and power losses
+/// recover a valid prefix, over many seeds and lives.
 #[test]
 fn unsynced_acknowledged_writes_survive_process_crashes() {
     let checked = for_each_seed(
@@ -444,7 +442,7 @@ fn unsynced_acknowledged_writes_survive_process_crashes() {
          crashes after unsynced acknowledged writes",
         checked.len(),
     );
-    // Slice 031 (review L5): what the new knobs changed.
+    // What the knobs changed.
     eprintln!(
         "wal_parity_crash: knob firings: {}",
         audit_util::knob_firings()
@@ -457,8 +455,8 @@ fn unsynced_acknowledged_writes_survive_process_crashes() {
     }
 }
 
-/// The plainest form of acceptance 1, deterministic: unsynced puts and
-/// batches, a process crash, and every one of them is back.
+/// The plainest form, deterministic: unsynced puts and batches, a process
+/// crash, and every one of them is back.
 #[test]
 fn every_unsynced_write_is_back_after_a_process_crash() {
     for (writes, roomy) in [(1usize, true), (2, true), (50, true), (400, false)] {
@@ -552,7 +550,7 @@ fn recovered_unsynced_writes_are_durable_after_the_reopen() {
     );
 }
 
-/// Requirement 3: a synced write is durable at once, as before.
+/// A synced write is durable at once.
 #[test]
 fn synced_writes_survive_a_power_loss() {
     for_each_seed("synced_writes_survive_a_power_loss", |seed| {

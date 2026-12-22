@@ -1,5 +1,5 @@
-//! Slice 049b, acceptance §4.4: **allocation and memory** of the fragment
-//! library, under a counting `GlobalAlloc` that forwards to `System`.
+//! **Allocation and memory** of the fragment library, under a counting
+//! `GlobalAlloc` that forwards to `System`.
 //!
 //! Counts and live bytes are kept **per thread** (every measured call runs
 //! on the test's own thread), so tests running in parallel do not disturb
@@ -7,35 +7,32 @@
 //!
 //! - `FragList::cover` and `MemFrags::cover` allocate nothing, at every
 //!   size and snapshot.
-//! - `FragListBuilder` with exact capacity allocates at most once per
-//!   column ([`COLUMNS`], the seven heap columns of design 05 §3.1:
-//!   `heads`, `start_off`, `end_off`, `keys`, `seq_off`, `seqs`, `newest`),
-//!   exactly `column_bytes(...)` bytes, never grows a column (no allocation
-//!   while pushing), and `finish` allocates only the fence: exactly what
-//!   `FenceIndex::build` over the same starts allocates, and nothing at 16
-//!   fragments or fewer.
+//! - `FragListBuilder` with exact capacity allocates at most once per column
+//!   ([`COLUMNS`], the seven heap columns: `heads`, `start_off`, `end_off`,
+//!   `keys`, `seq_off`, `seqs`, `newest`), exactly `column_bytes(...)` bytes,
+//!   never grows a column (no allocation while pushing), and `finish`
+//!   allocates only the fence: exactly what `FenceIndex::build` over the same
+//!   starts allocates, and nothing at 16 fragments or fewer.
 //! - `memory_bytes()` is the exact heap a list holds (the bytes allocated
 //!   on this thread by the call that made it, and still live): for the
 //!   builder's lists and every fragmenter output.
-//! - `MemFrags::bytes()` is the exact heap a `MemFrags` holds. **Decision
-//!   (the slice leaves it open):** the top's heap bytes include its leaves'
-//!   `Arc` allocations (`ArcInner` header plus the `FragList` struct), since
-//!   the top owns them; without them `bytes()` would not be the heap.
-//! - A narrow `MemFrags::insert` (§5 bench round 3, ruling D1: leaves
-//!   carry no fence) allocates exactly `2 + 4 p` times for `p` new leaves:
-//!   the new slice of leaves and the new top heads column (one each), then
-//!   per new leaf its three blocks (`u64`, `u32`, keys) and its `Arc`. No
-//!   fence term, so the count is the same at 0, 100, 1,000 and 4,000
-//!   fragments live. The inserts are the bench's (`tests/rdel_bench.rs`,
-//!   cell `insert`): a new disjoint range in a gap of the 16-byte key
-//!   shape. `p` is read from the result (the leaves not shared with the
-//!   base): 1, or 2 when the leaf met was full and splits.
-//! - Each `MemFrags` leaf's `memory_bytes()` is exactly its
-//!   `column_bytes` (D1: no fence), and `MemFrags::bytes()` stays the
-//!   exact heap.
-//! - Fences are priced over the keys as they are, or (§5 bench ruling B1)
-//!   over the keys past their common prefix when the heap the structure
-//!   holds is that fence's (`fence_cost_of`).
+//! - `MemFrags::bytes()` is the exact heap a `MemFrags` holds. The top's heap
+//!   bytes include its leaves' `Arc` allocations (`ArcInner` header plus the
+//!   `FragList` struct), since the top owns them; without them `bytes()` would
+//!   not be the heap.
+//! - A narrow `MemFrags::insert` allocates exactly `2 + 4 p` times for `p` new
+//!   leaves: the new slice of leaves and the new top heads column (one each),
+//!   then per new leaf its three blocks (`u64`, `u32`, keys) and its `Arc`.
+//!   Leaves carry no fence, so the count is the same at 0, 100, 1,000 and
+//!   4,000 fragments live. The inserts are the bench's (`tests/rdel_bench.rs`,
+//!   cell `insert`): a new disjoint range in a gap of the 16-byte key shape.
+//!   `p` is read from the result (the leaves not shared with the base): 1, or
+//!   2 when the leaf met was full and splits.
+//! - Each `MemFrags` leaf's `memory_bytes()` is exactly its `column_bytes` (no
+//!   fence), and `MemFrags::bytes()` stays the exact heap.
+//! - Fences are priced over the keys as they are, or over the keys past their
+//!   common prefix when the heap the structure holds is that fence's
+//!   (`fence_cost_of`).
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_frag_alloc`.
 
@@ -132,7 +129,7 @@ fn measure<R>(f: impl FnOnce() -> R) -> (u64, i64, R) {
     (n, live() - before, r)
 }
 
-/// The seven heap columns of design 05 §3.1.
+/// The seven heap columns of a `FragList`.
 const COLUMNS: u64 = 7;
 
 /// Size of the heap block of an `Arc<FragList>`: two counters, then the
@@ -175,10 +172,9 @@ fn fence_cost(keys: &[&[u8]]) -> (u64, i64) {
     (n, bytes)
 }
 
-/// The fence cost over `keys` (`fence_cost`), or, when `held` (the heap
-/// the structure holds beyond everything else) is the bytes of a fence
-/// over the keys past their common prefix, that one's: §5 bench ruling B1
-/// builds fences past the common prefix, and the price follows whichever
+/// The fence cost over `keys` (`fence_cost`), or, when `held` (the heap the
+/// structure holds beyond everything else) is the bytes of a fence over the
+/// keys past their common prefix, that one's: the price follows whichever
 /// layout the code under test holds.
 fn fence_cost_of(keys: &[&[u8]], held: Option<u64>) -> (u64, i64) {
     let full = fence_cost(keys);
@@ -261,8 +257,8 @@ fn probes_of(frags: &[Frag]) -> Vec<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // Tests
 
-/// §4.4: `FragList::cover` and `MemFrags::cover` allocate nothing, at
-/// every size and snapshot.
+/// `FragList::cover` and `MemFrags::cover` allocate nothing, at every size and
+/// snapshot.
 #[test]
 fn cover_allocates_nothing() {
     for n in [0usize, 1, 12, 16, 17, 256, 4096] {
@@ -307,9 +303,9 @@ fn cover_allocates_nothing() {
     }
 }
 
-/// §4.4: `FragListBuilder` with exact capacity allocates once per column
-/// and never grows one; `finish` allocates only the fence; and
-/// `column_bytes + fence = memory_bytes` = the heap the list holds.
+/// `FragListBuilder` with exact capacity allocates once per column and never
+/// grows one; `finish` allocates only the fence; and `column_bytes + fence =
+/// memory_bytes` = the heap the list holds.
 #[test]
 fn builder_allocates_once_per_column() {
     for n in [0usize, 1, 2, 16, 17, 32, 33, 1000] {
@@ -362,8 +358,7 @@ fn builder_allocates_once_per_column() {
     }
 }
 
-/// §4.1 / §4.4: `memory_bytes()` is the exact heap each fragmenter output
-/// holds.
+/// `memory_bytes()` is the exact heap each fragmenter output holds.
 #[test]
 fn memory_bytes_is_the_heap() {
     let e_cost = measure(FragList::empty);
@@ -431,10 +426,9 @@ fn memfrags_bytes_is_the_heap() {
     }
 }
 
-/// Allocations of a `MemFrags::insert` that makes `p` new leaves (§5 bench
-/// round 3, ruling D1): the slice of leaves and the top heads column, then
-/// per new leaf its three blocks (`u64`, `u32`, keys) and its `Arc`. No
-/// fence.
+/// Allocations of a `MemFrags::insert` that makes `p` new leaves: the slice of
+/// leaves and the top heads column, then per new leaf its three blocks (`u64`,
+/// `u32`, keys) and its `Arc`. No fence.
 fn insert_allocations(p: u64) -> u64 {
     2 + 4 * p
 }
@@ -464,13 +458,12 @@ fn bench_base(n: u64) -> MemFrags {
     mem_by_insert(&tombs)
 }
 
-/// §4.4 and §5 bench round 3, ruling D1: a narrow `MemFrags::insert`
-/// allocates exactly `2 + 4 p` times, `p` its new leaves, at 0, 100, 1,000
-/// and 4,000 fragments live: the bench's 1,024 disjoint inserts
-/// `[key(8j + 5), key(8j + 7))` into the bench's base (the same seeds).
-/// Leaves carry no fence, so a new leaf above 16 fragments costs what one
-/// below does; the test requires such leaves among the inserts, so the
-/// formula is checked where a fence used to be.
+/// A narrow `MemFrags::insert` allocates exactly `2 + 4 p` times, `p` its new
+/// leaves, at 0, 100, 1,000 and 4,000 fragments live: the bench's 1,024
+/// disjoint inserts `[key(8j + 5), key(8j + 7))` into the bench's base (the
+/// same seeds). Leaves carry no fence, so a new leaf above 16 fragments costs
+/// what one below does; the test requires such leaves among the inserts, so
+/// that a fence on a leaf would show.
 #[test]
 fn narrow_insert_allocations() {
     for n in [0u64, 100, 1000, 4000] {
@@ -521,26 +514,26 @@ fn narrow_insert_allocations() {
         if n >= 100 {
             assert!(
                 above > 0,
-                "{n} fragments: no insert made a leaf above 16 fragments (the D1 case)"
+                "{n} fragments: no insert made a leaf above 16 fragments"
             );
         }
         assert!(
             bad.is_empty(),
             "{n} fragments live: {} of 1,024 inserts (by new leaves: {by_p:?}; {above} new \
-             leaves above 16 fragments) allocate other than 2 + 4 p (§5 bench round 3, \
-             ruling D1: no fence on a leaf); the first: {}",
+             leaves above 16 fragments) allocate other than 2 + 4 p (there must be \
+             no fence on a leaf); the first: {}",
             bad.len(),
             bad[0]
         );
     }
 }
 
-/// §5 bench round 3, ruling D1: every `MemFrags` leaf's `memory_bytes()`
-/// is exactly its `column_bytes` (it is built from its exact totals and
-/// carries no fence), so the memtable's charge, `bytes()`, is the slice of
-/// leaves, the top heads column, and per leaf its `Arc` block and columns.
-/// Over the shuffled-insert values of `memfrags_bytes_is_the_heap`, the
-/// bench's base values, and a spanning insert over 4,000 fragments.
+/// Every `MemFrags` leaf's `memory_bytes()` is exactly its `column_bytes` (it
+/// is built from its exact totals and carries no fence), so the memtable's
+/// charge, `bytes()`, is the slice of leaves, the top heads column, and per
+/// leaf its `Arc` block and columns. Over the shuffled-insert values of
+/// `memfrags_bytes_is_the_heap`, the bench's base values, and a spanning
+/// insert over 4,000 fragments.
 #[test]
 fn leaf_charge_is_its_columns() {
     let mut values: Vec<(String, MemFrags)> = Vec::new();
@@ -583,10 +576,10 @@ fn leaf_charge_is_its_columns() {
             m.bytes()
         );
     }
-    assert!(above > 0, "no leaf above 16 fragments (the D1 case)");
+    assert!(above > 0, "no leaf above 16 fragments");
     assert!(
         bad.is_empty(),
-        "§5 bench round 3, ruling D1: {} leaves hold more than their columns (a fence); the \
+        "{} leaves hold more than their columns (a fence); the \
          first: {}",
         bad.len(),
         bad[0]
@@ -594,7 +587,7 @@ fn leaf_charge_is_its_columns() {
 }
 
 // ---------------------------------------------------------------------------
-// Review 1, M1: `merge` is bounded
+// `merge` is bounded
 
 /// What `merge`'s `limit_bytes` is compared with: the output's columns.
 fn column_bytes(t: &range_del::Totals) -> u64 {
@@ -618,8 +611,8 @@ fn split_lists(seed: u64, k: usize) -> Vec<FragList> {
     groups.iter().map(|g| build_by_insert(g)).collect()
 }
 
-/// M1: `merged_totals` is a counting pass that allocates nothing: over
-/// the oracle's cases split into 1 to 8 lists, and over the blow-up case.
+/// `merged_totals` is a counting pass that allocates nothing: over the
+/// oracle's cases split into 1 to 8 lists, and over the blow-up case.
 #[test]
 fn merged_totals_allocates_nothing() {
     for seed in 0..8u64 {
@@ -638,10 +631,9 @@ fn merged_totals_allocates_nothing() {
     assert_eq!(a, 0, "blow-up: merged_totals made {a} allocations ({t:?})");
 }
 
-/// M1: `merge` counts before it allocates, so a refusal allocates
-/// nothing: the blow-up at a small limit, and the oracle's cases one byte
-/// under their output's columns (also with one input, whose output is a
-/// copy).
+/// `merge` counts before it allocates, so a refusal allocates nothing: the
+/// blow-up at a small limit, and the oracle's cases one byte under their
+/// output's columns (also with one input, whose output is a copy).
 #[test]
 fn merge_allocates_nothing_when_it_refuses() {
     let (x, y) = rdel_util::blowup(2000, 2000);
@@ -679,7 +671,7 @@ fn merge_allocates_nothing_when_it_refuses() {
 }
 
 // ---------------------------------------------------------------------------
-// Review 2: the many-input path (more than 32 inputs, `Search` not `Walk`)
+// The many-input path (more than 32 inputs, `Search` not `Walk`)
 
 /// `n` lists of 20 fragments each (so each has a fence), interleaved:
 /// list `j`'s fragment `i` is `[k(100i + j), k(100i + j + 50))`, with its
@@ -701,10 +693,10 @@ fn interleaved_lists(n: u64) -> Vec<FragList> {
         .collect()
 }
 
-/// Review 2: `merged_totals` and a refusing `merge` allocate nothing, and
-/// `merge` at the limit holds exactly the column bytes plus the fence,
-/// with the input counts around the 32-cursor boundary: 32 (the cursor
-/// walk), 33 and 40 (the per-input search).
+/// `merged_totals` and a refusing `merge` allocate nothing, and `merge` at the
+/// limit holds exactly the column bytes plus the fence, with the input counts
+/// around the 32-cursor boundary: 32 (the cursor walk), 33 and 40 (the
+/// per-input search).
 #[test]
 fn many_inputs_merge_allocates_nothing_when_it_refuses() {
     for n in [32u64, 33, 40] {

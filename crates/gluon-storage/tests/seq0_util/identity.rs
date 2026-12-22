@@ -1,25 +1,22 @@
-//! Slice 060 §0 item 5: the engine-level script of `lean_off_identity`,
-//! shared with `seq0_canary` (the `Seq0IgnoresOption` canary must fail
+//! The engine-level script of `lean_off_identity`, shared with `seq0_canary`
+//! (the `Seq0IgnoresOption` canary must fail
 //! [`engine_identity_with_lean_off`]).
 //!
 //! A fixed script on a `SimFs` (puts of values from 0 to 2,000 bytes,
-//! overwrites, deletes, a range delete, three flushes, then `compact_all`
-//! into the bottom with no snapshot held). With `lean_pages` false it must
-//! leave every bottom entry with its original seq (none is 0), no key page
-//! with `NO_VEND`, and every table file byte-identical to what the same
-//! script writes on `main`: [`MAIN_DIGESTS`] are the XXH3-64 (seed 0) of
-//! each table file, by table number, recorded by the red-commit author by
-//! running this script on `main` at the red commit's parent (`83986c6`),
-//! with the `lean_pages` line removed (the field does not exist there).
-//! With `lean_pages` true the digests must differ.
+//! overwrites, deletes, a range delete, three flushes, then `compact_all` into
+//! the bottom with no snapshot held). With `lean_pages` false it must leave
+//! every bottom entry with its original seq (none is 0), no key page with
+//! `NO_VEND`, and every table file byte-identical to what the same script
+//! wrote before `lean_pages` existed: [`MAIN_DIGESTS`] are the XXH3-64 (seed
+//! 0) of each table file, by table number, recorded then. With `lean_pages`
+//! true the digests must differ.
 
 use super::*;
 
 /// `(table number, XXH3-64 seed 0 of the whole file)` of every live table
-/// after the script on `main` (`83986c6`), in table-number order: two L1
-/// tables of 145 and 67 entries. The script, [`opts`], [`key`] and [`val`]
-/// are frozen with them: a change to any of them needs the digests
-/// recorded again on `main`.
+/// after the script, in table-number order: two L1 tables of 145 and 67
+/// entries. Do not change the script, [`opts`], [`key`] or [`val`]: the
+/// digests hold for them only.
 pub const MAIN_DIGESTS: &[(u64, u64)] =
     &[(0x9, 0xe7f8_d0bd_bea7_7be7), (0xa, 0x8f5a_ee88_db37_173b)];
 
@@ -88,7 +85,7 @@ pub fn digests(s: &Store) -> Vec<(u64, u64)> {
     out
 }
 
-/// §0 item 5, engine level, `lean_pages` false.
+/// The script with `lean_pages` false writes the recorded bytes.
 pub fn engine_identity_with_lean_off() {
     let (s, got) = run_script(false);
     let ts = s.tables();
@@ -119,19 +116,19 @@ pub fn engine_identity_with_lean_off() {
     s.check_reads(&[], &[key(999)], "lean off");
     assert_eq!(
         got, MAIN_DIGESTS,
-        "lean off: table files differ from main's (83986c6); got {got:#x?}"
+        "lean off: table files differ from the recorded ones; got {got:#x?}"
     );
 }
 
-/// §0 item 5's guard: with `lean_pages` true the same script writes other
-/// bytes (seqs zeroed, `NO_VEND` pages), so the identity test can fail.
+/// With `lean_pages` true the same script writes other bytes (seqs zeroed,
+/// `NO_VEND` pages), so the identity test can fail.
 pub fn engine_lean_on_differs() {
     let (s, got) = run_script(true);
     assert!(!MAIN_DIGESTS.is_empty(), "test bug: no digest recorded");
     for (n, d) in &got {
         assert!(
             !MAIN_DIGESTS.iter().any(|(_, md)| md == d),
-            "lean on: table {n} is byte-identical to one of main's (got {got:#x?})"
+            "lean on: table {n} is byte-identical to a recorded one (got {got:#x?})"
         );
     }
     let ts = s.tables();

@@ -1,5 +1,5 @@
-//! Slice 014 (WAL parity), requirement 5: `SimFs` models the three states a
-//! written byte can be in (`fs::WritableFile`):
+//! `SimFs` models the three states a written byte can be in
+//! (`fs::WritableFile`):
 //!
 //! 1. **in the process**: appended, not yet flushed. A process crash loses
 //!    it, and other readers of the file do not see it;
@@ -8,10 +8,9 @@
 //! 3. **durable**: synced. Both crashes keep it.
 //!
 //! One `flush` is one OS write: what it hands over survives a power loss
-//! whole, is lost, or tears by 512-byte sector, as one append did before.
+//! whole, is lost, or tears by 512-byte sector.
 //!
-//! Two more rules, which existing tests written against the old model
-//! (where `append` reached the OS) need:
+//! Two more rules, which other tests need:
 //!
 //! - A power cut scheduled on a `flush` or `sync` strikes after the
 //!   hand-over: the call fails and its bytes are an unsynced write
@@ -22,11 +21,9 @@
 //!   `process_crash_inside_create_then_power_loss`, appends a header, drops
 //!   the file and reads the header back). The engine never relies on it.
 //!
-//! `append` stays a mutating operation (a power cut fails it), as before.
+//! `append` stays a mutating operation (a power cut fails it).
 //!
-//! The model is specified here, through the public `SimFs` API only. Before
-//! slice 014 every `append` went straight to the OS (state 2), so the tests
-//! that need state 1 fail with a wrong result.
+//! The model is specified here, through the public `SimFs` API only.
 
 use std::path::Path;
 
@@ -243,10 +240,10 @@ fn three_states_in_one_file() {
 /// are two writes, which a power loss may keep out of order (the control,
 /// which shows that the seeds are enough to see the difference).
 ///
-/// The control's two flushes sit in different 512-byte sectors: a sector
-/// keeps a prefix of its own write history (a device writes the page-cache
-/// sector whole, slice 031 M1), so "b without a" inside one sector cannot
-/// happen, while sector 1 surviving without sector 0 can.
+/// The control's two flushes sit in different 512-byte sectors: a sector keeps
+/// a prefix of its own write history (a device writes the page-cache sector
+/// whole), so "b without a" inside one sector cannot happen, while sector 1
+/// surviving without sector 0 can.
 #[test]
 fn one_flush_is_one_os_write() {
     let a = [b'a'; 10];
@@ -381,8 +378,9 @@ fn after_the_power_is_off_nothing_is_handed_over() {
 
 /// Dropping a writer hands what it still holds to the OS (best effort, as
 /// `std::io::BufWriter` does), without making it durable. The engine never
-/// relies on it; slice 007's `process_crash_inside_create_then_power_loss`
-/// does (`append`, then `drop`, then the bytes are read back).
+/// relies on it; `wal_decisions.rs`'s
+/// `process_crash_inside_create_then_power_loss` does (`append`, then `drop`,
+/// then the bytes are read back).
 #[test]
 fn dropping_a_writer_hands_its_bytes_to_the_os() {
     let fs = durable_db();
@@ -445,7 +443,7 @@ fn a_writer_of_a_crashed_process_hands_nothing_to_the_image() {
 
 /// A failed sync still hands the bytes to the OS (the `write(2)` succeeded,
 /// the `fsync` did not): readers and a process crash see them, and a power
-/// loss loses them for good (slice 001's 13c model).
+/// loss loses them for good.
 #[test]
 fn a_failed_sync_hands_over_and_loses_the_bytes() {
     let fs = durable_db();

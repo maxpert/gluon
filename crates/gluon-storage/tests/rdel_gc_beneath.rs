@@ -1,11 +1,12 @@
-//! Slice 049e §5.2 (design 05
-//! §6.4): "nothing beneath" and the floor drop of §2.2 and §2.3. Each case
-//! is one triggered pick over a hand-built store (`cases::pick_opts`):
-//! the outputs' sections equal `clip(canonical(prune(M, oldest,
-//! nothing_beneath)))`, computed from the manifest's deeper tables'
-//! extended bounds; the outputs' versions equal §2.1's kept set; the GC
-//! counters rise by the expected counts; every read path equals the model,
-//! and again after a reopen.
+//! A compaction drops a fragment's floor (its newest sequence at or below
+//! `oldest`) only when no deeper table meets the fragment's range: "nothing
+//! beneath". Each case is one triggered pick over a hand-built store
+//! (`cases::pick_opts`): the outputs' sections equal `clip(canonical(prune(M,
+//! oldest, nothing_beneath)))`, with `M` the merge of the inputs' lists,
+//! computed from the manifest's deeper tables' extended bounds; the outputs'
+//! versions equal the kept set (`rdel_gc_util::kept_set`); the GC counters
+//! rise by the expected counts; every read path equals the model, and again
+//! after a reopen.
 //!
 //! - `floor_kept_with_data_beneath_L1/L2/L3` (L2: the
 //!   `DropWithDataBeneath` case), each then `compact_all` to the bottom;

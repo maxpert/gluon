@@ -1,19 +1,17 @@
-//! Slice 059c re-review 9 (§27 (b)),
-//! the implementer's pin beside `repair_review10_marker.rs`: a floor marker
-//! is ignored only while a live manifest reads with its `log_number` below
-//! the marked segment. With the manifest really lost (no `CURRENT`), every
-//! marker still counts.
+//! A floor marker is ignored only while a live manifest reads with its
+//! `log_number` below the marked segment. With the manifest really lost (no
+//! `CURRENT`), every marker still counts. (`repair_review10_marker.rs` has the
+//! cases with a live manifest.)
 //!
-//! [`a_marker_counts_when_no_manifest_reads`]: `repair_review9_marker`
-//! test 2's store and steps (a committed `rebuild_manifest` repair whose
-//! floor segment `w` is marked, an open with 100 synced `xx` puts, a crash,
-//! the old segments after the damaged one put back into `wal/`), then
-//! `CURRENT` removed, then a repair of each kind (`rebuild_manifest` and
-//! the plain manifest-lost one). No `yy` key comes back across the marked
-//! link and every `xx` key reads. Its mutant is §27 (b)'s filter made to
-//! drop every marker when no manifest reads
-//! (`live_floor.is_some_and(|f| w <= f)`): the replay then crosses the link
-//! and merges the `yy` records.
+//! [`a_marker_counts_when_no_manifest_reads`]: the store and steps of
+//! `repair_review9_marker::a_marked_link_is_never_crossed_after_the_commit` (a
+//! committed `rebuild_manifest` repair whose floor segment `w` is marked, an
+//! open with 100 synced `xx` puts, a crash, the old segments after the damaged
+//! one put back into `wal/`), then `CURRENT` removed, then a repair of each
+//! kind (`rebuild_manifest` and the plain manifest-lost one). No `yy` key
+//! comes back across the marked link and every `xx` key reads. If repair
+//! dropped every marker when no manifest reads (`live_floor.is_some_and(|f| w
+//! <= f)`), the replay would cross the link and merge the `yy` records.
 
 mod audit_util;
 mod bg_util;
@@ -194,7 +192,7 @@ fn a_marker_counts_when_no_manifest_reads() {
             failed.push(format!(
                 "{ctx}: yy {y} (after the first rebuild {yy1}), xx {x}/{PUTS_X} read (merged \
                  {}, bytes_lost {}): with no manifest that reads, the marker of {w:#x} must \
-                 stop the replay at the link into it (§27 (b))",
+                 stop the replay at the link into it",
                 r2.wal.records_merged, r2.wal.bytes_lost
             ));
         }

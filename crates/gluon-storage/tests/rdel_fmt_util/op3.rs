@@ -1,5 +1,5 @@
-//! The reference encoder of batch bodies with op 3 (design 05 §2.1),
-//! written from the spec and independent of `batch.rs`.
+//! The reference encoder of batch bodies with op 3, a range delete (FORMAT.md
+//! section 4.3), independent of `batch.rs`.
 //!
 //! ```text
 //! u32 op_count, then per op:

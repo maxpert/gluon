@@ -1,12 +1,12 @@
-//! Slice 059c §4 test 2: repair after
-//! slice 059b's online isolation ("isolate online, repair offline").
+//! Repair after online isolation: a running store isolates a damaged table,
+//! and repair then fixes it offline.
 //!
-//! The store is slice 059b's review-1 store (`isolate_review1_util`: 4,000
-//! keys in several L1 tables, `Inline`, L0 triggers 2 and 4) with one key
-//! page of the middle L1 table rotted at rest. Writes and flushes go on
-//! until L0 is at its stop trigger and a write is refused with the §2.4
-//! `Corruption` (the L0 pick includes the isolated table). Then the store
-//! is closed, repaired and reopened with the same options:
+//! The store is the one of `isolate_review1_util`: 4,000 keys in several L1
+//! tables, `Inline`, L0 triggers 2 and 4, with one key page of the middle L1
+//! table rotted at rest. Writes and flushes go on until L0 is at its stop
+//! trigger and a write is refused with `Corruption` (the L0 pick includes the
+//! isolated table). Then the store is closed, repaired and reopened with the
+//! same options:
 //!
 //! - the report names the isolated table, with one lost key range holding
 //!   the rotted page's keys, and `lost()`;
@@ -56,7 +56,7 @@ fn write_batch(db: &Db, pairs: &[(u64, Vec<u8>)]) -> gluon_storage::Result<u64> 
 
 #[test]
 fn repair_after_isolation() {
-    guarded("059c test 2", body);
+    guarded("repair after isolation", body);
 }
 
 fn body() {
@@ -70,7 +70,10 @@ fn body() {
         .filter_map(|k| key_index(k))
         .collect();
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("059c test 2: {rot:?}: key page {p} of L1 table {}", t.name);
+    let ctx = format!(
+        "repair after isolation: {rot:?}: key page {p} of L1 table {}",
+        t.name
+    );
     let o = opts(Background::Inline);
 
     // Online: isolate, then reach the stop trigger.

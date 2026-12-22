@@ -1,7 +1,7 @@
-//! The reference encoder of manifest tag 8 `AddTable3` (design 05 §2.4),
-//! written from the spec and independent of `manifest.rs`. Self-contained
-//! (it uses only `gluon_storage::manifest::TableMeta`), so that
-//! `g3b_format.rs` and `manifest_crash.rs` can include it with `#[path]`.
+//! The reference encoder of manifest tag 8, `AddTable3` (`AddTableRd` in
+//! FORMAT.md section 3.3), independent of `manifest.rs`. Self-contained (it
+//! uses only `gluon_storage::manifest::TableMeta`), so that `g3b_format.rs`
+//! and `manifest_crash.rs` can include it with `#[path]`.
 //!
 //! ```text
 //! u8 tag = 8, then tag 7's fields in tag 7's order:

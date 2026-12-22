@@ -1,7 +1,7 @@
-//! The named tests of §4.8: each passes with nothing planted and must fail
-//! with its canary planted (`tests/rdel_fmt_canary.rs`). The normal test
-//! files call them too. (`charge_before_section_allocation` needs the
-//! counting allocator, so it lives in `rdel_fmt_util/alloc.rs`.)
+//! The named tests: each passes with nothing planted and must fail with its
+//! canary planted (`tests/rdel_fmt_canary.rs`). The normal test files call
+//! them too. (`charge_before_section_allocation` needs the counting allocator,
+//! so it lives in `rdel_fmt_util/alloc.rs`.)
 
 use gluon_storage::Error;
 use gluon_storage::fs::SimFs;
@@ -56,10 +56,10 @@ pub fn table_open_is_corruption(t: &RdTable, what: &str) {
     }
 }
 
-/// §4.5, stream: touching fragments with equal lists (a list that is not
-/// canonical, written with valid checksums) are `Corruption` at open,
-/// with entries and entry-free. The control (touching, different lists)
-/// opens and decodes to its list.
+/// Touching fragments with equal lists (a list that is not canonical, written
+/// with valid checksums) are `Corruption` at open, with entries and
+/// entry-free. The control (touching, different lists) opens and decodes to
+/// its list.
 pub fn stream_touching_equal_lists() {
     let good = vec![
         fr(b"a", Some(b"b"), &[5]),
@@ -162,10 +162,9 @@ pub fn engine_refuses(fs: &SimFs, level: u8, what: &str) {
     }
 }
 
-/// §4.5, rule 12 (`manifest_bounds_disagree`): a tag 8 record whose
-/// extended `smallest`, `largest` or `bound_flags` disagrees with the
-/// table, each in turn, at L0 and at L1. The control (the record the
-/// table derives) opens and reads.
+/// A tag 8 record whose extended `smallest`, `largest` or `bound_flags`
+/// disagrees with the table, each in turn, at L0 and at L1. The control (the
+/// record the table derives) opens and reads.
 pub fn manifest_bounds_disagree() {
     let (fs0, ident) = store::base_store();
     let t = bounds_fixture(&ident);
@@ -234,11 +233,10 @@ pub fn tombstone_only(ident: &gluon_storage::manifest::Identity, number: u64) ->
     )
 }
 
-/// §4.4 (`tombstone_only_table_holds_last_seq`): an entry-free tag 8
-/// table whose `rd_max_seq` (500) is the manifest's last sequence, with no
-/// WAL, opens (read-write and read-only), and the next write gets 501.
-/// With `rd_max_seq` above every last sequence (manifest 400, a WAL whose
-/// tail starts at 401), the open is `Corruption` naming the table.
+/// An entry-free tag 8 table whose `rd_max_seq` (500) is the manifest's last
+/// sequence, with no WAL, opens (read-write and read-only), and the next write
+/// gets 501. With `rd_max_seq` above every last sequence (manifest 400, a WAL
+/// whose tail starts at 401), the open is `Corruption` naming the table.
 pub fn tombstone_only_table_holds_last_seq() {
     let (fs0, ident) = store::base_store();
     let number = 0x4242;

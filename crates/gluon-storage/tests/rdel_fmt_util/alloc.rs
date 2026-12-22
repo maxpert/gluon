@@ -1,9 +1,8 @@
-//! Slice 049a §4.3: a counting `GlobalAlloc` (per thread, forwarding to
-//! `System`) and the allocation tests that need it, among them the named
-//! test `charge_before_section_allocation` of the `RdChargeAfterDecode`
-//! canary. Included with `#[path]` by `rdel_fmt_alloc.rs` and
-//! `rdel_fmt_canary.rs` only, since it installs the binary's global
-//! allocator.
+//! A counting `GlobalAlloc` (per thread, forwarding to `System`) and the
+//! allocation tests that need it, among them the named test
+//! `charge_before_section_allocation` of the `RdChargeAfterDecode` canary.
+//! Included with `#[path]` by `rdel_fmt_alloc.rs` and `rdel_fmt_canary.rs`
+//! only, since it installs the binary's global allocator.
 
 #![allow(dead_code)]
 
@@ -138,14 +137,13 @@ pub fn open_counted(t: &RdTable) -> OpenAllocs {
     }
 }
 
-/// §4.3 (`charge_before_section_allocation`): inside `open_charged`'s
-/// `before_meta`, `implied_bytes` already includes `column_bytes` of the
-/// footer's totals, and no byte of the list has been allocated (the open
-/// allocated less than the list's columns, and nothing as large as its key
-/// block); after `before_meta`, the open allocates at most the section's
-/// raw pages, `memory_bytes` (the columns and the fence), the list's `Arc`
-/// block and one transient as large as the fence more than the same table
-/// without a section. With entries and entry-free.
+/// Inside `open_charged`'s `before_meta`, `implied_bytes` already includes
+/// `column_bytes` of the footer's totals, and no byte of the list has been
+/// allocated (the open allocated less than the list's columns, and nothing as
+/// large as its key block); after `before_meta`, the open allocates at most
+/// the section's raw pages, `memory_bytes` (the columns and the fence), the
+/// list's `Arc` block and one transient as large as the fence more than the
+/// same table without a section. With entries and entry-free.
 pub fn charge_before_section_allocation() {
     let frags = big_list();
     for model in [m50(), Model::default()] {
@@ -215,10 +213,10 @@ pub fn charge_before_section_allocation() {
     }
 }
 
-/// §4.3: a one-page section whose footer claims the largest totals rule 3
-/// allows (each field at its maximum in turn, the combined bound kept)
-/// fails with at most 64 KiB plus the section's bytes allocated during the
-/// open. The stream holds one real fragment.
+/// A one-page section whose footer claims the largest totals its page allows
+/// (each field at its maximum in turn, the combined bound kept) fails with at
+/// most 64 KiB plus the section's bytes allocated during the open. The stream
+/// holds one real fragment.
 pub fn hostile_totals_cannot_size_an_allocation() {
     let real = vec![fr(b"a", Some(b"b"), &[7])];
     let s = stream(&real);
@@ -237,7 +235,7 @@ pub fn hostile_totals_cannot_size_an_allocation() {
             u64::from(fragments) * 11 <= cap
                 && u64::from(seqs) * 8 <= cap
                 && key_bytes + 8 * u64::from(seqs) + 3 * u64::from(fragments) <= cap,
-            "fixture: {what} breaks rule 3"
+            "fixture: {what} breaks the bounds on the totals"
         );
         let rd = FooterRd {
             fragments,

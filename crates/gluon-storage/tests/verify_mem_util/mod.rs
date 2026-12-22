@@ -1,8 +1,7 @@
-//! Shared support for slice 059's review 1 regression tests
-//! (§8: M1, M2, L2, L3):
-//! [`WatchFs`], a test-side `Fs` wrapper that sees every read a verify
-//! makes, with the I/O class of the thread that made it
-//! (`fs::gate::current_class`), and samples the store's background charge
+//! Shared support for the tests of what a verify reads and charges:
+//! [`WatchFs`], a test-side `Fs` wrapper that sees every read a verify makes,
+//! with the I/O class of the thread that made it (`fs::gate::current_class`),
+//! and samples the store's background charge
 //! (`Db::memory_usage().background.live`) before and after each read.
 //!
 //! # What "peak charge" means here
@@ -19,10 +18,10 @@
 //! running), so every sample is of the verify's own charges plus the
 //! background charge held before it ([`Observed::base`]).
 //!
-//! `named.rs` beside this file holds the regression tests the review 1
-//! canaries plant bugs under (`tests/verify_canary_review1.rs`). It also
-//! needs `verify_util`, so a test file that uses it includes it with
-//! `#[path = "verify_mem_util/named.rs"] mod review1_named;`.
+//! `named.rs` beside this file holds the tests that the canaries of
+//! `tests/verify_canary_review1.rs` plant bugs under. It also needs
+//! `verify_util`, so a test file that uses it includes it with `#[path =
+//! "verify_mem_util/named.rs"] mod review1_named;`.
 
 #![allow(dead_code)]
 

@@ -1,36 +1,34 @@
-//! Slice 059c re-review 8 (§25), the
-//! implementer's tests beside `repair_review9_floor.rs`. They pin the M1
-//! mechanism (the link open crosses, and the floor marker) and M2's retry,
-//! which `repair_review9_floor.rs` leaves to the implementer.
+//! How repair keeps the old store opening and its lost records lost: the link
+//! that open crosses, the floor marker that stops a replay there, and the
+//! retry after a segment boundary. (`repair_review9_floor.rs` checks the
+//! visible outcomes.)
 //!
-//! 1. [`failed_rebuild_with_live_records_keeps_the_old_store_opening`] (M1)
-//!    on the `rv9_b` store (1,000 synced `yy` puts in the live WAL, a chain stop
-//!    below the manifest floor). After a `rebuild_manifest` repair fails
-//!    before its commit, strict and lenient opens read what they read
-//!    before, `yy` keys included. With the new floor segment's `first_seq`
-//!    at the repair's `last_seq + 1` (below the old tail's next seq) open
-//!    would fail the seq check across the link; and the failed run leaves
-//!    no floor marker behind.
-//! 2. [`a_marked_link_is_never_crossed_after_the_commit`] (M1) on the same store:
-//!    a committed `rebuild_manifest` repair (which loses the `yy` records:
-//!    its chain stops below the floor), an open with 100 synced `xx` puts,
-//!    a crash, then subsets of the old segments put back into `wal/` (as
+//! 1. [`failed_rebuild_with_live_records_keeps_the_old_store_opening`] on a
+//!    store with 1,000 synced `yy` puts in the live WAL and a chain stop below
+//!    the manifest floor. After a `rebuild_manifest` repair fails before its
+//!    commit, strict and lenient opens read what they read before, `yy` keys
+//!    included. With the new floor segment's `first_seq` at the repair's
+//!    `last_seq + 1` (below the old tail's next seq) open would fail the seq
+//!    check across the link, so repair raises `last_seq` to the old tail's
+//!    seq; and the failed run leaves no floor marker behind.
+//! 2. [`a_marked_link_is_never_crossed_after_the_commit`] on the same store: a
+//!    committed `rebuild_manifest` repair (which loses the `yy` records: its
+//!    chain stops below the floor), an open with 100 synced `xx` puts, a
+//!    crash, then subsets of the old segments put back into `wal/` (as
 //!    removals that did not survive would leave them), then a second
 //!    `rebuild_manifest` repair. No `yy` key comes back, every fixture and
-//!    `zz` key reads as after the first repair, and every `xx` key reads
-//!    when the damaged segment is not among those put back. Its mutant is
-//!    the marker's creation in `repair` removed: the second repair then
-//!    crosses the link and merges the `yy` records. Test 1's mutant is the
-//!    raise of `last_seq` to the old tail's seq removed.
-//! 3. [`records_after_a_boundary_are_kept`] (M2): a middle segment at or
-//!    above the floor truncated, then a `rebuild_manifest` repair: every
-//!    `zz` key whose record lies in a segment after the truncated one
-//!    reads, and the loss before it is reported.
+//!    `zz` key reads as after the first repair, and every `xx` key reads when
+//!    the damaged segment is not among those put back. Without the marker the
+//!    second repair would cross the link and merge the `yy` records.
+//! 3. [`records_after_a_boundary_are_kept`]: a middle segment at or above the
+//!    floor truncated, then a `rebuild_manifest` repair: every `zz` key whose
+//!    record lies in a segment after the truncated one reads, and the loss
+//!    before it is reported.
 //!
 //! With the whole old chain from the damaged segment up put back (test 2's
-//! last subset), the second repair stops at the damaged record before the
-//! link and the `xx` records are lost (a residual of the module docs); the
-//! test checks only that nothing is resurrected there.
+//! last subset), the second repair stops at the damaged record before the link
+//! and the `xx` records are lost (a known limit); the test checks only that
+//! nothing is resurrected there.
 
 mod audit_util;
 mod bg_util;
@@ -99,8 +97,8 @@ fn present(db: &Db, n: u64, k: fn(u64) -> Vec<u8>, want: &[u8], ctx: &str) -> us
         .count()
 }
 
-/// `repair_review9_floor.rs`'s `lingering` (the reviewer's fixed form),
-/// returning also the name of the damaged below-floor segment.
+/// As `repair_review9_floor.rs`'s `lingering`, returning also the name of the
+/// damaged below-floor segment.
 fn lingering(puts: u64) -> (SimFs, String) {
     let fs = wal_store();
     let mut o = opts();
@@ -381,7 +379,7 @@ fn records_after_a_boundary_are_kept() {
     assert!(
         missing.is_empty(),
         "{ctx}: {} of {} zz keys whose records lie after the truncated segment {name} do not \
-         read (first {:?}; §25 M2: records on segments after a boundary are kept)",
+         read (first {:?}; records on segments after a boundary are kept)",
         missing.len(),
         after.len(),
         &missing[..missing.len().min(4)]

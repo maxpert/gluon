@@ -1,22 +1,10 @@
-//! Slice 060 §4.1:
-//! sequence numbers zeroed at the bottom level (change (a), rule §2.1),
-//! end to end on `SimFs`, with `Options::lean_pages` set. The rule and the
-//! interface are in `seq0_util/mod.rs`; the cases in `seq0_util/cases.rs`.
+//! Sequence numbers zeroed at the bottom level, end to end on `SimFs`, with
+//! `Options::lean_pages` set. The rule and the interface are in
+//! `seq0_util/mod.rs`; the cases in `seq0_util/cases.rs`.
 //!
-//! Every case is red at the red commit: `lean_pages` exists but nothing
-//! reads it, so nothing is zeroed and the bottom's stored seqs (or the
-//! `NO_VEND` layout, or the entry cache's `vseq`) differ from the rule's.
-//! 4.1.9 and 4.1.10 also hold the reads to the model, which they may meet
-//! already: their red part is the zeroing they check first.
-//!
-//! Review round 1 adds `r1_*`: finding 1 (repair copies zeroed entries
-//! with no original bound) is red on the round-1 code; finding 2 (a
-//! re-compaction of zeroed inputs keeps the inputs' bound) is a guard,
-//! green on it, that fails when `zero_bound` is lost.
-//!
-//! Seeds: 4.1.1 runs `0..GLUON_SEQ0_SEEDS` (default 4), or the one seed
-//! `GLUON_SEQ0_SEED`. Run:
-//! `cargo test -p gluon-storage --release --test seq0_compaction`.
+//! Seeds: the first test runs `0..GLUON_SEQ0_SEEDS` (default 4), or the one
+//! seed `GLUON_SEQ0_SEED`. Run: `cargo test -p gluon-storage --release --test
+//! seq0_compaction`.
 
 mod g1_util;
 mod g2_util;
@@ -111,33 +99,33 @@ fn s4_1_11_rdel_gc_over_zeroed_tables_keeps_and_drops_the_same() {
     cases::gc_interplay();
 }
 
-// ──────────────────── Review round 1 (R2 (i)) ────────────────────
+// ──────────────────── a table's `max_seq` after zeroing ────────────────────
 
-/// Finding 1 (red): repair over a zeroed store, manifest intact, then the
-/// WAL lost: each table's `max_seq` still bounds its original seqs and the
-/// open passes F2.
+/// Repair over a zeroed store, manifest intact, then the WAL lost: each
+/// table's `max_seq` still bounds its original seqs, so the open finds a table
+/// that holds the manifest's last seq.
 #[test]
 fn r1_f1_repair_keeps_the_original_bound_manifest_intact() {
     cases::repair_keeps_the_original_bound(false);
 }
 
-/// Finding 1 (red), the manifest-lost path (`rebuild_manifest`).
+/// The same with the manifest rebuilt (`rebuild_manifest`).
 #[test]
 fn r1_f1_repair_keeps_the_original_bound_manifest_rebuilt() {
     cases::repair_keeps_the_original_bound(true);
 }
 
-/// Finding 2 (a guard): a zeroed bottom compacted again into several
-/// outputs, no newer write: each output's `max_seq` bounds its originals,
-/// and F2 passes after the WAL is lost.
+/// A zeroed bottom compacted again into several outputs, no newer write: each
+/// output's `max_seq` bounds its originals, and the store still opens after
+/// the WAL is lost.
 #[test]
 fn r1_f2_recompaction_of_zeroed_inputs_keeps_the_bound() {
     cases::recompaction_keeps_the_zero_bound();
 }
 
-// ───────────────────────────── 4.1.12 ─────────────────────────────
+// ───────────────────────────── pages at `seq_w` 0 ─────────────────────────────
 
-/// 4.1.12: pages of `n` > 1 entries at `seq_w` 0.
+/// Pages of `n` > 1 entries at `seq_w` 0.
 mod pages {
     use crate::g1_util::*;
     use crate::g2_util::*;

@@ -1,18 +1,18 @@
-//! Slice 059 §3 tests 3 and 4.
+//! Damage in each region of a store, and what `verify` reports for it.
 //!
-//! - **Test 3:** one flip per region, each detected with the right kind and
+//! - **Flips:** one flip per region, each detected with the right kind and
 //!   file (`verify_util::named`; the region names the format lacks are
 //!   mapped in `verify_util`'s module docs); a WAL record before the synced
 //!   end; a manifest-named table missing or truncated; many flips in many
 //!   tables, every one reported; `problems_total` past the 1,000 cap.
-//! - **Test 4:** semantic edits with valid checksums: a key page resealed
+//! - **Semantic edits** with valid checksums: a key page resealed
 //!   after a structural edit (`Structure`), two key pages swapped and
 //!   resealed (`Structure` or `Order`), and a footer that is not its
 //!   manifest record's (`Bounds`).
-//! - **Slice RPR-1:** a forged manifest whose bounds or entry count are not
-//!   the table's, or that puts an L0 table in L1 between two tables whose
-//!   keys it overlaps, is refused at open. No forged record can reach
-//!   verify's `LevelOverlap` any more.
+//! - **Forged manifests:** one whose bounds or entry count are not the
+//!   table's, or that puts an L0 table in L1 between two tables whose keys it
+//!   overlaps, is refused at open. No forged record can reach verify's
+//!   `LevelOverlap`.
 //!
 //! Open refuses a manifest whose L1+ bounds overlap (`check_version`), and
 //! refuses a missing or short table (it reads every table's tail), so the
@@ -32,7 +32,7 @@ use verify_util::{
     show, sim_tables, state, table_where, verify,
 };
 
-// ───────────────────────────── test 3 ─────────────────────────────
+// ───────────────────────────── flips ─────────────────────────────
 
 #[test]
 fn flip_in_a_key_page() {
@@ -148,7 +148,7 @@ fn many_pages_store() -> (gluon_storage::fs::SimFs, Options) {
     (fs, o)
 }
 
-/// Test 3: one flipped byte in every key page of every table (more than
+/// One flipped byte in every key page of every table (more than
 /// 1,000): `problems` holds exactly 1,000, `problems_total` counts every
 /// one.
 #[test]
@@ -190,14 +190,14 @@ fn problems_total_counts_past_the_cap() {
     );
 }
 
-// ───────────────────────────── test 4 ─────────────────────────────
+// ───────────────────────────── semantic edits ─────────────────────────────
 
 fn le16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-/// Offset of entry `i`'s `kend` in a key page (design 04 §1.3: group
-/// `i / 16`, column `+0x50`).
+/// Offset of entry `i`'s `kend` in a key page (group `i / 16`, column
+/// `+0x50`).
 fn kend_at(i: usize) -> usize {
     0x80 + 128 * (i / 16) + 0x50 + 2 * (i % 16)
 }
@@ -230,7 +230,7 @@ fn assert_semantic(
     );
 }
 
-/// Test 4: a key page whose last `kend` points one past its key heap,
+/// A key page whose last `kend` points one past its key heap,
 /// resealed: `Structure`, never `Checksum`.
 #[test]
 fn resealed_structural_edit_is_structure() {
@@ -264,7 +264,7 @@ fn resealed_structural_edit_is_structure() {
     );
 }
 
-/// Test 4: two adjacent key pages (no run pages) swapped, each with its own
+/// Two adjacent key pages (no run pages) swapped, each with its own
 /// `page_no` and checksum: keys out of order across pages, and pages that
 /// disagree with index level 0. `Order` or `Structure`, never `Checksum`.
 #[test]
@@ -314,8 +314,8 @@ fn plain_deep(st: &gluon_storage::manifest::VersionState) -> (usize, usize) {
         .expect("test bug: no L1+ table without range tombstones")
 }
 
-/// Slice RPR-1: the load compares a table's record with its footer, so a
-/// store with a forged one does not open.
+/// The load compares a table's record with its footer, so a store with a
+/// forged one does not open.
 #[track_caller]
 fn assert_refused(fs: &gluon_storage::fs::SimFs, what: &str) {
     let r = verify_util::open(fs, opts());
@@ -326,9 +326,8 @@ fn assert_refused(fs: &gluon_storage::fs::SimFs, what: &str) {
     );
 }
 
-/// Test 4: a table's footer, rewritten under the open store, has a higher
-/// `max_seq` than the manifest records: `Bounds`, for that table only.
-/// Before slice RPR-1 the manifest was forged, with one more entry.
+/// A table's footer, rewritten under the open store, has a higher `max_seq`
+/// than the manifest records: `Bounds`, for that table only.
 #[test]
 fn footer_max_seq_past_the_record_is_bounds() {
     let fs = fresh();
@@ -381,10 +380,10 @@ fn manifest_smallest_is_refused_at_open() {
     assert_refused(&fs, "manifest smallest lowered");
 }
 
-/// Test 4: a forged manifest moves the L0 table without range tombstones
-/// (keys 4,000..4,400) into the deepest level, between two tables, under
-/// manifest bounds that fit the gap; its real keys overlap a neighbour's.
-/// Before slice RPR-1 it opened, and verify reported `LevelOverlap`.
+/// A forged manifest that moves the L0 table without range tombstones (keys
+/// 4,000..4,400) into the deepest level, between two tables, under manifest
+/// bounds that fit the gap, while its real keys overlap a neighbour's, is
+/// refused at open.
 #[test]
 fn forged_level_overlap_is_refused_at_open() {
     let fs = fresh();

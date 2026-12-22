@@ -1,4 +1,4 @@
-//! Slice 059c §4 test 4: the WAL.
+//! Repair and the WAL.
 //!
 //! - Unflushed acknowledged writes (synced, in the live WAL only) survive
 //!   the repair, `wal.records_merged` counts the live chain's records, and

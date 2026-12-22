@@ -1,9 +1,9 @@
-//! Slice 049e §5.1 (design 05
-//! §6.3): the version drop of §2.1. A version `(k, p)` is dropped when
-//! `gc(k) > p`, tested before `DropRule::keep`; the kept set is
-//! `rdel_gc_util::kept_set`.
+//! A compaction drops the versions a range delete covers. A version `(k, p)`
+//! is dropped when `gc(k) > p`, where `gc(k)` is the newest range delete at or
+//! below `oldest` that holds `k`; this is tested before `DropRule::keep`. The
+//! kept set is `rdel_gc_util::kept_set`.
 //!
-//! - `gc_drops_covered_versions` (replaces 049d's `no_gc`, same fixture);
+//! - `gc_drops_covered_versions`;
 //! - `gc_keeps_versions_for_a_snapshot` (the `GcIgnoresOldest` case);
 //! - `gc_point_tombstones_and_values` (the `GcAfterFloorDrop` case);
 //! - `gc_same_key_mixed`.

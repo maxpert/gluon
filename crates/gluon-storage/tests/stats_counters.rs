@@ -1,4 +1,4 @@
-//! Slice OPS-2: the counters of [`Db::stats`] and [`Db::background_error`].
+//! The counters of [`Db::stats`] and [`Db::background_error`].
 //!
 //! Small deterministic workloads with exact values: each counter moves for
 //! its own cause, and the parts that must not move are compared whole. Time

@@ -1,22 +1,21 @@
-//! Slice 055, rulings on review 1 (§9 of the slice file).
+//! How S3-FIFO's ghost shares a shard's room with the other page classes.
 //!
-//! - **F1 and F3** (`meta_share_100_full_shard_*`): one shard sized for
-//!   pages (`sized_for`, so its ghost is allocated and charged at
-//!   creation), `meta_page_share` 100, 1,000 `Meta` inserts of
-//!   `PAGE_CHARGE`. Every insert is held (no bypass, the full shard
-//!   included), and after every insert the shard's entries' charge plus
-//!   its ghost's bytes fit its capacity. The shard sizes are the
-//!   reviewer's: 512 KiB (the h2h shard: `cap mod C` above the ghost's
-//!   bytes), 2 MiB and 242·C + 1,000 (`cap mod C` below them, where the
-//!   `Meta` list froze).
-//! - **F2, ruling R6** (`ghost_readmission_leaves_before_evictions`): a
-//!   key found in the ghost leaves it before the insert's evictions, so
-//!   the key the small queue evicts for that insert does not push the
-//!   ghost's oldest other key out of a ghost at its bound.
-//! - **Re-review, ruling §10.1** (`protected_insert_beside_full_meta_is_bypassed`):
-//!   with `Meta` holding all the room beside the ghost, a `Protected`
-//!   insert finds nothing to evict and is bypassed: `admit`'s room check
-//!   is what keeps the entries plus the ghost within the shard.
+//! - **`Meta` pages beside the ghost** (`meta_share_100_full_shard_*`): one
+//!   shard sized for pages (`sized_for`, so its ghost is allocated and charged
+//!   at creation), `meta_page_share` 100, 1,000 `Meta` inserts of
+//!   `PAGE_CHARGE`. Every insert is held (no bypass, the full shard included),
+//!   and after every insert the shard's entries' charge plus its ghost's bytes
+//!   fit its capacity. The shard sizes are 512 KiB (`cap mod C` above the
+//!   ghost's bytes), 2 MiB and 242·C + 1,000 (`cap mod C` below them).
+//! - **A readmission from the ghost**
+//!   (`ghost_readmission_leaves_before_evictions`): a key found in the ghost
+//!   leaves it before the insert's evictions, so the key the small queue
+//!   evicts for that insert does not push the ghost's oldest other key out of
+//!   a ghost at its bound.
+//! - **No room left** (`protected_insert_beside_full_meta_is_bypassed`): with
+//!   `Meta` holding all the room beside the ghost, a `Protected` insert finds
+//!   nothing to evict and is bypassed: `admit`'s room check is what keeps the
+//!   entries plus the ghost within the shard.
 //!
 //! Run: `cargo test -p gluon-storage --release --test s3fifo_review1`.
 
@@ -27,9 +26,9 @@ use gluon_storage::cache::{BlockCache, ENTRY_OVERHEAD, PAGE_CHARGE, Priority, S3
 /// One page entry's charge.
 const C: u64 = PAGE_CHARGE + ENTRY_OVERHEAD;
 
-/// The reviewer's F1 setup at shard capacity `cap`: asserts after each
-/// of 1,000 `Meta` inserts that the entries plus the ghost fit the
-/// shard, and that the insert was held.
+/// One shard of capacity `cap`: asserts after each of 1,000 `Meta` inserts
+/// that the entries plus the ghost fit the shard, and that the insert was
+/// held.
 fn meta_share_100(cap: u64) {
     let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 100, 100);
     assert_eq!(c.shards(), 1, "cap {cap}");
@@ -45,7 +44,7 @@ fn meta_share_100(cap: u64) {
         c.insert_with(f, 0, Arc::new(f), PAGE_CHARGE, Priority::Meta);
         let usage = c.shard_charges(0).usage;
         let st = c.s3fifo_stats(0);
-        // F3: the entries beside the ghost never exceed the shard.
+        // The entries beside the ghost never exceed the shard.
         assert!(
             usage + st.ghost_bytes <= shard_cap,
             "cap {cap} (cap mod C {}): after Meta insert {f}, entries {usage} B + ghost {} B \
@@ -54,7 +53,7 @@ fn meta_share_100(cap: u64) {
             st.ghost_bytes,
             c.meta_usage()
         );
-        // F1: the newest `Meta` page is held, the shard full or not.
+        // The newest `Meta` page is held, the shard full or not.
         assert_eq!(
             c.file_usage(f).0,
             1,
@@ -81,7 +80,7 @@ fn meta_share_100(cap: u64) {
 
 #[test]
 fn meta_share_100_full_shard_512k() {
-    // The h2h shard: cap mod C above the ghost's bytes.
+    // The recorded run's shard size: cap mod C above the ghost's bytes.
     meta_share_100(512 << 10);
 }
 
@@ -96,12 +95,12 @@ fn meta_share_100_full_shard_242c_plus_1000() {
     meta_share_100(242 * C + 1_000);
 }
 
-/// F2 (ruling R6). A one-shard sized cache of 64 pages, `Normal` inserts
-/// only, never hit: each eviction is small's head, its key to the ghost.
-/// Once the ghost is at its bound, readmitting its newest key `k` (which
-/// goes to main and evicts small's head into the ghost) keeps the ghost's
-/// oldest key `o`: `k` left the ghost before that eviction, so the ghost
-/// had room for the evicted key without dropping `o`.
+/// A one-shard sized cache of 64 pages, `Normal` inserts only, never hit: each
+/// eviction is small's head, its key to the ghost. Once the ghost is at its
+/// bound, readmitting its newest key `k` (which goes to main and evicts
+/// small's head into the ghost) keeps the ghost's oldest key `o`: `k` left the
+/// ghost before that eviction, so the ghost had room for the evicted key
+/// without dropping `o`.
 #[test]
 fn ghost_readmission_leaves_before_evictions() {
     let cap = 64 * C;
@@ -146,7 +145,7 @@ fn ghost_readmission_leaves_before_evictions() {
         c.s3fifo_place(1, small_head).is_none() && c.s3fifo_ghost_holds(1, small_head),
         "the insert evicted small's head {small_head} into the ghost"
     );
-    // R6: `k` left before that eviction, so the ghost (bound - 1 keys
+    // `k` left before that eviction, so the ghost (bound - 1 keys
     // then) took the evicted key without dropping its oldest.
     assert!(
         c.s3fifo_ghost_holds(1, o),
@@ -156,13 +155,12 @@ fn ghost_readmission_leaves_before_evictions() {
     assert_eq!(c.s3fifo_stats(0).ghost_entries, bound, "ghost keys");
 }
 
-/// Ruling §10.1 (the re-review's case). One shard sized for pages,
-/// `key_page_share` and `meta_page_share` 100, capacity 64·C + 500.
-/// `Meta` inserts of distinct keys fill `Meta` to its bound,
-/// `floor(min(meta_cap, cap - ghost) / C)·C`. A `Protected` insert then
+/// One shard sized for pages, `key_page_share` and `meta_page_share` 100,
+/// capacity 64·C + 500. `Meta` inserts of distinct keys fill `Meta` to its
+/// bound, `floor(min(meta_cap, cap - ghost) / C)·C`. A `Protected` insert then
 /// has nothing it may evict (no `Low`, no small or main entry, and only a
-/// `Meta` insert demotes), so the room check in `admit` must bypass it:
-/// it is not held, and the entries plus the ghost still fit the shard.
+/// `Meta` insert demotes), so the room check in `admit` must bypass it: it is
+/// not held, and the entries plus the ghost still fit the shard.
 #[test]
 fn protected_insert_beside_full_meta_is_bypassed() {
     let cap = 64 * C + 500;

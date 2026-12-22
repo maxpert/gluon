@@ -1,24 +1,21 @@
-//! Slice 059c re-review 5 (§19, §20):
-//! once a repair has committed, no later fault lets a repair or an open
-//! replay a WAL record that lies past a damaged record of the old chain;
-//! and decision 2's link (an unsealed tail) is pinned.
+//! Once a repair has committed, no later fault lets a repair or an open replay
+//! a WAL record that lies past a damaged record of the old chain; and the new
+//! floor segment links to the old tail even when that tail is not sealed.
 //!
-//! **M1.** When the old chain stops at a bad record in segment `j` before
-//! its tail `T`, the segments `j..=T` lost bytes, so they are copied into
-//! `lost/` before the commit and removed from `wal/` after it. The new
-//! floor segment `w` links to `T`. If some of those removals happen and a
-//! later one fails (EIO) or is cut by a crash, a manifest-lost
-//! (`rebuild_manifest`) repair may find the chain `… → T → w` without `j`,
-//! replay records from past the damage, and produce a state that never
-//! existed (a hole, then present keys). Ported from the reviewer's
-//! scratch test.
+//! When the old chain stops at a bad record in segment `j` before its tail
+//! `T`, the segments `j..=T` lost bytes, so they are copied into `lost/`
+//! before the commit and removed from `wal/` after it. The new floor segment
+//! `w` links to `T`. If some of those removals happen and a later one fails
+//! (EIO) or is cut by a crash, a manifest-lost (`rebuild_manifest`) repair may
+//! find the chain `… → T → w` without `j`, replay records from past the
+//! damage, and produce a state that never existed (a hole, then present keys).
 //!
 //! The stores are `repair_review2_util::wal_store` (the fixture plus 2,000
 //! synced puts of `zz` keys over WAL segments of 64 KiB, one put per
 //! record) with one bit flipped in the middle record of segment `j`,
 //! counting the segments at or above the manifest's WAL floor:
 //!
-//! - **before the tail:** `j = T - 1` (the reviewer's store);
+//! - **before the tail:** `j = T - 1`;
 //! - **middle:** the middle segment, at least one segment between `j` and
 //!   `T` (so a cut can leave `j` gone and both `j + 1` and `T` present).
 //!
@@ -47,40 +44,38 @@
 //!    A strict open of the faulted store before the rebuild must also read
 //!    the reference's `zz` keys (the invariant covers open too).
 //! 3. [`unsealed_tail_rerun_after_a_failed_current_tmp_matches_the_reference`]
-//!    pins decision 2 (`repair.rs` `out.link = Some((t, e))`, the chain
-//!    reaches its tail but the tail is not sealed): a store `B` carrying a
-//!    table copied from a later fork, whose seqs lie above `B`'s WAL tail;
-//!    a `rebuild_manifest` repair whose creation of `CURRENT.tmp` fails;
-//!    then a rerun. The rerun's `wal.records_merged`, `wal.bytes_lost`,
-//!    `lost()` and every key it reads equal a reference repair of the
-//!    untouched `B`.
+//!    covers the link to an unsealed tail (`repair.rs` `out.link = Some((t,
+//!    e))`, the chain reaches its tail but the tail is not sealed): a store
+//!    `B` carrying a table copied from a later fork, whose seqs lie above
+//!    `B`'s WAL tail; a `rebuild_manifest` repair whose creation of
+//!    `CURRENT.tmp` fails; then a rerun. The rerun's `wal.records_merged`,
+//!    `wal.bytes_lost`, `lost()` and every key it reads equal a reference
+//!    repair of the untouched `B`.
 //!
-//! Decisions the rulings did not settle:
+//! How the checks work:
 //!
 //! - **The damaged record's key** is read from the original segment bytes
 //!   of the damaged record (`zz` and eight digits). The reference must read
 //!   exactly the `zz` keys below it (precondition, labelled "reference").
-//! - **"Remove index"** is any post-commit event that removes or renames
-//!   away `wal/n` for `n` in `j..=T`, found from the reference run's event
-//!   log, so the test does not depend on the order (fix (a) reverses it) or
-//!   on removal against a move.
+//! - **The removals of `j..=T`** are the post-commit events that remove or
+//!   rename away `wal/n` for `n` in `j..=T`, found from the reference run's
+//!   event log, so the test does not depend on their order or on removal
+//!   against a move.
 //! - **The EIO case** fails every post-commit removal or rename of `wal/n`
 //!   for one `n` at a time, over every `n` in `j..=T`, not only `T`.
-//! - **The power-loss image** is added to the Process image the ruling
-//!   names. With `SimFs`'s default model a power loss keeps a prefix of
-//!   each directory's pending operations, so its images are those of a
-//!   Process crash at an earlier removal.
+//! - **The power-loss image**: with `SimFs`'s default model a power loss keeps
+//!   a prefix of each directory's pending operations, so its images are those
+//!   of a Process crash at an earlier removal.
 //! - **The reference count for `records_merged`** is a `rebuild_manifest`
 //!   repair after the unfaulted reference repair, not the reference repair
 //!   itself (which merged the WAL into its tables).
-//! - **Test 3 merges no record in either run.** On the manifest-lost path
-//!   an unsealed tail means a table holds a seq above every WAL seq, and
-//!   the path keeps only WAL records above the highest table seq. So
-//!   "merges exactly the reference records" is checked with
-//!   `records_merged`, `bytes_lost` and `lost()` together: without the
-//!   link the rerun takes the leftover `w` for a one-segment chain and
-//!   counts every old segment as lost. A strict open of `B` after the
-//!   failed run is not checked (§19 L1, a follow-up).
+//! - **Test 3 merges no record in either run.** On the manifest-lost path an
+//!   unsealed tail means a table holds a seq above every WAL seq, and the path
+//!   keeps only WAL records above the highest table seq. So the test compares
+//!   `records_merged`, `bytes_lost` and `lost()` together: without the link
+//!   the rerun takes the leftover `w` for a one-segment chain and counts every
+//!   old segment as lost. A strict open of `B` after the failed run is not
+//!   checked.
 
 mod audit_util;
 mod bg_util;
@@ -323,7 +318,7 @@ fn check(fs: &SimFs, s: &Store, r: &Reference, ctx: &str) {
     assert!(
         bad.is_empty(),
         "{ctx}: after the committed repair, a rebuild_manifest repair and a strict open: {} \
-         (rebuild report: records_merged {}, bytes_lost {}, lost() {}; §19 M1: once the commit \
+         (rebuild report: records_merged {}, bytes_lost {}, lost() {}; once the commit \
          is done, no later fault may let a repair or an open replay a record past the damaged \
          record)",
         bad.join("; "),
@@ -391,10 +386,12 @@ fn eio_after_commit(s: &Store, name: &str, ctx: &str) -> SimFs {
     hook.clear_hook();
     assert!(
         hit.load(Ordering::Relaxed),
-        "{ctx}: the repair never removed or moved wal/{name} after its commit (§2.6 step 4)"
+        "{ctx}: the repair never removed or moved wal/{name} after its commit"
     );
     if let Err(e) = res {
-        panic!("{ctx}: the repair returned Err after its commit (review 1 H1): {e:?}");
+        panic!(
+            "{ctx}: the repair returned Err after its commit (past the commit nothing may fail): {e:?}"
+        );
     }
     fs
 }
@@ -456,7 +453,7 @@ fn removal_events(s: &Store) -> (Vec<usize>, Vec<(Phase, Rec)>) {
             .collect();
         assert!(
             !found.is_empty(),
-            "{}: the repair never removed or moved wal/{name} after its commit (§2.6 step 4)",
+            "{}: the repair never removed or moved wal/{name} after its commit",
             s.name
         );
         ats.extend(found);
@@ -498,7 +495,7 @@ fn crash_at_each_copied_segment_removal_then_rebuild_matches_the_reference() {
     each("a crash at a copied segment's post-commit removal", cases);
 }
 
-// ─────────────────────── 3. decision 2: the unsealed link ───────────────────────
+// ─────────────────────── 3. the link to an unsealed tail ───────────────────────
 
 /// `wal_store` (`B`) plus the tables a later fork `A` of it flushed after
 /// 50 more puts (`zz(100_000 + i)`): their seqs lie above `B`'s WAL tail,
@@ -642,7 +639,7 @@ fn unsealed_tail_rerun_after_a_failed_current_tmp_matches_the_reference() {
     let names: Vec<String> = wal_segments(&fs).into_iter().map(|s| s.1).collect();
     assert!(
         bad.is_empty(),
-        "{ctx}: {} (§19 decision 2: the new floor segment links to the old chain's tail even \
+        "{ctx}: {} (the new floor segment links to the old chain's tail even \
          when it is not sealed, so a rerun after a failure before the commit salvages exactly \
          what the reference did; wal/ now {names:?})",
         bad.join("; ")

@@ -1,27 +1,24 @@
-//! Slice 054, the engine: the block cache's frames come from a wired frame
-//! arena (`Options::wire_frames`, default true).
+//! The block cache's frames come from a wired frame arena
+//! (`Options::wire_frames`, default true).
 //!
-//! - Acceptance 2 (wired state): [`point_misses_read_into_wired_frames`]
-//!   (macOS: every single-page point read lands in a frame whose VM pages
-//!   are wired at the moment of the read, by `gluon_sys::vm_wired`) and
+//! - Wired state: [`point_misses_read_into_wired_frames`] (macOS: every
+//!   single-page point read lands in a frame whose VM pages are wired at the
+//!   moment of the read, by `gluon_sys::vm_wired`) and
 //!   [`with_wire_frames_off_no_frame_is_wired`]. Off macOS:
-//!   [`frames_are_not_wired_off_macos`] (the arena is allocated but not
-//!   wired; `vm_wired` exists on macOS only, so these targets check the
-//!   store's report).
-//! - Acceptance 4 (memory budget):
-//!   [`wired_bytes_stay_within_cache_spares_and_headroom`]. The spec's
-//!   "threads × `SPARE_PAGES`" and "small headroom" are unsized; the bound
-//!   allows 64 threads and 1 MiB (`wired_util::arena_bound`), wired in
-//!   whole 1 MiB slabs. `memory_budget_bound` and the cache charge tests
-//!   run unchanged in their own files; the charge invariant is also
-//!   checked here (`g4_util::assert_charge`).
-//! - Acceptance 5 (correctness): [`concurrent_reads_through_arena_frames_match_the_model`]
+//!   [`frames_are_not_wired_off_macos`] (the arena is allocated but not wired;
+//!   `vm_wired` exists on macOS only, so these targets check the store's
+//!   report).
+//! - Memory budget: [`wired_bytes_stay_within_cache_spares_and_headroom`]. The
+//!   bound allows the spare frames of 64 threads and 1 MiB of headroom
+//!   (`wired_util::arena_bound`), wired in whole 1 MiB slabs. The charge
+//!   invariant is also checked here (`g4_util::assert_charge`).
+//! - Correctness: [`concurrent_reads_through_arena_frames_match_the_model`]
 //!   and [`reads_through_recycled_arena_frames_match_the_model`] (also the
 //!   named tests of the engine canary `ArenaDoubleHandout`).
 //!
-//! Acceptance 3 (fallback) is in `wired_frames_fallback.rs`, a binary of
-//! its own (its `mlock` hook is process-wide); the RSS check of acceptance
-//! 4 is `gluon-bench`'s `tests/wired_frames_rss.rs` (one test per process).
+//! The fallback to boxed frames is in `wired_frames_fallback.rs`, a binary of
+//! its own (its `mlock` hook is process-wide); the RSS check is
+//! `gluon-bench`'s `tests/wired_frames_rss.rs` (one test per process).
 
 mod g3c_util;
 mod g3d_util;

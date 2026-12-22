@@ -1,30 +1,31 @@
-//! Slice 049a §4.5:
-//! hostile input, design 05 §2.5, every case.
+//! Hostile range-tombstone input: damaged footers, section pages, streams and
+//! manifest records.
 //!
 //! Each case is a checksum-valid table or manifest made by
 //! `rdel_fmt_util` (the reference encoder, mutated and resealed under the
 //! object's seed). Each must be `Corruption`, never a panic and never a
 //! wrong answer.
 //!
-//! **Get before scan** (slice 038's lesson): every table case is read
-//! through `Table2::open`, the table-level `get`/`get_value` and
-//! `Table2Iter` (g3a's `assert_hostile`: point reads first, on their own);
-//! then through the engine, with the table at L1, in the Full and the
-//! shell form: point reads first, then a forward and a reverse scan. Every
-//! answer is `Corruption` or the model's, and at least one is
-//! `Corruption`. The one exception is a footer flag no version has used
-//! (bit 31): a newer build's table, so `UnsupportedVersion` naming the file
-//! takes `Corruption`'s place on every path (slice FMT-A, [`newer`]).
+//! **Get before scan**, so that a scan cannot find the damage first and hide
+//! what a point read does with it: every table case is read through
+//! `Table2::open`, the table-level `get`/`get_value` and `Table2Iter`
+//! (`assert_hostile` of `g3a_util`: point reads first, on their own); then
+//! through the engine, with the table at L1, in the Full and the shell form:
+//! point reads first, then a forward and a reverse scan. Every answer is
+//! `Corruption` or the model's, and at least one is `Corruption`. The one
+//! exception is a footer flag no version has used (bit 31): a newer build's
+//! table, so `UnsupportedVersion` naming the file takes `Corruption`'s place
+//! on every path ([`newer`]).
 //!
 //! Manifest cases are read by `Db::open` (the record's own rules, at any
-//! level). Rule 12 cases fail at `Db::open` when the table is in L0, or at
-//! the first read that loads it when it is deeper.
+//! level). A record that disagrees with its table fails at `Db::open` when the
+//! table is in L0, or at the first read that loads it when it is deeper.
 //!
 //! Each test first checks its valid control: the same fixture, unmutated,
 //! opens and reads back.
 //!
-//! The batch cases of §4.1 are in `src/batch/rdel_tests.rs` and
-//! `wal_v2.rs` (`malformed_or_oversized_op3_is_refused_and_a_bad_record`).
+//! The batch cases are in `src/batch/rdel_tests.rs` and `wal_v2.rs`
+//! (`malformed_or_oversized_op3_is_refused_and_a_bad_record`).
 
 mod g1_util;
 mod g2_util;
@@ -157,7 +158,7 @@ fn probe_keys(model: &Model, frags: &[Frag]) -> Vec<(Vec<u8>, Option<Vec<u8>>)> 
 #[derive(Debug, Clone, Copy)]
 enum Refusal {
     Corruption,
-    /// `UnsupportedVersion` naming table 100's file (slice FMT-A).
+    /// `UnsupportedVersion` naming table 100's file.
     Newer,
 }
 
@@ -334,10 +335,10 @@ fn control(env: &Env, valid: &RdTable) {
 // Footer
 // ---------------------------------------------------------------------------
 
-/// §2.5 "Footer": rule 1 (the flag's fields), rule 2 (the tiling), rule 3
-/// (the bounds, overflow included) and the sequence bounds, on the table
-/// with entries and on the entry-free table. Flag bit 31, which no version
-/// has used, is a newer build's (slice FMT-A).
+/// The footer's `rd_*` fields against its flag, the tiling of the regions, the
+/// bounds on the totals (overflow included) and the sequence bounds, on the
+/// table with entries and on the entry-free table. Flag bit 31, which no
+/// version has used, is a newer build's.
 #[test]
 fn footer_rd_fields() {
     let env = Env::new();
@@ -373,15 +374,15 @@ fn footer_rd_fields() {
             env.rd_fields(&valid, |r| r.pages -= 1),
         );
         add(
-            "rd_fragments above its rule 3 bound",
+            "rd_fragments above what its pages can hold",
             env.rd_fields(&valid, |r| r.fragments = (cap / 11 + 1) as u32),
         );
         add(
-            "rd_seqs above its rule 3 bound",
+            "rd_seqs above what its pages can hold",
             env.rd_fields(&valid, |r| r.seqs = (cap / 8 + 1) as u32),
         );
         add(
-            "rd_key_bytes above its rule 3 bound",
+            "rd_key_bytes above what its pages can hold",
             env.rd_fields(&valid, |r| r.key_bytes = cap + 1),
         );
         add(
@@ -439,9 +440,9 @@ fn footer_rd_fields() {
     }
 }
 
-/// §2.5 "Footer", the flag clear: each `rd_*` field non-zero in turn, a
-/// byte of `0xE8..0x100`, flag bit 1 alone, `entries = 0`; and flag bit 31,
-/// a newer build's (slice FMT-A).
+/// A footer with the range-tombstone flag clear: each `rd_*` field non-zero in
+/// turn, a byte of `0xE8..0x100`, flag bit 1 alone, `entries = 0`; and flag
+/// bit 31, a newer build's.
 #[test]
 fn footer_flag_clear() {
     let env = Env::new();
@@ -486,9 +487,9 @@ fn footer_flag_clear() {
     newer(&env, &valid, &flagged(31), "flag clear, flag bit 31");
 }
 
-/// §2.5 "Footer", decision 2: an entry-free table with each field of
-/// §2.2's list non-zero in turn, and with `filter_hash`,
-/// `filter_millibits_per_key` or `tcp_len` non-zero.
+/// An entry-free table with each footer field that must then be zero non-zero
+/// in turn, `filter_hash`, `filter_millibits_per_key` and `tcp_len` among
+/// them.
 #[test]
 fn footer_entry_free_fields() {
     let env = Env::new();
@@ -534,12 +535,12 @@ fn footer_entry_free_fields() {
     }
 }
 
-/// §2.5 "Footer", decision 2: an entry-free table's footer regions are
-/// pinned (`large_first = filter_first = 0`, `index_first = rd_pages`, the
-/// section then the footer tiling the object). Each of `large_first`
-/// (0x3C), `filter_first` (0x50) and `index_first` (0x64) off its value,
-/// one at a time; `filter_first` past the footer page among them (a reader
-/// that trusted it would compute `footer_no - filter_first`).
+/// An entry-free table's footer regions are pinned (`large_first =
+/// filter_first = 0`, `index_first = rd_pages`, the section then the footer
+/// tiling the object). Each of `large_first` (0x3C), `filter_first` (0x50) and
+/// `index_first` (0x64) off its value, one at a time; `filter_first` past the
+/// footer page among them (a reader that trusted it would compute `footer_no -
+/// filter_first`).
 #[test]
 fn footer_entry_free_regions() {
     let env = Env::new();
@@ -579,7 +580,8 @@ fn footer_entry_free_regions() {
 // Pages
 // ---------------------------------------------------------------------------
 
-/// §2.5 "Pages": rule 4.
+/// Damaged section pages: `used`, the padding, the reserved word, the page
+/// type, two pages swapped, and a page of another table.
 #[test]
 fn section_pages() {
     let env = Env::new();
@@ -645,7 +647,7 @@ fn section_pages() {
 // Stream
 // ---------------------------------------------------------------------------
 
-/// Non-canonical lists with matching totals (rules 6, 7, 8).
+/// Non-canonical lists with matching totals.
 #[test]
 fn stream_records() {
     let env = Env::new();
@@ -698,8 +700,7 @@ fn stream_records() {
     }
 }
 
-/// Footer sequence bounds that disagree with the stream (rule 8), and the
-/// totals (rule 9), with a valid stream.
+/// Footer sequence bounds and totals that disagree with a valid stream.
 #[test]
 fn stream_against_the_footer() {
     let env = Env::new();
@@ -799,7 +800,7 @@ fn stream_against_the_footer() {
     }
 }
 
-/// Non-canonical varints and streams that end inside a record (rule 5).
+/// Non-canonical varints and streams that end inside a record.
 #[test]
 fn stream_bytes() {
     let env = Env::new();
@@ -862,7 +863,7 @@ fn stream_bytes() {
     }
 }
 
-/// §2.5: touching fragments with equal lists (rule 10).
+/// Touching fragments with equal lists.
 #[test]
 fn stream_touching_equal_lists() {
     named::stream_touching_equal_lists();
@@ -881,8 +882,8 @@ fn store_raw(env: &Env, t: &RdTable, raw: Vec<u8>, last: u64) -> SimFs {
     fs
 }
 
-/// §2.5 "Manifest": a tag 8 record breaking §2.4's validation is
-/// `Corruption` at `Db::open`, at L0 and at L1, read-write and read-only.
+/// A tag 8 record that breaks the manifest's own rules is `Corruption` at
+/// `Db::open`, at L0 and at L1, read-write and read-only.
 #[test]
 fn manifest_record_rules() {
     use rdel_fmt_util::tag8::{Rd8, tag8_raw};
@@ -1021,9 +1022,9 @@ fn manifest_record_rules() {
     }
 }
 
-/// §2.5 rule 12: the flag against the tag, and `rd_fragments`,
-/// `rd_min_seq` or `rd_max_seq` that disagree with the table, at L0 (at
-/// `Db::open`) and at L1 (at the first read that loads the table).
+/// The footer flag against the record's tag, and `rd_fragments`, `rd_min_seq`
+/// or `rd_max_seq` that disagree with the table, at L0 (at `Db::open`) and at
+/// L1 (at the first read that loads the table).
 #[test]
 fn manifest_disagrees_with_the_table() {
     let env = Env::new();
@@ -1066,7 +1067,7 @@ fn manifest_disagrees_with_the_table() {
     }
 }
 
-/// §2.5 rule 12 (`manifest_bounds_disagree`).
+/// A record whose bounds disagree with the table (`manifest_bounds_disagree`).
 #[test]
 fn manifest_bounds_disagree() {
     named::manifest_bounds_disagree();

@@ -1,8 +1,7 @@
-//! Slice 049e §5.8 (ruling
-//! 6): **canaries**. Each planted bug (`page::canary::Canary`) must fail
-//! its named test, and each named test must pass with nothing planted.
-//! Compiled only with the cfg `gluon_canary`. A planted bug applies to the
-//! planting thread: every named test runs its store on this thread
+//! **Canaries** for compaction GC. Each planted bug (`page::canary::Canary`)
+//! must fail its named test, and each named test must pass with nothing
+//! planted. Compiled only with the cfg `gluon_canary`. A planted bug applies
+//! to the planting thread: every named test runs its store on this thread
 //! (`Background::Inline` or `Manual`).
 //!
 //! ```sh
@@ -12,12 +11,12 @@
 //!
 //! | Canary | Planted bug | Named test |
 //! |---|---|---|
-//! | `DropWithDataBeneath` | §2.2 drops `gc` although a deeper table meets the range | `floor_kept_with_data_beneath_L2` (`rdel_gc_util/cases`) |
-//! | `GcIgnoresOldest` | §2.1 drops versions covered by a sequence above `oldest` | `gc_keeps_versions_for_a_snapshot` (`cases`) |
-//! | `SkipIgnoresSnapshot` | §2.4 uses the run's newest sequences, not `gc` | `skip_disabled_under_snapshot` (`cases`) |
-//! | `ClipDropsPiece` (049d's) | a fragment spanning a cut goes only to the first output | `clip_keeps_both_pieces_over_data_beneath` (`cases`) and 049d's `compaction_carries_fragments` (`carry_cases`) |
+//! | `DropWithDataBeneath` | the floor of a fragment is dropped although a deeper table meets the range | `floor_kept_with_data_beneath_L2` (`rdel_gc_util/cases`) |
+//! | `GcIgnoresOldest` | GC drops versions covered by a sequence above `oldest` | `gc_keeps_versions_for_a_snapshot` (`cases`) |
+//! | `SkipIgnoresSnapshot` | the input skip uses the run's newest sequences, not `gc` | `skip_disabled_under_snapshot` (`cases`) |
+//! | `ClipDropsPiece` | a fragment spanning a cut goes only to the first output | `clip_keeps_both_pieces_over_data_beneath` (`cases`) and `compaction_carries_fragments` (`carry_cases`) |
 //! | `GcAfterFloorDrop` | the version drop reads the post-drop list | `gc_point_tombstones_and_values` (`cases`) |
-//! | `SkipIgnoresRdSeq` | §2.4 compares only `L.max_seq` | `skip_conditions` (`cases`) |
+//! | `SkipIgnoresRdSeq` | the input skip compares only `L.max_seq` | `skip_conditions` (`cases`) |
 
 #![cfg(gluon_canary)]
 

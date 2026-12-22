@@ -1,4 +1,4 @@
-//! Slice 026, ruling on reading 9: names in `lost/`.
+//! Names in `lost/`.
 //!
 //! - **(i) Never overwrite.** When `lost/<name>` already exists, open
 //!   moves the table to `<name>.1`, `.2`, and so on: the first free suffix.
@@ -22,7 +22,7 @@ use gluon_storage::{Db, Options};
 use store_safety_util::*;
 
 fn opts() -> Options {
-    // Field assignments: `Options` is `#[non_exhaustive]` (slice 028).
+    // Field assignments: `Options` is `#[non_exhaustive]`.
     let mut o = Options::legacy_runs();
     o.memtable_bytes = 3 << 10;
     o.wal_segment_bytes = 2 << 10;

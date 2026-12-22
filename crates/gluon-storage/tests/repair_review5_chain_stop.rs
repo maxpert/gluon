@@ -1,22 +1,19 @@
-//! Slice 059c re-review 4 (§17 H): a
-//! rerun after a repair that failed or crashed before its commit salvages
+//! A rerun after a repair that failed or crashed before its commit salvages
 //! exactly what a repair that ran once salvages, when the first run's WAL
 //! chain stopped before the tail.
 //!
 //! When a segment before the tail holds a bad record, repair takes the
-//! chain-stop branch (no tail, no seal) and creates the new floor segment
-//! `w` with `prev = 0` before the commit. A repair that then fails, or
-//! crashes, before the commit leaves `w` in `wal/`, numbered above every
-//! other segment; today the rerun's `find_chain(floor)` takes `w` for the
-//! tail, fails with "no predecessor", falls into the "no chain reads"
-//! branch and merges nothing (the reviewer's reproduction,
-//! `rv_mid_prefix`).
+//! chain-stop branch (no tail, no seal) and creates the new floor segment `w`
+//! with `prev = 0` before the commit. A repair that then fails, or crashes,
+//! before the commit leaves `w` in `wal/`, numbered above every other segment.
+//! If the rerun's `find_chain(floor)` took `w` for the tail, it would fail
+//! with "no predecessor", fall into the "no chain reads" branch and merge
+//! nothing.
 //!
 //! The store is `repair_review2_util::wal_store` (the fixture plus 2,000
-//! synced puts of `zz` keys over WAL segments of 64 KiB) with one bit
-//! flipped in the middle of the middle record of the middle segment at or
-//! above the manifest's WAL floor (segment 0x37 of 0x32..=0x39 today), as
-//! in the reviewer's `mid()`.
+//! synced puts of `zz` keys over WAL segments of 64 KiB) with one bit flipped
+//! in the middle of the middle record of the middle segment at or above the
+//! manifest's WAL floor.
 //!
 //! Against a reference repair of a fork of the untouched store:
 //!
@@ -33,13 +30,13 @@
 //! `lost()` and the set of `zz` keys a (strict) open reads after it equal
 //! the reference run's.
 //!
-//! The old store stays openable as before (§17, §2.1): after the failure
-//! in (a) ([`mid_chain_stop_old_store_opens_as_before_after_a_failed_current_tmp`]),
-//! and after a cut in (b) at the creation of `w` and at the event after
-//! its `sync_dir(wal)`
+//! The old store stays openable as before: after the failure in (a)
+//! ([`mid_chain_stop_old_store_opens_as_before_after_a_failed_current_tmp`]),
+//! and after a cut in (b) at the creation of `w` and at the event after its
+//! `sync_dir(wal)`
 //! ([`mid_chain_stop_old_store_opens_as_before_after_a_crash_at_w`]), a
-//! lenient open (`paranoid_checks` off) of the old store gives what a
-//! lenient open of the untouched store gives.
+//! lenient open (`paranoid_checks` off) of the old store gives what a lenient
+//! open of the untouched store gives.
 //!
 //! A pin ([`mid_chain_stop_rerun_after_a_committed_repair_reports_no_wal_loss`]):
 //! a rerun after a repair that committed (uncrashed, and crashed at the
@@ -51,26 +48,23 @@
 //! the failed run returns `Err`; the cut events exist in the reference
 //! run's event log.
 //!
-//! Decisions the ruling did not settle:
+//! How the checks work:
 //!
-//! - **A lenient open of the untouched store refuses it today**
-//!   (`Corruption("WAL segment 55: record checksum mismatch at offset
-//!   32770, before its successor's prev_end 65634")`): a bad record before
-//!   the tail fails open even with `paranoid_checks` off. "Reads what a
-//!   lenient open of the untouched store reads" is therefore checked as:
-//!   both opens succeed and every fixture key and `zz` key reads the same,
-//!   or both fail with the same error text. The error text names where
-//!   open's chain stops, so equal text is how "the leftover `w` does not
-//!   change open's chain" is checked; after the failed run today it reads
-//!   "WAL segment 71 has no predecessor but the floor is 50".
+//! - **A lenient open of the untouched store refuses it** (a record checksum
+//!   mismatch before the successor's `prev_end`): a bad record before the tail
+//!   fails open even with `paranoid_checks` off. "Gives what a lenient open of
+//!   the untouched store gives" is therefore checked as: both opens succeed
+//!   and every fixture key and `zz` key reads the same, or both fail with the
+//!   same error text. The error text names where open's chain stops, so equal
+//!   text shows that the leftover `w` does not change open's chain.
 //! - **The creation of `w`** is the first `create` under `wal/` before the
 //!   switch in the reference run's event log (the chain-stop branch seals
-//!   nothing, so no other file is created there first). "The event after
-//!   its `sync_dir(wal)`" is the event after the first `sync_dir(wal)`
-//!   that follows it.
+//!   nothing, so no other file is created there first). "The event after its
+//!   `sync_dir(wal)`" is the event after the first `sync_dir(wal)` that
+//!   follows it.
 //! - **The cut range of (b)** runs from the creation of `w` (the cut fails
-//!   that create) to the event before the switch's rename; every event in
-//!   it is cut (11 today), for both crash kinds.
+//!   that create) to the event before the switch's rename; every event in it
+//!   is cut, for both crash kinds.
 //! - **The readable `zz` keys** are compared as the per-key vector of
 //!   `zz_present` (which key reads, not only how many) after a strict
 //!   reopen, as the reference reads them.
@@ -199,7 +193,7 @@ fn check_rerun(fs: &SimFs, r0: &Outcome, ctx: &str) {
             && r1.lost() == r0.report.lost()
             && zz == r0.zz,
         "{ctx}: the rerun salvages records_merged {}, wal.bytes_lost {}, lost() {}, {} zz keys \
-         (differing at {} keys); the reference run {}, {}, {}, {} zz keys (§17 H: a rerun after \
+         (differing at {} keys); the reference run {}, {}, {}, {} zz keys (a rerun after \
          a failure before the commit salvages exactly what the reference run did; the leftover \
          floor segment must not be taken for the tail)",
         a.records_merged,
@@ -246,7 +240,7 @@ fn check_old_store(fs: &SimFs, want: &Result<Vec<Option<Vec<u8>>>, String>, ctx:
     let got = lenient_view(fs, ctx);
     assert!(
         got == *want,
-        "{ctx}: a lenient open of the old store {}, of the untouched store {} (§17: the old \
+        "{ctx}: a lenient open of the old store {}, of the untouched store {} (the old \
          store stays openable as before a failure before the commit; the leftover floor segment \
          does not change open's chain)",
         describe(&got),

@@ -1,4 +1,4 @@
-//! Slice 029, acceptance 1: bounded descriptors.
+//! Bounded descriptors.
 //!
 //! A store of 500 or more tables (small `table_bytes`, across three
 //! levels or more) runs a differential test against a `BTreeMap` model in
@@ -31,7 +31,7 @@ use table_cache_util::*;
 
 /// `max_open_files` under test.
 const MAX_OPEN: usize = 16;
-/// The `CapFs` cap (acceptance 1).
+/// The `CapFs` cap.
 const CAP: u64 = 32;
 /// Distinct user keys, besides the edge keys.
 const KEYS: u64 = 10_000;

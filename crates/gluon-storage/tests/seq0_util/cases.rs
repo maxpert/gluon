@@ -1,6 +1,6 @@
-//! Slice 060 §4.1 cases (`tests/seq0_compaction.rs` runs them; the
-//! canaries of §4.5 run some of them in `tests/seq0_canary.rs`). Each case
-//! runs its store on the calling thread (`Background::Inline`).
+//! The zeroing cases (`tests/seq0_compaction.rs` runs them; the canaries run
+//! some of them in `tests/seq0_canary.rs`). Each case runs its store on the
+//! calling thread (`Background::Inline`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -30,9 +30,9 @@ fn put_edges(s: &mut Store, tag: u64) {
     }
 }
 
-/// The bottom after a compaction at `oldest` of everything `s` holds:
-/// equal to [`expected_bottom`] with zeroing, R2's seq bounds, and the
-/// `NO_VEND` layout of its empty-heap pages.
+/// The bottom after a compaction at `oldest` of everything `s` holds: equal to
+/// [`expected_bottom`] with zeroing, the tables' seq bounds
+/// ([`assert_seq_bounds`]), and the `NO_VEND` layout of its empty-heap pages.
 #[track_caller]
 pub fn check_bottom(s: &Store, oldest: Seq, ctx: &str) {
     let ts = s.bottom();
@@ -45,11 +45,11 @@ pub fn check_bottom(s: &Store, oldest: Seq, ctx: &str) {
     assert_seq_bounds(&ts, &want, ctx);
 }
 
-/// 4.1.1: no snapshot, `compact_all`. Every bottom entry has seq 0, every
+/// No snapshot, `compact_all`. Every bottom entry has seq 0, every
 /// key page `seq_w` 0, `seq_off` 0, `seq_base` = `seq_max` = 0; the reads
 /// and `verify()` equal the model.
 pub fn no_snapshot_compact_all(seed: u64) {
-    let ctx = format!("4.1.1 seed {seed}");
+    let ctx = format!("no snapshot, seed {seed}");
     let mut s = Store::new(opts(true), &ctx);
     let mut rng = SimRng::new(0x060_0411 ^ seed);
     put_edges(&mut s, 1);
@@ -73,12 +73,12 @@ pub fn no_snapshot_compact_all(seed: u64) {
     s.check_reads(&[], &[], "after reopen");
 }
 
-/// 4.1.2: one snapshot held at `S` while overwriting and compacting.
-/// Versions above `S` keep their seqs; the newest at or below `S` of each
-/// key is 0. Then the snapshot released, a marker put and `compact_all`
-/// (049e's marker): every entry is 0.
+/// One snapshot held at `S` while overwriting and compacting. Versions above
+/// `S` keep their seqs; the newest at or below `S` of each key is 0. Then the
+/// snapshot released, a marker put and `compact_all` (the put gives it
+/// something to compact): every entry is 0.
 pub fn one_snapshot_held() {
-    let ctx = "4.1.2";
+    let ctx = "one snapshot held";
     let mut s = Store::new(opts(true), ctx);
     let mut rng = SimRng::new(0x060_0412);
     random_ops(&mut s, &mut rng, 200, 80);
@@ -112,11 +112,11 @@ pub fn one_snapshot_held() {
     s.check_reads(&[], &[], "released");
 }
 
-/// 4.1.3: not the bottom. With L2 holding a table, a compaction into L1
+/// Not the bottom. With L2 holding a table, a compaction into L1
 /// zeroes nothing; the bottom (L2) was zeroed by the `compact_all` that
 /// filled it.
 pub fn not_the_bottom() {
-    let ctx = "4.1.3";
+    let ctx = "not the bottom";
     let mut o = opts(true);
     o.level_base_bytes = 64 << 10;
     o.table_bytes = 32 << 10;
@@ -166,10 +166,10 @@ pub fn not_the_bottom() {
     s.check_reads(&[], &[], "L1 over L2");
 }
 
-/// 4.1.4: a flush never zeroes, even when L0 is the only level. (Its
+/// A flush never zeroes, even when L0 is the only level. (Its
 /// empty-heap pages are `NO_VEND`: lean applies to every key page.)
 pub fn flush_never_zeroes() {
-    let ctx = "4.1.4";
+    let ctx = "flush";
     let mut s = Store::new(opts(true), ctx);
     let mut rng = SimRng::new(0x060_0414);
     random_ops(&mut s, &mut rng, 300, 100);
@@ -181,10 +181,10 @@ pub fn flush_never_zeroes() {
     assert_no_vend(&ts, true, ctx);
 }
 
-/// 4.1.5: a point tombstone kept for a snapshot at the bottom keeps its
+/// A point tombstone kept for a snapshot at the bottom keeps its
 /// seq; the values at or below the snapshot are zeroed.
 pub fn kept_tombstone_keeps_its_seq() {
-    let ctx = "4.1.5";
+    let ctx = "kept tombstone";
     let mut s = Store::new(opts(true), ctx);
     for i in 0..60u64 {
         let k = key(i);
@@ -210,12 +210,12 @@ pub fn kept_tombstone_keeps_its_seq() {
     s.check_reads(&[&snap], &[], "S held");
 }
 
-/// One range-delete case of 4.1.6: the ops run by `setup`, which returns
-/// the snapshots it took (held). Checked at every live snapshot and at the
-/// latest state, before and after `compact_all`, and after the snapshots
-/// are released and a marker put and `compact_all` run.
+/// One range-delete case: the ops run by `setup`, which returns the snapshots
+/// it took (held). Checked at every live snapshot and at the latest state,
+/// before and after `compact_all`, and after the snapshots are released and a
+/// marker put and `compact_all` run.
 fn range_case(name: &str, setup: impl FnOnce(&mut Store) -> Vec<Snapshot>) {
-    let ctx = format!("4.1.6 {name}");
+    let ctx = format!("range delete {name}");
     let mut s = Store::new(opts(true), &ctx);
     let snaps = setup(&mut s);
     let refs: Vec<&Snapshot> = snaps.iter().collect();
@@ -242,10 +242,9 @@ fn letters(s: &mut Store, tag: u64) {
     }
 }
 
-/// 4.1.6 (i): `[a, f)@r`, then `e@p > r`, a snapshot at `s ≥ p`. The
-/// bottom compaction drops the floor `r` (at or below `oldest`, nothing
-/// beneath) and zeroes `e@p`; with the floor kept (PA bug 1) `e@0` would
-/// read as deleted.
+/// `[a, f)@r`, then `e@p > r`, a snapshot at `s ≥ p`. The bottom compaction
+/// drops the floor `r` (at or below `oldest`, nothing beneath) and zeroes
+/// `e@p`; with the floor kept `e@0` would read as deleted.
 pub fn range_i() {
     range_case("(i) [a,f)@r, e@p > r, snapshot at s >= p", |s| {
         letters(s, 1);
@@ -256,7 +255,7 @@ pub fn range_i() {
     });
 }
 
-/// 4.1.6 (ii): a snapshot between `r` and `p`.
+/// A snapshot between `r` and `p`.
 pub fn range_ii() {
     range_case("(ii) snapshot between r and p", |s| {
         letters(s, 1);
@@ -268,9 +267,9 @@ pub fn range_ii() {
     });
 }
 
-/// 4.1.6 (iii): a snapshot below `r`, with an older version of `e` under
-/// the fragment: `e`'s old version is zeroed under the kept fragment `r >
-/// oldest` (Z4), and reads at the snapshot still see it.
+/// A snapshot below `r`, with an older version of `e` under the fragment:
+/// `e`'s old version is zeroed under the kept fragment `r > oldest`, and reads
+/// at the snapshot still see it.
 pub fn range_iii() {
     range_case("(iii) snapshot below r, older e under the fragment", |s| {
         letters(s, 1);
@@ -282,12 +281,12 @@ pub fn range_iii() {
     });
 }
 
-/// 4.1.6 (iv): a newer tombstone from above covers keys zeroed earlier.
+/// A newer tombstone from above covers keys zeroed earlier.
 pub fn range_iv() {
     range_case("(iv) a newer range tombstone over zeroed keys", |s| {
         letters(s, 1);
         s.compact_all();
-        assert_all_zero(&s.bottom(), "4.1.6 (iv): the letters zeroed first");
+        assert_all_zero(&s.bottom(), "range delete (iv): the letters zeroed first");
         let snap = s.db().snapshot();
         s.range(b"b", Some(b"f"));
         s.flush();
@@ -309,10 +308,10 @@ pub fn cache_opts() -> Options {
     o
 }
 
-/// 4.1.7: a `get` that finds a zeroed version fills the entry cache with
-/// `vseq = as_of` (§2.2 row 2), seen through the cache's probe.
+/// A `get` that finds a zeroed version fills the entry cache with `vseq =
+/// as_of`, seen through the cache's probe.
 pub fn fill_of_a_zeroed_version() {
-    let ctx = "4.1.7";
+    let ctx = "entry cache fill";
     let mut s = Store::new(cache_opts(), ctx);
     let k = b"zeroed".to_vec();
     let v = val(&k, 1, 80);
@@ -343,18 +342,14 @@ pub fn fill_of_a_zeroed_version() {
         Some(v.as_slice()),
         "{ctx}: the entry's value"
     );
-    assert_ne!(
-        e.vseq, 0,
-        "{ctx}: a zeroed version filled with vseq 0 (old rule)"
-    );
+    assert_ne!(e.vseq, 0, "{ctx}: a zeroed version filled with vseq 0");
     assert_eq!(e.vseq, e.as_of, "{ctx}: vseq = as_of for a zeroed version");
 }
 
-/// 4.1.8: seq continuity. After full zeroing: close, reopen, put. The new
-/// write's seq is above the old `last_seq`, and `snapshot().seq()` does not
-/// fall (049e's binding invariant).
+/// Seq continuity. After full zeroing: close, reopen, put. The new write's seq
+/// is above the old `last_seq`, and `snapshot().seq()` does not fall.
 pub fn seq_continuity() {
-    let ctx = "4.1.8";
+    let ctx = "seq continuity";
     let mut s = Store::new(opts(true), ctx);
     let mut rng = SimRng::new(0x060_0418);
     random_ops(&mut s, &mut rng, 300, 100);
@@ -401,20 +396,19 @@ pub fn wal_files(fs: &Arc<dyn Fs>) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// 4.1.9: F2 and `table_last_seq` under R2 (i). F2 ("no WAL segment
-/// holds the log from the floor, the manifest's last seq is above 0, and no
-/// table holds it") is reached when the manifest's WAL floor is 0 and the
-/// WAL is wholly gone (with a floor above 0 the open refuses earlier, "WAL
-/// floor segment is missing", lean or not). So: a zeroed store, its
-/// manifest rewritten with floor 0 (`ManifestWriter::create`, the same
-/// version otherwise), every WAL segment deleted. Under R2 (i) a table's
-/// `max_seq` is the largest original seq, so a table holds the manifest's
-/// last seq: the open succeeds and reads the model, and never reports a
-/// table seq above the last seq. The same store without `lean_pages` gives
-/// the same verdict (a guard that the scenario reaches F2 and passes).
+/// A zeroed store still opens when its WAL is gone. An open with no usable WAL
+/// segment and a manifest WAL floor of 0 needs a table that holds the
+/// manifest's last seq (FORMAT.md section 4.4, step 5); with a floor above 0
+/// it refuses earlier, zeroed or not. So: a zeroed store, its manifest
+/// rewritten with floor 0 (`ManifestWriter::create`, the same version
+/// otherwise), every WAL segment deleted. A table's `max_seq` is the largest
+/// original seq, so a table holds the manifest's last seq: the open succeeds
+/// and reads the model, and never reports a table seq above the last seq. The
+/// same store without `lean_pages` opens too, which shows that the scenario is
+/// a valid one.
 pub fn f2_on_a_zeroed_store() {
     for lean in [false, true] {
-        let ctx = format!("4.1.9 lean {lean}");
+        let ctx = format!("WAL gone, lean {lean}");
         let mut s = Store::new(opts(lean), &ctx);
         let mut rng = SimRng::new(0x060_0419);
         random_ops(&mut s, &mut rng, 200, 80);
@@ -435,7 +429,7 @@ pub fn f2_on_a_zeroed_store() {
             .unwrap_or(0);
         assert_eq!(
             max, last,
-            "{ctx}: R2 (i): a table's max_seq is the last original seq"
+            "{ctx}: a table's max_seq is the last original seq"
         );
         st.log_number = 0;
         let n = st.next_file;
@@ -475,7 +469,7 @@ fn after_repair(s: &mut Store, r: &gluon_storage::repair::RepairReport, ctx: &st
         "{ctx}: seq {p} not above repair's last_seq {}",
         r.last_seq
     );
-    // Repair does not zero (R5); the next compaction does.
+    // Repair does not zero; the next compaction does.
     s.m.apply(&Op::Put(b"after-repair".to_vec(), b"v".to_vec()), p);
     s.compact_all();
     assert_all_zero(&s.bottom(), &format!("{ctx}: compact_all after repair"));
@@ -492,29 +486,29 @@ fn zeroed_store(ctx: &str) -> Store {
     s
 }
 
-/// 4.1.10, manifest intact: repair over a zeroed store reads the model.
+/// Manifest intact: repair over a zeroed store reads the model.
 pub fn repair_manifest_intact() {
-    let ctx = "4.1.10 manifest intact";
+    let ctx = "repair, manifest intact";
     let mut s = zeroed_store(ctx);
     let r = run_repair(&s, false, ctx);
     after_repair(&mut s, &r, ctx);
 }
 
-/// 4.1.10, manifest lost, no leftovers.
+/// Repair, manifest lost, no leftovers.
 pub fn repair_manifest_lost() {
-    let ctx = "4.1.10 manifest lost";
+    let ctx = "repair, manifest lost";
     let mut s = zeroed_store(ctx);
     let r = run_repair(&s, true, ctx);
     assert!(r.manifest_rebuilt, "{ctx}: manifest_rebuilt");
     after_repair(&mut s, &r, ctx);
 }
 
-/// 4.1.10, manifest lost and a flushed WAL segment left over (§2.2 row
-/// 10, R2 (i)): `k = v1 @p1` in the leftover segment, `k = v2 @p2`
-/// flushed and zeroed to `k@0`. Repair's WAL floor is the tables' largest
-/// original seq, so `@p1` is not replayed over `k@0`: `k` reads `v2`.
+/// Repair with the manifest lost and a flushed WAL segment left over: `k = v1
+/// @p1` in the leftover segment, `k = v2 @p2` flushed and zeroed to `k@0`.
+/// Repair's WAL floor is the tables' largest original seq, so `@p1` is not
+/// replayed over `k@0`: `k` reads `v2`.
 pub fn repair_manifest_lost_with_leftover_wal() {
-    let ctx = "4.1.10 manifest lost, leftover WAL segment";
+    let ctx = "repair, manifest lost, leftover WAL segment";
     let mut o = opts(true);
     o.sync_writes = true;
     let mut s = Store::new(o, ctx);
@@ -560,16 +554,16 @@ pub fn repair_manifest_lost_with_leftover_wal() {
     assert_eq!(
         s.db().get(b"k").expect("get"),
         Some(b"v2".to_vec()),
-        "{ctx}: the leftover segment's v1 @{p1} came back over k@0 (R2 (i)); report {r:?}"
+        "{ctx}: the leftover segment's v1 @{p1} came back over k@0; report {r:?}"
     );
     s.check_reads(&[], &[], ctx);
 }
 
-/// 4.1.10, an obsolete bottom input left over (§2.2 row 11, R3): the
-/// obsolete `k@0 = v_old` and the newer `k@0 = v_new` tie on `(key, seq)`;
-/// repair breaks the tie by the higher table number, so `v_new` wins.
+/// Repair with an obsolete bottom input left over: the obsolete `k@0 = v_old`
+/// and the newer `k@0 = v_new` tie on `(key, seq)`; repair breaks the tie by
+/// the higher table number, so `v_new` wins.
 pub fn repair_obsolete_bottom_input() {
-    let ctx = "4.1.10 obsolete bottom input";
+    let ctx = "repair, obsolete bottom input";
     let mut s = Store::new(opts(true), ctx);
     for i in 0..40u64 {
         let k = key(i);
@@ -608,13 +602,13 @@ pub fn repair_obsolete_bottom_input() {
     s.check_reads(&[], &[], &format!("{ctx}: report {r:?}"));
 }
 
-// ───────────────────── Review round 1 (R2 (i)) ─────────────────────
+// ───────────────────── `max_seq` as an upper bound ─────────────────────
 
-/// R2 (i) as an upper bound: each table's footer and manifest `max_seq` is
-/// at least the largest original seq of the entries it holds (from `want`,
-/// matched by key and stored seq), and its `min_seq` is the smallest stored
-/// seq. Not equality: a job whose inputs already hold entries stored at 0
-/// knows their originals only up to its inputs' `max_seq`.
+/// Each table's footer and manifest `max_seq` is at least the largest original
+/// seq of the entries it holds (from `want`, matched by key and stored seq),
+/// and its `min_seq` is the smallest stored seq. Not equality: a job whose
+/// inputs already hold entries stored at 0 knows their originals only up to
+/// its inputs' `max_seq`.
 #[track_caller]
 pub fn assert_max_seq_covers(ts: &[StoredTable], want: &[Exp], ctx: &str) {
     let orig: std::collections::BTreeMap<(&[u8], Seq), Seq> = want
@@ -650,25 +644,25 @@ pub fn assert_max_seq_covers(ts: &[StoredTable], want: &[Exp], ctx: &str) {
         assert!(
             t.footer.max_seq >= top,
             "{what}: footer max_seq {} is below the original seq {top} of {} it holds \
-             (R2 (i): an upper bound of the original seqs)",
+             (it must be an upper bound of the original seqs)",
             t.footer.max_seq,
             show(top_key)
         );
         assert!(
             t.meta.max_seq >= top,
             "{what}: manifest max_seq {} is below the original seq {top} of {} it holds \
-             (R2 (i): an upper bound of the original seqs)",
+             (it must be an upper bound of the original seqs)",
             t.meta.max_seq,
             show(top_key)
         );
     }
 }
 
-/// 4.1.9's WAL loss on the closed store `s`: its manifest rewritten with
-/// WAL floor 0 (`ManifestWriter::create`, the same version otherwise) and
-/// every WAL segment deleted; then `Db::open`, which reaches F2 ("no WAL
-/// segment holds the log from the floor ... and no table holds it").
-/// Returns the manifest's last seq and the open's result.
+/// Loses the WAL of the closed store `s`: its manifest is rewritten with WAL
+/// floor 0 (`ManifestWriter::create`, the same version otherwise) and every
+/// WAL segment deleted; then `Db::open`, which needs a table that holds the
+/// manifest's last seq (see [`f2_on_a_zeroed_store`]). Returns the manifest's
+/// last seq and the open's result.
 pub fn open_after_wal_loss(s: &Store, ctx: &str) -> (Seq, gluon_storage::Result<Db>) {
     let mut st = recover(&s.fs, dir()).unwrap_or_else(|e| panic!("{ctx}: manifest: {e}"));
     let last = st.last_seq;
@@ -712,22 +706,22 @@ fn wal_loss_opens(s: &Store, last: Seq, ts: &[StoredTable], ctx: &str) {
     }
 }
 
-/// Review round 1, finding 1: repair keeps R2 (i)'s bound. Repair does not
-/// zero (R5), but it copies entries already stored at 0; each output's
-/// `max_seq` must still bound their original seqs, or a zeroed store whose
-/// WAL is later lost is refused by F2 although nothing was lost (§2.2 row
-/// 9). The scenario is 4.1.9's (200 random ops, `zz-last` at the last seq,
+/// Repair keeps the bound on the original seqs. Repair does not zero, but it
+/// copies entries already stored at 0; each output's `max_seq` must still
+/// bound their original seqs, or a zeroed store whose WAL is later lost is
+/// refused although nothing was lost. The scenario is
+/// [`f2_on_a_zeroed_store`]'s (200 random ops, `zz-last` at the last seq,
 /// `compact_all`, close), with a repair (`rebuild_manifest` = `rebuild`)
 /// before the WAL loss. After the repair each table's `max_seq` is at least
 /// the model's original seqs of its entries (so the largest is at least the
-/// last seq), and the open succeeds and reads the model. Without
-/// `lean_pages` (nothing zeroed) the same verdict: a guard that the
-/// scenario passes F2 when no seq is lost.
+/// last seq), and the open succeeds and reads the model. The same without
+/// `lean_pages` (nothing zeroed), which shows that the scenario opens when no
+/// seq is lost.
 pub fn repair_keeps_the_original_bound(rebuild: bool) {
     const SEED: u64 = 0x060_0419;
     for lean in [false, true] {
         let ctx = format!(
-            "review 1 F1 (seed {SEED:#x}): repair with rebuild_manifest {rebuild}, \
+            "seed {SEED:#x}: repair with rebuild_manifest {rebuild}, \
              then the WAL lost, lean {lean}"
         );
         let mut s = Store::new(opts(lean), &ctx);
@@ -762,17 +756,16 @@ pub fn repair_keeps_the_original_bound(rebuild: bool) {
     }
 }
 
-/// Review round 1, finding 2 (a guard): a compaction whose inputs hold
-/// entries already stored at 0 bounds their originals by its inputs'
-/// `max_seq` (R2 (i)). A store is zeroed into L1 (several tables), closed,
-/// and reopened with a `level_base_bytes` that `compact_all` must move L1
-/// below, so its next `compact_all` rewrites the zeroed L1 into several
-/// bottom outputs with no newer write in between. Each output's `max_seq`
-/// is at least the model's original seqs of its entries, and F2 passes
-/// after the WAL is lost.
+/// A compaction whose inputs hold entries already stored at 0 bounds their
+/// originals by its inputs' `max_seq`. A store is zeroed into L1 (several
+/// tables), closed, and reopened with a `level_base_bytes` that `compact_all`
+/// must move L1 below, so its next `compact_all` rewrites the zeroed L1 into
+/// several bottom outputs with no newer write in between. Each output's
+/// `max_seq` is at least the model's original seqs of its entries, and the
+/// store still opens after the WAL is lost.
 pub fn recompaction_keeps_the_zero_bound() {
     const SEED: u64 = 0x060_1f2;
-    let ctx = format!("review 1 F2 (seed {SEED:#x}): a zeroed bottom compacted again");
+    let ctx = format!("seed {SEED:#x}: a zeroed bottom compacted again");
     let ctx = ctx.as_str();
     let mut o = opts(true);
     o.table_bytes = 16 << 10;
@@ -830,15 +823,15 @@ pub type GcStats = (u64, u64, u64);
 /// The bottom's `(key, value or None)` entries.
 pub type BottomSet = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-/// 4.1.11's scenario: 300 keys in 16 KiB tables, zeroed (or not) at the
-/// bottom; then a range delete covering whole bottom tables (the skip
-/// case), and a second over keys a snapshot below it still reads (the
-/// no-skip case). Returns the store, its stats and the bottom's
-/// `(key, value)` set at each stage.
+/// The scenario of [`gc_interplay`]: 300 keys in 16 KiB tables, zeroed (or
+/// not) at the bottom; then a range delete covering whole bottom tables (the
+/// skip case), and a second over keys a snapshot below it still reads (the
+/// no-skip case). Returns the store, its stats and the bottom's `(key, value)`
+/// set at each stage.
 pub fn gc_scenario(lean: bool) -> (Store, Vec<GcStats>, Vec<BottomSet>) {
     let mut o = opts(lean);
     o.table_bytes = 16 << 10;
-    let mut s = Store::new(o, &format!("4.1.11 lean {lean}"));
+    let mut s = Store::new(o, &format!("range-delete GC, lean {lean}"));
     for i in 0..300u64 {
         let k = key(i);
         s.put(&k, &val(&k, i, 200));
@@ -882,9 +875,9 @@ pub fn gc_scenario(lean: bool) -> (Store, Vec<GcStats>, Vec<BottomSet>) {
     (s, stats, sets)
 }
 
-/// 4.1.11: 049e's skip and no-skip over zeroed bottom tables keep and
-/// drop the same versions as over tables that were not zeroed (R2 (i)),
-/// and `range_del_stats` gives the same counters.
+/// Range-delete GC (skipped inputs and merged ones) over zeroed bottom tables
+/// keeps and drops the same versions as over tables that were not zeroed, and
+/// `range_del_stats` gives the same counters.
 pub fn gc_interplay() {
     let (plain, st0, sets0) = gc_scenario(false);
     let (lean, st1, sets1) = gc_scenario(true);
@@ -892,14 +885,14 @@ pub fn gc_interplay() {
         st0.windows(2).any(|w| w[1].2 > w[0].2),
         "test bug: no input skipped without lean: {st0:?}"
     );
-    assert_all_zero(&lean.bottom(), "4.1.11 lean: the bottom");
+    assert_all_zero(&lean.bottom(), "range-delete GC, lean: the bottom");
     assert_eq!(
         sets1, sets0,
-        "4.1.11: the bottom's (key, value) sets, lean and not"
+        "range-delete GC: the bottom's (key, value) sets, lean and not"
     );
     assert_eq!(
         st1, st0,
-        "4.1.11: range_del_stats (gc_versions_dropped, gc_floors_dropped, inputs_skipped)"
+        "range-delete GC: range_del_stats (gc_versions_dropped, gc_floors_dropped, inputs_skipped)"
     );
     drop(plain);
 }

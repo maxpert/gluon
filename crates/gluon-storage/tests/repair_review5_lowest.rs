@@ -1,15 +1,14 @@
-//! Slice 059c re-review 4 (§17 H),
-//! the manifest-lost path: an implementer-added companion to
-//! `repair_review5_chain_stop.rs`.
+//! The manifest-lost counterpart of `repair_review5_chain_stop.rs`: a rerun
+//! after a repair that failed before its commit reports the same WAL loss.
 //!
 //! The store is the same (`wal_store` with one bit flipped in the middle
 //! record of the middle segment at or above the floor), repaired with
-//! `rebuild_manifest`, so the WAL is read from the lowest segment that
-//! starts a chain. Before the fix, a first run that failed at the creation
-//! of `CURRENT.tmp` left its floor segment `w` with `prev = 0` above every
-//! other one: the rerun's `find_chain` from each lower segment took `w` for
-//! the tail and failed ("no predecessor"), until the one from `w` itself
-//! found a chain of `w` alone, so the rerun reported no WAL loss at all.
+//! `rebuild_manifest`, so the WAL is read from the lowest segment that starts
+//! a chain. A first run that fails at the creation of `CURRENT.tmp` leaves its
+//! floor segment `w` with `prev = 0` above every other one. If the rerun's
+//! `find_chain` from each lower segment took `w` for the tail, each would fail
+//! ("no predecessor") until the one from `w` itself found a chain of `w`
+//! alone, and the rerun would report no WAL loss at all.
 //!
 //! On this path the failed run's output tables stay in the directory, and
 //! the rerun takes them as inputs (every `*.gtb`): they hold the WAL's
@@ -97,7 +96,7 @@ fn lowest_chain_stop_rerun_after_a_failed_current_tmp() {
     assert!(
         r1.wal.bytes_lost == r0.wal.bytes_lost && r1.lost() == r0.lost() && zz1 == zz0,
         "{NAME}: the rerun after a failed CURRENT.tmp reports wal.bytes_lost {}, lost() {}, {} zz \
-         keys; the reference {}, {}, {} (§17 H: the leftover floor segment must not be taken for \
+         keys; the reference {}, {}, {} (the leftover floor segment must not be taken for \
          the tail)",
         r1.wal.bytes_lost,
         r1.lost(),

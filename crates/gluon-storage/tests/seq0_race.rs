@@ -1,10 +1,5 @@
-//! Slice 060 §4.2:
-//! races around zeroing, deterministic through hooks (no sleep, no
-//! timeout). The cases are in `seq0_util/race.rs`.
-//!
-//! Red at the red commit: 4.2.1 and 4.2.2 find nothing zeroed at the
-//! bottom; 4.2.3's reader never reaches the new hook point
-//! `entry_cache::Point::GetSeqLoaded`.
+//! Races around zeroing, deterministic through hooks (no sleep, no timeout).
+//! The cases are in `seq0_util/race.rs`.
 //!
 //! Run: `cargo test -p gluon-storage --release --test seq0_race`.
 

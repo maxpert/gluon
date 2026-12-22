@@ -1,18 +1,18 @@
-//! Slice 001 (WAL): tests for the slice's criteria, against the format and
-//! interface of m0-plan §P1.
+//! The WAL's format, its reader over hand-built segments, and its durability
+//! under crashes.
 //!
-//! - A spec encoder (`header_bytes`, `record_bytes`, `encode_chain`), written
-//!   from P1 without looking at `wal.rs`. The reader tests build segments with
-//!   it, so a reader bug cannot hide behind a matching writer bug, and the
-//!   golden test checks the writer against it.
-//! - Format and round trip: criteria 1 and 2.
-//! - Reader tests over hand-built segments: criteria 4, 6, 8 and 9.
-//! - Durability over `SimFs`: criteria 3, 5, 7 and the canaries of 10.
+//! - A reference encoder (`header_bytes`, `record_bytes`, `encode_chain`) that
+//!   shares no code with `wal.rs`. The reader tests build segments with it, so
+//!   a reader bug cannot hide behind a matching writer bug, and the golden
+//!   test checks the writer against it.
+//! - Format and round trip.
+//! - Reader tests over hand-built segments.
+//! - Durability over `SimFs`, with canaries.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` sets the count (default 200), and
 //! `GLUON_CRASH_SEED=n` replays one seed. A seeded failure names its seed.
 //!
-//! Interpretations of P1 these tests rely on (see the slice report):
+//! What these tests take from the WAL's interface:
 //! - `WalWriter::len()`, `prev_end` and the tail's end are byte offsets in
 //!   the segment file, header included, so an empty segment ends at 64.
 //! - A successful `rollover` syncs the old segment, so it acknowledges every
@@ -20,42 +20,40 @@
 //! - Recovery reads a non-tail segment only up to its successor's
 //!   `prev_end`; bytes after that point are never read.
 //!
-//! Slice 033 (WAL v2): the spec encoder writes the v2 layout: segment header
-//! version 2, a 32-byte record header with a u32 `synced_end` (64 for every
-//! record here, as the writer gives records appended with no sync since the
-//! segment's create) and a u32 `head_check` before the checksum, both seeded
-//! with the segment's number N from its file name (`SEED_WAL_HEAD ^ N` and
-//! `SEED_WAL ^ N`, the review round 1 amendment). The version cases now treat
-//! 2 as the valid version; version 1 (a v1 segment) is refused with
-//! `InvalidArgument`, which `tests/wal_v2.rs` covers, so the bad-version cases
-//! here use versions 0 and 3. Keys are at most 1,024 bytes.
+//! The reference encoder writes the v2 layout: segment header version 2, a
+//! 32-byte record header with a u32 `synced_end` (64 for every record here, as
+//! the writer gives records appended with no sync since the segment's create)
+//! and a u32 `head_check` before the checksum, both seeded with the segment's
+//! number N from its file name (`SEED_WAL_HEAD ^ N` and `SEED_WAL ^ N`).
+//! Version 1 (a v1 segment) is refused with `InvalidArgument`, which
+//! `tests/wal_v2.rs` covers, so the bad-version cases here use versions 0 and
+//! 3. Keys are at most 1,024 bytes.
 //!
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness (`crash_cycles`):
 //!
-//! - `tears` (slice 030): zero extension on power loss, partial process
-//!   writes and counted `create_dir_all` (G5, G6, G9);
-//! - `stale`, `torn-sector` (slice 031): device models on the harness's
-//!   `SimFs` (G4, G14): a dropped tail may hold a deleted segment's bytes,
-//!   and a record may tear inside a sector;
+//! - `tears`: zero extension on power loss, partial process writes and counted
+//!   `create_dir_all`;
+//! - `stale`, `torn-sector`: device models on the harness's `SimFs`: a dropped
+//!   tail may hold a deleted segment's bytes, and a record may tear inside a
+//!   sector;
 //!
 //! Not honoured, each for a reason:
-//! - `reorder` (slice 031): a segment's create is synced, file and
-//!   directory, before anything else happens in `wal/`, and the harness
-//!   removes no segment, so two directory operations are never pending
-//!   together and there is nothing to reorder (its firing counter stays 0;
-//!   `crash.rs` and `durability_g3_reorder.rs` cover it at the engine
-//!   level);
-//! - `evict` (slice 031): no sync fails in the seeded harness, so a
-//!   process image never holds a lost write to evict (the sync-failure
-//!   canary is a fixed test; `durability_g7_evict.rs` covers eviction);
+//! - `reorder`: a segment's create is synced, file and directory, before
+//!   anything else happens in `wal/`, and the harness removes no segment, so
+//!   two directory operations are never pending together and there is nothing
+//!   to reorder (its firing counter stays 0; `crash.rs` and
+//!   `durability_g3_reorder.rs` cover it at the engine level);
+//! - `evict`: no sync fails in the seeded harness, so a process image never
+//!   holds a lost write to evict (the sync-failure canary is a fixed test;
+//!   `durability_g7_evict.rs` covers eviction);
 //! - `open-cut`: there is no `Db::open` here; the harness's reader writes
 //!   nothing, and every writer call is already cut at random;
 //! - `faults`: the harness's oracle models a failed call only as a power
 //!   cut; one-off WAL faults are covered at the engine level by `crash.rs`
 //!   and `table_cache_crash.rs` (`Target::Wal`);
-//! - `rot`: the reader tests (criteria 4, 6, 8, 9) flip and truncate every
-//!   byte of hand-built segments deterministically;
+//! - `rot`: the reader tests flip and truncate every byte of hand-built
+//!   segments deterministically;
 //! - `full`: the WAL writer has no `NoSpace` contract of its own; a full
 //!   disk is covered at the engine level (`full_disk_*`, `crash.rs`).
 
@@ -85,13 +83,13 @@ const HDR: u64 = 64;
 /// Record framing: 32-byte header (v2) plus 8-byte link.
 const FRAME: u64 = 40;
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
-/// The v2 `head_check` seed (`src/coding.rs`, slice 033).
+/// The v2 `head_check` seed (`src/coding.rs`).
 const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
 /// The segment and record version.
 const VERSION: u8 = 2;
 
 // ---------------------------------------------------------------------------
-// Spec encoder (P1), independent of wal.rs.
+// The reference encoder, independent of wal.rs.
 // ---------------------------------------------------------------------------
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
@@ -109,8 +107,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
 enum Op {
     Put(Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
-    /// Slice 049a: op 3 (design 05 §2.1), `[start, end)`; `None` is no
-    /// upper bound (`end_len = 0`).
+    /// Batch op 3, `[start, end)`; `None` is no upper bound (`end_len = 0`).
     Range(Vec<u8>, Option<Vec<u8>>),
 }
 
@@ -203,10 +200,10 @@ fn header_checksum(seg: &[u8]) -> u64 {
 }
 
 /// One record with the given version and kind bytes (valid ones are 2 and 1),
-/// chained to `prev_link`, with `synced_end` 64 (v2), in segment `seg_n`
-/// (the number of its file): `head_check` is seeded with
-/// `SEED_WAL_HEAD ^ seg_n` and the checksum with `SEED_WAL ^ seg_n` (slice
-/// 033, review round 1 amendment). Returns the bytes and the record's link.
+/// chained to `prev_link`, with `synced_end` 64 (v2), in segment `seg_n` (the
+/// number of its file): `head_check` is seeded with `SEED_WAL_HEAD ^ seg_n`
+/// and the checksum with `SEED_WAL ^ seg_n`. Returns the bytes and the
+/// record's link.
 fn record_raw(
     version: u8,
     kind: u8,
@@ -399,7 +396,7 @@ fn recover_ok(fs: &SimFs, floor: u64, ctx: &str) -> Recovered {
     recover_fs(fs, floor).unwrap_or_else(|e| panic!("{ctx}: recover failed: {e}"))
 }
 
-/// Slice FMT-A: authentic bytes of a newer build are refused as such.
+/// Authentic bytes of a newer build are refused as such.
 fn expect_unsupported(r: gluon_storage::Result<Recovered>, n: u64, ctx: &str) {
     match r {
         Err(Error::UnsupportedVersion { path, .. }) => {
@@ -664,8 +661,7 @@ fn crash_cycles(seed: u64, cycles: usize, kind_of: impl Fn(&mut SimRng) -> Crash
         let r = recover_ok(&img, 1, &ctx);
         check_prefix(&ctx, &r.records, &durable, &life);
         let (tn, _) = r.tail.unwrap_or_else(|| panic!("{ctx}: no tail"));
-        // Decision 12: the engine seals the recovered tail before anything
-        // depends on it.
+        // The engine seals the recovered tail before anything depends on it.
         seal_recovered(&dynfs(&img), store(), tn).unwrap_or_else(|e| panic!("{ctx}: seal: {e}"));
         assert!(
             r.chain.contains(&tn),
@@ -699,7 +695,7 @@ fn crash_cycles(seed: u64, cycles: usize, kind_of: impl Fn(&mut SimRng) -> Crash
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 1: format.
+// Format.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -751,13 +747,12 @@ fn header_is_byte_exact() {
     assert_eq!(file, header_bytes(n, prev, prev_end, first));
 }
 
-/// Golden bytes: a fixed segment, compared with the spec encoder and with a
+/// Golden bytes: a fixed segment, compared with the reference encoder and with a
 /// fixed XXH3-64 (seed 0) of the whole file.
 #[test]
 fn golden_segment_bytes() {
-    // Slice 033: the v2 layout, 32-byte record header (v1 was
-    // 0x97DB_9295_A494_27F7), records seeded with the segment number
-    // (review round 1; before it, 0x8464_0FC0_3E72_826F).
+    // The v2 layout, 32-byte record header, records seeded with the segment
+    // number.
     const GOLDEN: u64 = 0x25C3_59BA_3F99_C158;
     let records: Vec<Rec> = vec![
         (100, batch(&[put(b"", b"")])),
@@ -769,7 +764,7 @@ fn golden_segment_bytes() {
     assert_eq!(
         xxh3(&expected, 0),
         GOLDEN,
-        "spec encoder drifted from the pinned golden hash"
+        "reference encoder drifted from the pinned golden hash"
     );
 
     let fs = new_fs();
@@ -783,7 +778,7 @@ fn golden_segment_bytes() {
     assert_eq!(file.len(), expected.len(), "segment length");
     if let Some(i) = (0..file.len()).find(|&i| file[i] != expected[i]) {
         panic!(
-            "first differing byte at offset {i:#x}: wrote {:#04x}, P1 says {:#04x}",
+            "first differing byte at offset {i:#x}: wrote {:#04x}, the reference says {:#04x}",
             file[i], expected[i]
         );
     }
@@ -791,7 +786,7 @@ fn golden_segment_bytes() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 2: round trip.
+// Round trip.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -810,8 +805,9 @@ fn round_trip_across_rollovers() {
         "number() after each rollover"
     );
 
-    // Every segment, header included, is what P1 says: prev and prev_end
-    // point at the predecessor's end, first_seq is the next seq.
+    // Every segment, header included, is what the reference encoder writes:
+    // prev and prev_end point at the predecessor's end, first_seq is the next
+    // seq.
     let segs = read_segs(&fs);
     let expected = encode_chain(1, &groups);
     assert_eq!(
@@ -822,7 +818,7 @@ fn round_trip_across_rollovers() {
         assert_eq!(*len, segs[n].len() as u64, "len() of segment {n}");
         assert!(
             segs[n] == expected[n],
-            "segment {n} (group {i}) bytes differ from P1"
+            "segment {n} (group {i}) bytes differ from the reference"
         );
     }
 
@@ -923,7 +919,7 @@ fn random_round_trip_matches_model() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 3: rollover and creation order. Canaries of criterion 10.
+// Rollover and creation order, with their canaries.
 // ---------------------------------------------------------------------------
 
 /// `create` returns only after the header is synced and the directory entry is
@@ -1106,7 +1102,7 @@ fn failed_sync_is_an_error() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 4: the torn tail.
+// The torn tail.
 // ---------------------------------------------------------------------------
 
 /// Truncating the tail at every offset recovers exactly the complete records
@@ -1207,7 +1203,7 @@ fn tail_byte_flip_stops_before_the_damaged_record() {
 }
 
 /// A record with a valid checksum and link but a version other than 2 or a
-/// kind other than 1 is another build's, not a tear (slice FMT-A).
+/// kind other than 1 is another build's, not a tear.
 #[test]
 fn tail_record_with_bad_version_or_kind_is_unsupported() {
     let groups = three_groups();
@@ -1233,7 +1229,7 @@ fn tail_record_with_bad_version_or_kind_is_unsupported() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 6: corruption before a successor's prev_end.
+// Corruption before a successor's prev_end.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1279,7 +1275,7 @@ fn missing_segment_on_the_chain_is_corruption() {
 
 /// Header and record checks other than the checksum also apply on the chain:
 /// a magic that is wrong under a valid checksum is corruption; a version or
-/// kind is another build's (slice FMT-A).
+/// kind is another build's.
 #[test]
 fn non_tail_bad_magic_is_corruption_and_version_or_kind_unsupported() {
     let groups = three_groups();
@@ -1329,7 +1325,7 @@ fn non_tail_bad_magic_is_corruption_and_version_or_kind_unsupported() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 7: no resurrection.
+// No resurrection.
 // ---------------------------------------------------------------------------
 
 /// Bytes after the successor's prev_end are never read, even valid records.
@@ -1359,9 +1355,9 @@ fn records_past_prev_end_are_never_read() {
     }
 }
 
-/// Review finding B1: B lost, C persisted; recovery drops both. The client
-/// retries B with identical bytes and seq, into a new segment. C must not
-/// come back, even though it is intact in segment 1.
+/// B lost, C persisted; recovery drops both. The client retries B with
+/// identical bytes and seq, into a new segment. C must not come back, even
+/// though it is intact in segment 1.
 #[test]
 fn identical_retry_after_a_non_prefix_tear_does_not_resurrect() {
     let fs = new_fs();
@@ -1410,7 +1406,7 @@ fn identical_retry_after_a_non_prefix_tear_does_not_resurrect() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 8: garbage.
+// Garbage.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1475,7 +1471,7 @@ fn segments_off_the_chain_are_garbage() {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 9: the floor.
+// The floor.
 // ---------------------------------------------------------------------------
 
 /// Segments below the floor are not read: whatever state they are in, the
@@ -1578,10 +1574,10 @@ fn damaged_segments_never_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Criteria 5 and 7: power loss over many seeds.
+// Power loss over many seeds.
 // ---------------------------------------------------------------------------
 
-/// Criterion 5: one power loss at a random point of a random workload, with
+/// One power loss at a random point of a random workload, with
 /// non-prefix tears. Recovery returns a prefix holding every acked record.
 #[test]
 fn power_loss_recovers_an_acknowledged_prefix() {
@@ -1590,8 +1586,8 @@ fn power_loss_recovers_an_acknowledged_prefix() {
     });
 }
 
-/// Criterion 7: four lives per seed (three recover-write-crash cycles after
-/// the first crash), with identical retries of lost records.
+/// Four lives per seed (three recover-write-crash cycles after the first
+/// crash), with identical retries of lost records.
 #[test]
 fn power_loss_cycles_never_resurrect() {
     for_each_seed("power_loss_cycles_never_resurrect", |seed| {
@@ -1611,16 +1607,14 @@ fn mixed_crash_cycles_never_resurrect() {
             }
         });
     });
-    // Slice 031 (review L5): what the new knobs changed (counted over this
-    // binary's tests so far).
+    // What the knobs changed (counted over this binary's tests so far).
     eprintln!("wal_crash: knob firings: {}", audit_util::knob_firings());
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049a: records holding batch op 3 (design 05 §2.1). The WAL's rules
-// do not change (no `RECORD_VERSION` bump, §7); these check that records
-// holding op 3 are appended, recovered intact and torn or lost by today's
-// rules.
+// Records holding batch op 3 (a range delete). The WAL's rules are the same
+// for them: they are appended, recovered intact, and torn or lost as any
+// record.
 // ---------------------------------------------------------------------------
 
 /// A batch of 1 to 3 ops, at least one of them op 3: bounded (start below
@@ -1732,10 +1726,9 @@ fn range_crash_cycles(seed: u64, cycles: usize, kind_of: impl Fn(&mut SimRng) ->
     }
 }
 
-/// Slice 049a §4.1: records holding op 3 under power loss and process
-/// crashes, several lives per seed: recovery returns an acknowledged prefix,
-/// never a resurrected or reordered record. `GLUON_CRASH_SEEDS` seeds (20
-/// in Small).
+/// Records holding op 3 under power loss and process crashes, several lives
+/// per seed: recovery returns an acknowledged prefix, never a resurrected or
+/// reordered record. `GLUON_CRASH_SEEDS` seeds (default 20).
 #[test]
 fn range_records_crash_cycles() {
     for_each_seed("range_records_crash_cycles", |seed| {
@@ -1749,9 +1742,9 @@ fn range_records_crash_cycles() {
     });
 }
 
-/// Slice 049a §4.1: a tail of records holding op 3, truncated at every
-/// offset, recovers exactly the complete records before the cut; a flipped
-/// byte stops recovery before the damaged record.
+/// A tail of records holding op 3, truncated at every offset, recovers exactly
+/// the complete records before the cut; a flipped byte stops recovery before
+/// the damaged record.
 #[test]
 fn range_records_torn_or_flipped() {
     let bodies = [
@@ -1794,11 +1787,10 @@ fn range_records_torn_or_flipped() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds:
+// `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `wal_crash`: torn and damaged records holding op 3, now replayed by `Db::open`.
+/// Torn and damaged records holding op 3, replayed by `Db::open`.
 #[test]
 fn range_deletes_op3_records_torn_or_damaged_replay() {
     rdel_e2e_util::crash_cases::op3_records_torn_or_damaged();

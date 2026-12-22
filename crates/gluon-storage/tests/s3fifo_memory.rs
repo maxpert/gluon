@@ -1,6 +1,5 @@
-//! Slice 055, acceptance 5 (memory budget): **the ghost is charged.**
-//! "The ghost's memory is charged to the cache (it is keys only, about
-//! 16 B each), so data capacity shrinks by the ghost's bytes" (§2.3).
+//! **The ghost is charged** to the cache's memory: it holds keys only, about
+//! 16 B each, and the room for data shrinks by its bytes.
 //!
 //! Read through `BlockCache::s3fifo_stats(shard)`: its `ghost_bytes` is
 //! what the ghost is charged against the shard. Asserted at every step:
@@ -19,9 +18,6 @@
 //! The sharpest case: a shard of exactly 10 entries' charge holds at most 9
 //! once the ghost holds a key.
 //!
-//! `memory_budget_bound`, `cache_sized_charge` and `table_cache_metadata`
-//! (§4.5) are existing targets, run unchanged.
-//!
 //! Not covered here: that the ghost of the engine's sized page cache
 //! (`BlockCache::for_pages`) allocates nothing per insert. Its values,
 //! `CachedPage`s, cannot be made outside the crate; the engine's allocation
@@ -30,8 +26,6 @@
 //!
 //! Seeds: `GLUON_S3FIFO_SEEDS` (default 2), `GLUON_S3FIFO_SEED=n` replays
 //! one; failures name the seed.
-//!
-//! Red on `main`: `s3fifo_stats` is a `todo!` stub.
 //!
 //! Run: `cargo test -p gluon-storage --release --test s3fifo_memory`.
 
@@ -129,8 +123,8 @@ fn a_shard_of_exactly_10_entries_holds_9_beside_the_ghost() {
     }
 }
 
-/// The h2h cache (8 MiB, 16 shards of 121 pages), churned by skewed gets
-/// and inserts on misses (some keys hit, most evicted): the invariants
+/// The recorded run's cache (8 MiB, 16 shards of 121 pages), churned by skewed
+/// gets and inserts on misses (some keys hit, most evicted): the invariants
 /// hold throughout, and each full shard uses the room the ghost leaves.
 #[test]
 fn the_h2h_cache_charges_its_ghosts_under_churn() {

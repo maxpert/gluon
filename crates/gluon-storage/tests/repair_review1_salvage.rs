@@ -1,26 +1,26 @@
-//! Slice 059c review 1 (§9): salvage.
+//! What repair salvages from damaged tables.
 //!
-//! - **M1** ([`footer_damage_on_an_l0_range_delete_table_loses_nothing`],
-//!   [`footer_damage_on_an_l1_range_delete_table_loses_nothing`]): the
-//!   footer body of a table with range tombstones damaged, the manifest
-//!   intact. Every fragment is still salvaged (the index pages after the
-//!   section are not a gap): the table is salvaged whole, `range_dels_lost`
-//!   and `lost()` are false, `possible_resurrection` is empty, and the
-//!   repaired store reads the model exactly; `verify()` is clean and
-//!   `compact_all` succeeds.
-//! - **L3** (the manifest-lost path): an obsolete compaction input `A` (an
-//!   L0 table, its file put back after the compaction that rewrote it) and
-//!   the newer tables `B` both hold the same (key, seq) entries. One run
-//!   page of one copy is damaged; the other copy is intact. On equal (key,
-//!   seq), the intact copy wins: every key whose newest entry has an intact
-//!   copy reads its value.
+//! - **Footer damage**
+//!   ([`footer_damage_on_an_l0_range_delete_table_loses_nothing`],
+//!   [`footer_damage_on_an_l1_range_delete_table_loses_nothing`]): the footer
+//!   body of a table with range tombstones damaged, the manifest intact. Every
+//!   fragment is still salvaged (the index pages after the section are not a
+//!   gap): the table is salvaged whole, `range_dels_lost` and `lost()` are
+//!   false, `possible_resurrection` is empty, and the repaired store reads the
+//!   model exactly; `verify()` is clean and `compact_all` succeeds.
+//! - **Two copies of an entry** (the manifest-lost path): an obsolete
+//!   compaction input `A` (an L0 table, its file put back after the compaction
+//!   that rewrote it) and the newer tables `B` both hold the same (key, seq)
+//!   entries. One run page of one copy is damaged; the other copy is intact.
+//!   On equal (key, seq), the intact copy wins: every key whose newest entry
+//!   has an intact copy reads its value.
 //!   - The damaged copy in `B`
-//!     ([`intact_leftover_copy_wins_over_a_damaged_newer_table`]): fails on
-//!     884c41b, where `B`'s cursor comes first and its lost copy becomes a
-//!     tombstone that drops `A`'s.
+//!     ([`intact_leftover_copy_wins_over_a_damaged_newer_table`]): `B`'s
+//!     cursor comes first, and its lost copy must not become a tombstone that
+//!     drops `A`'s.
 //!   - The damaged copy in `A`
-//!     ([`intact_newer_copy_wins_over_a_damaged_leftover`]): a pin; it
-//!     fails when the tie goes to the later cursor.
+//!     ([`intact_newer_copy_wins_over_a_damaged_leftover`]): fails if the tie
+//!     goes to the later cursor.
 
 mod audit_util;
 mod bg_util;
@@ -40,7 +40,7 @@ use repair_util::{
     key, key_index, model, opts, parse_page, reopen, ropts, run_repair, sim_tables, table_report,
 };
 
-// ───────────────────────────── M1 ─────────────────────────────
+// ───────────────────────────── footer damage ─────────────────────────────
 
 fn footer_case(level0: bool) {
     let fs = repair_util::fresh();
@@ -70,7 +70,7 @@ fn footer_case(level0: bool) {
     let tr = table_report(&r, t.meta.number, &show);
     assert!(
         !tr.range_dels_lost,
-        "{show}: range_dels_lost although every fragment was salvaged (§9 M1)"
+        "{show}: range_dels_lost although every fragment was salvaged"
     );
     assert_whole(tr, &t, &show);
     assert!(
@@ -103,7 +103,7 @@ fn footer_damage_on_an_l1_range_delete_table_loses_nothing() {
     footer_case(false);
 }
 
-// ───────────────────────────── L3 ─────────────────────────────
+// ───────────────────────────── a leftover compaction input ─────────────────────────────
 
 const KEYS: u64 = 800;
 
@@ -269,7 +269,7 @@ fn duplicate_case(in_leftover: bool) {
             .unwrap_or_else(|e| panic!("{ctx}: get {i}: {e}"));
         assert!(
             got.as_ref() == d.model.get(&i),
-            "{show}: key {i} reads {:?} B, want its intact copy's {} B (§9 L3: on equal (key, \
+            "{show}: key {i} reads {:?} B, want its intact copy's {} B (on equal (key, \
              seq) the intact copy wins)",
             got.as_ref().map(Vec::len),
             d.model.get(&i).map_or(0, Vec::len)

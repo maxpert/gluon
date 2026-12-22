@@ -1,13 +1,12 @@
-//! Shared support for slice 059c's re-review regression tests
-//! (`tests/repair_review2_*.rs`, slice 059c §11).
+//! Shared support for `tests/repair_review2_*.rs` and the later
+//! `repair_review*` tests.
 //!
 //! Builds on `repair_util` (the fixture and its checks), `bg_util`
 //! (`HookFs`) and `repair_review1_util` (`Commit`, `Phase`). What this
 //! module adds:
 //!
 //! - [`wal_store`]: the fixture plus [`PUTS`] synced, acknowledged puts of
-//!   `zz` keys over WAL segments of 64 KiB (review 1's H2 store before its
-//!   damage), built once per test binary.
+//!   `zz` keys over WAL segments of 64 KiB, built once per test binary.
 //! - [`wal_segments`]: every segment in `wal/`, ascending, with its bytes.
 //! - [`crash_after_commit`] and [`crash_at`]: a repair through a `HookFs`
 //!   that cuts power at the first event after the commit's directory sync,
@@ -41,9 +40,8 @@ pub fn zz_value() -> Vec<u8> {
     vec![9u8; 100]
 }
 
-/// The fixture, then [`PUTS`] synced puts of `zz` keys over WAL segments
-/// of 64 KiB (as `repair_review1_wal`'s H2 test), closed. Built once per
-/// test binary; returns a private copy.
+/// The fixture, then [`PUTS`] synced puts of `zz` keys over WAL segments of 64
+/// KiB, closed. Built once per test binary; returns a private copy.
 pub fn wal_store() -> SimFs {
     static S: OnceLock<SimFs> = OnceLock::new();
     S.get_or_init(|| {
@@ -184,11 +182,11 @@ pub fn record_events(
     (res, log, fs)
 }
 
-/// A fork of `base` repaired with `ro` through a `HookFs` that cuts power
-/// at event `at` (0-based, counting every event; that event fails), then
-/// the image of a crash of `kind` drawn from `seed`. Returns the image and
-/// the event that was cut. The repair's event order is deterministic (§8
-/// ruling 8), so `at` comes from [`record_events`].
+/// A fork of `base` repaired with `ro` through a `HookFs` that cuts power at
+/// event `at` (0-based, counting every event; that event fails), then the
+/// image of a crash of `kind` drawn from `seed`. Returns the image and the
+/// event that was cut. The repair's event order is deterministic, so `at`
+/// comes from [`record_events`].
 pub fn crash_at(
     base: &SimFs,
     ro: &RepairOptions,

@@ -1,20 +1,18 @@
-//! Slice 049a: shared
-//! helpers for `tests/rdel_fmt_*.rs`.
+//! Shared helpers for `tests/rdel_fmt_*.rs`.
 //!
 //! - [`section`]: the reference encoder of the range-tombstone section, the
-//!   footer's `rd_*` fields and entry-free tables, over g3a's reference
-//!   table writer (decision 1: `[filter][section][index][footer]`).
+//!   footer's `rd_*` fields and entry-free tables, over `g3a_util`'s reference
+//!   table writer (layout `[filter][section][index][footer]`).
 //! - [`tag8`]: the reference encoder of manifest tag 8 (self-contained).
 //! - [`op3`]: the reference encoder of batch op 3 (self-contained).
 //! - [`store`]: engine stores holding hand-built tables, added by a
 //!   hand-written manifest edit.
-//! - [`named`]: the named tests the canaries of §4.8 must fail.
+//! - [`named`]: the named tests the canaries must fail.
 //!
-//! Every binary that includes this module also includes `g1_util`,
-//! `g2_util`, `g3a_util`, `g3b_util` and `rdel_util` (049b's generators,
-//! read-only).
+//! Every binary that includes this module also includes `g1_util`, `g2_util`,
+//! `g3a_util`, `g3b_util` and `rdel_util`, whose generators it uses.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! batch:    WriteBatch::delete_range(start, Option<end>) -> &mut Self
@@ -31,13 +29,13 @@
 //! ```
 //!
 //! **Seeds:** `GLUON_RDEL_SEEDS` sets the count, `GLUON_RDEL_SEED=n` replays
-//! one (049b's `rdel_util::seeds_or`). Every failure names its seed.
+//! one (`rdel_util::seeds_or`). Every failure names its seed.
 //!
 //! **Reads of covered keys.** No engine-level read here asserts on a key a
-//! fragment covers: engine fixtures place fragments in the gaps between
-//! point keys ([`uncovering`]). Table-level reads (`Table2::get`,
-//! `Table2Iter`) are raw entry reads (design 05 §5.2 consults a table's
-//! fragments above its point lookup), so they assert on every entry.
+//! fragment covers: engine fixtures place fragments in the gaps between point
+//! keys ([`uncovering`]). Table-level reads (`Table2::get`, `Table2Iter`) are
+//! raw entry reads (the engine consults a table's fragments, not the point
+//! lookup), so they assert on every entry.
 
 #![allow(dead_code, unused_imports)]
 
@@ -70,12 +68,12 @@ pub fn fr(s: &[u8], e: Option<&[u8]>, seqs: &[Seq]) -> Frag {
     }
 }
 
-/// The list of `frags` as a `FragList` (049b's builder, exact totals).
+/// The list of `frags` as a `FragList` (built with exact totals).
 pub fn list(frags: &[Frag]) -> FragList {
     crate::rdel_util::build(frags)
 }
 
-/// Whether `frags` is canonical (design 05 §2.2) on plain data: sorted,
+/// Whether `frags` is canonical on plain data: sorted,
 /// non-overlapping, only the last unbounded, starts below ends, lists
 /// strictly descending and non-empty, touching fragments with different
 /// lists.
@@ -131,8 +129,8 @@ fn rand_seqs(rng: &mut SimRng, n: usize, lo: Seq, hi: Seq) -> Vec<Seq> {
 
 /// A canonical list of 1 to `max_frags` fragments (key lengths 0 to 1,024;
 /// lists of 1 to 16 sequences; one seed in four with sequences up to
-/// `MAX_SEQ`; one list in four ending unbounded), built from sorted
-/// distinct boundaries over 049b's key pool and random keys.
+/// `MAX_SEQ`; one list in four ending unbounded), built from sorted distinct
+/// boundaries over `rdel_util`'s key pool and random keys.
 pub fn rand_list(rng: &mut SimRng, max_frags: usize) -> Vec<Frag> {
     let target = match rng.below(4) {
         0 => 1 + rng.below(16.min(max_frags as u64)) as usize,
@@ -206,7 +204,7 @@ pub fn uncovering(frags: &[Frag], model: &Model) -> Vec<Frag> {
     v
 }
 
-/// A random point model of `keys` keys (0: empty), G1's shapes.
+/// A random point model of `keys` keys (0: empty), `g1_util`'s shapes.
 pub fn rand_model(seed: u64, keys: u64) -> Model {
     if keys == 0 {
         return Model::default();

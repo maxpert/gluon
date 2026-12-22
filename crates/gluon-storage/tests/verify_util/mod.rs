@@ -1,8 +1,6 @@
-//! Shared support for slice 059's tests (`tests/verify_*.rs`):
-//! the fixture store, the
-//! table and WAL layout read from the bytes, in-place rot, forged
-//! manifests, and the named tests the canaries plant bugs under
-//! ([`named`]).
+//! Shared support for `tests/verify_*.rs`: the fixture store, the table and
+//! WAL layout read from the bytes, in-place rot, forged manifests, and the
+//! named tests the canaries plant bugs under ([`named`]).
 //!
 //! # The fixture ([`base`])
 //!
@@ -23,7 +21,7 @@
 //! [`fixture_report`] checks every one of these properties, so a fixture
 //! that drifts fails loudly, not silently.
 //!
-//! # Region names (spec §2.1 item 2, §3 test 3)
+//! # Region names
 //!
 //! The table v2 format (`table2.rs` module docs) has no on-disk fence and no
 //! "trailer" section: the fence is built in memory from index level 0, and
@@ -39,10 +37,10 @@
 //! [`rot_in`] flips one bit inside a byte range of a file **in place**
 //! (through `SimFs::rot`), so a store that holds the file open sees it, as
 //! with rot on a real disk. Damage to what open reads (the footer, filter,
-//! index and range-delete pages) must happen after open, or open fails
-//! (POC point 1 holds only for the key, run and value pages); the region
-//! tests rot every region after open, and the POC test rots a key page
-//! before open, as the spec says.
+//! index and range-delete pages) must happen after open, or open fails; only
+//! the key, run and value pages can be damaged before it. The region tests rot
+//! every region after open; one test in `verify_clean.rs` rots a key page
+//! before it.
 
 #![allow(dead_code)]
 
@@ -123,8 +121,8 @@ pub fn key(i: u64) -> Vec<u8> {
     format!("key{i:08}-{h:016x}{:016x}", h.rotate_left(17)).into_bytes()
 }
 
-/// The value of key `i` written in round `round`: large (70,000 B) for
-/// `i % 997 == 13` in round 0, run-sized (3,000 B) for every 40th key,
+/// The value of key `i` written in pass `round`: large (70,000 B) for
+/// `i % 997 == 13` in pass 0, run-sized (3,000 B) for every 40th key,
 /// else 200 B inline.
 pub fn val(i: u64, round: u64) -> Vec<u8> {
     let len = if round == 0 && i % 997 == 13 {

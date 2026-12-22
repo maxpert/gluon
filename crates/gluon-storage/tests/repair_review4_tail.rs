@@ -1,21 +1,19 @@
-//! Slice 059c re-review 3 (§15 M): a
-//! rerun after a repair that failed or crashed before its commit reports
-//! the same WAL loss as a repair that ran once, when the WAL's tail
-//! segment held a bad record.
+//! A rerun after a repair that failed or crashed before its commit reports the
+//! same WAL loss as a repair that ran once, when the WAL's tail segment held a
+//! bad record.
 //!
-//! Before the commit, repair copies the damaged tail whole into `lost/`
-//! (§9 M3) and then trims `wal/<tail>` to the records before the bad one
+//! Before the commit, repair copies the damaged tail whole into `lost/` and
+//! then trims `wal/<tail>` to the records before the bad one
 //! (`seal_recovered`: a `.seal` file renamed over the tail, then
-//! `sync_dir(wal)`). A repair that then fails, or crashes, before the
-//! commit leaves a clean, sealed, shorter tail in `wal/` and the full copy
-//! in `lost/`. The rerun must count the difference (§15: when a `lost/`
-//! copy of segment n is longer than `wal/n`, the rerun counts the
-//! difference).
+//! `sync_dir(wal)`). A repair that then fails, or crashes, before the commit
+//! leaves a clean, sealed, shorter tail in `wal/` and the full copy in
+//! `lost/`. When the `lost/` copy of a segment is longer than the one in
+//! `wal/`, the rerun must count the difference as lost.
 //!
 //! The store is `repair_review2_util::wal_store` (the fixture plus 2,000
-//! synced puts of `zz` keys over WAL segments of 64 KiB) with one bit
-//! flipped in the middle of the tail segment's middle record, as in the
-//! reviewer's reproduction and `repair_wal::bad_record_keeps_the_prefix`.
+//! synced puts of `zz` keys over WAL segments of 64 KiB) with one bit flipped
+//! in the middle of the tail segment's middle record, as in
+//! `repair_wal::bad_record_keeps_the_prefix`.
 //!
 //! Against a reference repair of the untouched store:
 //!
@@ -36,13 +34,13 @@
 //! a rerun after a repair that committed (uncrashed, and crashed at the
 //! first event after the commit) reports `wal.bytes_lost == 0`.
 //!
-//! Decisions the ruling did not settle:
+//! What is compared:
 //!
-//! - "Its copy in `lost/`" is found by content: the `lost/` file whose
-//!   bytes equal the damaged tail's bytes before any repair (the M3 copy is
+//! - The tail's copy in `lost/` is found by content: the `lost/` file whose
+//!   bytes equal the damaged tail's bytes before any repair (the copy is
 //!   whole).
 //! - Whether the rerun copies the tail into `lost/` again is not checked:
-//!   §15 does not say.
+//!   either is allowed.
 
 mod audit_util;
 mod bg_util;
@@ -114,7 +112,7 @@ fn reference(s: &Store) -> RepairReport {
 }
 
 /// Before the rerun, `wal/<tail>` is shorter than its whole copy in `lost/`
-/// (the pre-commit trim and the M3 copy both survived).
+/// (the pre-commit trim and the copy both survived).
 fn check_trimmed(fs: &SimFs, s: &Store, ctx: &str) {
     let a = arc(fs);
     let copies = lost_files(&*a)
@@ -138,7 +136,7 @@ fn check_rerun(fs: &SimFs, s: &Store, r0: &RepairReport, ctx: &str) {
     assert!(
         r1.wal.bytes_lost == r0.wal.bytes_lost && r1.lost() == r0.lost(),
         "{ctx}: the rerun reports wal.bytes_lost {} and lost() {}, the reference run {} and {} \
-         (§15 M: the lost/ copy of {} is longer than the trimmed wal/ segment; the rerun counts \
+         (the lost/ copy of {} is longer than the trimmed wal/ segment; the rerun counts \
          the difference); rerun report {r1:?}",
         r1.wal.bytes_lost,
         r1.lost(),

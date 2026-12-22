@@ -1,9 +1,9 @@
-//! Engine stores holding hand-built tables (slice 049a §4.3, §4.5, §4.7):
-//! an empty store made by `Db::open`, then table files written from the
-//! reference encoder and one manifest edit, written by the spec encoders
-//! (`g3b_util` for tags 2, 3 and 7; [`super::tag8`] for tag 8), that adds
-//! them. The WAL is replaced by one empty segment whose `first_seq` is
-//! `last_seq + 1`, or removed ([`Wal::None`]).
+//! Engine stores holding hand-built tables: an empty store made by `Db::open`,
+//! then table files written from the reference encoder and one manifest edit,
+//! written by the reference encoders (`g3b_util` for tags 2, 3 and 7;
+//! [`super::tag8`] for tag 8), that adds them. The WAL is replaced by one
+//! empty segment whose `first_seq` is `last_seq + 1`, or removed
+//! ([`Wal::None`]).
 //!
 //! Nothing here calls the engine's table or manifest writers, so a store
 //! reads tag 8 tables before the engine can write them.
@@ -34,8 +34,7 @@ pub fn dir() -> &'static Path {
 }
 
 /// Options for these stores: no background work that could compact the
-/// hand-placed tables (049a's compaction does not carry fragments), and no
-/// reserve file.
+/// hand-placed tables, and no reserve file.
 pub fn opts() -> Options {
     let mut o = Options::legacy_runs();
     o.background = Background::Inline;
@@ -48,7 +47,7 @@ pub fn opts() -> Options {
 }
 
 /// [`opts`] with the metadata share capped at 1 byte: every table below L0
-/// loads as a shell (slice 050's hidden knob).
+/// loads as a shell (a hidden option).
 pub fn shell_opts() -> Options {
     let mut o = opts();
     o.metadata_limit = Some(1);
@@ -132,8 +131,8 @@ fn wal_dir() -> PathBuf {
     segment_path(dir(), 1).parent().unwrap().to_path_buf()
 }
 
-/// The store key the store's newest segment names (slice FMT-W): 0 before
-/// it, and without a segment.
+/// The store key the store's newest segment names: 0 before it, and without a
+/// segment.
 pub fn wal_key(fs: &SimFs) -> u64 {
     let newest = fs.list(&wal_dir()).unwrap_or_default().into_iter().max();
     newest.map_or(0, |n| {

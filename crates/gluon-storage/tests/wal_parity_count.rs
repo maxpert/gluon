@@ -1,5 +1,5 @@
-//! Slice 014 (WAL parity), acceptance 2 and requirements 1, 3 and 4, with a
-//! counting `Fs` over `SimFs`.
+//! How many OS writes and syncs each kind of write makes, with a counting `Fs`
+//! over `SimFs`.
 //!
 //! The wrapper counts, per file, the **OS writes**: a `flush` or `sync`
 //! called while bytes appended through it are not yet handed over. One OS
@@ -225,7 +225,7 @@ fn roomy() -> Options {
         o.memtable_bytes = 256 << 20;
         o.wal_segment_bytes = 256 << 20;
         o.sync_writes = false;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     }
@@ -324,7 +324,7 @@ const VALUE_SIZES: [usize; 9] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Acceptance 2
+// Unsynced writes
 
 /// One OS write per unsynced `put` and `delete`, whatever the value size.
 #[test]
@@ -390,8 +390,8 @@ fn one_os_write_per_unsynced_batch() {
     assert_one_os_write(&delta(&fs, &before), 0, "batch of 1.4 MiB");
 }
 
-/// Requirement 3: a synced write hands its record to the OS and syncs it:
-/// one OS write and one sync, and nothing left in the process.
+/// A synced write hands its record to the OS and syncs it: one OS write and
+/// one sync, and nothing left in the process.
 #[test]
 fn a_synced_write_is_one_os_write_and_one_sync() {
     let fs = CountingFs::new(SimFs::new());
@@ -536,7 +536,7 @@ fn wal_append_hands_the_record_to_the_os() {
 }
 
 // ---------------------------------------------------------------------------
-// Requirement 4: a failed OS write poisons
+// A failed OS write poisons
 
 /// A WAL flush that fails fails the unsynced write: it is never published,
 /// and every later write, `sync_wal`, flush and compaction is `Poisoned`.

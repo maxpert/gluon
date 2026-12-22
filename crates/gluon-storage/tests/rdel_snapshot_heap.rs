@@ -1,6 +1,5 @@
-//! Slice RD-1, review finding M1: a merge that cannot fit is refused before
-//! its inputs' fragment lists are loaded. Measured on the real heap, so this
-//! test is alone in its binary.
+//! A merge that cannot fit is refused before its inputs' fragment lists are
+//! loaded. Measured on the real heap, so this test is alone in its binary.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_snapshot_heap`.
 

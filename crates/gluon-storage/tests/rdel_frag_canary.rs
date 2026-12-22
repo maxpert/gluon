@@ -1,8 +1,8 @@
-//! Slice 049b, acceptance §4.6: **canaries**. Each planted bug
-//! (`page::canary::Canary`) must fail its named test, and each named test
-//! must pass with nothing planted. Compiled only with the cfg
-//! `gluon_canary`; a planted bug applies to the planting thread, and every
-//! named test runs on it:
+//! **Canaries** for the fragment library. Each planted bug
+//! (`page::canary::Canary`) must fail its named test, and each named test must
+//! pass with nothing planted. Compiled only with the cfg `gluon_canary`; a
+//! planted bug applies to the planting thread, and every named test runs on
+//! it:
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -14,8 +14,8 @@
 //! | `SingleSeqFragment` | `insert` keeps only the newest sequence of a fragment | `snapshot_reads_nested_tombstones` |
 //! | `PruneInMemtable` | `MemFrags::insert` prunes the lists of the leaves it rewrites to their newest sequence | `old_reader_keeps_its_answer` |
 //! | `InclusiveEnd` | `cover` treats `end` as inclusive | `cover_at_end_is_zero` |
-//! | `PrefixShortKey` | `cover` treats a key shorter than the starts' common prefix, and a prefix of it, as equal to it (§5 bench ruling B1) | `prefix_divergence` |
-//! | `PrefixAboveAsBelow` | `cover` treats a key diverging above the starts' common prefix as below every start (B1) | `prefix_divergence` |
+//! | `PrefixShortKey` | `cover` treats a key shorter than the starts' common prefix, and a prefix of it, as equal to it | `prefix_divergence` |
+//! | `PrefixAboveAsBelow` | `cover` treats a key diverging above the starts' common prefix as below every start | `prefix_divergence` |
 
 #![cfg(gluon_canary)]
 

@@ -1,4 +1,4 @@
-//! Slice 029, acceptance 2: bounded metadata.
+//! Bounded metadata.
 //!
 //! The metadata share is at its 16 MiB floor, and the store's tables hold
 //! about ten times that in metadata: 1000-byte keys in blocks of one entry
@@ -170,11 +170,11 @@ fn value(id: u64, v: u8) -> [u8; VALUE_LEN] {
     out
 }
 
-/// The shares: 1 MiB memtables (2 MiB with the sealed one), 1 KiB blocks
-/// (one entry each), 1 MiB tables, metadata at its 16 MiB floor, the
-/// decoder pool (slice CC, C7, m5: taken from the metadata share) and the
-/// block cache the rest of 256 MiB. L1's target is large, so the data
-/// lands in L1 and only L0 → L1 compactions run.
+/// The shares: 1 MiB memtables (2 MiB with the sealed one), 1 KiB blocks (one
+/// entry each), 1 MiB tables, metadata at its 16 MiB floor, the decoder pool
+/// (taken from the metadata share) and the block cache the rest of 256 MiB.
+/// L1's target is large, so the data lands in L1 and only L0 → L1 compactions
+/// run.
 fn opts(mode: Background, fs_for_probe: &SimFs) -> Options {
     opts_l0(mode, 2, 4, fs_for_probe)
 }
@@ -363,8 +363,7 @@ fn bounded(mode: Background, test: &str) {
         db.compact().unwrap_or_else(|e| panic!("{c}: compact: {e}"));
         check_metadata(&db.memory_usage(), &format!("{c}: settled"));
         assert!(
-            // Scale-aware (slice 029 ruling): about 44
-            // tables at the debug scale of 4.
+            // Depends on the scale: about 44 tables at the debug scale of 4.
             nonempty_levels(&db) >= 1 && table_count(&db) as u64 >= (100 / scale()).max(20),
             "{c}: fixture: {:?}",
             db.shape()
@@ -399,7 +398,7 @@ fn bounded(mode: Background, test: &str) {
     random_reads(&db, n, v_of, &mut rng, &c, sample);
     scan_all(&db, n, v_of, &c, sample);
     let st = db.table_cache_stats();
-    // Slice 050 (ruling 3): the share forces metadata out, by demotion first.
+    // The share forces metadata out, by demotion first.
     assert!(
         st.evicted + st.demotions > 0,
         "{c}: the cache never evicted or demoted a table under the metadata share; {st:?}"

@@ -1,5 +1,5 @@
-//! Slice 048b, acceptance §4.4: the **table level** in reverse (R4):
-//! `Table2Iter::prev`, `seek_for_prev` and `seek_to_last`.
+//! The **table level** in reverse: `Table2Iter::prev`, `seek_for_prev` and
+//! `seek_to_last`.
 //!
 //! - **Oracle.** `prev` over a whole table equals `next` reversed, entry
 //!   for entry (key, seq, kind, value), through a cache (an unbounded one,
@@ -11,29 +11,27 @@
 //!   `<= k` reversed, for keys present, absent, before all, past all and
 //!   `FF` runs.
 //! - **Read counts** (counting `Fs`, cold cache), by the rule of
-//!   `rev_util/table.rs` (slice 041 mirrored): reads of 1, 2, 4, ...
+//!   `rev_util/table.rs` (the forward rule mirrored): reads of 1, 2, 4, ...
 //!   groups up to 64 pages at strictly descending offsets, each an
 //!   ascending block ending at the group needed; the total equals the
 //!   forward walk's; every group verified and inserted once.
 //!   `seek_for_prev` to a group's last key reads that group alone and no
 //!   later one; to a key whose versions continue past its first group,
 //!   it reads the group they end in too, and nothing after it.
-//! - **Hostile** (checksum-valid forged pages, `g3a_hostile`'s
-//!   constructions), each `Corruption` when reached in reverse, never a
-//!   wrong entry or a panic: a `CONT_NEXT` cleared (ruling 2(c)); a
-//!   `CONT_PREV` cleared; `CONT_NEXT`/`CONT_PREV` set across two pages
-//!   whose keys differ (out of order across the pages by `order_across`);
-//!   two adjacent groups swapped (out of order, and each page's last entry
-//!   no longer its level 0 separator); two key pages of one level 0 page
-//!   swapped (ruling 2(a): the separator check alone).
-//!   Review ruling 1: a key page whose first entry is replaced by an
-//!   earlier key of the group before (restamped and resealed, so it still
-//!   agrees with its own level 0 separator, `run` and `front`): only the
-//!   full-table `order_across` check of the reverse step catches it.
-//! - **After an error** (review ruling 3): once a reverse call returned an
-//!   error, no later `prev` returns an entry (`Ok(None)` or an error), as
-//!   a forward `next` after an error returns none (048a: "an error ends
-//!   the iteration"; the forward control is in the same test).
+//! - **Hostile** (checksum-valid forged pages, `g3a_hostile`'s constructions),
+//!   each `Corruption` when reached in reverse, never a wrong entry or a
+//!   panic: a `CONT_NEXT` cleared (the pages' continuation flags disagree); a
+//!   `CONT_PREV` cleared; `CONT_NEXT`/`CONT_PREV` set across two pages whose
+//!   keys differ (out of order across the pages by `order_across`); two
+//!   adjacent groups swapped (out of order, and each page's last entry no
+//!   longer its level 0 separator); two key pages of one level 0 page swapped
+//!   (caught by the separator check alone); a key page whose first entry is
+//!   replaced by an earlier key of the group before (restamped and resealed,
+//!   so it still agrees with its own level 0 separator, `run` and `front`):
+//!   only the full-table `order_across` check of the reverse step catches it.
+//! - **After an error**: once a reverse call returned an error, no later
+//!   `prev` returns an entry (`Ok(None)` or an error), as a forward `next`
+//!   after an error returns none (the forward control is in the same test).
 //! - **Bit flips.** A flipped bit (no reseal) in a key page or a run page
 //!   of a group the reverse walk reaches is `Corruption`, and no page of
 //!   that group is cached; the same flip in a group beyond where the
@@ -411,7 +409,7 @@ const PS_BYTES: u64 = PAGE as u64;
 
 // ───────────────────────────── hostile ─────────────────────────────
 
-/// Ruling 2(c) in reverse (named; canary `RevSkipsContCheck`).
+/// `CONT_NEXT` cleared, met in reverse (named; canary `RevSkipsContCheck`).
 #[test]
 fn hostile_cont_next_cleared_is_corruption_in_reverse() {
     reverse_cont_next_cleared_is_corruption();
@@ -484,14 +482,13 @@ fn base_inline() -> (Model, RefTable) {
     (m, t)
 }
 
-/// Review ruling 1 (slice 048b): the first entry of key page `b`
-/// (ordinal `i + 1`) replaced by the second-to-last key of the group
-/// before (ordinal `i`), the page rebuilt by the reference writer,
-/// restamped at `b` and resealed. It is valid by itself, and it agrees
-/// with its own level 0 separator (its last entry), `run` and `front`
-/// (asserted), and both `CONT` bits are clear: only `order_across` of its
-/// first entry against the group before's last catches it, in reverse
-/// when the walk steps from `b` back to `a`. Cached and direct.
+/// The first entry of key page `b` (ordinal `i + 1`) replaced by the
+/// second-to-last key of the group before (ordinal `i`), the page rebuilt by
+/// the reference writer, restamped at `b` and resealed. It is valid by itself,
+/// and it agrees with its own level 0 separator (its last entry), `run` and
+/// `front` (asserted), and both `CONT` bits are clear: only `order_across` of
+/// its first entry against the group before's last catches it, in reverse when
+/// the walk steps from `b` back to `a`. Cached and direct.
 #[test]
 fn hostile_first_entry_before_the_previous_groups_last_is_corruption_in_reverse() {
     let (m, base) = base_inline();
@@ -563,10 +560,10 @@ fn hostile_first_entry_before_the_previous_groups_last_is_corruption_in_reverse(
             })
             .unwrap_or_else(|p| panic!("{ctx}: panicked: {p}"));
             let (got, end) = r;
-            // Every entry before the error is the model's, but for the
-            // last one returned, which may be the forged page's own entry
-            // 0: R4 checks the pair when the walk moves from the page to
-            // the one before, after the page's entries.
+            // Every entry before the error is the model's, but for the last
+            // one returned, which may be the forged page's own entry 0: the
+            // pair is checked when the walk moves from the page to the one
+            // before, after the page's entries.
             let mut n = got.len();
             if n > 0 && (got[n - 1].0.clone(), got[n - 1].1) == forged {
                 n -= 1;
@@ -611,13 +608,12 @@ fn reverse_until_err<C: gluon_storage::table2::Table2Cache + ?Sized>(
     }
 }
 
-/// Review ruling 3 (slice 048b): `base_versions`'s hot key spans groups
-/// `g0`, `g0 + 1`, ...; group `g0 + 1` is damaged by `damage`. A
-/// `seek_for_prev` on the hot key must load it (the versions continue
-/// past `g0`: `CONT_NEXT`), and fails. After that error, no `prev` returns
-/// an entry: each is `Ok(None)` or an error, never the entries of a group
-/// the failed seek had loaded. The forward control: `seek` to the hot key,
-/// `next` until the same group fails, then no `next` returns an entry
+/// `base_versions`'s hot key spans groups `g0`, `g0 + 1`, ...; group `g0 + 1`
+/// is damaged by `damage`. A `seek_for_prev` on the hot key must load it (the
+/// versions continue past `g0`: `CONT_NEXT`), and fails. After that error, no
+/// `prev` returns an entry: each is `Ok(None)` or an error, never the entries
+/// of a group the failed seek had loaded. The forward control: `seek` to the
+/// hot key, `next` until the same group fails, then no `next` returns an entry
 /// either. Cached and direct.
 fn no_entries_after_a_failed_reverse_seek(what: &str, damage: impl Fn(&mut PageBuf)) {
     let (_, base) = base_versions();
@@ -744,7 +740,7 @@ fn restamp(pages: &mut [PageBuf], to: u32) {
 /// Two adjacent one-page groups swapped, each restamped with its own
 /// position and resealed: each page valid alone; across the pair the
 /// entries are out of order, and neither page's last entry is its level 0
-/// separator any more.
+/// separator.
 #[test]
 fn hostile_adjacent_groups_swapped_is_corruption_in_reverse() {
     let (m, base) = base_inline();
@@ -764,9 +760,9 @@ fn hostile_adjacent_groups_swapped_is_corruption_in_reverse() {
     );
 }
 
-/// Ruling 2(a): two key pages named by one level 0 page, with the same
-/// `run` and `front`, swapped, restamped and resealed: only the rule "a
-/// key page's last entry is its level 0 separator" stops it.
+/// Two key pages named by one level 0 page, with the same `run` and `front`,
+/// swapped, restamped and resealed: only the rule "a key page's last entry is
+/// its level 0 separator" stops it.
 #[test]
 fn hostile_last_entry_disagrees_with_its_separator_in_reverse() {
     let (m, base) = base_inline();

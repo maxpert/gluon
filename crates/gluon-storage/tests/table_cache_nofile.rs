@@ -1,5 +1,5 @@
-//! Slice 029, acceptance 6 on the engine's side: `gluon_sys::
-//! raise_nofile_limit` in the real process, then a store on `StdFs`.
+//! `gluon_sys::raise_nofile_limit` in the real process, then a store on
+//! `StdFs`.
 //!
 //! A child process starts at a soft limit of 256 (lowered by a shell), as
 //! under launchd's default. It calls the helper, which must leave the soft
@@ -54,8 +54,8 @@ fn raise_child() {
         );
     }
 
-    // A store at the raised limit: more tables than 256 descriptors allow
-    // on the parent commit, which kept every table open.
+    // A store at the raised limit: more tables than 256 descriptors allow if
+    // every table stayed open.
     let tmp = TempDir::new("raise");
     let mut o = Options::legacy_runs();
     o.memtable_bytes = 8 << 10;

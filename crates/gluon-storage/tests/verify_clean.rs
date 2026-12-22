@@ -1,7 +1,6 @@
-//! Slice 059 §3 tests 1, 2 and 8:
-//! a clean store verifies clean with counts equal to the store's; the POC
-//! case (one flipped key page byte) is one `Checksum` problem and leaves the
-//! store writable; `lost/` and orphan files are listed, not problems.
+//! A clean store verifies clean with counts equal to the store's; one flipped
+//! key page byte is one `Checksum` problem and leaves the store writable;
+//! `lost/` and orphan files are listed, not problems.
 //!
 //! The fixture is `verify_util`'s (module docs there).
 
@@ -28,7 +27,7 @@ fn write_file(fs: &SimFs, path: &Path, bytes: &[u8]) {
     fs.sync_dir(path.parent().unwrap()).expect("test: sync_dir");
 }
 
-/// The fixture holds every region the slice's tests need (a guard on the
+/// The fixture holds every region the verify tests need (a guard on the
 /// fixture, not on `verify`).
 #[test]
 fn fixture_has_every_region() {
@@ -37,7 +36,7 @@ fn fixture_has_every_region() {
     fixture_report(&fs, &db);
 }
 
-/// Test 1: a store with L0 and L1+ tables, value and run pages, range
+/// A store with L0 and L1+ tables, value and run pages, range
 /// deletes in the memtable and in tables, and a live WAL verifies clean,
 /// read-write and read-only, and its counts are the store's.
 #[test]
@@ -95,7 +94,7 @@ fn clean_store_is_clean_and_counts_match() {
     }
 }
 
-/// Test 1, edge: an empty store (nothing written) verifies clean.
+/// An empty store (nothing written) verifies clean.
 #[test]
 fn empty_store_is_clean() {
     let fs = SimFs::new();
@@ -110,11 +109,10 @@ fn empty_store_is_clean() {
     );
 }
 
-/// Test 2, the POC case: one flipped byte of one key page near 40% of an
-/// L1 table, at rest before open. Open succeeds; `verify` reports exactly
-/// one problem, `Checksum`, that table, an offset in the flipped page; the
-/// store is not poisoned: a write and `close` succeed, and a reopen sees
-/// the write and the same one problem.
+/// One flipped byte of one key page near 40% of an L1 table, at rest before
+/// open. Open succeeds; `verify` reports exactly one problem, `Checksum`, that
+/// table, an offset in the flipped page; the store is not poisoned: a write
+/// and `close` succeed, and a reopen sees the write and the same one problem.
 #[test]
 fn poc_one_flipped_key_page_byte() {
     let fs = fresh();
@@ -157,10 +155,10 @@ fn poc_one_flipped_key_page_byte() {
     assert_eq!(r.problems_total, 1, "{ctx}: after reopen; {}", show(&r));
 }
 
-/// Test 8: the names in `lost/` (moved there by open, or put there by
-/// hand) are listed in `lost`; a table-named and a WAL-named file that
-/// neither the version nor the live chain names are listed in `orphans`;
-/// neither is a problem, and no live file is listed.
+/// The names in `lost/` (moved there by open, or put there by hand) are listed
+/// in `lost`; a table-named and a WAL-named file that neither the version nor
+/// the live chain names are listed in `orphans`; neither is a problem, and no
+/// live file is listed.
 #[test]
 fn lost_and_orphans_are_listed_not_problems() {
     let fs = fresh();

@@ -1,10 +1,10 @@
-//! Slice 059c re-review 7 (§23, §24):
-//! the replay-boundary rule. On the manifest-lost (Lowest) path, a chain
-//! replay whose first error is at a segment boundary (`prev`/`prev_end`
-//! against the next segment's `first_seq`, or a missing predecessor) merges
-//! none of that chain's records; those above the tables' max seq are
-//! counted lost and the report sets `lost()`. Correctness must no longer
-//! depend on which removals or moves of the old WAL segments survived.
+//! The replay-boundary rule. When the manifest is lost, repair reads the WAL
+//! from the lowest segment that starts a chain (the `Lowest` path). On that
+//! path a chain replay whose first error is at a segment boundary
+//! (`prev`/`prev_end` against the next segment's `first_seq`, or a missing
+//! predecessor) merges none of that chain's records; those above the tables'
+//! max seq are counted lost and the report sets `lost()`. So correctness does
+//! not depend on which removals or moves of the old WAL segments survived.
 //!
 //! The stores are `repair_review7_reorder`'s (copied here): `wal_store`
 //! (the fixture plus 2,000 synced puts of `zz` keys over WAL segments of
@@ -14,16 +14,14 @@
 //! untouched store, a strict open, then a `rebuild_manifest` repair and a
 //! strict open.
 //!
-//! 1. Ported from the reviewer's
-//!    scratch test
-//!    (fsyncgate: a failed `sync_dir(wal/)` drops the pending removal for
-//!    good, so `T` comes back alone after a later power loss):
+//! 1. A failed `sync_dir(wal/)` drops the pending removal for good, so `T`
+//!    comes back alone after a later power loss:
 //!    - [`rv8_repair_native_syncdir_eio_then_open_then_power_loss`], the
-//!      `SimFs`-native `SyncDir` fault after the first post-commit removal
-//!      in repair's pass, then a strict open, then a power loss;
-//!    - [`rv8_open_step9_native_syncdir_eio_then_reopen_then_power_loss`]:
-//!      a committed repair whose pass stopped on an EIO removing `T`, an
-//!      open whose first sync of `wal/` after a step-9 removal fails
+//!      `SimFs`-native `SyncDir` fault after the first post-commit removal in
+//!      repair's pass, then a strict open, then a power loss;
+//!    - [`rv8_open_step9_native_syncdir_eio_then_reopen_then_power_loss`]: a
+//!      committed repair whose pass stopped on an EIO removing `T`, an open
+//!      whose first sync of `wal/` after it removes an old segment fails
 //!      natively, a reopen, then a power loss.
 //! 2. [`any_subset_of_old_segments_left_in_wal_then_rebuild_never_replays_past_the_damage`]:
 //!    a committed chain-stop repair whose pass stopped at once (EIO on the
@@ -31,12 +29,11 @@
 //!    subset of `j..=T` is removed from `wal/` (then `wal/` synced), with
 //!    the old segments below `j` kept, and again with them removed. Then a
 //!    `rebuild_manifest` repair and a strict open.
-//! 3. [`a_not_durable_move_of_an_old_segment_stops_the_pass`], the pin for
-//!    §23's Low: a post-commit move of an old segment (`lost/` synced, the
-//!    sync of `wal/` fails) is `NotDurably`, and the pass must stop there.
-//!    The surviving mutant was
-//!    `*m == Moved::Not || (to.is_none() && *m != Moved::Durably)` as the
-//!    stop condition of `retire_old_wal`.
+//! 3. [`a_not_durable_move_of_an_old_segment_stops_the_pass`]: a post-commit
+//!    move of an old segment (`lost/` synced, the sync of `wal/` fails) is
+//!    `NotDurably`, and the pass must stop there. A stop condition in
+//!    `retire_old_wal` that covers only removals (`*m == Moved::Not ||
+//!    (to.is_none() && *m != Moved::Durably)`) fails this test.
 //!
 //! **The check** of tests 1 and 2 (`check`), by what is visible only:
 //! - a strict open (of a fork) before the rebuild reads the reference's
@@ -49,25 +46,23 @@
 //!   (so records past the damage are there and must be dropped), the
 //!   rebuild reports `lost()`.
 //!
-//! `bytes_lost` and `records_merged` are not pinned: the rule over-reports
-//! by design (§23).
+//! `bytes_lost` and `records_merged` are not compared: the rule may report
+//! more loss than there was.
 //!
-//! Decisions the rulings did not settle:
+//! How the checks work:
 //!
 //! - **Test 2's base state** is the committed repair whose post-commit pass
-//!   failed its first step (the removal of `T`, EIO), so every old segment
-//!   is in `wal/`. The ruling's subsets are of `j..=T`; the segments below
-//!   `j` are a second axis, kept all or removed all, since whether the
-//!   lowest segment present is below `j` or inside `j..=T` changes the
-//!   chain the Lowest path walks. Removing all of `j..=T` with the segments
-//!   below `j` kept is included (a chain that ends at `j - 1` and cannot
-//!   reach `w`).
+//!   failed its first step (the removal of `T`, EIO), so every old segment is
+//!   in `wal/`. The segments below `j` are a second axis beside the subsets of
+//!   `j..=T`, kept all or removed all, since whether the lowest segment
+//!   present is below `j` or inside `j..=T` changes the chain the `Lowest`
+//!   path walks. Removing all of `j..=T` with the segments below `j` kept is
+//!   included (a chain that ends at `j - 1` and cannot reach `w`).
 //! - **`lost()`** is required exactly when a segment of `j..=T` is in
 //!   `wal/` before the rebuild (each holds records above the tables' max
 //!   seq). When none is, `lost()` is not checked either way.
-//! - **Test 1's seeds:** the power loss draws from
-//!   `SimRng::new(7 + seed)` for each seed of `GLUON_CRASH_SEEDS` (default
-//!   1; seed 0 is the scratch's `SimRng::new(7)`).
+//! - **Test 1's seeds:** the power loss draws from `SimRng::new(7 + seed)` for
+//!   each seed of `GLUON_CRASH_SEEDS` (default 1).
 //! - **Test 3** uses the Middle store (its pass removes `j..=T`, then moves
 //!   the segments below `j`), fails with EIO the first sync of `wal/` after
 //!   the `k`-th post-commit rename of a `wal/` file, for every `k`, and
@@ -358,7 +353,7 @@ fn check(fs: &SimFs, s: &Store, r: &Reference) -> Result<(), String> {
         bad.push(format!(
             "the old segments {past_segments:?} (of j..=T, holding records past the damage) were \
              in wal/ and none of their records may be merged, but the rebuild reports no loss \
-             (§23: they are counted in bytes_lost and lost() is set)"
+             (they must be counted in bytes_lost and lost() is set)"
         ));
     }
     if bad.is_empty() {
@@ -407,7 +402,7 @@ impl Failures {
         assert!(
             self.failed.is_empty(),
             "{what}: {} of {} images failing, {past} of them replaying records past the damage \
-             (§23, the replay-boundary rule: a Lowest-path chain whose replay first breaks at a \
+             (the replay-boundary rule: a Lowest-path chain whose replay first breaks at a \
              segment boundary merges none of its records); the first {}:\n{}",
             self.failed.len(),
             self.cases,
@@ -442,10 +437,12 @@ fn eio_after_commit(s: &Store, name: &str, ctx: &str) -> SimFs {
     hook.clear_hook();
     assert!(
         hit.load(Ordering::Relaxed),
-        "{ctx}: the repair never removed or moved wal/{name} after its commit (§2.6 step 4)"
+        "{ctx}: the repair never removed or moved wal/{name} after its commit"
     );
     if let Err(e) = res {
-        panic!("{ctx}: the repair returned Err after its commit (review 1 H1): {e:?}");
+        panic!(
+            "{ctx}: the repair returned Err after its commit (past the commit nothing may fail): {e:?}"
+        );
     }
     fs
 }
@@ -496,7 +493,7 @@ fn repair_with_native_wal_sync_eio(s: &Store, ctx: &str) -> SimFs {
     let rep = repair(hook.clone() as Arc<dyn Fs>, dir(), &ropts());
     hook.clear_hook();
     let rep = rep.unwrap_or_else(|e| {
-        panic!("{ctx}: the repair returned Err after its commit (review 1 H1): {e:?}")
+        panic!("{ctx}: the repair returned Err after its commit (past the commit nothing may fail): {e:?}")
     });
     assert!(
         fired.load(Ordering::Relaxed),
@@ -738,7 +735,7 @@ fn run_moves(base: &SimFs, fail: Option<usize>) -> (RepairReport, Vec<E>, Option
     let res = repair(hook.clone() as Arc<dyn Fs>, dir(), &ropts());
     hook.clear_hook();
     let rep = res.unwrap_or_else(|e| {
-        panic!("{fail:?}: the repair returned Err after its commit (review 1 H1): {e:?}")
+        panic!("{fail:?}: the repair returned Err after its commit (past the commit nothing may fail): {e:?}")
     });
     let log = std::mem::take(&mut *log.lock().unwrap_or_else(|p| p.into_inner()));
     let at = *failed_at.lock().unwrap_or_else(|p| p.into_inner());
@@ -802,7 +799,7 @@ fn a_not_durable_move_of_an_old_segment_stops_the_pass() {
             .collect();
         assert!(
             after.is_empty(),
-            "{ctx}: the pass did not stop at the NotDurably move of wal/{x} (§23 Low, \
+            "{ctx}: the pass did not stop at the NotDurably move of wal/{x} (see \
              retire_old_wal): after its failed sync it issued {after:?}"
         );
         let pos = all

@@ -1,7 +1,7 @@
-//! Slice 059c §4 tests 1 and 6 as named functions: the test files run them
-//! (`tests/repair_damage.rs`, `tests/repair_crash.rs`), and
-//! `tests/repair_canary.rs` plants a bug (`page::canary::Canary`) under
-//! some and requires them to fail (§4 test 11).
+//! The damage and install-order tests as named functions: the test files run
+//! them (`tests/repair_damage.rs`, `tests/repair_crash.rs`), and
+//! `tests/repair_canary.rs` plants a bug (`page::canary::Canary`) under some
+//! and requires them to fail.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,10 +20,10 @@ use super::{
 };
 use crate::bg_util::{Ev, HookFs, is_log, is_manifest, is_table};
 
-// ───────────────────────────── test 1: damage cases ─────────────────────────────
+// ───────────────────────────── damage cases ─────────────────────────────
 
-/// One damage case of §4 test 1: one flipped byte (bit 4) in one part of
-/// one table, the manifest intact.
+/// One damage case: one flipped byte (bit 4) in one part of one table, the
+/// manifest intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DamageKind {
     /// The middle key page of an L1 table (its group's run pages go with
@@ -262,7 +262,7 @@ pub fn damage(fs: &dyn Fs, ts: &[TableInfo], kind: DamageKind) -> Damage {
     }
 }
 
-/// §4 test 1, one case: damage, repair, then `Db::open`. Every key outside
+/// One damage case: damage, repair, then `Db::open`. Every key outside
 /// the damaged part reads the model; a lost value with a known key reads
 /// `None` (or a newer version); the lost key page's keys lie in a reported
 /// range; `verify()` is clean, `compact_all` succeeds; the damaged
@@ -411,18 +411,18 @@ pub fn damage_case(kind: DamageKind) {
         .unwrap_or_else(|e| panic!("{ctx}: close after repair: {e}"));
 }
 
-/// §4 test 1, index root (the canary `RepairTrustsIndex` must fail it).
+/// The index root damaged (the canary `RepairTrustsIndex` must fail it).
 pub fn damage_index_root() {
     damage_case(DamageKind::IndexRoot);
 }
 
-/// §4 test 1, run page (the canary `RepairSkipsTombstone` must fail it:
-/// the lost value's older round-0 version in L2 would read).
+/// A run page damaged (the canary `RepairSkipsTombstone` must fail it: the
+/// lost value's older round-0 version in L2 would read).
 pub fn damage_run_page() {
     damage_case(DamageKind::RunPage);
 }
 
-// ───────────────────────────── test 6: crash safety ─────────────────────────────
+// ───────────────────────────── crash safety ─────────────────────────────
 
 /// A mutating file-system event of the reference repair.
 #[derive(Debug, Clone)]
@@ -545,9 +545,9 @@ pub fn crash_base() -> CrashBase {
     }
 }
 
-/// The cut points at each step of the install order (§2.6), from the
-/// reference repair's events: each as (label, cut), where a cut of `x`
-/// lets `x` mutating operations through and fails the next.
+/// The cut points at each step of the install order, from the reference
+/// repair's events: each as (label, cut), where a cut of `x` lets `x` mutating
+/// operations through and fails the next.
 pub fn install_points(b: &CrashBase) -> Vec<(String, u64)> {
     let ev = &b.events;
     let d = dir().to_path_buf();
@@ -566,7 +566,7 @@ pub fn install_points(b: &CrashBase) -> Vec<(String, u64)> {
     let switch = pos(0, &|o| matches!(o, Op::Rename(_, to) if *to == current));
     let Some(switch) = switch else {
         panic!(
-            "the reference repair never renamed onto CURRENT (§2.6 step 3); events: {:?}",
+            "the reference repair never renamed onto CURRENT; events: {:?}",
             ev.iter().map(|(_, o)| o).collect::<Vec<_>>()
         )
     };
@@ -794,9 +794,8 @@ pub fn crash_run(
     );
 }
 
-/// §4 test 6, deterministic part: a crash before and after each step of
-/// the install order, power loss and process crash (the canary
-/// `RepairMovesBeforeCommit` must fail it).
+/// A crash before and after each step of the install order, power loss and
+/// process crash (the canary `RepairMovesBeforeCommit` must fail it).
 pub fn crash_at_each_install_step() {
     let b = crash_base();
     let points = install_points(&b);

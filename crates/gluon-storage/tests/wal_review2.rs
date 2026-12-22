@@ -1,13 +1,11 @@
-//! Slice 001, review round 2 (decisions 14 and 15 in
-//! slice 001): a failed sync, then a reopen, then a
-//! power loss.
+//! A failed sync, then a reopen, then a power loss.
 //!
-//! After a failed fsync, Linux (and `SimFs`, decision 13c) keeps the lost
-//! pages readable, and a later fsync returns `Ok` without persisting them.
-//! Recovery can therefore read records that no sync will ever make durable.
+//! After a failed fsync, Linux (and `SimFs`) keeps the lost pages readable,
+//! and a later fsync returns `Ok` without persisting them. Recovery can
+//! therefore read records that no sync will ever make durable.
 //! `seal_recovered` must rewrite the tail into a fresh file, sync it, rename
-//! it over the tail and sync `wal/`, so that what recovery returned is
-//! durable when it returns.
+//! it over the tail and sync `wal/`, so that what recovery returned is durable
+//! when it returns.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` sets the count (default 200), and
 //! `GLUON_CRASH_SEED=n` replays one seed.
@@ -127,7 +125,7 @@ fn for_each_seed(test: &str, f: impl Fn(u64)) {
 }
 
 // ---------------------------------------------------------------------------
-// The reviewer's scenario.
+// The scenario.
 // ---------------------------------------------------------------------------
 
 /// Segment 1 holds seq 1 (synced, acknowledged) and seq 2, whose sync failed.
@@ -155,9 +153,9 @@ fn failed_sync_then_reopen(via_image: bool, seed: u64) -> (SimFs, Recovered) {
     (fs, r)
 }
 
-/// Review round 2, HIGH: failed sync, reopen, seal, a new segment with an
-/// acknowledged record, power loss. Everything the first recovery returned,
-/// and the acknowledged record after it, must survive.
+/// Failed sync, reopen, seal, a new segment with an acknowledged record, power
+/// loss. Everything the first recovery returned, and the acknowledged record
+/// after it, must survive.
 #[test]
 fn failed_sync_then_reopen_then_power_loss() {
     for via_image in [false, true] {
@@ -181,10 +179,10 @@ fn failed_sync_then_reopen_then_power_loss() {
 /// The same, with the power lost right after `seal_recovered` returns:
 /// what it sealed is durable by then, with nothing else to sync it.
 ///
-/// Review round 3, L2: this is the test for the seal's final `sync_dir`
-/// (step 4 of decision 14). The test above cannot see it, because the next
-/// `create` syncs `wal/` anyway. Without step 4 the rename is lost under
-/// some power loss here, and recovery returns the old tail without seq 2.
+/// This is the test for the seal's final `sync_dir`, of `wal/` after the
+/// rename. The test above cannot see it, because the next `create` syncs
+/// `wal/` anyway. Without that sync the rename is lost under some power loss
+/// here, and recovery returns the old tail without seq 2.
 #[test]
 fn failed_sync_then_reopen_then_seal_then_power_loss() {
     for via_image in [false, true] {
@@ -203,11 +201,10 @@ fn failed_sync_then_reopen_then_seal_then_power_loss() {
     }
 }
 
-/// Review round 3, M1: the tail's pages that a failed sync lost are evicted
-/// between `recover` and `seal_recovered`, so the seal re-reads a shorter
-/// tail than recovery returned. `SimFs` has no eviction; a power-loss image
-/// of the same state stands in for the evicted view (the lost pages read as
-/// zeros there).
+/// The tail's pages that a failed sync lost are evicted between `recover` and
+/// `seal_recovered`, so the seal re-reads a shorter tail than recovery
+/// returned. `SimFs` has no eviction; a power-loss image of the same state
+/// stands in for the evicted view (the lost pages read as zeros there).
 ///
 /// The seal must not seal a tail that ends anywhere but where `recover`
 /// said: if it did, the successor's `prev_end` (recovery's end) would point
@@ -320,8 +317,8 @@ fn power_cut_at_every_op_of_seal() {
 type SyncPlan = Arc<Mutex<Option<u64>>>;
 
 /// A `SimFs` whose files fail the sync that `plan` picks, through
-/// `SimFs::set_fail_syncs`, so the failure has the model's EIO semantics
-/// (decision 13c). Every other sync goes through unchanged.
+/// `SimFs::set_fail_syncs`, so the failure has the model's EIO semantics.
+/// Every other sync goes through unchanged.
 #[derive(Debug, Clone)]
 struct FailNth {
     inner: SimFs,
@@ -493,9 +490,9 @@ fn drive(
                 return;
             }
             _ => {
-                // Review round 3, L1: the failure lands inside rollover's
-                // `create`, in the new segment's header sync (rollover's
-                // second sync; its first syncs the current segment).
+                // The failure lands inside rollover's `create`, in the new
+                // segment's header sync (rollover's second sync; its first
+                // syncs the current segment).
                 *counter += 1;
                 *plan.lock().unwrap() = Some(1);
                 let r = w.rollover(*counter, seq);

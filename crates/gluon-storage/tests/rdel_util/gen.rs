@@ -1,4 +1,4 @@
-//! Generators (slice 049b §4), seeded by `SimRng`.
+//! Generators, seeded by `SimRng`.
 //!
 //! - **Keys** ([`pool`]): a dense alphabet for nesting and touching (every
 //!   key of length 0 to 3 over `{0x00, 0x61, 0x62, 0xFF}`, the empty key
@@ -126,7 +126,7 @@ fn pair(rng: &mut SimRng, pool: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((pool[a].clone(), pool[b].clone()))
 }
 
-/// A random range of one of the §4 shapes, given the tombstones so far.
+/// A random range of one of the shapes above, given the tombstones so far.
 pub fn range(rng: &mut SimRng, pool: &[Vec<u8>], prior: &[Tomb]) -> (Vec<u8>, Option<Vec<u8>>) {
     loop {
         let shape = rng.below(100);
@@ -218,7 +218,7 @@ pub fn tombstones(rng: &mut SimRng, pool: &[Vec<u8>], n: usize) -> Vec<Tomb> {
     out
 }
 
-/// The probes of §4 for these tombstones.
+/// The probes for these tombstones (see the module docs).
 pub fn probes(rng: &mut SimRng, pool: &[Vec<u8>], tombs: &[Tomb]) -> Vec<Vec<u8>> {
     let mut v: Vec<Vec<u8>> = Vec::new();
     let mut bounds: Vec<Vec<u8>> = Vec::new();
@@ -269,7 +269,8 @@ pub fn near(pool: &[Vec<u8>], b: &[u8]) -> Vec<Vec<u8>> {
     v
 }
 
-/// The snapshots of §4: 0, 1, each `seq − 1`, `seq`, `seq + 1`, `MAX_SEQ`.
+/// The snapshots to read at: 0, 1, each `seq − 1`, `seq`, `seq + 1`,
+/// `MAX_SEQ`.
 pub fn snapshots(tombs: &[Tomb]) -> Vec<Seq> {
     let mut v = vec![0, 1, MAX_SEQ];
     for t in tombs {

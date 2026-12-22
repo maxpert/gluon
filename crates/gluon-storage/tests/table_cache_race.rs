@@ -1,5 +1,5 @@
-//! Slice 029, hot-path fix round and review fixes: races between the
-//! table cache's evictions, opens and loads and the reads that use them.
+//! Races between the table cache's evictions, opens and loads and the reads
+//! that use them.
 //!
 //! Block reads go through an `ArcSwap` guard on the table's file slot, not
 //! an owned reference, so an eviction cannot tell a reading file from an
@@ -204,12 +204,11 @@ impl fmt::Debug for GateReadable {
 /// bytes is one of a table load's reads: it reaches the footer page (the
 /// last page) or the page right before it.
 ///
-/// Slice 040: a table v2 load reads the footer page (`read_exact_at`), then
-/// the filter and index pages, which end at the footer (`read_block`). A
-/// point read reads a key page (`read_exact_at`) and a scan reads ahead
-/// over key pages (`read_block`), all before the filter and index pages,
-/// which take at least one page each. (v1 told them apart by the call:
-/// only data blocks came through `read_block`.)
+/// A table load reads the footer page (`read_exact_at`), then the filter and
+/// index pages, which end at the footer (`read_block`). A point read reads a
+/// key page (`read_exact_at`) and a scan reads ahead over key pages
+/// (`read_block`), all before the filter and index pages, which take at least
+/// one page each.
 fn is_load_read(offset: u64, len: u64, file_len: u64) -> bool {
     offset.saturating_add(len) >= file_len.saturating_sub(PAGE_SIZE as u64)
 }
@@ -482,8 +481,7 @@ fn big_options(mode: Background, cache: u64) -> Options {
 const BUDGET: u64 = 256 * MIB;
 
 /// The block cache that leaves the metadata share at its 16 MiB floor in
-/// `BUDGET`, after the decoder pool (slice CC, C7, m5: taken from the
-/// metadata share).
+/// `BUDGET`, after the decoder pool (taken from the metadata share).
 fn big_cache(sim: &SimFs) -> u64 {
     let probe = big_options(Background::Inline, 0);
     let pool = gluon_storage::budget::decoder_pool_bytes(&probe);
@@ -493,9 +491,9 @@ fn big_cache(sim: &SimFs) -> u64 {
     BUDGET - u.memtables.limit - u.background.limit - pool - METADATA_FLOOR
 }
 
-/// `BIG_KEYS` keys in about 40 tables below L0 on `GateFs(SimFs)`, with
-/// the metadata share below the sum of the shell charges (slice 050):
-/// loaded in `Inline` mode, then reopened in `mode`.
+/// `BIG_KEYS` keys in about 40 tables below L0 on `GateFs(SimFs)`, with the
+/// metadata share below the sum of the shell charges: loaded in `Inline` mode,
+/// then reopened in `mode`.
 fn big_store(mode: Background) -> (Db, GateFs) {
     let sim = SimFs::new();
     let cache = big_cache(&sim);
@@ -522,10 +520,10 @@ fn big_store(mode: Background) -> (Db, GateFs) {
     db.flush().expect("flush");
     db.compact().expect("compact");
     db.close().expect("close");
-    // Slice 050: at the floor the tables past the share load as shells
-    // and nothing is evicted. The share is set below the sum of the shell
-    // charges (about half of it), so loads still evict and these tests keep
-    // testing parked loads and scans under eviction.
+    // At the floor the tables past the share load as shells and nothing is
+    // evicted. The share is set below the sum of the shell charges (about half
+    // of it), so loads evict and these tests cover parked loads and scans
+    // under eviction.
     let probe = open(
         Arc::new(gate.clone()),
         big_options(Background::Inline, cache),
@@ -539,13 +537,13 @@ fn big_store(mode: Background) -> (Db, GateFs) {
         .map(|c| c.charge)
         .max()
         .expect("fixture: no table is a shell at the floor");
-    // About half the shells, off a shell boundary: open charges the
-    // adaptive I/O controller (`CONTROL_CHARGE`, 4,096 B) to metadata after
-    // the tables load, so a limit at an exact multiple of the shell charge
-    // leaves `live` over the share by that charge after open.
-    // Slice 058: open also charges the page cache's staging slots
-    // (`StagingSlots`, `SLOTS` x `SLOT_BYTES`) to metadata while the cache
-    // has a frame arena; the share holds them on top of the shells.
+    // About half the shells, off a shell boundary: open charges the adaptive
+    // I/O controller (`CONTROL_CHARGE`, 4,096 B) to metadata after the tables
+    // load, so a limit at an exact multiple of the shell charge leaves `live`
+    // over the share by that charge after open. Open also charges the page
+    // cache's staging slots (`StagingSlots`, `SLOTS` x `SLOT_BYTES`) to
+    // metadata while the cache has a frame arena; the share holds them on top
+    // of the shells.
     let o = big_options(mode, cache);
     let staging = if o.block_cache_bytes > 0 && o.wire_frames {
         (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64
@@ -838,11 +836,11 @@ fn stress_threads_max_open_files_4_body() {
     db.close().expect("close");
 }
 
-/// Review fix 1: tables a read holds while a load pushes `live` over the
-/// share must not stay loaded once released. Data-page reads of scans
-/// park inside the read (each scan holds its table) until loading the
-/// next scan's table passes the share; after the scans end, with no
-/// further load, `live` must be within the share again.
+/// Tables a read holds while a load pushes `live` over the share must not stay
+/// loaded once released. Data-page reads of scans park inside the read (each
+/// scan holds its table) until loading the next scan's table passes the share;
+/// after the scans end, with no further load, `live` must be within the share
+/// again.
 #[test]
 fn parked_scans_over_the_share_are_freed_when_released() {
     watchdog(
@@ -891,9 +889,9 @@ fn parked_scans_over_the_share_are_freed_when_released_body() {
     );
 }
 
-/// Review fix 3, the file path: two readers miss on one table's closed
-/// file while the first one's `Fs::open` is parked; the second waits for
-/// that open and must finish once it ends.
+/// The file path: two readers miss on one table's closed file while the first
+/// one's `Fs::open` is parked; the second waits for that open and must finish
+/// once it ends.
 #[test]
 fn parked_open_wakes_the_second_opener() {
     watchdog(
@@ -949,9 +947,9 @@ fn parked_open_wakes_the_second_opener_body() {
     r2.join().expect("second reader");
 }
 
-/// Review fix 3, the load path: two readers miss on one table's metadata
-/// while the first one's load is parked in `Fs::open`; the second waits
-/// for that load (one load, not two) and must finish once it ends.
+/// The load path: two readers miss on one table's metadata while the first
+/// one's load is parked in `Fs::open`; the second waits for that load (one
+/// load, not two) and must finish once it ends.
 #[test]
 fn parked_load_wakes_the_second_loader() {
     watchdog(

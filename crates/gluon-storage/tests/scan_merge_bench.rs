@@ -1,6 +1,5 @@
-//! Slice 019, acceptance 5:
-//! YCSB-E-like short scans, in ns per scan and allocations per scan.
-//! Reports only; not a gate.
+//! YCSB-E-like short scans, in ns per scan and allocations per scan. Reports
+//! only; it asserts no limit.
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test scan_merge_bench -- --ignored --nocapture
@@ -21,8 +20,8 @@
 //!   counter off; allocations per scan from one more counted pass; pairs
 //!   per scan.
 //!
-//! It uses only the `Db` API, so the same file run on the slice's red
-//! commit gives the "before" numbers and on its last commit the "after".
+//! It uses only the `Db` API, so the same file can be run on two revisions to
+//! compare them.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -132,7 +131,7 @@ fn opts() -> Options {
         o.level_multiplier = 10;
         o.sync_writes = false;
         o.block_cache_bytes = 1 << 30;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     }
@@ -195,7 +194,7 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Acceptance 5: ns and allocations per YCSB-E-like scan over 3-5 sources.
+/// ns and allocations per YCSB-E-like scan over 3-5 sources.
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn ycsb_e_scan_ns_and_allocations_per_scan() {

@@ -1,42 +1,30 @@
-//! Slice 048b, ruling R6 (§10): `DbIter`'s read-ahead size, forward and
-//! reverse, pinned at the engine level (a store on `SimFs` behind
-//! `g3d_util::LogFs`, which logs every table read).
+//! `DbIter`'s read-ahead size, forward and reverse, at the engine level (a
+//! store on `SimFs` behind `g3d_util::LogFs`, which logs every table read).
 //!
-//! # The pinned rule
+//! # The rule
 //!
-//! R6 says "size `DbIter`'s read-ahead (forward and reverse) the way
-//! `Db::scan` sizes its own", and asks for a test that pins the pages per
-//! read and the growth cap for both directions. `Db::scan` sizes its reads
-//! from its limit (slice 041 ruling R1: a first read of `hint_groups`
-//! groups, each read capped by what the limit still asks for); once the
-//! limit is spent (ruling L4) its reads are one group, then doubling with
-//! no hint cap, up to `READAHEAD_PAGES` pages. A `DbIter` has no limit, so
-//! the only `Db::scan` rule that applies to it as written is the
-//! limit-less one. This file pins that, from the constants below:
+//! `Db::scan` sizes its reads from its limit: a first read of `hint_groups`
+//! groups, each read capped by what the limit still asks for; once the limit
+//! is spent its reads are one group, then doubling, up to `READAHEAD_PAGES`
+//! pages. A `DbIter` has no limit, so it follows the second part of that rule
+//! only. These tests check it, from the constants below:
 //!
 //! - the first read after a seek (any of the four), and after a direction
-//!   switch (R5: "read-ahead restarts at one group"), holds
-//!   [`FIRST_GROUPS`] group;
+//!   switch, holds [`FIRST_GROUPS`] group;
 //! - each further miss reads [`GROWTH`] times as many groups, up to
 //!   [`CAP_PAGES`] pages (a group longer than that is read whole);
-//! - forward, a read starts at the group needed and runs up; reverse
-//!   (R4), it is one ascending block that **ends** at the group needed,
-//!   so reverse reads go at descending offsets;
-//! - a level hands the size from one table to the next (R2: "as
-//!   forward").
+//! - forward, a read starts at the group needed and runs up; reverse, it is
+//!   one ascending block that **ends** at the group needed, so reverse reads
+//!   go at descending offsets;
+//! - a level hands the size from one table to the next, in both directions.
 //!
-//! **Open:** if R6 means a different first size for
-//! a limit-less iterator (for example a fixed hint), change
-//! [`FIRST_GROUPS`]; every expectation here derives from these three
-//! constants. The forward tests pass on the base (they pin 048a's
-//! behaviour, which is already this rule); the reverse ones fail on the
-//! red commit's stubs.
+//! To change the first size of an iterator, change [`FIRST_GROUPS`]; every
+//! expectation here derives from these three constants.
 //!
-//! Fixture: 12,000 keys of 16 bytes with 100-byte values (the YCSB E shape
-//! of the head-to-head: about 350 one-page groups), flushed into one
-//! table, or compacted into a level of several tables. Block cache 8 MiB
-//! (cold after a reopen) and none (ruling 6 of slice 041: the same
-//! adaptive rule, from the files).
+//! Fixture: 12,000 keys of 16 bytes with 100-byte values (about 350 one-page
+//! groups), flushed into one table, or compacted into a level of several
+//! tables. Block cache 8 MiB (cold after a reopen) and none (the same rule,
+//! from the files).
 //!
 //! Run: `cargo test -p gluon-storage --release --test rev_readahead`.
 
@@ -283,8 +271,8 @@ fn short_ok(geo: &Geometry, reads: &[(u32, u64)], p: usize, n: usize, rev: bool)
 
 // ───────────────────────────── short walks ─────────────────────────────
 
-/// `seek(random)` + 99 × `next` (048a's `iter_e`): the reads are the
-/// pinned rule's from the seek's group.
+/// `seek(random)` + 99 × `next`: the reads follow the rule from the seek's
+/// group.
 #[test]
 fn a_forward_short_walk_reads_by_the_pinned_rule() {
     let sim = store(None);
@@ -476,13 +464,12 @@ fn a_seek_restarts_the_size_in_both_directions() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// R5: "read-ahead restarts at one group" on a direction switch. Through
-/// the cache: `seek(entry p)` + 3,000 × `next` (reads grow to the cap),
-/// then `prev` back past entry `p`. The groups the forward walk reached
-/// are cached (no reads); the first miss, the group before `p`'s, reads
-/// [`FIRST_GROUPS`] group ending there, then the sizes grow by the rule.
-/// And the mirror: `seek_for_prev` + 3,000 × `prev`, then `next` past the
-/// start.
+/// A direction switch restarts the read-ahead at one group. Through the cache:
+/// `seek(entry p)` + 3,000 × `next` (reads grow to the cap), then `prev` back
+/// past entry `p`. The groups the forward walk reached are cached (no reads);
+/// the first miss, the group before `p`'s, reads [`FIRST_GROUPS`] group ending
+/// there, then the sizes grow by the rule. And the mirror: `seek_for_prev` +
+/// 3,000 × `prev`, then `next` past the start.
 #[test]
 fn a_direction_switch_restarts_the_size() {
     let sim = store(None);
@@ -543,10 +530,10 @@ fn a_direction_switch_restarts_the_size() {
 
 // ───────────────────────────── a level ─────────────────────────────
 
-/// A full walk each way over a level of several tables: each table's
-/// reads are the rule's, the first table starting at [`FIRST_GROUPS`]
-/// and each next one at the size the table before reached (R2: the
-/// read-ahead state is handed from table to table, as forward).
+/// A full walk each way over a level of several tables: each table's reads are
+/// the rule's, the first table starting at [`FIRST_GROUPS`] and each next one
+/// at the size the table before reached (the read-ahead state is handed from
+/// table to table).
 #[test]
 fn a_level_hands_the_size_over_in_both_directions() {
     let sim = store(Some(192 << 10));

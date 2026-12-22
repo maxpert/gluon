@@ -1,5 +1,5 @@
-//! Slice 014 (WAL parity), acceptance 1 on real files: `StdFs` hands every
-//! acknowledged write to the OS, so a real process crash keeps it.
+//! On real files, `StdFs` hands every acknowledged write to the OS, so a real
+//! process crash keeps it.
 //!
 //! - `flush` puts every appended byte in the kernel: another descriptor
 //!   (`std::fs::read`) sees it.

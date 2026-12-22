@@ -1,11 +1,11 @@
-//! Slice RD-1: a
-//! compaction refused for its range deletes moves tables of the next level
-//! down first, so a store full of range deletes goes on taking writes and
-//! gets itself out.
+//! A compaction refused for its range deletes moves tables of the next level
+//! down first, so a store full of range deletes goes on taking writes and gets
+//! itself out.
 //!
-//! - `past_the_limit_at_the_defaults`: the measured case. Before the slice
-//!   the 323,202nd delete was refused, and so was `compact_all` once the
-//!   snapshot was gone.
+//! - `past_the_limit_at_the_defaults`: at the default options, more range
+//!   deletes under a snapshot than one compaction can hold (without the moves,
+//!   the 323,202nd delete is refused, and so is `compact_all` once the
+//!   snapshot is gone).
 //! - `key_order_at_the_defaults`: L0 never meets L1, so no L0 compaction is
 //!   refused, and L1 grows past what one compaction can drop.
 //! - `small_store_*`: a store whose compactions hold a few hundred deletes,
@@ -345,9 +345,9 @@ fn own_l0_tables_are_not_a_transient_shortage() {
     });
 }
 
-/// Review, M1: a merge that cannot fit is not tried again after every small
-/// move. The same ranges are deleted three times under a snapshot, so every
-/// level overlaps the next.
+/// A merge that cannot fit is not tried again after every small move. The same
+/// ranges are deleted three times under a snapshot, so every level overlaps
+/// the next.
 #[test]
 fn a_refused_merge_is_not_retried_after_every_move() {
     let name = "the same ranges three times";
@@ -388,12 +388,12 @@ fn a_refused_merge_is_not_retried_after_every_move() {
     });
 }
 
-/// Review, m1: the deepest level after each of ten rounds of a few new deletes
-/// and a `compact_all`, over many deletes made first: each round's one table
-/// overlaps more of the deepest level than a compaction can hold. `rolling`: each round's snapshot replaces the last
-/// one's, so the fragments of earlier rounds can go; and each round deletes
-/// many ranges beside the last round's, so that its tables leave some of the
-/// deepest level's alone.
+/// The deepest level after each of ten rounds of a few new deletes and a
+/// `compact_all`, over many deletes made first: each round's one table
+/// overlaps more of the deepest level than a compaction can hold. `rolling`:
+/// each round's snapshot replaces the last one's, so the fragments of earlier
+/// rounds can go; and each round deletes many ranges beside the last round's,
+/// so that its tables leave some of the deepest level's alone.
 fn depth_case(name: &'static str, rolling: bool) {
     watch(name, Duration::from_secs(120), move |step| {
         const ROUNDS: usize = 10;
@@ -464,12 +464,12 @@ fn deepest(db: &Db) -> usize {
     db.shape().tables.iter().rposition(|&t| t > 0).unwrap_or(0)
 }
 
-/// Second review, M1: thousands of narrow deletes in one level, and above
-/// them one range over them all, deleted `WIDE` times under a snapshot. Each
-/// side fits a compaction; merged, about 2 x `NARROW` fragments hold `WIDE`
-/// sequences each: 32 MB, where a compaction has 1.6 MB. No split helps. Every
-/// call must leave the store at most one level below the deeper of where it
-/// was and what its size asks for (L1 here).
+/// Thousands of narrow deletes in one level, and above them one range over
+/// them all, deleted `WIDE` times under a snapshot. Each side fits a
+/// compaction; merged, about 2 x `NARROW` fragments hold `WIDE` sequences
+/// each: 32 MB, where a compaction has 1.6 MB. No split helps. Every call must
+/// leave the store at most one level below the deeper of where it was and what
+/// its size asks for (L1 here).
 #[test]
 fn a_pair_that_cannot_be_merged_does_not_sink_the_store() {
     let name = "one wide range over many narrow ones";
@@ -544,11 +544,10 @@ fn numbers(fs: &SimFs) -> Vec<u64> {
     disk::tables(fs).iter().map(|(_, t)| t.number).collect()
 }
 
-/// Second review, m1: under a snapshot, old versions and point tombstones in
-/// one region, and in another more range deletes than one compaction holds.
-/// Once the snapshot is gone, a `compact_all` whose last step runs in parts,
-/// none of which meets the first region, must clean that region too, as an
-/// ordinary one does.
+/// Under a snapshot, old versions and point tombstones in one region, and in
+/// another more range deletes than one compaction holds. Once the snapshot is
+/// gone, a `compact_all` whose last step runs in parts, none of which meets
+/// the first region, must clean that region too, as an ordinary one does.
 #[test]
 fn what_a_dropped_snapshot_kept_goes_everywhere() {
     let name = "old versions beside many range deletes";

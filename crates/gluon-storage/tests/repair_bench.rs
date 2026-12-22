@@ -1,6 +1,6 @@
-//! Slice 059c §6 "Speed": repair against `compact_all` on the same store
-//! (`#[ignore]`; not a red test; a long benchmark: run it by
-//! hand). Gate: repair time at most 1.5 x `compact_all` time.
+//! Repair against `compact_all` on the same store (`#[ignore]`: a long
+//! benchmark, run it by hand). The target is a repair time of at most 1.5 x
+//! the `compact_all` time.
 //!
 //! The store: `GLUON_REPAIR_BENCH_KEYS` (default 1M) keys of 16 bytes
 //! (`k{i:015}`) with 100-byte values, written in a fixed shuffled order (a
@@ -261,7 +261,7 @@ fn timed(name: &str, mut one: impl FnMut() -> Option<f64>) -> Option<f64> {
 }
 
 #[test]
-#[ignore = "slice 059c §6 speed check, run by hand; needs GLUON_BENCH_DIR on a RAM disk"]
+#[ignore = "a long benchmark, run by hand; needs GLUON_BENCH_DIR on a RAM disk"]
 fn repair_bench() {
     let cells =
         std::env::var("GLUON_REPAIR_BENCH_CELLS").unwrap_or_else(|_| "load,compact,repair".into());

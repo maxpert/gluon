@@ -1,5 +1,5 @@
-//! Slice 059c re-review (§11 L-2):
-//! "never under neither name" holds through the end of the install.
+//! A file that repair moves into `lost/` is never left under neither name, up
+//! to the end of the install.
 //!
 //! A file renamed from a source directory (the store directory or `wal/`)
 //! into `lost/` is under neither name after a power loss if the source's
@@ -7,27 +7,24 @@
 //! durable. So once a `sync_dir` of `lost/` has failed, no later step may
 //! sync a source directory whose entries were renamed into `lost/`.
 //!
-//! [`no_source_sync_after_a_failed_lost_sync`]: for the fixture, for
-//! review 1's H2 store (a damaged WAL segment newer than the tail) and
-//! (§13 L-a) for a store with a damaged record in the middle of the WAL
-//! chain, whose copied segments are removed from `wal/` after the commit
-//! (`remove_copied` over `wal_removes`), a
+//! [`no_source_sync_after_a_failed_lost_sync`] uses three stores: the fixture;
+//! one with a damaged WAL segment newer than the tail; and one with a damaged
+//! record in the middle of the WAL chain, whose copied segments are removed
+//! from `wal/` after the commit (`remove_copied` over `wal_removes`). A
 //! reference repair counts its `sync_dir` calls on `lost/`; then, for each
 //! `k`, a repair through a `HookFs` that fails the `k`-th one (once) and
-//! records every later `sync_dir`. None of those may be of a *tainted*
-//! source: a directory from which a file was renamed into `lost/` either
-//! after the last `lost/` sync that succeeded before the failure (its new
-//! name was not made durable) or at any point after the failure (`lost/`
-//! is not trusted again once a sync of it failed). A source whose renames
-//! all landed under a `lost/` sync that succeeded before the failure is
-//! not tainted. When the failure comes after the commit, repair still
-//! returns `Ok` (§9 H1) and reports the files not durably moved in
-//! `not_moved`, with `lost()` true.
+//! records every later `sync_dir`. None of those may be of a *tainted* source:
+//! a directory from which a file was renamed into `lost/` either after the
+//! last `lost/` sync that succeeded before the failure (its new name was not
+//! made durable) or at any point after the failure (`lost/` is not trusted
+//! again once a sync of it failed). A source whose renames all landed under a
+//! `lost/` sync that succeeded before the failure is not tainted. When the
+//! failure comes after the commit, repair still returns `Ok` and reports the
+//! files not durably moved in `not_moved`, with `lost()` true.
 //!
-//! Decision (the ruling did not settle it): "whose entries were renamed
-//! into `lost/`" is read as the tainted sources above, not as every
-//! directory that ever had a file renamed into `lost/`. A repair that stops
-//! syncing every source once a `lost/` sync failed passes either reading.
+//! A directory that had files renamed into `lost/` only before a successful
+//! sync of `lost/` may still be synced. A repair that stops syncing every
+//! source once a `lost/` sync failed passes too.
 //!
 //! `SimFs` logs a cross-directory rename against its destination only, so
 //! a power loss cannot show the lost name here: the test checks the order
@@ -75,14 +72,13 @@ fn h2_store() -> SimFs {
     fs
 }
 
-/// §13 L-a: a store whose `wal_removes` is non-empty. A record in the
-/// middle of a chain segment that is neither the floor nor the tail is
-/// damaged, so the chain stops short there: the segments before it lost
-/// nothing and are renamed into `lost/` after the commit, and it and every
-/// later one lost bytes, are copied into `lost/` before the commit and
-/// removed from `wal/` after it (`remove_copied`). Checked through the
-/// reference run's events: after the commit, a rename from `wal/` into
-/// `lost/` and a removal from `wal/`.
+/// A store whose `wal_removes` is non-empty. A record in the middle of a chain
+/// segment that is neither the floor nor the tail is damaged, so the chain
+/// stops short there: the segments before it lost nothing and are renamed into
+/// `lost/` after the commit, and it and every later one lost bytes, are copied
+/// into `lost/` before the commit and removed from `wal/` after it
+/// (`remove_copied`). Checked through the reference run's events: after the
+/// commit, a rename from `wal/` into `lost/` and a removal from `wal/`.
 fn mid_chain_store() -> SimFs {
     let fs = wal_store();
     let floor = repair_util::state(&arc(&fs), dir()).log_number;
@@ -203,7 +199,7 @@ fn check_store(name: &str, base: &SimFs) -> Vec<String> {
         if !bad.is_empty() {
             failures.push(format!(
                 "{ctx} (in phase {ph:?}): later sync_dir of tainted source directories {bad:?} \
-                 (§11 L-2: none may follow a failed lost/ sync); every later sync_dir (path, \
+                 (none may follow a failed lost/ sync); every later sync_dir (path, \
                  tainted) {:?}; tainted at the end {:?}",
                 s.later, s.tainted
             ));
@@ -213,7 +209,7 @@ fn check_store(name: &str, base: &SimFs) -> Vec<String> {
                 Ok(r) => {
                     if r.not_moved.is_empty() || !r.lost() {
                         failures.push(format!(
-                            "{ctx} (after the commit): not_moved {:?}, lost() {} (§9 H1: a \
+                            "{ctx} (after the commit): not_moved {:?}, lost() {} (a \
                              file not durably moved is listed)",
                             r.not_moved,
                             r.lost()
@@ -221,7 +217,7 @@ fn check_store(name: &str, base: &SimFs) -> Vec<String> {
                     }
                 }
                 Err(e) => failures.push(format!(
-                    "{ctx} (after the commit): repair returned Err {e:?} (§9 H1)"
+                    "{ctx} (after the commit): repair returned Err {e:?}"
                 )),
             }
         }
@@ -233,11 +229,11 @@ fn check_store(name: &str, base: &SimFs) -> Vec<String> {
 fn no_source_sync_after_a_failed_lost_sync() {
     let mut failures = check_store("the fixture", &repair_util::fresh());
     failures.extend(check_store(
-        "the H2 store (the newest WAL segment's header damaged)",
+        "the damaged-newest store (the newest WAL segment's header damaged)",
         &h2_store(),
     ));
     failures.extend(check_store(
-        "the mid-chain store (a record in the middle of the chain damaged; §13 L-a)",
+        "the mid-chain store (a record in the middle of the chain damaged)",
         &mid_chain_store(),
     ));
     for f in &failures {

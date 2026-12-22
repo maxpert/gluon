@@ -1,4 +1,4 @@
-//! Slice 026, acceptance 1: the store lock (DUR-1).
+//! The store lock.
 //!
 //! - `Fs::lock` on `SimFs`: a registry of held paths, shared by clones,
 //!   released when the guard drops, emptied by `SimFs::crash`.
@@ -11,15 +11,15 @@
 //!   for them) keep the lock.
 //! - Open takes the lock before it reads anything.
 //!
-//! Readings these tests rely on (see the slice report):
+//! What the tests check exactly:
 //! - `Fs::lock(path)` takes the path of the lock file itself, and `Db::open`
-//!   passes `<dir>/LOCK` (the doc of the `Fs::lock` stub says so).
-//! - "Before open reads anything" allows step 1 (create the directories and
-//!   sync them) before the lock: the lock file lives in `dir`. Every `list`,
-//!   `open`, `exists`, `create`, `rename` and `remove` comes after it, and a
-//!   `Busy` open issues none of them.
-//! - The error `Fs::lock` returns for a held lock has no fixed kind here;
-//!   only `Db::open`'s `Busy` is checked.
+//!   passes `<dir>/LOCK`.
+//! - Before the lock, open may only create the directories and sync them: the
+//!   lock file lives in `dir`. Every `list`, `open`, `exists`, `create`,
+//!   `rename` and `remove` comes after it, and a `Busy` open issues none of
+//!   them.
+//! - The error `Fs::lock` returns for a held lock has no fixed kind here; only
+//!   `Db::open`'s `Busy` is checked.
 
 mod bg_util;
 mod store_safety_util;
@@ -47,7 +47,7 @@ fn dir() -> &'static Path {
 
 fn opts(mode: Background) -> Options {
     {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = Options::legacy_runs();
         o.memtable_bytes = 4 << 10;
         o.wal_segment_bytes = 2 << 10;
@@ -247,8 +247,8 @@ fn second_open_in_this_process_is_busy_and_touches_nothing() {
             db.flush().unwrap();
             db.compact().unwrap();
         }
-        // Garbage that a second open's step 9 would act on: an
-        // unreferenced table and a stale CURRENT.tmp.
+        // Garbage that a second open's cleanup would act on: an unreferenced
+        // table and a stale CURRENT.tmp.
         plant(&*fs, &dir().join(table_name(0x7fff_0000)), b"orphan");
         plant(&*fs, &dir().join("CURRENT.tmp"), b"stale");
         let before = tree(&*fs, dir());
@@ -367,7 +367,7 @@ fn racing_open_is_busy_while_the_workers_still_run() {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
     let o = {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = opts(Background::Threads);
         o.memtable_bytes = 2 << 10;
         o
@@ -501,15 +501,16 @@ impl Fs for RecFs {
     }
 }
 
-/// Operations allowed before the lock: step 1 only.
+/// Operations allowed before the lock: creating the directories and syncing
+/// them.
 fn before_lock_ok(op: &str) -> bool {
     matches!(op, "create_dir_all" | "sync_dir")
 }
 
 /// Open takes exactly one lock, on `<dir>/LOCK`, before it reads, creates,
-/// renames or removes anything (so before step 9's garbage pass), on a new
-/// store and on one with tables and garbage. A `Busy` open issues nothing
-/// but step 1 and the lock attempt.
+/// renames or removes anything (so before it cleans up garbage), on a new
+/// store and on one with tables and garbage. A `Busy` open issues nothing but
+/// the creation and sync of the directories and the lock attempt.
 #[test]
 fn open_takes_the_lock_before_reading_anything() {
     let sim = SimFs::new();
@@ -541,7 +542,7 @@ fn open_takes_the_lock_before_reading_anything() {
             );
         }
 
-        // A Busy open: step 1 and the lock attempt, nothing else.
+        // A Busy open: the directories and the lock attempt, nothing else.
         let r = Db::open(rec.clone(), dir(), opts(Background::Inline));
         assert!(is_busy(&r), "{ctx}: second open is Busy");
         drop(r);
@@ -572,7 +573,7 @@ fn open_takes_the_lock_before_reading_anything() {
 
 fn std_opts() -> Options {
     {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = opts(Background::Inline);
         o.background = Background::Inline;
         o
@@ -602,7 +603,7 @@ fn std_second_open_in_this_process_is_busy_and_touches_nothing() {
         let before = tree(&*fs, &d);
         for mode in [Background::Inline, Background::Threads] {
             let r = Db::open(Arc::clone(&fs), &d, {
-                // `Options` is `#[non_exhaustive]` (slice 028).
+                // `Options` is `#[non_exhaustive]`.
                 let mut o = std_opts();
                 o.background = mode;
                 o

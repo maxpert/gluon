@@ -1,4 +1,4 @@
-//! Slice 055, acceptance 6 (canary): **the planted bug must fail test 1.**
+//! **A planted bug must fail the replay tests** of `s3fifo_replay.rs`.
 //! Compiled only with the cfg `gluon_canary`; a planted bug applies to the
 //! planting thread only, and the cases below run on it (the replay is
 //! single-threaded):
@@ -10,13 +10,12 @@
 //!
 //! | Planted bug | Named tests |
 //! |---|---|
-//! | `page::S3fifoNeverPromotes`: small never moves an entry to main | `s3fifo_replay::a_hot_set_survives_a_one_hit_stream_replay` (test 1 (b)); `s3fifo_policy::a_hit_entry_moves_from_small_to_main` |
+//! | `page::S3fifoNeverPromotes`: small never moves an entry to main | `s3fifo_replay::a_hot_set_survives_a_one_hit_stream_replay` (the hot-set case); `s3fifo_policy::a_hit_entry_moves_from_small_to_main` |
 //!
-//! Not named: `s3fifo_replay::ycsb_c_replay_meets_the_s3fifo_model` (test
-//! 1 (a)). On the YCSB C trace the model without promotion misses 267,843,
-//! within 0.1% of the `s3fifo` model's 267,601 and inside its gate, so the
-//! bug may pass it (`s3fifo_replay.rs` explains why; that is why test 1
-//! has case (b)).
+//! Not named: `s3fifo_replay::ycsb_c_replay_meets_the_s3fifo_model`. On the
+//! YCSB C trace the model without promotion misses 267,843, within 0.1% of the
+//! `s3fifo` model's 267,601 and inside the limit, so the bug may pass it
+//! (`s3fifo_replay.rs` explains why); the hot-set case is there for this bug.
 
 #![cfg(gluon_canary)]
 

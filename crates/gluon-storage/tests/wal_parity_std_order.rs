@@ -1,7 +1,7 @@
-//! Slice 014 review, L1: `StdFs` keeps appended bytes in order when an
-//! append of 1 MiB or more (which goes straight to the kernel) follows bytes
-//! still in the user-space buffer. The buffer must be written out first,
-//! or the large append lands ahead of it.
+//! `StdFs` keeps appended bytes in order when an append of 1 MiB or more
+//! (which goes straight to the kernel) follows bytes still in the user-space
+//! buffer. The buffer must be written out first, or the large append lands
+//! ahead of it.
 //!
 //! Checked through both `StdFs` and `StdFs::uncached()`, for a WAL-like and
 //! a table file, ending with a `flush` and with a `sync`. Files live under

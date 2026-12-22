@@ -1,63 +1,59 @@
-//! Slice 049e §5.6 (§12
-//! rulings 4 and 5 as amended by §13: option B keeps 049d's whole-list
-//! carry and its D3 refusal): 049d's known limits (b).
+//! The memory limits of compactions that carry many range deletes. A
+//! compaction holds its inputs' whole fragment lists in memory (the "carry"),
+//! and is refused with `OverBudget` when they cannot fit.
 //!
-//! - **Limit 2, a held resident never demoted** (§13.3: the held-bytes
-//!   counter, phase 4): `refusal_ends_when_held_resident_released_{manual,
-//!   threads}`. 049d's latch case (`rdel_e2e_review3::m1_case`), sized so
-//!   that no held resident is ever demoted: L1 holds 3,300,000 small keys
-//!   in 8 MiB tables (written under a roomy metadata share, then reopened
-//!   with a 12 MiB one), every L1 table loads Full and is held by one
-//!   positioned reader, about half of them unpinned. Under a snapshot (so
-//!   GC drops nothing), disjoint range deletes in L0 tables of 6,000 (a
-//!   1 MiB list cap) until L0's pick at its stop trigger (8) is refused as
-//!   a transient shortage: its carry needs more than the background share
-//!   and the metadata share's unused bytes, but no more than the most a
-//!   carry can have. Fixture checks: no table was demoted or evicted from
-//!   the readers' positioning to the refusal, and the unpinned Full
-//!   residents the readers held are more than the shortage. Then the
-//!   readers drop: the residents are idle and the carry's borrow could
-//!   evict them, but on `main` no counter tells them from held ones, so the
-//!   refusal holds and the write returns `OverBudget`. Under 049e a write
-//!   after the drop succeeds within the watchdog with no `compact()` call
-//!   and no other release (`Manual`: the write on its own thread while the
-//!   test runs `run_background_once`, the worker's step; `Threads`: the
-//!   write alone), L0 drains and the retry is not refused again.
-//! - **L-C, kept as low** (§13.5: a guard pinning today's bound under
-//!   option B): `large_carry_metadata_overrun_bounded`: a snapshot below
-//!   110,000 disjoint deletes in L0 tables of 3,000, then `compact()`,
-//!   sampled at every table create, append and sync. At every sample the
-//!   metadata share holds at most its limit plus the carry's borrow cap
-//!   (one background share less the flush term's range tombstone part,
-//!   049d's M-B ruling (d)); the total stays within the budget; `over` is
-//!   clear after the job.
-//! - **Limit 4, the section buffer** (ruling 4, option (b): the carry's
-//!   admission covers the section's page buffer):
-//!   `section_buffer_within_terms_at_min_compaction_term`: a small
-//!   compaction term (64 KiB tables, L0's stop trigger 4: a 1.77 MB
-//!   builder term), `table_range_del_bytes` at its largest allowed value
-//!   (16 MiB), and a snapshot below 9,200 disjoint deletes with 100-byte
-//!   bounds, flushed every 920 (each flush's triggered L0 pick carries
-//!   every fragment so far into one L1 section), then `compact()`. Their
-//!   list and output piece fit the carry's room, as 049d admits it, but
-//!   the one section's pages (about 1.94 MB) pass the
-//!   builder's term: on `main` the background share, sampled at every
-//!   table create, append and sync, passes its limit while the section is
-//!   written. Under 049e it stays within its limit: the job either fits
-//!   with the page buffer admitted (every fragment carried) or is refused
-//!   before any output (`OverBudget` from a write, a flush or
-//!   `compact()`; counted; reads go on).
-//!   `section_buffer_control_fits` is the control: 4,000 such deletes,
-//!   which fit with their pages, must be carried with no refusal. (Under
-//!   option B, 049d's whole-list carry, no section near 2.5 MB is
-//!   admitted at this term: the list and its piece alone pass the room
-//!   from about 9,360 fragments.)
+//! - **A held resident never demoted**:
+//!   `refusal_ends_when_held_resident_released_{manual, threads}`. The case of
+//!   `rdel_e2e_review3::m1_case`, sized so that no held resident is ever
+//!   demoted: L1 holds 3,300,000 small keys in 8 MiB tables (written under a
+//!   roomy metadata share, then reopened with a 12 MiB one), every L1 table
+//!   loads Full and is held by one positioned reader, about half of them
+//!   unpinned. Under a snapshot (so GC drops nothing), disjoint range deletes
+//!   in L0 tables of 6,000 (a 1 MiB list cap) until L0's pick at its stop
+//!   trigger (8) is refused as a transient shortage: its carry needs more than
+//!   the background share and the metadata share's unused bytes, but no more
+//!   than the most a carry can have. Fixture checks: no table was demoted or
+//!   evicted from the readers' positioning to the refusal, and the unpinned
+//!   Full residents the readers held are more than the shortage. Then the
+//!   readers drop: the residents are idle and the carry's borrow can evict
+//!   them. A counter of held bytes must notice that, or the refusal would hold
+//!   for ever. A write after the drop succeeds within the watchdog with no
+//!   `compact()` call and no other release (`Manual`: the write on its own
+//!   thread while the test runs `run_background_once`, the worker's step;
+//!   `Threads`: the write alone), L0 drains and the retry is not refused
+//!   again.
+//! - **The metadata share's overrun during a large carry**:
+//!   `large_carry_metadata_overrun_bounded`: a snapshot below 110,000 disjoint
+//!   deletes in L0 tables of 3,000, then `compact()`, sampled at every table
+//!   create, append and sync. At every sample the metadata share holds at most
+//!   its limit plus the carry's borrow cap (one background share less the
+//!   flush term's range tombstone part); the total stays within the budget;
+//!   `over` is clear after the job.
+//! - **The section buffer**: the carry's admission covers the page buffer of
+//!   the output's range-tombstone section.
+//!   `section_buffer_within_terms_at_min_compaction_term`: a small compaction
+//!   term (64 KiB tables, L0's stop trigger 4: a 1.77 MB builder term),
+//!   `table_range_del_bytes` at its largest allowed value (16 MiB), and a
+//!   snapshot below 9,200 disjoint deletes with 100-byte bounds, flushed every
+//!   920 (each flush's triggered L0 pick carries every fragment so far into
+//!   one L1 section), then `compact()`. Their list and output piece fit the
+//!   carry's room, but the one section's pages (about 1.94 MB) pass the
+//!   builder's term: an admission that did not count them would let the
+//!   background share, sampled at every table create, append and sync, pass
+//!   its limit while the section is written. It must stay within its limit:
+//!   the job either fits with the page buffer admitted (every fragment
+//!   carried) or is refused before any output (`OverBudget` from a write, a
+//!   flush or `compact()`; counted; reads go on).
+//!   `section_buffer_control_fits` is the control: 4,000 such deletes, which
+//!   fit with their pages, must be carried with no refusal. (No section near
+//!   2.5 MB is admitted at this term: the list and its piece alone pass the
+//!   room from about 9,360 fragments.)
 //!
-//! - **The D3 refusal stays** (§13.1, option B): `carry_refusal_text_
-//!   does_not_name_049e`: decision 3's refusal store
-//!   (`carry_cases::refusal_fixture`, a snapshot below every delete, so GC
-//!   drops nothing): `compact()` is refused with `OverBudget`, counted, the
-//!   store not poisoned, and the refusal's text no longer names 049e.
+//! - **A carry that can never fit is refused**:
+//!   `carry_refusal_text_does_not_name_049e`: on the store of
+//!   `carry_cases::refusal_fixture` (a snapshot below every delete, so GC
+//!   drops nothing), `compact()` is refused with `OverBudget`, counted, the
+//!   store not poisoned, and the refusal's text names no internal work item.
 //!
 //! Every body runs under a watchdog (a channel wait, no sleeps).
 //!
@@ -99,10 +95,10 @@ fn ddel(db: &Db, i: u64) -> gluon_storage::Result<u64> {
 // ---------------------------------------------------------------------------
 // Limit 2: a held resident never demoted
 
-/// The latch case's options (049d's M1: 8 MiB memtables, 256 KiB tables,
-/// L0's trigger and stop at 8, everything below in L1, no reserve file),
-/// with a 1 MiB memtable list cap (so 8 L0 tables carry enough to pass
-/// the room) and a 12 MiB metadata share.
+/// Options for the held-resident case: 8 MiB memtables, 256 KiB tables, L0's
+/// trigger and stop at 8, everything below in L1, no reserve file, a 1 MiB
+/// memtable list cap (so 8 L0 tables carry enough to pass the room) and a 12
+/// MiB metadata share.
 fn held_opts(mode: Background) -> Options {
     let mut o = Options::legacy_runs();
     o.background = mode;
@@ -193,8 +189,8 @@ fn held_resident_case(mode: Background) {
             shells, 0,
             "{ctx}: fixture: every L1 table loads Full: {st0:?}"
         );
-        // A snapshot below every delete: GC drops nothing (§2.1 to §2.4), so
-        // the carry is 049d's.
+        // A snapshot below every delete: GC drops nothing, so the carry holds
+        // every fragment.
         let snap = db.snapshot();
         step.at("disjoint range deletes until a write is refused");
         let mut refused = None;
@@ -343,11 +339,11 @@ fn refusal_ends_when_held_resident_released_threads() {
 }
 
 // ---------------------------------------------------------------------------
-// L-C: the metadata share's overrun during a large carry
+// The metadata share's overrun during a large carry
 
 #[test]
 fn large_carry_metadata_overrun_bounded() {
-    let name = "L-C: a snapshot below 110,000 disjoint deletes, compact()";
+    let name = "large carry: a snapshot below 110,000 disjoint deletes, compact()";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
         const N: u64 = 110_000;
@@ -386,9 +382,8 @@ fn large_carry_metadata_overrun_bounded() {
             .map(|t| u64::from(t.rd_fragments))
             .sum();
         let limit = after.metadata.limit;
-        // 049d's M-B ruling (d): the borrow takes at most one background
-        // share less the flush term's range tombstone part (0 at the derived
-        // list cap of the defaults).
+        // The borrow takes at most one background share less the flush term's
+        // range tombstone part (0 at the derived list cap of the defaults).
         let rd = range_del_flush_bytes(o.memtable_range_del_bytes)
             .saturating_sub(range_del_flush_bytes(256 << 10));
         let cap = after.background.limit - rd;
@@ -404,7 +399,7 @@ fn large_carry_metadata_overrun_bounded() {
         );
         assert!(
             peaks.meta <= limit + cap,
-            "{ctx}: L-C: the metadata share held {} B (at {}), past its {limit} B limit plus \
+            "{ctx}: the metadata share held {} B (at {}), past its {limit} B limit plus \
              the carry's borrow cap ({cap} B)",
             peaks.meta,
             peaks.meta_at
@@ -552,14 +547,11 @@ fn section_case(n: u64, step: &rdel_gc_util::Step, ctx: &str) -> SectionCase {
     }
 }
 
-/// Limit 4 (ruling 4, option (b)): 9,200 deletes, whose list and output
-/// piece fit the carry's room (049d's admission) but whose section's
-/// pages (about 1.94 MB) pass the output builder's term (about 1.77 MB).
-/// On `main` the carry is admitted and the background share passes its
-/// limit while the section is written. Under 049e the share stays within
-/// its limit at every sample: the job either fits with the page buffer
-/// admitted (every fragment carried) or is refused before any output
-/// (`OverBudget`, counted, no poison).
+/// 9,200 deletes, whose list and output piece fit the carry's room but whose
+/// section's pages (about 1.94 MB) pass the output builder's term (about 1.77
+/// MB). The background share stays within its limit at every sample: the job
+/// either fits with the page buffer admitted (every fragment carried) or is
+/// refused before any output (`OverBudget`, counted, no poison).
 #[test]
 fn section_buffer_within_terms_at_min_compaction_term() {
     let name = "limit 4: a section past the builder's term at a small compaction term";
@@ -598,10 +590,10 @@ fn section_buffer_within_terms_at_min_compaction_term() {
     });
 }
 
-/// Limit 4's control: 4,000 such deletes, whose list, piece and section
-/// pages together fit the room easily. The carry must be admitted (the
-/// page buffer counted, nothing refused) and every fragment carried, the
-/// background share within its limit.
+/// The control: 4,000 such deletes, whose list, piece and section pages
+/// together fit the room easily. The carry must be admitted (the page buffer
+/// counted, nothing refused) and every fragment carried, the background share
+/// within its limit.
 #[test]
 fn section_buffer_control_fits() {
     let name = "limit 4 control: a section the room holds with its pages";
@@ -625,13 +617,13 @@ fn section_buffer_control_fits() {
 }
 
 // ---------------------------------------------------------------------------
-// The D3 refusal under option B
+// A carry that can never fit is refused
 
-/// §13.1: decision 3's refusal store; the whole-list carry is refused as
-/// in 049d (counted, no poison), and its text no longer names 049e.
+/// A store whose whole-list carry can never fit: `compact()` is refused
+/// (counted, no poison), and the text names no internal work item.
 #[test]
 fn carry_refusal_text_does_not_name_049e() {
-    let name = "D3 under option B: the carry refusal's text";
+    let name = "the carry refusal's text";
     watch(name, Duration::from_secs(60), move |_| {
         let ctx = name;
         let fs = SimFs::new();
@@ -645,7 +637,7 @@ fn carry_refusal_text_does_not_name_049e() {
         let before = db.memory_usage().carry_refusals;
         let r = db.compact();
         let Err(Error::OverBudget(msg)) = r else {
-            panic!("{ctx}: compact() is refused (decision 3, option B): {r:?}")
+            panic!("{ctx}: compact() is refused: {r:?}")
         };
         assert!(
             db.memory_usage().carry_refusals > before,
@@ -655,7 +647,7 @@ fn carry_refusal_text_does_not_name_049e() {
             .unwrap_or_else(|e| panic!("{ctx}: not poisoned: {e}"));
         assert!(
             !msg.contains("049e"),
-            "{ctx}: the refusal's text still names 049e: {msg:?}"
+            "{ctx}: the refusal's text names an internal work item: {msg:?}"
         );
         drop(snap);
     });

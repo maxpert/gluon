@@ -1,23 +1,22 @@
-//! Shared support for slice 059c's review 1 regression tests
-//! (`tests/repair_review1_*.rs`, slice 059c §9).
+//! Shared support for `tests/repair_review1_*.rs`.
 //!
 //! Builds on `repair_util` (the fixture and its checks) and `bg_util`
 //! (`HookFs`). What this module adds:
 //!
-//! - [`Commit`]: a hook state that follows the install order (§2.6) of a
-//!   repair running through a `HookFs`: it sees the rename onto `CURRENT`
-//!   (the switch) and the directory sync that follows it (the commit).
+//! - [`Commit`]: a hook state that follows the install order of a repair
+//!   running through a `HookFs`: it sees the rename onto `CURRENT` (the
+//!   switch) and the directory sync that follows it (the commit).
 //! - [`lost_holding`]: the name of a file in `lost/` holding given bytes.
 //! - [`put_file`]: a new file, durably.
 //!
-//! # Decisions the rulings did not settle (see the test report)
+//! # What the tests rely on
 //!
-//! - **`RepairReport::not_moved`** (H1, the field the ruling asks for)
-//!   lists paths relative to the store directory: a table is its file name
-//!   `{n:016x}.gtb`. A table not moved has `lost_name == None`.
-//! - **H1, EIO on a footer:** the ruling says repair's moves "must not
-//!   re-read the file's contents", so the input is moved (not reported in
-//!   `not_moved`); its footer's loss alone loses nothing (§8 ruling 4).
+//! - **`RepairReport::not_moved`** lists paths relative to the store
+//!   directory: a table is its file name `{n:016x}.gtb`. A table not moved has
+//!   `lost_name == None`.
+//! - **EIO on a footer:** repair's moves do not re-read a file's contents, so
+//!   the input is moved (not reported in `not_moved`); its footer's loss alone
+//!   loses nothing.
 
 #![allow(dead_code)]
 

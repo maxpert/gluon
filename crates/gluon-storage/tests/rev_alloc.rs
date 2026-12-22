@@ -1,6 +1,5 @@
-//! Slice 048b, acceptance §4.7: **allocation and memory** of `DbIter` in
-//! reverse, under a counting `GlobalAlloc` that forwards to `System`
-//! (copied from `iter_alloc.rs`).
+//! **Allocation and memory** of `DbIter` in reverse, under a counting
+//! `GlobalAlloc` that forwards to `System` (copied from `iter_alloc.rs`).
 //!
 //! - **`prev` allocates nothing after warm-up** over hidden versions,
 //!   tombstones, and visible inline and run values, from tables (a warm
@@ -16,9 +15,9 @@
 //!   capacity).
 //! - **Peak heap:** eight threads, each holding an iterator through
 //!   `seek_for_prev` plus 100 `prev` walks over a store with a small cache.
-//!   The peak live heap above the baseline stays within the cache's bytes
-//!   plus 8 × (048a's per-iterator bound plus the saved key and value);
-//!   the test prints the bound.
+//!   The peak live heap above the baseline stays within the cache's bytes plus
+//!   8 × (a forward iterator's bound plus the saved key and value); the test
+//!   prints the bound.
 //!
 //! Counts are per thread and only while armed; live bytes are global, so
 //! every test here takes [`SERIAL`].
@@ -121,15 +120,15 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 // ---------------------------------------------------------------------------
-// Stated constants (048a's, plus the saved entry)
+// Stated constants: a forward iterator's, plus the saved entry
 
 /// Allocations a whole warm walk may make, whatever it passes over.
 const WALK_SLACK: u64 = 8;
 /// The largest value the memory tests store.
 const V_MAX: u64 = 4096;
-/// P3: one source's read-ahead buffer, at most.
+/// One source's read-ahead buffer, at most.
 const READ_AHEAD: u64 = 256 << 10;
-/// P3: the key buffer (and R5: the saved key's starting size).
+/// The key buffer (and the saved key's starting size).
 const KEY_BUF: u64 = 1 << 10;
 /// Per-iterator fixed state (the merge, the source handles, the bounds),
 /// a stated allowance.
@@ -298,10 +297,10 @@ fn charge_after(db: &Db, walk: impl FnOnce(&mut DbIter<'_>)) -> i64 {
     held - after
 }
 
-/// R5: the saved key and value buffers are charged as 048a's P3, and are
-/// all a reverse walk adds: the charge after a full reverse walk exceeds a
-/// full forward walk's by at most [`KEY_BUF`] plus twice the largest value
-/// passed ([`V_MAX`]), over tables, the memtable and both.
+/// The saved key and value buffers are charged as the iterator's other buffers
+/// are, and are all a reverse walk adds: the charge after a full reverse walk
+/// exceeds a full forward walk's by at most [`KEY_BUF`] plus twice the largest
+/// value passed ([`V_MAX`]), over tables, the memtable and both.
 #[test]
 fn the_charge_grows_by_the_saved_buffers_only() {
     let _s = serial();
@@ -389,7 +388,7 @@ fn eight_reverse_iterators_stay_within_the_cache_plus_their_bound() {
     let base_bound = tables * READ_AHEAD + KEY_BUF + 2 * V_MAX + mems * READ_AHEAD + ITER_FIXED;
     let bound = base_bound + KEY_BUF + 2 * V_MAX;
     eprintln!(
-        "per-iterator bound: {bound} B (048a's {base_bound} B: {tables} table sources x \
+        "per-iterator bound: {bound} B (a forward iterator's {base_bound} B: {tables} table sources x \
          {READ_AHEAD} + key {KEY_BUF} + value 2 x {V_MAX} + {mems} memtable sources x \
          {READ_AHEAD} + fixed {ITER_FIXED}; plus the saved key {KEY_BUF} and value 2 x \
          {V_MAX}); cache {cache} B"

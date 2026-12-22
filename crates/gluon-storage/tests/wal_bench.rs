@@ -1,6 +1,5 @@
-//! Slice 033 performance gate: a
-//! targeted microbenchmark of the WAL, not a benchmark suite. Ignored; run
-//! it alone, in release, ideally on the RAM disk:
+//! A microbenchmark of the WAL. Ignored: run it alone, in release, ideally on
+//! a RAM disk:
 //!
 //! ```sh
 //! dir=<a directory on a RAM disk>
@@ -8,10 +7,10 @@
 //!     --test wal_bench -- --ignored --nocapture
 //! ```
 //!
-//! It uses only the WAL API that v1 (main before slice 033) and v2 share
-//! (`WalWriter::{create, append, sync}`, `wal::recover`, `StdFs`), so the
-//! same file measures both. Bodies are built here (a one-put batch), not by
-//! `WriteBatch`, whose body is crate-private.
+//! It uses only the basic WAL API (`WalWriter::{create, append, sync}`,
+//! `wal::recover`, `StdFs`), so the same file can measure two versions of the
+//! format. Bodies are built here (a one-put batch), not by `WriteBatch`, whose
+//! body is crate-private.
 //!
 //! Measures, each the median of 5 runs:
 //! - `append`: ns per record over 1M records, bodies of 16 B, 100 B, 1 KiB;
@@ -131,7 +130,7 @@ fn tail_of(fs: &Arc<dyn Fs>, body: &[u8], bytes: u64) -> (PathBuf, u64) {
 }
 
 #[test]
-#[ignore = "slice 033 performance gate: run alone, in release"]
+#[ignore = "a benchmark: run alone, in release"]
 fn wal_microbench() {
     if cfg!(debug_assertions) {
         panic!("run the WAL microbenchmark with --release");

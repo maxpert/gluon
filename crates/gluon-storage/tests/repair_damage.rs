@@ -1,7 +1,6 @@
-//! Slice 059c §4 tests 1 and 3:
-//! repair with the manifest intact.
+//! Repair with the manifest intact.
 //!
-//! - **Test 1, each damage case** (`repair_util::named::damage_case`): one
+//! - **Each damage case** (`repair_util::named::damage_case`): one
 //!   flipped byte in a key page, a run page, the index root, an index page,
 //!   the footer, a filter page, a range-delete page, a large directory page
 //!   or a large segment page of one table of the fixture (`repair_util`),
@@ -12,7 +11,7 @@
 //!   succeeds, every original (the damaged one included) is in `lost/`
 //!   byte for byte, and the report's counts match what the test reads from
 //!   the clean table.
-//! - **Test 3, a clean store:** the same contents, `lost()` false,
+//! - **A clean store:** the same contents, `lost()` false,
 //!   `possible_resurrection` empty, and the output holds only the newest
 //!   visible version of each key: as many entries as visible keys, and no
 //!   range tombstones.
@@ -76,7 +75,7 @@ fn large_segment_page() {
     damage_case(DamageKind::LargeSegment);
 }
 
-/// §4 test 3.
+/// Repair of a store with nothing wrong.
 #[test]
 fn clean_store() {
     let fs = repair_util::fresh();

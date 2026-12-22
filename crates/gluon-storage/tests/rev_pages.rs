@@ -1,5 +1,4 @@
-//! Slice 048b, acceptance §4.3: **versions spanning key pages** (fixed
-//! cases, D03 §6.8).
+//! **Versions spanning key pages**, in reverse (fixed cases).
 //!
 //! One key with enough versions to cross one, two and three key pages
 //! (`CONT_PREV`/`CONT_NEXT` chains), read in reverse at a snapshot above

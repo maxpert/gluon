@@ -1,38 +1,38 @@
-//! Slice 059c re-review (§11): WAL
-//! segments open would refuse.
+//! Repair moves the WAL segments that open would refuse out of the way before
+//! it commits, so that a crash or a failed move after the commit leaves a
+//! store that opens.
 //!
 //! Every store here is `repair_review2_util::wal_store`: the fixture plus
 //! 2,000 synced puts of `zz` keys over WAL segments of 64 KiB.
 //!
-//! - **M-A, H2** ([`h2_crash_after_the_commit_opens`]): the newest
-//!   segment's header damaged (review 1's H2 store), so the chain marks it
-//!   damaged. A crash (power loss and process crash) at the first event
-//!   after the commit's directory sync: `Db::open` with `paranoid_checks`
-//!   succeeds and reads the model, the `zz` puts that survive are a prefix,
-//!   and the damaged segment is in `lost/` byte for byte, moved there
-//!   before the commit.
-//! - **M-A, a failed removal** ([`h2_failed_wal_moves_after_the_commit_open`]):
+//! - **A crash after the commit** ([`h2_crash_after_the_commit_opens`]): the
+//!   newest segment's header damaged, so the chain marks it damaged. A crash
+//!   (power loss and process crash) at the first event after the commit's
+//!   directory sync: `Db::open` with `paranoid_checks` succeeds and reads the
+//!   model, the `zz` puts that survive are a prefix, and the damaged segment
+//!   is in `lost/` byte for byte, moved there before the commit.
+//! - **A failed removal** ([`h2_failed_wal_moves_after_the_commit_open`]):
 //!   the same store, no crash, but every rename or removal of a file in
 //!   `wal/` after the commit fails. `Db::open` succeeds and the damaged
 //!   segment is in `lost/`.
-//! - **M-A, no chain reads** ([`no_chain_crash_after_the_commit_opens`]):
+//! - **No chain reads** ([`no_chain_crash_after_the_commit_opens`]):
 //!   the manifest's floor segment's header damaged, so no chain reads from
 //!   the floor (`repair.rs`, `read_wal`'s "no chain reads" path). The same
 //!   crash after the commit: `Db::open` succeeds, and every segment at or
 //!   above the floor, all of which lost bytes, is in `lost/` byte for byte.
-//! - **M-A, before the commit** ([`h2_crash_before_the_commit_keeps_the_old_store`]):
-//!   the H2 store, a crash at the creation of `CURRENT.tmp` and after each
-//!   rename into `lost/` and each sync of `lost/` issued before the switch
-//!   onto `CURRENT`. The old
-//!   store opens (without `paranoid_checks`, as the H2 store itself opens
-//!   only without it) and reads exactly what it read before the repair;
-//!   the damaged segment is in `wal/` or `lost/`, never gone.
-//! - **L-4** ([`manifest_lost_damaged_lowest_segment_is_lost`]): `CURRENT`
-//!   damaged (manifest lost) and the lowest segment's header damaged, the
-//!   segment holding records, so the chain is found from a later floor.
-//!   `wal.bytes_lost` counts the damaged segment's bytes past its header,
-//!   `lost()` is true, and after a crash after the commit the segment is in
-//!   `lost/` byte for byte and the store opens.
+//! - **A crash before the commit**
+//!   ([`h2_crash_before_the_commit_keeps_the_old_store`]): the first store
+//!   again, a crash at the creation of `CURRENT.tmp` and after each rename
+//!   into `lost/` and each sync of `lost/` issued before the switch onto
+//!   `CURRENT`. The old store opens (without `paranoid_checks`, as before the
+//!   repair it opens only without it) and reads exactly what it read before
+//!   the repair; the damaged segment is in `wal/` or `lost/`, never gone.
+//! - **The manifest lost** ([`manifest_lost_damaged_lowest_segment_is_lost`]):
+//!   `CURRENT` damaged (manifest lost) and the lowest segment's header
+//!   damaged, the segment holding records, so the chain is found from a later
+//!   floor. `wal.bytes_lost` counts the damaged segment's bytes past its
+//!   header, `lost()` is true, and after a crash after the commit the segment
+//!   is in `lost/` byte for byte and the store opens.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 4; 2 for the cuts before the
 //! commit), `GLUON_CRASH_SEED=n` replays one. Every failure names its seed.
@@ -103,7 +103,7 @@ fn damage_header(fs: &SimFs, seg: &(u64, String, Vec<u8>)) -> Damaged {
     }
 }
 
-/// The H2 store: the newest segment's header damaged. Returns the store,
+/// The fixture with the newest segment's header damaged. Returns the store,
 /// the damaged segment, and the WAL's bytes.
 fn h2_store() -> (SimFs, Damaged, u64) {
     let fs = wal_store();
@@ -120,8 +120,8 @@ fn h2_store() -> (SimFs, Damaged, u64) {
     (fs, d, total)
 }
 
-/// The report's WAL loss covers the damaged segment past its header (§10
-/// ruling 5) and `lost()` is true.
+/// The report's WAL loss covers the damaged segment past its header, and
+/// `lost()` is true.
 fn assert_counts(r: &RepairReport, d: &Damaged, total: u64, ctx: &str) {
     let floor = d.bytes.len() as u64 - 64;
     assert!(
@@ -157,7 +157,7 @@ fn open_after_commit(img: &SimFs, segs: &[&Damaged], ctx: &str) -> Db {
     for d in segs {
         assert!(
             lost_holding(&*a, &d.bytes).is_some(),
-            "{ctx}: the damaged WAL segment {} is not in lost/ byte for byte (§11 M-A: moved \
+            "{ctx}: the damaged WAL segment {} is not in lost/ byte for byte (it is moved \
              there before the commit); lost/ holds, besides tables, {:?}; wal/ holds {:?}",
             d.name,
             lost_non_tables(&*a),
@@ -171,21 +171,21 @@ fn open_after_commit(img: &SimFs, segs: &[&Damaged], ctx: &str) -> Db {
     );
     Db::open(arc(img), dir(), o).unwrap_or_else(|e| {
         panic!(
-            "{ctx}: Db::open (paranoid_checks) after the crash: {e} (§11 M-A); wal/ holds {:?}",
+            "{ctx}: Db::open (paranoid_checks) after the crash: {e}; wal/ holds {:?}",
             a.list(&wal_dir()).unwrap_or_default()
         )
     })
 }
 
-// ───────────────────────────── M-A ─────────────────────────────
+// ───────────────────────────── segments set aside before the commit ─────────────────────────────
 
 #[test]
 fn h2_crash_after_the_commit_opens() {
     let (base, d, total) = h2_store();
     let old_log = state(&arc(&base), dir()).log_number;
     // The report, from a run without a crash.
-    let r = run_repair(&base.fork(), &ropts(), "H2, no crash");
-    assert_counts(&r, &d, total, "H2, no crash");
+    let r = run_repair(&base.fork(), &ropts(), "newest segment damaged, no crash");
+    assert_counts(&r, &d, total, "newest segment damaged, no crash");
 
     per_seed(
         &seeds(4),
@@ -247,8 +247,8 @@ fn h2_failed_wal_moves_after_the_commit_open() {
     }
     let r = repair(hook.clone() as Arc<dyn Fs>, dir(), &ropts()).unwrap_or_else(|e| {
         panic!(
-            "{ctx}: repair returned Err: {e:?} (phase {:?}; past the commit nothing fails, §9 \
-             H1)",
+            "{ctx}: repair returned Err: {e:?} (phase {:?}; past the commit nothing may \
+             fail)",
             commit.phase()
         )
     });
@@ -261,14 +261,14 @@ fn h2_failed_wal_moves_after_the_commit_open() {
     let a = arc(&fs);
     assert!(
         lost_holding(&*a, &d.bytes).is_some(),
-        "{show}: the damaged segment {} is not in lost/ byte for byte (§11 M-A); lost/ holds, \
+        "{show}: the damaged segment {} is not in lost/ byte for byte; lost/ holds, \
          besides tables, {:?}",
         d.name,
         lost_non_tables(&*a)
     );
     let db = Db::open(arc(&fs), dir(), opts()).unwrap_or_else(|e| {
         panic!(
-            "{show}: Db::open (paranoid_checks) after the repair: {e} (§11 M-A: the same \
+            "{show}: Db::open (paranoid_checks) after the repair: {e} (the same \
              happens when the post-commit remove fails); wal/ holds {:?}",
             a.list(&wal_dir()).unwrap_or_default()
         )
@@ -290,7 +290,7 @@ fn no_chain_crash_after_the_commit_opens() {
         .unwrap_or_else(|| panic!("test bug: no floor segment {floor} in {segs:?}"));
     let d = damage_header(&fs, fseg);
     // Every segment at or above the floor lost every byte: each must be in
-    // lost/ byte for byte (the damaged one by §11 M-A, the others by §9 M3).
+    // lost/ byte for byte (the damaged one moved there, the others copied).
     let rest: Vec<Damaged> = wal_segments(&fs)
         .into_iter()
         .filter(|s| s.0 > floor)
@@ -323,13 +323,13 @@ fn no_chain_crash_after_the_commit_opens() {
 #[test]
 fn h2_crash_before_the_commit_keeps_the_old_store() {
     let (base, d, _) = h2_store();
-    // What the H2 store reads before any repair (it opens only without
+    // What the damaged store reads before any repair (it opens only without
     // paranoid_checks: the chain marks its newest segment damaged).
     let before = {
         let f = base.fork();
         let db = Db::open(arc(&f), dir(), lenient())
-            .unwrap_or_else(|e| panic!("test bug: the H2 store does not open lenient: {e}"));
-        let v = reads(&db, "the H2 store before the repair");
+            .unwrap_or_else(|e| panic!("test bug: the damaged store does not open lenient: {e}"));
+        let v = reads(&db, "the damaged store before the repair");
         db.close().expect("test: close");
         v
     };
@@ -337,7 +337,7 @@ fn h2_crash_before_the_commit_keeps_the_old_store() {
     // and the event after each rename into lost/ and after each sync of
     // lost/ before the switch.
     let (res, log, _) = record_events(&base, &ropts());
-    res.unwrap_or_else(|e| panic!("H2 reference repair returned Err: {e:?}"));
+    res.unwrap_or_else(|e| panic!("reference repair of the damaged store returned Err: {e:?}"));
     let mut cuts: Vec<usize> = Vec::new();
     for (i, (ph, rec)) in log.iter().enumerate() {
         if *ph != Phase::Before {
@@ -359,7 +359,8 @@ fn h2_crash_before_the_commit_keeps_the_old_store() {
     );
 
     for at in cuts {
-        let what = format!("a crash at event {at} (before the commit) of the H2 store's repair");
+        let what =
+            format!("a crash at event {at} (before the commit) of the damaged store's repair");
         per_seed(&seeds(2), &what, &|seed, kind, ctx| {
             let (img, hit) = crash_at(&base, &ropts(), at, kind, seed);
             let ctx = format!("{ctx} (cut at {hit:?})");
@@ -372,7 +373,7 @@ fn h2_crash_before_the_commit_keeps_the_old_store() {
             );
             let db = Db::open(arc(&img), dir(), lenient()).unwrap_or_else(|e| {
                 panic!(
-                    "{ctx}: the old store does not open: {e} (§11 M-A: a crash before the \
+                    "{ctx}: the old store does not open: {e} (a crash before the \
                      commit leaves the old store); wal/ holds {:?}",
                     a.list(&wal_dir()).unwrap_or_default()
                 )
@@ -391,7 +392,7 @@ fn h2_crash_before_the_commit_keeps_the_old_store() {
     }
 }
 
-// ───────────────────────────── L-4 ─────────────────────────────
+// ───────────────────────────── the manifest lost ─────────────────────────────
 
 #[test]
 fn manifest_lost_damaged_lowest_segment_is_lost() {
@@ -419,7 +420,7 @@ fn manifest_lost_damaged_lowest_segment_is_lost() {
         "test bug: {ctx0}: no chain was found from a later floor (records merged 0); report \
          {r:?}"
     );
-    assert_counts(&r, &d, total, &format!("{ctx0} (§11 L-4)"));
+    assert_counts(&r, &d, total, &format!("{ctx0}"));
 
     per_seed(
         &seeds(4),

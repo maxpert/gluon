@@ -1,7 +1,6 @@
-//! Slice RD-1:
-//! power cuts inside the two steps a refused compaction runs instead of
-//! itself: a table cut in its own level (`compaction::split_in_place`), and
-//! a table moved one level down out of L0's way (`relief_picks`).
+//! Power cuts inside the two steps a refused compaction runs instead of
+//! itself: a table cut in its own level (`compaction::split_in_place`), and a
+//! table moved one level down out of L0's way (`relief_picks`).
 //!
 //! **The store** ([`base`]): L2 holds more small range deletes than one
 //! compaction can, over live, deleted and overwritten keys. L1 holds a table

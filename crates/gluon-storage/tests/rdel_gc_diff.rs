@@ -1,29 +1,29 @@
-//! Slice 049e §5.4 (design 05
-//! §6.2 to §6.5): the **differential with space**.
+//! The **differential with space**: random stores with range deletes and
+//! compaction GC against the model, reads and disk contents both.
 //!
-//! Per seed, 049d's op mix (`rdel_e2e_diff`): puts, point deletes and
-//! range deletes (bounded, unbounded, nested, touching), snapshots taken
-//! and dropped, flushes, `compact`, `Manual` steps, `compact_all`, memtable
-//! switches, `max_open_files = 4` and a small metadata share. Every read
-//! path at the latest state and at every live snapshot equals the model
+//! Per seed, the op mix of `rdel_e2e_diff`: puts, point deletes and range
+//! deletes (bounded, unbounded, nested, touching), snapshots taken and
+//! dropped, flushes, `compact`, `Manual` steps, `compact_all`, memtable
+//! switches, `max_open_files = 4` and a small metadata share. Every read path
+//! at the latest state and at every live snapshot equals the model
 //! (`rdel_e2e_util::check`).
 //!
 //! **Space**, after each `compact_all` (everything in one level, the
 //! bottom; each follows a marker put, see `marker`, so it rewrites every
 //! table), with `oldest` the oldest live snapshot or the last sequence:
-//! - the tables' versions (read back with `Table2::iter`) equal §2.1's
-//!   kept set at `oldest` (`rdel_gc_util::kept_set`), and their `entries`
-//!   sum to `kept_by_gc(oldest, true)`: no covered version remains that no
-//!   reader needs, and every version a snapshot needs remains;
+//! - the tables' versions (read back with `Table2::iter`) equal the kept set
+//!   at `oldest` (`rdel_gc_util::kept_set`), and their `entries` sum to
+//!   `kept_by_gc(oldest, true)`: no covered version remains that no reader
+//!   needs, and every version a snapshot needs remains;
 //! - the outputs' sections equal `expected_gc` of every range op at
 //!   `oldest` with nothing beneath (each output's piece, clipped at the
 //!   cuts): a tombstone above `oldest` is still there, every floor at or
 //!   below it is gone;
 //! - with no snapshot, `range_del_stats().tables` is empty.
 //!
-//! The kept set is exact for these stores: flushes drop only shadowed
-//! versions at or below the `oldest` of their time (slice 022), and
-//! `oldest` never falls (a new snapshot is at the visible sequence).
+//! The kept set is exact for these stores: flushes drop only shadowed versions
+//! at or below the `oldest` of their time, and `oldest` never falls (a new
+//! snapshot is at the visible sequence).
 //!
 //! **Concurrency:** one writer, 4 readers and the background compacting
 //! (`Threads`), no sleeps. Each reader takes `S` and checks `get_at` and a
@@ -120,7 +120,7 @@ fn space(fs: &SimFs, db: &Db, m: &Model, snaps: &[Snapshot], ctx: &str) {
         }
         diff.dedup();
         panic!(
-            "{ctx}: the tables' versions against §2.1's kept set; {} keys differ, first: {}",
+            "{ctx}: the tables' versions against the kept set; {} keys differ, first: {}",
             diff.len(),
             diff.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
         );
@@ -138,21 +138,21 @@ fn space(fs: &SimFs, db: &Db, m: &Model, snaps: &[Snapshot], ctx: &str) {
     }
 }
 
-/// The key put before every `compact_all` whose space is checked (round 1
-/// ruling 1). Outside the universe's keys.
+/// The key put before every `compact_all` whose space is checked (see
+/// [`marker`]). Outside the universe's keys.
 const MARKER: &[u8] = b"zz-marker";
 
-/// Puts [`MARKER`] (a new value each time) through the model, right
-/// before a `compact_all`, which seals and flushes it to L0 under its
-/// floor: its first step then takes every table of the level below, and
-/// so on down, so every table is rewritten at the current `oldest`. With
-/// the store already in one level and nothing in L0, `compact_all` runs
-/// no job (`Core::compact_all` never picks the deepest level unless it
-/// must move down) and the GC a dropped snapshot allows waits; that case
-/// is out of scope (§9). No `flush()` first: in `Inline` and `Manual`
-/// modes its triggered compactions could take the marker's table out of
-/// L0 with only the tables it overlaps. The marker is a key of the model
-/// like any other, so the space and read checks account for it.
+/// Puts [`MARKER`] (a new value each time) through the model, right before a
+/// `compact_all`, which seals and flushes it to L0 under its floor: its first
+/// step then takes every table of the level below, and so on down, so every
+/// table is rewritten at the current `oldest`. With the store already in one
+/// level and nothing in L0, `compact_all` runs no job (`Core::compact_all`
+/// never picks the deepest level unless it must move down) and the GC a
+/// dropped snapshot allows waits; these tests do not cover that case. No
+/// `flush()` first: in `Inline` and `Manual` modes its triggered compactions
+/// could take the marker's table out of L0 with only the tables it overlaps.
+/// The marker is a key of the model like any other, so the space and read
+/// checks account for it.
 fn marker(db: &Db, m: &mut Model, ctx: &str) {
     let v = format!("m{}", m.last).into_bytes();
     write(db, m, &[Op::Put(MARKER.to_vec(), v)], false, ctx);
@@ -247,8 +247,8 @@ fn run_seed(seed: u64) {
     check::full(&db, &m, At::latest(&db), &format!("{ctx}: reopened"));
 }
 
-/// §5.4: every read path equals the model at every step and live
-/// snapshot, and the space checks hold after every `compact_all`.
+/// Every read path equals the model at every step and live snapshot, and the
+/// space checks hold after every `compact_all`.
 #[test]
 fn gc_every_read_path_and_space() {
     for_each_seed(
@@ -424,7 +424,7 @@ fn run_concurrent(seed: u64) {
     space(&fs, &db, &m, &[], &format!("{ctx}: reopened"));
 }
 
-/// §5.4 concurrency: one writer, 4 readers, the background compacting.
+/// One writer, 4 readers, the background compacting.
 #[test]
 fn gc_one_writer_four_readers() {
     for_each_seed(

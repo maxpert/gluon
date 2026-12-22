@@ -1,19 +1,17 @@
-//! Slice 001 (WAL): tests for the decisions that
-//! `tests/wal_crash.rs` leaves untested (decisions 2 to 5, and 7 to 12 from
-//! review round 1, in slice 001), plus the
-//! implementer's own decisions about the writer's arguments, poisoning and
-//! file names.
+//! The WAL's finer rules, which `tests/wal_crash.rs` leaves untested:
+//! `max_seq`, strict headers and records, sequence continuity, ordering and
+//! floors, `prev_end`, sealing the recovered tail, and the writer's arguments,
+//! poisoning and file names.
 //!
-//! Segments are built with a small encoder written from P1 here, so that a
-//! header or record can carry fields a correct writer never produces (non-zero
-//! flags, a wrong number, a broken seq) under a valid checksum and link.
+//! Segments are built with a small encoder defined here, so that a header or
+//! record can carry fields a correct writer never produces (non-zero flags, a
+//! wrong number, a broken seq) under a valid checksum and link.
 //!
-//! Slice 033 (WAL v2): the encoder writes the v2 layout (segment header
-//! version 2; a 32-byte record header with a u32 `synced_end`, 64 here,
-//! and a u32 `head_check` that verifies). Version 2 is the valid version; version 1
-//! (a v1 segment) is refused with `InvalidArgument` (`tests/wal_v2.rs`),
-//! so the bad-version cases here use 0, 3 and upper bits. The key limit at
-//! the edges is v2's, 1,024 bytes.
+//! The encoder writes the v2 layout (segment header version 2; a 32-byte
+//! record header with a u32 `synced_end`, 64 here, and a u32 `head_check` that
+//! verifies). Version 1 (a v1 segment) is refused with `InvalidArgument`
+//! (`tests/wal_v2.rs`), so the bad-version cases here use 0, 3 and upper bits.
+//! The key limit at the edges is 1,024 bytes.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,15 +24,15 @@ use gluon_storage::wal::{Recovered, WalWriter, recover, seal_recovered, segment_
 
 const HDR: u64 = 64;
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
-/// The v2 `head_check` seed (`src/coding.rs`, slice 033).
+/// The v2 `head_check` seed (`src/coding.rs`).
 const SEED_WAL_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
 /// Record framing: the v2 32-byte header and the 8-byte link.
 const FRAME: u64 = 40;
-/// The v2 key limit (slice 033).
+/// The key limit.
 const WAL_MAX_KEY_LEN: usize = 1024;
 
 // ---------------------------------------------------------------------------
-// Encoder (P1).
+// Encoder.
 // ---------------------------------------------------------------------------
 
 fn xxh3(b: &[u8], seed: u64) -> u64 {
@@ -143,9 +141,9 @@ fn segment(h: &Hdr, recs: &[Rec]) -> Vec<u8> {
 }
 
 /// A segment for the file of segment `n`: header `h` (whose number may
-/// differ), then the records chained from the header checksum and seeded
-/// with `n` (slice 033, review round 1 amendment: `SEED_WAL_HEAD ^ n` and
-/// `SEED_WAL ^ n`, the number from the file name).
+/// differ), then the records chained from the header checksum and seeded with
+/// `n` (`SEED_WAL_HEAD ^ n` and `SEED_WAL ^ n`, the number from the file
+/// name).
 fn segment_in(n: u64, h: &Hdr, recs: &[Rec]) -> Vec<u8> {
     let mut seg = encode_header(h);
     let mut link = u64::from_le_bytes(seg[56..64].try_into().unwrap());
@@ -241,7 +239,7 @@ fn ok(r: gluon_storage::Result<Recovered>, ctx: &str) -> Recovered {
     r.unwrap_or_else(|e| panic!("{ctx}: recover failed: {e}"))
 }
 
-/// Slice FMT-A: authentic bytes of a newer build are refused as such.
+/// Authentic bytes of a newer build are refused as such.
 fn expect_unsupported(r: gluon_storage::Result<Recovered>, n: u64, ctx: &str) {
     match r {
         Err(Error::UnsupportedVersion { path, .. }) => {
@@ -256,9 +254,8 @@ fn expect_unsupported(r: gluon_storage::Result<Recovered>, n: u64, ctx: &str) {
     }
 }
 
-/// Slice FMT-A: the variants of [`bad_headers`] and [`bad_records`] that are
-/// another build's: an unknown version, kind, flag or op and, by ruling 5, a
-/// keyspace other than 0.
+/// The variants of [`bad_headers`] and [`bad_records`] that are another
+/// build's: an unknown version, kind, flag or op, and a keyspace other than 0.
 fn unsupported(what: &str) -> bool {
     ["flags", "record flags", "version", "unknown op", "keyspace"]
         .iter()
@@ -312,7 +309,7 @@ fn poisoned<T: std::fmt::Debug>(r: gluon_storage::Result<T>, ctx: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 2: max_seq.
+// `max_seq`.
 // ---------------------------------------------------------------------------
 
 /// `max_seq` counts every op of a record: `seq + op_count - 1`.
@@ -383,14 +380,14 @@ fn max_seq_after_writing() {
 }
 
 // ---------------------------------------------------------------------------
-// Decisions 3, 7 and 10: strict headers.
+// Strict headers.
 // ---------------------------------------------------------------------------
 
-/// Header variants with a valid checksum that decisions 3, 7 and 10 make
-/// invalid. The upper bits of `flags` and of the store key are included, so
-/// a reader that checks a narrower field fails. A log read without a store
-/// has the key 0, so a header with another one is another store's (slice
-/// FMT-W): no part of this log, and not a newer build's.
+/// Header variants with a valid checksum that must still be refused. The upper
+/// bits of `flags` and of the store key are included, so a reader that checks
+/// a narrower field fails. A log read without a store has the key 0, so a
+/// header with another one is another store's: no part of this log, and not a
+/// newer build's.
 fn bad_headers(h: Hdr) -> Vec<(&'static str, Hdr)> {
     vec![
         ("flags 1", Hdr { flags: 1, ..h }),
@@ -481,7 +478,7 @@ fn bad_headers(h: Hdr) -> Vec<(&'static str, Hdr)> {
 }
 
 /// An invalid header on the newest segment makes it garbage; another
-/// build's is refused (slice FMT-A).
+/// build's is refused.
 #[test]
 fn strict_header_on_the_tail_is_garbage() {
     let a = vec![rec(1, 1), rec(2, 2)];
@@ -504,7 +501,7 @@ fn strict_header_on_the_tail_is_garbage() {
 }
 
 /// An invalid header on the chain is corruption; another build's is
-/// unsupported (slice FMT-A).
+/// unsupported.
 #[test]
 fn strict_header_on_the_chain_is_corruption() {
     let a = vec![rec(1, 1), rec(2, 2)];
@@ -524,7 +521,7 @@ fn strict_header_on_the_chain_is_corruption() {
     }
 }
 
-/// Decision 7: the edges of the `first_seq` range are valid.
+/// The edges of the `first_seq` range are valid.
 #[test]
 fn header_first_seq_range_edges_are_valid() {
     for first in [1, MAX_SEQ, MAX_SEQ + 1] {
@@ -538,11 +535,11 @@ fn header_first_seq_range_edges_are_valid() {
 }
 
 // ---------------------------------------------------------------------------
-// Decisions 3, 7 and 8: strict records.
+// Strict records.
 // ---------------------------------------------------------------------------
 
 /// Record variants at `seq` (the seq the segment expects next) with a valid
-/// checksum and link that decisions 3 and 8 make bad.
+/// checksum and link that are bad records all the same.
 fn bad_records(seq: Seq) -> Vec<(&'static str, Rec)> {
     let one_put = body(1, 7);
     let mut count_two = one_put.clone();
@@ -623,8 +620,7 @@ fn bad_records(seq: Seq) -> Vec<(&'static str, Rec)> {
     ]
 }
 
-/// A bad record ends the tail before it; another build's is refused (slice
-/// FMT-A).
+/// A bad record ends the tail before it; another build's is refused.
 #[test]
 fn strict_record_in_the_tail_ends_it() {
     let a = vec![rec(1, 1)];
@@ -642,7 +638,7 @@ fn strict_record_in_the_tail_ends_it() {
 }
 
 /// A bad record before the successor's prev_end is corruption; another
-/// build's is unsupported (slice FMT-A).
+/// build's is unsupported.
 #[test]
 fn strict_record_on_the_chain_is_corruption() {
     for (what, bad) in bad_records(2) {
@@ -659,8 +655,8 @@ fn strict_record_on_the_chain_is_corruption() {
     }
 }
 
-/// Decision 7: a record whose last op is above `MAX_SEQ` is bad, even when
-/// it continues the sequence.
+/// A record whose last op is above `MAX_SEQ` is bad, even when it continues
+/// the sequence.
 #[test]
 fn record_past_max_seq_is_bad() {
     let a = vec![rec(MAX_SEQ - 1, 1)];
@@ -692,7 +688,7 @@ fn record_past_max_seq_is_bad() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 9: sequence continuity.
+// Sequence continuity.
 // ---------------------------------------------------------------------------
 
 /// Sequence breaks inside a segment: the tail ends before the break, the
@@ -788,7 +784,7 @@ fn writer_enforces_seq_continuity() {
 }
 
 // ---------------------------------------------------------------------------
-// Decisions 4 and 11: ordering and floors.
+// Ordering and floors.
 // ---------------------------------------------------------------------------
 
 /// Chain and garbage come back ascending; segments below the floor are not
@@ -940,10 +936,10 @@ fn recover_once_each(segs: &[(u64, Vec<u8>)], floor: u64) -> gluon_storage::Resu
     recover(&fs, store(), floor)
 }
 
-/// Review round 3: a `prev` that does not go down is `Corruption`, found in
-/// bounded time. Without the `prev >= number` check the walk would follow
-/// the loop forever; here it reads a segment twice and fails with an I/O
-/// error instead, so the test fails rather than hangs.
+/// A `prev` that does not go down is `Corruption`, found in bounded time.
+/// Without the `prev >= number` check the walk would follow the loop forever;
+/// here it reads a segment twice and fails with an I/O error instead, so the
+/// test fails rather than hangs.
 #[test]
 fn a_prev_loop_is_corruption_in_bounded_time() {
     let loop5 = segment(&hdr(5, 5, HDR, 2), &[]);
@@ -963,7 +959,7 @@ fn a_prev_loop_is_corruption_in_bounded_time() {
     assert_eq!(seqs(&r), vec![1, 2]);
 }
 
-/// Decision 11: with floor > 0, an invalid header on the floor segment is
+/// With floor > 0, an invalid header on the floor segment is
 /// corruption even when no newer segment is valid.
 #[test]
 fn invalid_floor_segment_is_corruption() {
@@ -995,7 +991,7 @@ fn invalid_floor_segment_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 5: prev_end on a record boundary.
+// `prev_end` on a record boundary.
 // ---------------------------------------------------------------------------
 
 /// prev_end must be the header end or a record end of the predecessor.
@@ -1026,11 +1022,11 @@ fn prev_end_must_be_a_record_boundary() {
     }
 }
 
-/// Review round 3, L3: the lower bound of decision 5 on its own. A
-/// successor with a valid header, `prev != 0` and `prev_end` inside the
-/// predecessor's header, whose `first_seq` is the one an empty predecessor
-/// would continue at, so that no other check stops it. Without the bound,
-/// recovery would skip the predecessor's records and return `Ok`.
+/// The lower bound of `prev_end` on its own. A successor with a valid header,
+/// `prev != 0` and `prev_end` inside the predecessor's header, whose
+/// `first_seq` is the one an empty predecessor would continue at, so that no
+/// other check stops it. Without the bound, recovery would skip the
+/// predecessor's records and return `Ok`.
 #[test]
 fn prev_end_inside_the_header_is_corruption() {
     let a = vec![rec(1, 1), rec(2, 3)];
@@ -1049,12 +1045,12 @@ fn prev_end_inside_the_header_is_corruption() {
 }
 
 // ---------------------------------------------------------------------------
-// Decision 12: sealing the recovered tail.
+// Sealing the recovered tail.
 // ---------------------------------------------------------------------------
 
 /// The crash between two lives, given the file system as the process left
 /// it: either the live one (the kernel keeps the page cache, so nothing is
-/// lost yet) or a `SimFs` process-crash image (decision 13a).
+/// lost yet) or a `SimFs` process-crash image.
 fn after_process_crash(fs: &SimFs, via_image: bool, seed: u64) -> SimFs {
     if via_image {
         fs.crash(CrashKind::Process, &mut SimRng::new(seed))
@@ -1063,9 +1059,8 @@ fn after_process_crash(fs: &SimFs, via_image: bool, seed: u64) -> SimFs {
     }
 }
 
-/// Review round 1, HIGH (ported from the reviewer's counterexample): after a
-/// process crash, recovery sees unsynced bytes of the tail. Sealing it before
-/// the next segment names it keeps the acknowledged record after it
+/// After a process crash, recovery sees unsynced bytes of the tail. Sealing it
+/// before the next segment names it keeps the acknowledged record after it
 /// reachable through a later power loss.
 #[test]
 fn process_crash_then_power_loss() {
@@ -1095,10 +1090,9 @@ fn process_crash_then_power_loss() {
     }
 }
 
-/// Review round 1, HIGH (ported): the process died inside a rollover's
-/// `create`, after the header append and before its sync. Recovery picks the
-/// new segment as the tail; sealing makes its header and entry durable
-/// before the next segment points at it.
+/// The process died inside a rollover's `create`, after the header append and
+/// before its sync. Recovery picks the new segment as the tail; sealing makes
+/// its header and entry durable before the next segment points at it.
 #[test]
 fn process_crash_inside_create_then_power_loss() {
     let hdr2 = segment(&hdr(2, 1, HDR, 1), &[]);
@@ -1128,9 +1122,9 @@ fn process_crash_inside_create_then_power_loss() {
     }
 }
 
-/// The model check behind decision 12: without the seal, the same sequence
-/// does lose the chain under some power loss. If this stops failing, the
-/// tests above no longer exercise the seal.
+/// Why recovery seals: without the seal, the same sequence does lose the chain
+/// under some power loss. If this stops failing, the tests above no longer
+/// exercise the seal.
 #[test]
 fn without_the_seal_a_power_loss_breaks_the_chain() {
     let mut broken = 0;
@@ -1174,8 +1168,8 @@ fn seal_recovered_errors() {
     );
 }
 
-/// Decision 16: the seal refuses any end but the one the tail reads to,
-/// writes nothing when it does, and returns the end it sealed.
+/// The seal refuses any end but the one the tail reads to, writes nothing when
+/// it does, and returns the end it sealed.
 #[test]
 fn seal_refuses_an_end_recovery_did_not_report() {
     let a = vec![rec(1, 1), rec(2, 3), rec(5, 1)];
@@ -1204,7 +1198,7 @@ fn seal_refuses_an_end_recovery_did_not_report() {
 }
 
 // ---------------------------------------------------------------------------
-// Implementer decisions: writer arguments, poisoning, file names.
+// Writer arguments, poisoning, file names.
 // ---------------------------------------------------------------------------
 
 /// `append` refuses records that recovery would call bad, writes nothing, and
@@ -1237,8 +1231,8 @@ fn append_rejects_records_recovery_would_reject() {
     assert_eq!(r.max_seq, MAX_SEQ);
 }
 
-/// A batch body at the key and value limits is accepted and recovered.
-/// Slice 033: the key limit is v2's, 1,024 bytes (key_len varint 0x80 0x08).
+/// A batch body at the key and value limits is accepted and recovered. The key
+/// limit is 1,024 bytes (key_len varint 0x80 0x08).
 #[test]
 fn bodies_at_the_limits_round_trip() {
     let mut b = 1u32.to_le_bytes().to_vec();
@@ -1325,8 +1319,8 @@ fn failed_append_or_rollover_poisons_the_writer() {
     poisoned(w.append(2, &body(1, 0)), "append after a failed rollover");
 }
 
-/// Review round 1, MEDIUM: a rollover whose `create` fails without a power
-/// cut (the name is taken by a leftover file) poisons the writer.
+/// A rollover whose `create` fails without a power cut (the name is taken by a
+/// leftover file) poisons the writer.
 #[test]
 fn rollover_create_failure_poisons_the_writer() {
     let fs = new_fs();

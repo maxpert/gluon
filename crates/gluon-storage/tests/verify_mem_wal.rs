@@ -1,5 +1,4 @@
-//! Slice 059 review 1, M1 (§8):
-//! the WAL is verified record by record, not segment by segment.
+//! The WAL is verified record by record, not segment by segment.
 //!
 //! - Only `[0, limit)` of each segment is read, streamed through the
 //!   1 MiB scratch ([`SCRATCH_BYTES`]); a record larger than the scratch
@@ -93,11 +92,10 @@ fn segments(fs: &SimFs) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// M1 (the ruling's test): a synced chain of several 4 MiB segments
-/// (128 KiB records), then, after a reopen with 256 MiB segments, a live
-/// segment holding 64 MiB of unsynced records (256 KiB each). The verify
-/// checks every synced record and holds at most the scratch plus the
-/// largest record: today it holds a whole segment.
+/// A synced chain of several 4 MiB segments (128 KiB records), then, after a
+/// reopen with 256 MiB segments, a live segment holding 64 MiB of unsynced
+/// records (256 KiB each). The verify checks every synced record and holds at
+/// most the scratch plus the largest record.
 #[test]
 fn m1_wal_verify_holds_scratch_plus_largest_record() {
     let fs = SimFs::new();
@@ -135,7 +133,7 @@ fn m1_wal_verify_holds_scratch_plus_largest_record() {
     let (r, o) = watch.verify(&db);
     let bound = SCRATCH_BYTES + largest + SLACK;
     eprintln!(
-        "M1: segments {segs:?}; verify charge base {} peak {} (delta {}) after {}; bound \
+        "segments {segs:?}; verify charge base {} peak {} (delta {}) after {}; bound \
          {bound} (largest record {largest} B); {} WAL bytes read",
         o.base,
         o.peak,
@@ -160,7 +158,7 @@ fn m1_wal_verify_holds_scratch_plus_largest_record() {
     assert_eq!(o.after, o.base, "verify released its charges");
 }
 
-/// M1: a tail with nothing synced reads only its header: of the 64 MiB
+/// A tail with nothing synced reads only its header: of the 64 MiB
 /// the live segment holds, the verify reads at most one page (its header,
 /// and the header its predecessor's check reads for `prev_end`).
 #[test]
@@ -190,7 +188,7 @@ fn m1_unsynced_tail_reads_only_its_header() {
     let (r, o) = watch.verify(&db);
     let tail_read = o.bytes_read(|p| p.file_name().is_some_and(|n| n == tail.as_str()));
     eprintln!(
-        "M1 tail: {tail} holds {tail_len} B; verify read {tail_read} B of it, {} WAL bytes in all",
+        "{tail} holds {tail_len} B; verify read {tail_read} B of it, {} WAL bytes in all",
         o.bytes_read(is_wal)
     );
     assert!(r.is_clean(), "the store verifies clean: {:?}", r.problems);
@@ -202,10 +200,9 @@ fn m1_unsynced_tail_reads_only_its_header() {
     );
 }
 
-/// M1: a record larger than the scratch (3 MiB, among 128 KiB records in
-/// the same segment) is read alone and charged at its size: the peak is
-/// at least the record and at most the scratch plus it. Today the whole
-/// 5 MiB segment is held.
+/// A record larger than the scratch (3 MiB, among 128 KiB records in the same
+/// segment) is read alone and charged at its size: the peak is at least the
+/// record and at most the scratch plus it, well below the 5 MiB segment.
 #[test]
 fn m1_record_larger_than_scratch_read_alone() {
     let fs = SimFs::new();
@@ -233,7 +230,7 @@ fn m1_record_larger_than_scratch_read_alone() {
     let (r, o) = watch.verify(&db);
     let bound = SCRATCH_BYTES + big + SLACK;
     eprintln!(
-        "M1 big record: segments {segs:?}; record {big} B; verify charge base {} peak {} \
+        "big record: segments {segs:?}; record {big} B; verify charge base {} peak {} \
          (delta {}) after {}; bound {bound}",
         o.base,
         o.peak,

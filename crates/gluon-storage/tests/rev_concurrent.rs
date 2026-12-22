@@ -1,5 +1,4 @@
-//! Slice 048b, review ruling 6: **reverse walks with direction switches
-//! under a concurrent writer** (from the reviewer's scratch test).
+//! **Reverse walks with direction switches under a concurrent writer.**
 //!
 //! Per seed: a store is filled (puts, overwrites and deletes over three
 //! rounds; keys tie on an 8-byte prefix), and an iterator is created; the

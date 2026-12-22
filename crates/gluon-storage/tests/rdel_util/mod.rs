@@ -1,25 +1,22 @@
-//! Slice 049b: shared
-//! helpers for `tests/rdel_*.rs`. Later slices (049a, 049d) use them
-//! read-only.
+//! Shared helpers for `tests/rdel_*.rs`.
 //!
 //! - [`oracle`]: `Raw`, the brute-force tombstone set, and its canonical
 //!   fragment list.
 //! - [`gens`]: the seeded generators of keys, tombstones, probes and
 //!   snapshots.
-//! - [`named`]: the fixed cases of §4.1 and §4.3 that the canaries reuse.
+//! - [`named`]: the fixed cases that the canaries reuse.
 //!
 //! **Seeds:** `GLUON_RDEL_SEEDS` sets the count (default 50);
 //! `GLUON_RDEL_SEED=n` replays one. Every failure names its seed, the
 //! function, the key and the snapshot.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
-//! `gluon_storage::range_del::{FragList, FragListBuilder, FragError,
-//! MemFrags, insert, merge, prune, clip, canonical, LEAF_FRAGMENTS,
-//! FENCE_ABOVE, FIRST_LE_ABOVE}`, as in the slice's §2, with review 1's
-//! changes: `merged_totals(&[&FragList]) -> Totals`, `merge(lists,
-//! limit_bytes) -> Result<FragList, FragError>` and `MemFrags::to_list()
-//! -> Result<FragList, FragError>`.
+//! `gluon_storage::range_del::{FragList, FragListBuilder, FragError, MemFrags,
+//! insert, merge, prune, clip, canonical, LEAF_FRAGMENTS, FENCE_ABOVE,
+//! FIRST_LE_ABOVE}`, with `merged_totals(&[&FragList]) -> Totals`,
+//! `merge(lists, limit_bytes) -> Result<FragList, FragError>` and
+//! `MemFrags::to_list() -> Result<FragList, FragError>`.
 
 #![allow(dead_code)]
 
@@ -35,9 +32,8 @@ use gluon_storage::range_del::{FragList, FragListBuilder, MemFrags, Seq};
 use oracle::{Frag, Raw, Tomb, contains, frags_cover, show};
 
 /// The seeds to run: `GLUON_RDEL_SEED=n` alone, else `0..GLUON_RDEL_SEEDS`
-/// (default `default` in release builds; a fifth of it, at least 1, in
-/// debug builds, so the debug runs of §7 stay within the test
-/// timeout).
+/// (default `default` in release builds; a fifth of it, at least 1, in debug
+/// builds, so that debug runs stay within the test timeout).
 pub fn seeds_or(default: u64) -> Vec<u64> {
     if let Ok(s) = std::env::var("GLUON_RDEL_SEED") {
         let s: u64 = s.trim().parse().expect("GLUON_RDEL_SEED must be a u64");
@@ -55,7 +51,7 @@ pub fn seeds_or(default: u64) -> Vec<u64> {
     (0..n).collect()
 }
 
-/// The seeds of §4: default 50 (10 in debug builds).
+/// The default seeds: 50 (10 in debug builds).
 pub fn seeds() -> Vec<u64> {
     seeds_or(50)
 }
@@ -91,9 +87,9 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// The common prefix length of a list's starts (that of its first and
-/// last start, as they are sorted): `cp` of §5 bench ruling B1. 0 when
-/// empty.
+/// The common prefix length of a list's starts (that of its first and last
+/// start, as they are sorted), past which the list's heads and fence are
+/// built. 0 when empty.
 pub fn list_cp(l: &FragList) -> usize {
     match l.len() {
         0 => 0,
@@ -144,7 +140,7 @@ pub fn mem_by_insert(tombs: &[Tomb]) -> MemFrags {
     m
 }
 
-/// Structural invariants of §4.1 that the public API shows (the column
+/// Structural invariants that the public API shows (the column
 /// invariants, `heads`, `newest` and the fence, are checked by the unit
 /// tests in `range_del/tests.rs`):
 ///
@@ -327,11 +323,10 @@ pub fn assert_frags_eq(ctx: &str, got: &[Frag], want: &[Frag]) {
     );
 }
 
-/// Review 1, M1: the merge blow-up. List `a` is one fragment `[a, z)` with
-/// the `nested` sequences `nested..=1`; list `b` is `singles` single-key
-/// fragments `[m{i:06}, m{i:06} ‖ 0x00)` inside it, at sequences
-/// `nested + 1 + i`. Their merge holds about `2 × nested × singles`
-/// sequences (see [`blowup_totals`]).
+/// The merge blow-up. List `a` is one fragment `[a, z)` with the `nested`
+/// sequences `nested..=1`; list `b` is `singles` single-key fragments
+/// `[m{i:06}, m{i:06} ‖ 0x00)` inside it, at sequences `nested + 1 + i`. Their
+/// merge holds about `2 × nested × singles` sequences (see [`blowup_totals`]).
 pub fn blowup(nested: u64, singles: u64) -> (FragList, FragList) {
     let seqs: Vec<Seq> = (1..=nested).rev().collect();
     let mut a = FragListBuilder::with_capacity(1, seqs.len(), 2);

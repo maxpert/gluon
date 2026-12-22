@@ -1,18 +1,17 @@
-//! Slice RPR-2, items 1, 2, 3 and 6:
-//! a repair refuses what it cannot decide, and writes compressed tables.
+//! A repair refuses what it cannot decide, and writes compressed tables.
 //!
-//! - **Item 1:** two stores' keys with equal counts and no table: refused,
-//!   nothing changed, both keys named. A footer that fails to read fails a
-//!   repair that takes the tables from their footers. (With a manifest it
-//!   does not: `repair_review1_moves.rs`, ruling H1.)
-//! - **Item 2:** `rebuild_manifest` over another store's manifest: refused,
+//! - **Undecided store keys:** two stores' keys with equal counts and no
+//!   table: refused, nothing changed, both keys named. A footer that fails to
+//!   read fails a repair that takes the tables from their footers. (With a
+//!   manifest it does not: see `repair_review1_moves.rs`.)
+//! - **Another store's manifest:** `rebuild_manifest` over it: refused,
 //!   nothing changed.
-//! - **Item 3:** the outputs have the codec and the layout of
+//! - **Codec and layout:** the outputs have the codec and the layout of
 //!   `RepairOptions::open`, and the encoder's memory is reserved.
-//! - **Item 6** (the FMT-W review's missing tests): this store's records
-//!   under another key's header, a segment that fails to read in the vote,
-//!   another store's segment synced before the commit. The fourth, about an
-//!   open, is in `rpr2_store.rs`.
+//! - **Mixed-up WAL segments:** this store's records under another key's
+//!   header, a segment that fails to read while repair counts the store keys,
+//!   another store's segment synced before the commit. (The same for an open
+//!   is in `rpr2_store.rs`.)
 //!
 //! The repairs that must go on working are in `wal_store_key.rs` (a log
 //! alone, a tie that a table decides, a rebuild that keeps the manifest's
@@ -164,10 +163,10 @@ fn refused(fs: &SimFs, rebuild: bool, what: &str) -> String {
     text
 }
 
-// ───────────────────────────── item 1 ─────────────────────────────
+// ───────────────────────────── undecided store keys ─────────────────────────────
 
 /// Whether `text` names the store key `key`: in hex, as a number or as the
-/// bytes on disk (the slice does not say which).
+/// bytes on disk (any of them will do).
 fn names_key(text: &str, key: u64) -> bool {
     let text = text.to_lowercase();
     [key, key.swap_bytes()]
@@ -279,7 +278,7 @@ fn a_footer_that_fails_to_read_fails_the_repair() {
     }
 }
 
-/// Item 6: in the vote.
+/// The read fails while repair counts the store keys.
 #[test]
 fn a_segment_that_fails_to_read_fails_the_repair() {
     for op in [SimOp::Open, SimOp::Read] {
@@ -290,7 +289,7 @@ fn a_segment_that_fails_to_read_fails_the_repair() {
     }
 }
 
-// ───────────────────────────── item 2 ─────────────────────────────
+// ───────────────────────────── another store's manifest ─────────────────────────────
 
 /// Without the other store's manifest, the same repair recovers everything.
 #[test]
@@ -317,7 +316,7 @@ fn a_rebuild_over_another_stores_manifest_is_refused() {
     }
 }
 
-// ───────────────────────────── item 6 ─────────────────────────────
+// ───────────────────────────── mixed-up WAL segments ─────────────────────────────
 
 /// A segment whose header names another store, over records of this one, is
 /// this store's, damaged: lost, counted and kept in `lost/`, never reported
@@ -398,7 +397,7 @@ fn another_stores_segment_is_synced_before_the_commit() {
     }
 }
 
-// ───────────────────────────── item 3 ─────────────────────────────
+// ───────────────────────────── codec and layout ─────────────────────────────
 
 fn codecs(layout: ValueLayout, codec: Codec, bottommost: Option<Codec>) -> Options {
     let mut o = ce_util::opts(layout, codec);
@@ -406,10 +405,10 @@ fn codecs(layout: ValueLayout, codec: Codec, bottommost: Option<Codec>) -> Optio
     o
 }
 
-/// The options decide, not the tables found (design 06 §I.5.3, "under the
-/// current options"), and of the two codecs the bottommost one: nothing is
-/// below a repair's output (§I.6). Values from an old table, a newer one and
-/// the log; under 256 KiB of them, so without a dictionary.
+/// The options decide, not the tables found, and of the two codecs the
+/// bottommost one: nothing is below a repair's output. Values from an old
+/// table, a newer one and the log; under 256 KiB of them, so without a
+/// dictionary.
 #[test]
 fn a_repair_writes_with_the_codec_and_layout_of_its_options() {
     use Codec::{None as Raw, Simdlz};
@@ -485,8 +484,8 @@ fn three_places(o: &Options, what: &str) -> (SimFs, BTreeMap<Vec<u8>, Vec<u8>>) 
     (fs, want)
 }
 
-/// Design 06 §4.7: repair's merge holds one encode term. Cursors that fit
-/// the background share, but not beside that term, are `OverBudget` before
+/// Repair's merge holds the memory of one encoder. Cursors that fit the
+/// background share, but not beside that encoder, are `OverBudget` before
 /// anything is written. The same store repairs with a larger share.
 #[test]
 fn the_encoder_is_reserved_in_the_repairs_budget() {
@@ -557,7 +556,7 @@ fn the_encoder_is_reserved_in_the_repairs_budget() {
     }
 }
 
-// ───────────────────────────── the review's findings ─────────────────────────────
+// ───────────────────────────── more mixed-up stores ─────────────────────────────
 
 /// Replaces `fs`'s `CURRENT` and manifests by `other`'s.
 fn take_manifest(fs: &SimFs, other: &SimFs) {

@@ -1,9 +1,8 @@
-//! Slice 049a §4.8:
-//! **canaries**. Each planted bug (`page::canary::Canary`) must fail its
-//! named test, and each named test must pass with nothing planted.
-//! Compiled only with the cfg `gluon_canary`; a planted bug applies to the
-//! planting thread, and every named test runs on it (the engine stores use
-//! `Background::Inline`):
+//! **Canaries** for the range-tombstone format. Each planted bug
+//! (`page::canary::Canary`) must fail its named test, and each named test must
+//! pass with nothing planted. Compiled only with the cfg `gluon_canary`; a
+//! planted bug applies to the planting thread, and every named test runs on it
+//! (the engine stores use `Background::Inline`):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -12,7 +11,7 @@
 //!
 //! | Canary | Planted bug | Named test |
 //! |---|---|---|
-//! | `RdSkipsManifestMatch` | the load skips rule 12's bounds and `rd_*` comparison | `manifest_bounds_disagree` (`rdel_fmt_util::named`) |
+//! | `RdSkipsManifestMatch` | the load skips the check of the record's bounds and `rd_*` fields against the table | `manifest_bounds_disagree` (`rdel_fmt_util::named`) |
 //! | `RdAcceptsEqualTouching` | the decode skips `is_canonical` | `stream_touching_equal_lists` (`named`) |
 //! | `RdLastSeqPointOnly` | recovery's last sequence ignores `rd_max_seq` | `tombstone_only_table_holds_last_seq` (`named`) |
 //! | `RdChargeAfterDecode` | the section is decoded before its charge is taken | `charge_before_section_allocation` (`rdel_fmt_util/alloc.rs`) |

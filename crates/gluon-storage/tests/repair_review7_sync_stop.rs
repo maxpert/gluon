@@ -1,8 +1,6 @@
-//! Slice 059c re-review 6 (§21
-//! finding 1, finding 2), added by the implementer: after the commit,
-//! `retire_old_wal` makes each old segment's removal durable (a sync of
-//! `wal/`) before it issues the next one. A removal whose sync fails, or
-//! cannot run because a sync of `lost/` failed before it (re-review L-2), is
+//! After the commit, `retire_old_wal` makes each old segment's removal durable
+//! (a sync of `wal/`) before it issues the next one. A removal whose sync
+//! fails, or cannot run because a sync of `lost/` failed before it, is
 //! reported not durably moved, and the pass stops there.
 //!
 //! The store is `repair_review7_reorder`'s **Middle** store: the WAL store
@@ -14,14 +12,14 @@
 //! 1. [`a_failed_sync_after_a_removal_reports_it_and_stops_the_pass`]. For
 //!    each post-commit removal of a `wal/` file in a recorded run, a repair
 //!    whose sync of `wal/` right after that removal fails with EIO.
-//! 2. [`a_sync_that_cannot_run_after_a_removal_reports_it_and_stops_the_pass`].
+//! 2.
+//!    [`a_sync_that_cannot_run_after_a_removal_reports_it_and_stops_the_pass`].
 //!    A repair whose post-commit sync of `lost/` fails before the first
-//!    removal from `wal/` (re-review L-2: no source directory is synced
-//!    after that).
+//!    removal from `wal/` (no source directory is synced after that).
 //!
 //! The check, for the removal `r` of `wal/<x>` whose sync failed or did
 //! not run:
-//! - the repair returns `Ok` (review 1, H1) and reports a loss;
+//! - the repair returns `Ok` and reports a loss;
 //! - `wal/<x>` is gone from `wal/` but listed in `not_moved` (`NotDurably`:
 //!   the report lists a file not durably moved; one not touched at all
 //!   would still be in `wal/`);
@@ -32,9 +30,8 @@
 //! - every removal the recorded run issued before `r` (after the commit)
 //!   is not listed in `not_moved` (it was synced: `Durably`).
 //!
-//! Decisions (the rulings did not settle them): a failed sync is EIO, once;
-//! the "cannot run" case is reached through a failed sync of `lost/`, the
-//! only way `LostDir::sync_failed` is set.
+//! A failed sync is EIO, once; the "cannot run" case is reached through a
+//! failed sync of `lost/`, the only way `LostDir::sync_failed` is set.
 
 mod audit_util;
 mod bg_util;
@@ -173,7 +170,7 @@ fn run(base: &SimFs, fail: Option<Fail>) -> (RepairReport, Vec<E>, Option<usize>
     let res = repair(hook.clone() as Arc<dyn Fs>, dir(), &ropts());
     hook.clear_hook();
     let rep = res.unwrap_or_else(|e| {
-        panic!("{fail:?}: the repair returned Err after its commit (review 1 H1): {e:?}")
+        panic!("{fail:?}: the repair returned Err after its commit (past the commit nothing may fail): {e:?}")
     });
     let log = std::mem::take(&mut *log.lock().unwrap_or_else(|p| p.into_inner()));
     let at = *failed_at.lock().unwrap_or_else(|p| p.into_inner());

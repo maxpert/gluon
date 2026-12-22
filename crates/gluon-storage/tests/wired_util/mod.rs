@@ -1,10 +1,10 @@
-//! Slice 054 (the wired frame arena): shared helpers for
-//! `tests/wired_frames_*.rs` in `gluon-storage`.
+//! Shared helpers for the wired frame arena's tests, `tests/wired_frames_*.rs`
+//! in `gluon-storage`.
 //!
 //! Every file that includes this module declares `mod g3c_util; mod
 //! g3d_util; mod g4_util; mod wired_util;`.
 //!
-//! # The interface under test (slice 054, the engine)
+//! # The interface under test
 //!
 //! ```text
 //! Options::wire_frames: bool          default true: the cache's frames come from a
@@ -23,7 +23,7 @@
 //! a table file, its offset, length and destination address, and whether
 //! the destination's VM pages were wired at the moment of the read
 //! (`gluon_sys::vm_wired`, macOS; `None` elsewhere). A point miss that
-//! reads one page reads it straight into its cache frame (slice 045,
+//! reads one page reads it straight into its cache frame (through
 //! `ReadScratch::read_frame`): a 4,096-byte `read_exact_at` into a
 //! 4 KiB-aligned destination. Multi-page reads go through `read_block`
 //! into a scratch buffer and are not frame reads.
@@ -54,12 +54,10 @@ use crate::g4_util::{
 pub const PS: usize = PAGE_SIZE;
 /// The largest slab the arena wires at once.
 pub const SLAB: u64 = 1 << 20;
-/// The thread count the memory-budget bound allows spare frames for. The
-/// spec's "threads × `SPARE_PAGES`" names no thread count; 64 is a generous
-/// cap (the bench runs at most 8 readers).
+/// The thread count the memory-budget bound allows spare frames for: a
+/// generous cap (the bench runs at most 8 readers).
 pub const BOUND_THREADS: u64 = 64;
-/// The spec's "small headroom", which it does not size: the bound allows
-/// 1 MiB.
+/// The headroom the memory-budget bound allows: 1 MiB.
 pub const HEADROOM: u64 = 1 << 20;
 
 // ---------------------------------------------------------------------------
@@ -83,7 +81,7 @@ pub fn seeds(default: u64) -> Vec<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// The memory-budget bound (acceptance 4)
+// The memory-budget bound
 
 /// The most bytes the arena of a store with a block cache of `cache` bytes
 /// may hold: the cache's capacity, the spare frames of
@@ -97,8 +95,8 @@ pub fn wired_bound(cache: u64) -> u64 {
     arena_bound(cache).next_multiple_of(SLAB)
 }
 
-/// Acceptance 4: the arena's size and its wired bytes are within the
-/// bounds for a cache of `cache` bytes.
+/// The arena's size and its wired bytes are within the bounds for a cache of
+/// `cache` bytes.
 pub fn assert_within_bound(st: &FrameStats, cache: u64, ctx: &str) {
     let arena = st.arena_frames * PS as u64;
     assert!(
@@ -290,7 +288,7 @@ pub fn gets_logging_frames(db: &Db, wfs: &WiredFs, s: &Store, ctx: &str) -> Vec<
 }
 
 // ---------------------------------------------------------------------------
-// Concurrent reads (acceptance 5; the engine canary's named test)
+// Concurrent reads (the canary's named test)
 
 /// Runs `f` on `threads` threads (index passed) and propagates the first
 /// panic with its message. Under `--cfg gluon_canary` the calling
@@ -321,13 +319,12 @@ pub fn on_threads(threads: usize, f: impl Fn(usize) + Sync) {
     });
 }
 
-/// Acceptance 5: `threads` threads read `s` through `db` (a small cache,
-/// so frames are evicted, recycled and given back to the arena all the
-/// time), each from its own generator drawn from `seed`: `get`s of
-/// random keys, `multi_get` batches, short scans, and iterators that seek
-/// and step, all against the model. A frame handed out while another
-/// reader or the cache still holds it serves another page's bytes: a
-/// wrong answer, or a corruption error.
+/// `threads` threads read `s` through `db` (a small cache, so frames are
+/// evicted, recycled and given back to the arena all the time), each from its
+/// own generator drawn from `seed`: `get`s of random keys, `multi_get`
+/// batches, short scans, and iterators that seek and step, all against the
+/// model. A frame handed out while another reader or the cache still holds it
+/// serves another page's bytes: a wrong answer, or a corruption error.
 pub fn concurrent_reads_match_the_model(
     db: &Db,
     s: &Store,
@@ -418,7 +415,7 @@ fn assert_some_wired(db: &Db, ctx: &str) {
     let _ = (st, ctx);
 }
 
-/// Acceptance 5, 8 threads (named test of the engine canary
+/// Eight threads (named test of the engine canary
 /// `ArenaDoubleHandout`): [`concurrent_reads_match_the_model`] through a
 /// cache of 32 pages, the charge invariants after, and every key again.
 pub fn concurrent_reads_case(seed: u64) {
@@ -434,7 +431,7 @@ pub fn concurrent_reads_case(seed: u64) {
     db.close().unwrap();
 }
 
-/// Acceptance 5, one thread (named test of the engine canary
+/// One thread (named test of the engine canary
 /// `ArenaDoubleHandout`, deterministic): [`concurrent_reads_match_the_model`]
 /// through a cache of 16 pages, so frames are evicted and given back to
 /// the arena all the time.

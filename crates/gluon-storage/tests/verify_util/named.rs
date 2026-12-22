@@ -1,7 +1,7 @@
-//! Slice 059 §3 tests 3 and 10: the named tests. `tests/verify_regions.rs`
-//! runs each as a test; `tests/verify_canary.rs` plants a bug in the
-//! checker (`gluon_storage::verify::canary`) and requires the named test
-//! to fail with it and pass without it.
+//! The named tests. `tests/verify_regions.rs` runs each as a test;
+//! `tests/verify_canary.rs` plants a bug in the checker
+//! (`gluon_storage::verify::canary`) and requires the named test to fail with
+//! it and pass without it.
 //!
 //! Each region test rots one byte of one region of the open fixture store
 //! in place (so the open store's handles see it, as with rot on a disk)
@@ -22,7 +22,7 @@ use super::{
 
 /// A sealed page's trailer `page_type`.
 const T_PAGE_TYPE: usize = 0xFF4;
-/// A v2 WAL record's header and link lengths (slice 033).
+/// A v2 WAL record's header and link lengths.
 const WAL_RECORD_HEADER_LEN: usize = 32;
 const WAL_LINK_LEN: usize = 8;
 

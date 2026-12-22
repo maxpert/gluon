@@ -1,15 +1,14 @@
-//! Slice 049b, §5 bench ruling B1: `heads` and the fence of a `FragList`,
-//! and of `MemFrags`'s top level, are built past `cp`, the common prefix
-//! length of the starts (of the first and last start, as they are
-//! sorted). `cover` compares the key's first `cp` bytes with the shared
-//! prefix once: below it, the key is before every start; above it, at or
-//! after the last start; equal, the search runs on the rest. A key shorter
-//! than `cp` is settled by the same compare.
+//! `heads` and the fence of a `FragList`, and of `MemFrags`'s top level, are
+//! built past `cp`, the common prefix length of the starts (of the first and
+//! last start, as they are sorted). `cover` compares the key's first `cp`
+//! bytes with the shared prefix once: below it, the key is before every start;
+//! above it, at or after the last start; equal, the search runs on the rest. A
+//! key shorter than `cp` is settled by the same compare.
 //!
-//! B1 is a speed change, so every test here also passes before it: each
-//! one compares `cover` (and `cover_with` at every available SIMD level)
-//! with the brute-force oracle `Raw` on inputs where a wrong prefix skip
-//! gives a wrong answer:
+//! Skipping the prefix changes only speed, so a test for it must look for
+//! wrong answers: each one compares `cover` (and `cover_with` at every
+//! available SIMD level) with the brute-force oracle `Raw` on inputs where a
+//! wrong prefix skip gives a wrong answer:
 //!
 //! - **Shared prefixes** of 0, 1, 7, 8, 9, 15, 16, 17, 40 and 1,000 bytes
 //!   (around one and two 8-byte heads, long, and near `MAX_KEY_LEN`), of
@@ -70,7 +69,7 @@ use rdel_util::{
 /// Default seeds per test (each seed runs every prefix length).
 const SEEDS: u64 = 16;
 
-/// The shared-prefix lengths of B1's tests.
+/// The shared-prefix lengths tested.
 const PREFIX_LENS: [usize; 10] = [0, 1, 7, 8, 9, 15, 16, 17, 40, 1000];
 
 /// Fragment counts: `rank16_u64` at 16 or fewer, the fence above.
@@ -83,7 +82,7 @@ fn levels() -> Vec<&'static Kernels> {
         .collect()
 }
 
-/// The leaves' first starts' common prefix length (B1's top-level `cp`).
+/// The leaves' first starts' common prefix length (the top level's `cp`).
 fn top_cp(m: &MemFrags) -> usize {
     let lv = m.leaves();
     match lv.len() {
@@ -268,7 +267,7 @@ fn raw_of(frags: &[Frag]) -> Raw {
     )
 }
 
-/// B1's probes for keys sharing `prefix`: each of its own prefixes (keys
+/// Probes for keys sharing `prefix`: each of its own prefixes (keys
 /// shorter than `cp`), the prefix, keys diverging inside it below and
 /// above (bare and with a tail), keys diverging right after it, and random
 /// keys inside it.
@@ -344,7 +343,7 @@ fn finish_probes(mut v: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     v
 }
 
-/// Which of B1's cases a probe set reached, over lists (or `MemFrags` top
+/// Which prefix cases a probe set reached, over lists (or `MemFrags` top
 /// levels) whose starts share a non-empty prefix `pre` (their `cp`). Each
 /// counted case is one where a wrong skip gives a wrong answer, so every
 /// test asserts it reached all of them: without that, a passing run would
@@ -433,7 +432,7 @@ fn sweep_mem(ctx: &str, m: &MemFrags, raw: &Raw, probes: &[Vec<u8>], snaps: &[Se
     }
 }
 
-/// B1 through `FragListBuilder`: lists of every size in [`SIZES`] whose
+/// Through `FragListBuilder`: lists of every size in [`SIZES`] whose
 /// starts share exactly a prefix of every length in [`PREFIX_LENS`].
 #[test]
 fn builder_lists_with_shared_prefixes() {
@@ -513,7 +512,7 @@ fn prefix_tombs(
         .collect()
 }
 
-/// B1 through `insert`: lists built tombstone by tombstone over keys that
+/// Through `insert`: lists built tombstone by tombstone over keys that
 /// share a prefix of every length in [`PREFIX_LENS`], from 1 to 120
 /// tombstones (so both search paths), equal to the oracle's canonical
 /// list and answering as the oracle; then the same list through the
@@ -753,7 +752,7 @@ fn phases(rng: &mut SimRng, prefix: &[u8], keys: &[Vec<u8>]) -> Vec<Phase> {
     out
 }
 
-/// B1 at `MemFrags`'s top level. After every insert: the new value answers
+/// `MemFrags`'s top level. After every insert: the new value answers
 /// as the oracle (at the probes of the shared prefix, of the top level's
 /// current prefix, and around the new range), at every level; the
 /// previous value answers as its own oracle; one leaf, the top prefix
@@ -851,7 +850,7 @@ fn memfrags_top_prefix_stays_and_shrinks() {
                     }
                 }
                 let ctx = format!("prefix {} ({p} bytes, mode {mode})", show(&prefix));
-                // The scenario reached each case B1 names.
+                // The scenario reached each prefix case.
                 assert!(
                     cps.iter().any(|&(_, leaves, _)| leaves == 1),
                     "{ctx}: never one leaf ({cps:?})"

@@ -1,12 +1,10 @@
-//! Slice 057 (§4.3): `StdFs::nonce` guard tests.
+//! The draws of `StdFs::nonce`.
 //!
 //! `Fs::nonce` makes `store_uuid` and the table, manifest and WAL identities
 //! that reject another store's files, so two draws must never repeat in
 //! practice and a draw must never be the all-zero value (which is also what
-//! an unwritten header reads as). These tests guard the switch from hashing a
-//! counter with `RandomState` to `getrandom::u64()`; they pass before it and
-//! must keep passing. A 64-bit collision among 40,000 draws has probability
-//! about 4e-11, so a failure is a real defect, not flakiness.
+//! an unwritten header reads as). A 64-bit collision among 40,000 draws has
+//! probability about 4e-11, so a failure is a real defect, not flakiness.
 
 use std::collections::HashSet;
 use std::thread;

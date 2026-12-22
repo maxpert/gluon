@@ -1,15 +1,14 @@
-//! Slice 026, acceptance 3: `close` syncs the WAL (DUR-4, first half).
+//! `close` syncs the WAL.
 //!
 //! - With `sync_writes = false`: write, `close`, crash the `SimFs` (power
 //!   loss, or a process crash then a power loss), reopen: every write
 //!   acknowledged before `close` is present, in every background mode.
 //! - A planted failure of the WAL sync in `close` is returned as an error.
-//! - The worker's poison cause comes first (green on main).
+//! - The background worker's error, the first cause of the poisoning, is
+//!   returned before any error of the sync.
 //! - `close` syncs only if the WAL holds unsynced bytes: with nothing
-//!   unsynced, a failing sync is never reached (green on main, which never
-//!   syncs in `close`).
-//! - `Drop` without `close` does not sync the WAL (green on main: today's
-//!   behaviour, kept by the slice).
+//!   unsynced, a failing sync is never reached.
+//! - `Drop` without `close` does not sync the WAL.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 50), `GLUON_CRASH_SEED=n` replays one.
 
@@ -36,7 +35,7 @@ fn dir() -> &'static Path {
 
 fn opts(mode: Background) -> Options {
     {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = Options::legacy_runs();
         o.memtable_bytes = 4 << 10;
         o.wal_segment_bytes = 3 << 10;
@@ -171,7 +170,7 @@ fn close_returns_a_failing_sync_of_the_file_system() {
 
 /// With nothing unsynced (every write synced, or `sync_wal` after the
 /// last), `close` does not sync, so a sync that would fail is not reached
-/// and `close` is `Ok`. (Green on main: `close` never syncs there.)
+/// and `close` is `Ok`.
 #[test]
 fn guard_close_with_nothing_unsynced_does_not_sync() {
     for mode in [Background::Inline, Background::Manual] {
@@ -209,14 +208,13 @@ fn guard_close_with_nothing_unsynced_does_not_sync() {
 /// The worker's poison cause comes first: the flush worker's table create
 /// fails and poisons the store, unsynced writes remain, and the WAL sync
 /// fails too once the store is poisoned. `close` returns the worker's I/O
-/// error, not a bare `Poisoned` and not the sync's error. (Green on main,
-/// which returns the worker's error and never syncs.)
+/// error, not a bare `Poisoned` and not the sync's error.
 #[test]
 fn guard_close_returns_the_worker_cause_before_the_sync_error() {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
     let o = {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = opts(Background::Threads);
         o.memtable_bytes = 2 << 10;
         o
@@ -256,8 +254,7 @@ fn guard_close_returns_the_worker_cause_before_the_sync_error() {
     }
 }
 
-/// `Drop` without `close` keeps today's behaviour: no WAL sync. (Green on
-/// main.)
+/// `Drop` without `close` does not sync the WAL.
 #[test]
 fn guard_drop_without_close_does_not_sync_the_wal() {
     for mode in MODES {

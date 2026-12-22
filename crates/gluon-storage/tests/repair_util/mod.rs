@@ -1,11 +1,9 @@
-//! Shared support for slice 059c's tests (`tests/repair_*.rs`):
-//! offline repair.
+//! Shared support for the offline repair tests (`tests/repair_*.rs`).
 //!
 //! # The fixture ([`fixture`])
 //!
-//! The POC's store,
-//! built once per test binary on a `SimFs` and forked per test, closed
-//! cleanly, with a model of the newest visible value of every key:
+//! One store, built once per test binary on a `SimFs` and forked per test,
+//! closed cleanly, with a model of the newest visible value of every key:
 //!
 //! - **Deepest level (L2):** round 0, every key `0..6,000` (44-byte keys,
 //!   `verify_util::key`), values of 200, 700, 1,500 and 3,000 bytes (inline
@@ -23,13 +21,12 @@
 //! range-delete sections in L0 and L1, a large region, run pages, an index
 //! of two levels, live WAL records), so a fixture that drifts fails loudly.
 //!
-//! # Decisions the spec left open (see the slice report)
+//! # What the tests assume about repair
 //!
-//! - **Which budget** (§2.4, §4.7, §4.9): repair's working memory is
-//!   charged to the background share of `RepairOptions::open`
-//!   (`budget::background_reserve`): the merge is a compaction, and the
-//!   whole budget (256 MiB at least) could not be exceeded by a test store
-//!   of reasonable size.
+//! - **Which budget:** repair's working memory is charged to the background
+//!   share of `RepairOptions::open` (`budget::background_reserve`): the merge
+//!   is a compaction, and the whole budget (256 MiB at least) could not be
+//!   exceeded by a test store of reasonable size.
 //! - **[`KeyRange`] bounds** are both inclusive, `None` unbounded.
 //! - **Counts:** `entries_recovered` counts point entries salvaged whole
 //!   (key, seq and value); an entry whose value was lost counts in
@@ -103,8 +100,8 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 
 // ───────────────────────────── options and data ─────────────────────────────
 
-/// The POC's options: `Inline` background, 512 KiB tables, L1 target
-/// 4 MiB (so round 0 lands in L2), no `RESERVE` file.
+/// The fixture's options: `Inline` background, 512 KiB tables, L1 target 4 MiB
+/// (so round 0 lands in L2), no `RESERVE` file.
 pub fn opts() -> Options {
     let mut o = Options::legacy_runs();
     o.memtable_bytes = 16 << 20;
@@ -120,11 +117,11 @@ pub fn opts() -> Options {
     o
 }
 
-/// Slice CC (IL9+IL10 minor 7): `GLUON_CRASH_ILV=<max_back>` builds the
-/// fixture and repairs under `Interleaved { max_back }` (so
-/// `tests/repair_crash.rs` crashes repairs of ILV tables); unset, `Runs`,
-/// as before. `switch` (the other crash suites' per-cycle mode) has no
-/// cycles to switch here: it is `Interleaved { max_back: 4 }`.
+/// `GLUON_CRASH_ILV=<max_back>` builds the fixture and repairs under
+/// `Interleaved { max_back }` (so `tests/repair_crash.rs` crashes repairs of
+/// interleaved tables); unset, `Runs`. `switch` (the other crash suites'
+/// per-cycle mode) has no cycles to switch here: it is `Interleaved {
+/// max_back: 4 }`.
 pub fn crash_ilv_layout() -> gluon_storage::db::ValueLayout {
     use gluon_storage::db::ValueLayout;
     match std::env::var("GLUON_CRASH_ILV") {
@@ -144,8 +141,7 @@ pub fn ropts() -> RepairOptions {
     RepairOptions::new(opts())
 }
 
-/// The value of key `i` written in round `round` (the POC's, but 200
-/// bytes in round 2).
+/// The value of key `i` written in round `round` (200 bytes in round 2).
 pub fn val(i: u64, round: u64) -> Vec<u8> {
     let len = if round == 0 && i % 997 == 13 {
         70_000
@@ -355,7 +351,7 @@ pub fn shape(ts: &[TableInfo]) -> String {
 
 /// The live WAL chain (from the manifest's `log_number`): its record count
 /// and its largest seq. Read from the bytes, under the store key each
-/// segment's header holds (slice FMT-W): `wal::recover` knows no store.
+/// segment's header holds: `wal::recover` knows no store.
 pub fn live_wal(fs: &SimFs) -> (u64, u64) {
     let (mut records, mut max_seq) = (0, 0);
     for (name, b) in crate::verify_util::live_segments(&arc(fs), dir()) {
@@ -696,9 +692,8 @@ pub fn context(t: &TableInfo) -> TableContext {
             .unwrap_or_else(|e| panic!("test bug: cutoffs of {}: {e}", t.name)),
         group_pages: f.group_pages,
         large_pages: f.large_pages,
-        // Slice CC (minor 7): under `GLUON_CRASH_ILV` the fixture's tables
-        // are ILV tables (P2: `ilv_map_pages` ≥ 1 exactly with
-        // `ILV_TABLE`).
+        // Under `GLUON_CRASH_ILV` the fixture's tables are interleaved:
+        // `ilv_map_pages` ≥ 1 exactly with the `ILV_TABLE` flag.
         ilv: f.ilv_map_pages > 0,
         codec: gluon_storage::page::CodecContext::NONE,
     }
@@ -788,9 +783,9 @@ pub fn extents(t: &TableInfo) -> Vec<Extent> {
 /// A range tombstone: `[start, end)` (`None`: unbounded), seq.
 pub type Frag = (Vec<u8>, Option<Vec<u8>>, u64);
 
-/// The range tombstones of `t`'s section, decoded from its clean pages
-/// (the POC's reading of the section stream: per record, LEB128 start
-/// length, end length and seq count, the two keys, the seqs as u64 LE).
+/// The range tombstones of `t`'s section, decoded from its clean pages (per
+/// record, LEB128 start length, end length and seq count, the two keys, the
+/// seqs as u64 LE).
 pub fn fragments(t: &TableInfo) -> Vec<Frag> {
     let mut stream = Vec::new();
     for q in t.rd_pages() {

@@ -1,5 +1,4 @@
-//! Slice 029: the derived `max_open_files`, and no process-wide side
-//! effects.
+//! The derived `max_open_files`, and no process-wide side effects.
 //!
 //! - `max_open_files = None` (the default) derives the bound from the
 //!   process's `RLIMIT_NOFILE` soft limit: half of it, at least 64, at most

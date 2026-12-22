@@ -1,37 +1,34 @@
-//! Slice 062: **key pages a scan reads are admitted `Normal`, not
-//! `Protected`** (POC I8). Point-get admission is unchanged (a key page
-//! with runs is `Protected`), a scan's run pages stay `Low`, a key page
-//! with no run stays `Normal`, and a hit promotes nothing.
+//! **Key pages a scan reads are admitted `Normal`, not `Protected`.** A point
+//! get still admits a key page with runs `Protected`, a scan's run pages are
+//! `Low`, a key page with no run is `Normal`, and a hit promotes nothing.
 //!
-//! - **Hot key pages survive long scans** (acceptance 1): the setup of
-//!   `kps_default.rs`'s pressured scan (2 MiB cache of 485 pages, 32 inline
-//!   hot key pages of groups with runs, warmed by two passes of `get`s)
-//!   keeps all 32 through one scan of about 1,440 key pages with runs (6x
-//!   the protected cap at the default share of 50, about 3x the cache's
-//!   pages; 15x the cache in bytes) at the default share and at an
-//!   explicit 100, and through about 2,190 at the default. Today a scan admits those key pages `Protected`, they
-//!   overflow the protected class, and the hot pages go: 0 of 32 (POC I8,
-//!   from about 938 key pages at 50 and 1,406 at 100). Also through short
-//!   scans (100 entries each) and a reverse iteration of the same region.
-//! - **Scan-warmed hot key pages survive** (acceptance 2): the hot region
-//!   is first read by a scan (the bench's `--warmup-scan` shape), then by
-//!   the `get`s, then the long scan runs. A hot page a scan loaded first
-//!   keeps the class the scan gave it (a hit promotes nothing), so a scan
-//!   class that the next scan evicts first (`Low`) loses every hot page
-//!   (POC I8 variant L: 0 of 32 even at 572 key pages). The short-scan
-//!   case passes today and fails under `Low`: it guards against that
-//!   variant.
+//! - **Hot key pages survive long scans**: the setup of `kps_default.rs`'s
+//!   pressured scan (2 MiB cache of 485 pages, 32 inline hot key pages of
+//!   groups with runs, warmed by two passes of `get`s) keeps all 32 through
+//!   one scan of about 1,440 key pages with runs (6x the protected cap at the
+//!   default share of 50, about 3x the cache's pages; 15x the cache in bytes)
+//!   at the default share and at an explicit 100, and through about 2,190 at
+//!   the default. Were those key pages admitted `Protected`, they would
+//!   overflow the protected class and the hot pages would go. Also through
+//!   short scans (100 entries each) and a reverse iteration of the same
+//!   region.
+//! - **Scan-warmed hot key pages survive**: the hot region is first read by a
+//!   scan (the shape of the bench's `--warmup-scan`), then by the `get`s, then
+//!   the long scan runs. A hot page a scan loaded first keeps the class the
+//!   scan gave it (a hit promotes nothing), so a scan class that the next scan
+//!   evicts first (`Low`) would lose every hot page. The short-scan case fails
+//!   under `Low` but not under `Protected`.
 //! - **A get-admitted key page stays `Protected` through a scan of its
-//!   group** (acceptance 3, a guard): a scan that hits the page, or that
-//!   refills its group because its run pages are not cached (the insert of
-//!   a key the cache holds keeps its entry), leaves it on the protected
-//!   list and the protected charge unchanged.
-//! - **A scan protects no key page** (acceptance 4): a fresh cache warmed
-//!   only by a scan of key pages with runs holds no protected bytes; each
-//!   such key page is inserted `Normal` and held on S3-FIFO's queues.
-//! - **Unchanged admission** (acceptance 5, guards): a scan's run pages
-//!   are `Low` and its key pages with no run `Normal`; a point `get`'s key
-//!   page with runs is `Protected`.
+//!   group**: a scan that hits the page, or that refills its group because its
+//!   run pages are not cached (the insert of a key the cache holds keeps its
+//!   entry), leaves it on the protected list and the protected charge
+//!   unchanged.
+//! - **A scan protects no key page**: a fresh cache warmed only by a scan of
+//!   key pages with runs holds no protected bytes; each such key page is
+//!   inserted `Normal` and held on S3-FIFO's queues.
+//! - **Admission of other pages**: a scan's run pages are `Low` and its key
+//!   pages with no run `Normal`; a point `get`'s key page with runs is
+//!   `Protected`.
 //!
 //! The class of an insert and of an entry is read through the cache's
 //! diagnostics (`Db::page_cache`: `trace_start`/`trace_take`,
@@ -85,7 +82,7 @@ fn opts(share: Option<u8>) -> Options {
 }
 
 // ---------------------------------------------------------------------------
-// The pressured-scan fixture (POC I8's `pressured_scan`)
+// The pressured-scan fixture
 
 /// A scan length: `q` keys of [`quarter_runs`] (`s`: nearly every group a
 /// key page with runs) then `r` keys of 1,500 B values (`t`: long runs),
@@ -97,22 +94,21 @@ struct Len {
     with_runs: (u64, u64),
 }
 
-/// About 572 scanned key pages with runs (POC I8's shortest; 2.4x the
-/// protected cap at 50).
+/// About 572 scanned key pages with runs (2.4x the protected cap at 50).
 const KP_572: Len = Len {
     q: 22_000,
     r: 10_000,
     with_runs: (540, 610),
 };
 
-/// About 1,440 (POC I8: 0 of 32 kept today at 50 and at 100).
+/// About 1,440 (6x the protected cap at 50).
 const KP_1440: Len = Len {
     q: 59_000,
     r: 10_000,
     with_runs: (1_400, 1_490),
 };
 
-/// About 2,190 (POC I8's longest).
+/// About 2,190.
 const KP_2190: Len = Len {
     q: 91_000,
     r: 10_000,
@@ -338,15 +334,15 @@ fn pressured(share: Option<u8>, len: Len, warm: Warm, scan: Scan) -> Outcome {
     assert_eq!(
         r.after, r.before,
         "{ctx}: {r:?}: {} of {} hot key pages survived a scan of {} key pages with runs \
-         ({:.1}x the cache). Slice 062: a scan admits its key pages Normal, so they never \
-         fill the protected class (POC I8: all 32 survive up to 2,190 at 50 and 100)",
+         ({:.1}x the cache). A scan admits its key pages Normal, so they must \
+         never fill the protected class",
         r.after, r.before, r.with_runs, r.times_cache
     );
     r
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 1: hot key pages warmed by gets survive a long scan
+// Hot key pages warmed by gets survive a long scan
 
 #[test]
 fn hot_key_pages_survive_a_scan_of_1440_key_pages_with_runs_at_the_default_share() {
@@ -374,23 +370,22 @@ fn hot_key_pages_survive_a_reverse_scan_of_1440_key_pages_with_runs_at_the_defau
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: hot key pages first loaded by a scan
+// Hot key pages first loaded by a scan
 
-/// Red today (POC I8: 0 of 32 at 1,440 with a scan warm-up at 50).
+/// The default share, about 1,440 key pages.
 #[test]
 fn scan_warmed_hot_key_pages_survive_a_scan_of_1440_key_pages_with_runs_at_the_default_share() {
     pressured(None, KP_1440, Warm::ScanThenGets, Scan::Whole);
 }
 
-/// Red today (POC I8: 0 of 32 at 2,190 with a scan warm-up at 100).
+/// Share 100, about 2,190 key pages.
 #[test]
 fn scan_warmed_hot_key_pages_survive_a_scan_of_2190_key_pages_with_runs_at_share_100() {
     pressured(Some(100), KP_2190, Warm::ScanThenGets, Scan::Whole);
 }
 
-/// A guard against a scan class the next scan evicts first (`Low`): green
-/// today (32 of 32 kept, the scan-read key pages `Protected`), red under
-/// POC I8's variant L (0 of 32).
+/// Fails if scans admit key pages in a class the next scan evicts first
+/// (`Low`).
 #[test]
 fn scan_warmed_hot_key_pages_survive_a_scan_of_572_key_pages_with_runs_at_the_default_share() {
     pressured(None, KP_572, Warm::ScanThenGets, Scan::Whole);
@@ -475,10 +470,9 @@ fn traced_scan_of_a_fresh_cache(
     (db, m)
 }
 
-/// Acceptance 4: a fresh cache warmed only by a scan of key pages with
-/// runs holds no protected charge, and each such key page was inserted
-/// `Normal` and is held on S3-FIFO's queues. Red today: the scan admits
-/// them `Protected`.
+/// A fresh cache warmed only by a scan of key pages with runs holds no
+/// protected charge, and each such key page was inserted `Normal` and is held
+/// on S3-FIFO's queues.
 fn scan_only_warm_up_protects_nothing(share: Option<u8>) {
     let ctx = format!("scan-only warm-up, share {:?}", share);
     let ctx = ctx.as_str();
@@ -510,7 +504,7 @@ fn scan_only_warm_up_protects_nothing(share: Option<u8>) {
         protected,
         0,
         "{ctx}: {protected} B protected ({} pages) after a scan of {} key pages with runs into \
-         a fresh cache: slice 062 admits a scan's key pages Normal",
+         a fresh cache: a scan's key pages are admitted Normal",
         protected / PAGE_COST,
         with_runs.len()
     );
@@ -534,8 +528,8 @@ fn a_scan_only_warm_up_protects_no_key_page_at_share_100() {
     scan_only_warm_up_protects_nothing(Some(100));
 }
 
-/// Acceptance 5 (a guard, green today): a scan's run pages are inserted
-/// `Low` and held so, and its key pages with no run `Normal`.
+/// A scan's run pages are inserted `Low` and held so, and its key pages with
+/// no run `Normal`.
 #[test]
 fn a_scan_admits_run_pages_low_and_key_pages_without_runs_normal() {
     let ctx = "scan admission of run pages and of key pages without runs";
@@ -577,8 +571,7 @@ fn a_scan_admits_run_pages_low_and_key_pages_without_runs_normal() {
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
 
-/// Acceptance 5 (a guard, green today): a `get`'s key page with runs is
-/// inserted `Protected` and held so; the slice changes scans only.
+/// A `get`'s key page with runs is inserted `Protected` and held so.
 #[test]
 fn a_get_still_admits_a_key_page_with_runs_protected() {
     let ctx = "get admission of key pages with runs";
@@ -624,16 +617,15 @@ fn a_get_still_admits_a_key_page_with_runs_protected() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 3: a get-admitted key page stays Protected through a scan
+// A get-admitted key page stays Protected through a scan
 
 /// The 32 hot key pages of the `h` region read by `get`s of inline keys
-/// (`Protected`; their run pages not cached), then one scan of exactly
-/// the hot groups (`limit` = their keys): the scan hits each hot key page
-/// and, its run pages missing, refills the group, inserting the key page
-/// again. Each hot page must stay held outside S3-FIFO's queues, never be
-/// admitted anew, and the protected charge must be the hot pages' plus
-/// whatever key pages the scan itself admitted `Protected` (none after
-/// slice 062; this guard is green before and after it).
+/// (`Protected`; their run pages not cached), then one scan of exactly the hot
+/// groups (`limit` = their keys): the scan hits each hot key page and, its run
+/// pages missing, refills the group, inserting the key page again. Each hot
+/// page must stay held outside S3-FIFO's queues, never be admitted anew, and
+/// the protected charge must be the hot pages' plus whatever key pages the
+/// scan itself admitted `Protected` (there should be none).
 #[test]
 fn a_key_page_a_get_admitted_stays_protected_through_a_scan_of_its_group() {
     let ctx = "get-admitted key pages, then a scan of their groups";
@@ -697,8 +689,8 @@ fn a_key_page_a_get_admitted_stays_protected_through_a_scan_of_its_group() {
             "{ctx}: hot key page {kp} moved onto S3-FIFO's queues"
         );
     }
-    // Key pages other than the hot ones the scan admitted `Protected`
-    // (today: any it reached past the hot groups; after slice 062: none).
+    // Key pages other than the hot ones the scan admitted `Protected` (none,
+    // as scans admit `Normal`).
     let scan_protected = m
         .iter()
         .filter(|(i, _)| *i & 3 == 0 && !hot.iter().any(|(_, kp)| key_index(*kp) == **i))
@@ -715,8 +707,8 @@ fn a_key_page_a_get_admitted_stays_protected_through_a_scan_of_its_group() {
         "{ctx}: {refills} refills of hot key pages; {scan_protected} other key pages admitted \
          Protected; {protected} B protected"
     );
-    // Review round 1 (L2): the held-insert path is what this test is
-    // about; a scan that only hit the hot key pages would not exercise it.
+    // The held-insert path is what this test is about; a scan that only hit
+    // the hot key pages would not exercise it.
     assert!(
         refills > 0,
         "{ctx}: test bug: the scan inserted no hot key page again (0 refills), so the \

@@ -1,21 +1,20 @@
-//! Slice 059c re-review 2 (§13 M1): a
-//! rerun after a repair that failed or crashed before its commit reports
-//! the same WAL loss as a repair that ran once.
+//! A rerun after a repair that failed or crashed before its commit reports the
+//! same WAL loss as a repair that ran once.
 //!
-//! Re-review M-A moves each WAL segment open would refuse into `lost/`
-//! before the commit. A repair that then fails, or crashes, before the
-//! commit leaves that segment in `lost/` and the old store live; a rerun
-//! must still count it (`lost/` is the durable record) and must not move
-//! it again.
+//! Repair moves each WAL segment open would refuse into `lost/` before the
+//! commit (it "sets it aside"). A repair that then fails, or crashes, before
+//! the commit leaves that segment in `lost/` and the old store live; a rerun
+//! must still count it (`lost/` is the durable record) and must not move it
+//! again.
 //!
 //! Every store here is `repair_review2_util::wal_store` (the fixture plus
 //! 2,000 synced puts of `zz` keys over WAL segments of 64 KiB), with one
-//! segment's header damaged so that M-A sets it aside:
+//! segment's header damaged so that repair sets it aside:
 //!
-//! - **H2**: the newest segment (newer than the chain's tail);
+//! - **`h2`**: the newest segment (newer than the chain's tail);
 //! - **no chain reads**: the manifest's WAL floor segment;
-//! - **L-4**: `CURRENT` damaged (manifest lost) and the lowest segment,
-//!   which holds records.
+//! - **manifest lost**: `CURRENT` damaged and the lowest segment, which holds
+//!   records.
 //!
 //! For each store, against a reference repair of the untouched store:
 //!
@@ -23,9 +22,9 @@
 //!   siblings): the creation of `CURRENT.tmp` fails with EIO, so the
 //!   repair returns `Err`; then a rerun.
 //! - **(b)** ([`h2_rerun_after_a_crash_after_the_aside_move`] and its two
-//!   siblings): power is cut at the event after M-A's `sync_dir(wal)`,
-//!   then a crash (power loss and process crash, `GLUON_CRASH_SEEDS`,
-//!   default 4); then a rerun.
+//!   siblings): power is cut at the event after the `sync_dir(wal)` of the
+//!   set-aside move, then a crash (power loss and process crash,
+//!   `GLUON_CRASH_SEEDS`, default 4); then a rerun.
 //!
 //! In both cases the rerun's `wal.bytes_lost` and `lost()` equal the
 //! reference run's, and the set-aside segment is in `lost/` exactly once,
@@ -36,15 +35,14 @@
 //! after the commit) reports `wal.bytes_lost == 0`: after a commit the new
 //! floor lies above every old segment, so nothing in `lost/` counts again.
 //!
-//! Decisions the ruling did not settle:
+//! What is compared:
 //!
-//! - "The old segment is in `lost/` exactly once" is checked for the
-//!   segment M-A set aside (the damaged one), by its bytes. Other segments
-//!   that lost bytes (on the "no chain reads" store, those above the floor)
-//!   are copied into `lost/` (§9 M3), not set aside; they are not checked
-//!   here.
-//! - "Lists it": `RepairReport` has no list of WAL segments, so only
-//!   `bytes_lost` and `lost()` are compared.
+//! - "In `lost/` exactly once" is checked for the segment set aside (the
+//!   damaged one), by its bytes. Other segments that lost bytes (on the "no
+//!   chain reads" store, those above the floor) are copied into `lost/`, not
+//!   set aside; they are not checked here.
+//! - `RepairReport` has no list of WAL segments, so only `bytes_lost` and
+//!   `lost()` are compared.
 
 mod audit_util;
 mod bg_util;
@@ -66,7 +64,7 @@ use repair_review2_util::{
 use repair_util::{arc, dir, flip, lost_files, ropts, run_repair, seeds, state};
 use verify_util::wal_records;
 
-/// A store with one WAL segment's header damaged, the segment M-A sets
+/// A store with one WAL segment's header damaged, the segment repair sets
 /// aside.
 struct Store {
     name: &'static str,
@@ -88,13 +86,13 @@ fn damage(fs: &SimFs, seg: &(u64, String, Vec<u8>), store: &str) -> (String, Vec
     (seg.1.clone(), b)
 }
 
-/// H2: the newest segment's header damaged.
+/// The newest segment's header damaged.
 fn h2() -> Store {
     let fs = wal_store();
     let segs = wal_segments(&fs);
-    let (seg, bytes) = damage(&fs, segs.last().expect("test bug: no segment"), "H2");
+    let (seg, bytes) = damage(&fs, segs.last().expect("test bug: no segment"), "newest");
     Store {
-        name: "H2 (the newest segment's header damaged)",
+        name: "newest segment (its header damaged)",
         fs,
         seg,
         bytes,
@@ -119,15 +117,15 @@ fn no_chain() -> Store {
     }
 }
 
-/// L-4: `CURRENT` damaged (bit 4 of the manifest name's first hex digit:
+/// `CURRENT` damaged (bit 4 of the manifest name's first hex digit:
 /// the manifest is lost) and the lowest segment's header damaged.
 fn l4() -> Store {
     let fs = wal_store();
     let segs = wal_segments(&fs);
     flip(&*arc(&fs), &dir().join("CURRENT"), 9);
-    let (seg, bytes) = damage(&fs, &segs[0], "L-4");
+    let (seg, bytes) = damage(&fs, &segs[0], "manifest lost");
     Store {
-        name: "L-4 (manifest lost, the lowest segment's header damaged)",
+        name: "manifest lost (and the lowest segment's header damaged)",
         fs,
         seg,
         bytes,
@@ -142,9 +140,8 @@ fn copies_in_lost(fs: &dyn Fs, bytes: &[u8]) -> usize {
         .count()
 }
 
-/// The reference: a repair of a fork of the untouched store. Its report
-/// must count the damaged segment (§11 M-A, L-4) for the comparison to
-/// mean anything.
+/// The reference: a repair of a fork of the untouched store. Its report must
+/// count the damaged segment for the comparison to mean anything.
 fn reference(s: &Store) -> RepairReport {
     let r = run_repair(&s.fs.fork(), &ropts(), &format!("{}: reference", s.name));
     let past_header = s.bytes.len() as u64 - 64;
@@ -166,7 +163,7 @@ fn check_rerun(fs: &SimFs, s: &Store, r0: &RepairReport, ctx: &str) {
     assert!(
         r1.wal.bytes_lost == r0.wal.bytes_lost && r1.lost() == r0.lost(),
         "{ctx}: the rerun reports wal.bytes_lost {} and lost() {}, the reference run {} and {} \
-         (§13 M1: a segment a repair that never committed set aside in lost/ is still lost); \
+         (a segment a repair that never committed set aside in lost/ is still lost); \
          the damaged segment {} is in lost/ {n} times; rerun report {r1:?}",
         r1.wal.bytes_lost,
         r1.lost(),
@@ -177,7 +174,7 @@ fn check_rerun(fs: &SimFs, s: &Store, r0: &RepairReport, ctx: &str) {
     assert!(
         n == 1,
         "{ctx}: after the rerun the damaged segment {} is in lost/ {n} times, not exactly once \
-         (§13 M1: not moved again); lost/ holds {:?}",
+         (it is not moved again); lost/ holds {:?}",
         s.seg,
         lost_files(&*arc(fs)).keys().collect::<Vec<_>>()
     );
@@ -204,7 +201,7 @@ fn rerun_after_failed_current_tmp(s: Store) {
     let a = arc(&fs);
     assert!(
         copies_in_lost(&*a, &s.bytes) == 1 && !a.exists(&wal_dir().join(&s.seg)),
-        "test bug: {ctx}: M-A did not move the damaged segment {} into lost/ before the failure \
+        "test bug: {ctx}: repair did not move the damaged segment {} into lost/ before the failure \
          (in lost/ {} times, in wal/ {})",
         s.seg,
         copies_in_lost(&*a, &s.bytes),
@@ -228,10 +225,10 @@ fn manifest_lost_rerun_after_a_failed_current_tmp() {
     rerun_after_failed_current_tmp(l4());
 }
 
-// ──────────────── (b) a crash after M-A's sync_dir(wal) ────────────────
+// ──────────────── (b) a crash after the aside move's sync_dir(wal) ────────────────
 
-/// The event after M-A's `sync_dir(wal)` in a reference run of `s`: the
-/// first `sync_dir` of `wal/` after a rename from `wal/` into `lost/`,
+/// The event after the aside move's `sync_dir(wal)` in a reference run of `s`:
+/// the first `sync_dir` of `wal/` after a rename from `wal/` into `lost/`,
 /// before the switch onto `CURRENT`.
 fn after_aside_move(s: &Store) -> usize {
     let (res, log, _) = record_events(&s.fs, &ropts());
@@ -253,7 +250,7 @@ fn after_aside_move(s: &Store) -> usize {
         }
     }
     panic!(
-        "test bug: {}: no M-A move (a rename from wal/ into lost/, then sync_dir(wal)) before \
+        "test bug: {}: no aside move (a rename from wal/ into lost/, then sync_dir(wal)) before \
          the commit in the reference run",
         s.name
     )
@@ -265,7 +262,7 @@ fn rerun_after_crash(s: Store) {
     per_seed(
         &seeds(4),
         &format!(
-            "{}: power cut at event {at}, after M-A's sync_dir(wal)",
+            "{}: power cut at event {at}, after the aside move's sync_dir(wal)",
             s.name
         ),
         &|seed, kind: CrashKind, ctx| {
@@ -306,7 +303,7 @@ fn assert_no_wal_loss(fs: &SimFs, ctx: &str) {
     let r = run_repair(fs, &ropts(), &format!("{ctx}: rerun"));
     assert!(
         r.wal.bytes_lost == 0,
-        "{ctx}: a rerun after a committed repair reports wal.bytes_lost {} (§13 M1: after a \
+        "{ctx}: a rerun after a committed repair reports wal.bytes_lost {} (after a \
          commit the new floor lies above every old segment, nothing counts twice); lost() {}; \
          report {r:?}",
         r.wal.bytes_lost,

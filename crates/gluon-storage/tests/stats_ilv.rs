@@ -1,7 +1,6 @@
-//! Slice OPT1 (design 06 revision 7, §I.6 "`Db::stats`", §I.8 OPT1):
-//! the stats counters match a hand-counted small store.
+//! The stats counters match a hand-counted small store.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::Db::stats() -> db::DbStats
@@ -15,16 +14,12 @@
 //!     out_of_line_values, raw_fallback_values, packed_stored_bytes }
 //! ```
 //!
-//! Ruling 1 (OPT1 review): `Db::stats` does no I/O. It
-//! reports what the loaded footers, the manifest and the in-memory
-//! counters know; every call here is checked to read no table file (a
-//! [`LogFs`], every table loaded first). The counts that need a key-page
-//! walk (entries by kind, raw fallbacks, packed stored bytes) are the
+//! `Db::stats` does no I/O. It reports what the loaded footers, the manifest
+//! and the in-memory counters know; every call here is checked to read no
+//! table file (a [`LogFs`], every table loaded first). The counts that need a
+//! key-page walk (entries by kind, raw fallbacks, packed stored bytes) are the
 //! verify report's, per table, a raw fallback counted against the open
 //! options' `compression.min_value_bytes`.
-//!
-//! The names are this test's reading of §I.6's list (the slice file
-//! names none).
 //!
 //! # Per level (what the tables hold)
 //!
@@ -43,7 +38,7 @@
 //!
 //! # Per store (the read counters)
 //!
-//! On `tests/ilv_path_util`'s fixtures, whose reads IL5-IL7 pinned:
+//! On `tests/ilv_path_util`'s fixtures:
 //!
 //! - every key of `fx_get` read cold: each counted by its kind (key page
 //!   alone, one read by the map, fallback) as `Fx::plan` and the map
@@ -56,7 +51,7 @@
 //!   scan from e06), one that reads (e01's pages cached, scan from e02),
 //!   and `Db::scan(e02, None, 2)` filling holes 4 and 5;
 //! - `fx_uniform(600)` as a shell, uncached: `carried_reads_apart` is the
-//!   one-page reads of the group region (and the IL6 hook's count);
+//!   one-page reads of the group region (and the carried-read hook's count);
 //! - `fx_uniform(30)`, uncached, a full forward scan: `memo_reuses` is the
 //!   covered pages of every key page less the value pages hashed
 //!   (`table2::ilv_value_hashes`): each covered page of each key page is
@@ -202,7 +197,7 @@ fn footer_is_ilv(t: &TableInfo) -> bool {
 }
 
 /// The part of [`LevelStats`] that `Db::stats` reports: what the loaded
-/// footers know (ruling 1: `Db::stats` does no I/O).
+/// footers know (`Db::stats` does no I/O).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Footed {
     ilv_tables: u64,
@@ -239,7 +234,7 @@ impl Footed {
 }
 
 /// The counts of one table that need its key pages walked: the verify
-/// report's (ruling 1), [`TableReport`]'s fields of the same names.
+/// report's, [`TableReport`]'s fields of the same names.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Kinds {
     inline_values: u64,
@@ -328,9 +323,9 @@ fn hand_count(fs: &SimFs) -> Vec<Footed> {
     out
 }
 
-/// `Db::stats` with every table loaded and the read log empty: it must
-/// read no table file (ruling 1: it reports what the loaded footers, the
-/// manifest and the in-memory counters know).
+/// `Db::stats` with every table loaded and the read log empty: it must read no
+/// table file (it reports what the loaded footers, the manifest and the
+/// in-memory counters know).
 #[track_caller]
 fn stats_io_free(db: &Db, log: &LogFs, what: &str) -> DbStats {
     log.clear();
@@ -371,11 +366,11 @@ fn open_logged(fs: &SimFs, o: Options, what: &str) -> (Db, LogFs) {
     (db, log)
 }
 
-/// §I.6: "`Db::stats` reports, per level: ILV and runs tables, key pages,
-/// value pages, map pages and bytes, [..] stored and raw value bytes", as
-/// far as the loaded footers know them (ruling 1: no I/O). The entry-kind
-/// and raw-fallback counts and the packed stored bytes need the key pages
-/// walked: [`table_kind_counts_are_in_the_verify_report`].
+/// `Db::stats` reports, per level, the interleaved and runs tables, key pages,
+/// value pages, map pages and bytes, and raw value bytes, as far as the loaded
+/// footers know them (no I/O). The entry-kind and raw-fallback counts and the
+/// packed stored bytes need the key pages walked:
+/// [`table_kind_counts_are_in_the_verify_report`].
 #[test]
 fn level_stats_match_the_tables_hand_counted() {
     let fs = two_level_store();
@@ -396,7 +391,7 @@ fn level_stats_match_the_tables_hand_counted() {
         l0.packed_raw_bytes == 0 && l0.map_pages == 0,
         "fixture: the L0 table is codec 0 with no map: {l0:?}"
     );
-    // The footers' own `packed_raw_bytes` (F16) is the hand count's.
+    // The footers' own `packed_raw_bytes` is the hand count's.
     let ts = verify_util::sim_tables(&fs);
     assert_eq!(
         ts.iter()
@@ -433,13 +428,13 @@ fn level_stats_match_the_tables_hand_counted() {
     db.close().expect("close");
 }
 
-/// §I.6's "inline and out-of-line value counts, packed and raw-fallback
-/// counts, stored [..] value bytes", per table, in the verify report
-/// (ruling 1: they need the key-page walk `Db::verify` makes, so they are
-/// `TableReport`'s, not `Db::stats`'). A raw fallback is counted against
-/// the open options' `compression.min_value_bytes` (a table records no
-/// candidate floor): the same tables give other raw-fallback counts under
-/// another floor, and the same kind counts.
+/// Inline and out-of-line value counts, packed and raw-fallback counts and
+/// stored value bytes, per table, in the verify report (they need the key-page
+/// walk `Db::verify` makes, so they are `TableReport`'s, not `Db::stats`'). A
+/// raw fallback is counted against the open options'
+/// `compression.min_value_bytes` (a table records no candidate floor): the
+/// same tables give other raw-fallback counts under another floor, and the
+/// same kind counts.
 #[test]
 fn table_kind_counts_are_in_the_verify_report() {
     let fs = two_level_store();
@@ -548,12 +543,11 @@ fn pages(r: &Reads) -> u64 {
     r.iter().map(|x| u64::from(x.1)).sum()
 }
 
-/// §I.6: "Per store: cold gets by kind (key page alone, one read by the
-/// map, fallback), pages per get read, tag-collision pages". Every key of
-/// `fx_get`, read cold, at `interleave_get_pages` 8 and 16. A key whose
-/// own value is not out of line but whose record sends it to a range read
-/// collided on its tag: its read's pages (all of them, or all but its key
-/// page) are tag-collision pages.
+/// Cold gets by kind (key page alone, one read by the map, fallback), pages
+/// per get read, tag-collision pages. Every key of `fx_get`, read cold, at
+/// `interleave_get_pages` 8 and 16. A key whose own value is not out of line
+/// but whose record sends it to a range read collided on its tag: its read's
+/// pages (all of them, or all but its key page) are tag-collision pages.
 #[test]
 fn cold_get_counters_match_a_hand_count() {
     let fx = fx_get();
@@ -693,8 +687,8 @@ fn primed(prime: usize, seek: usize, what: &str) -> ReadStats {
     d
 }
 
-/// §I.6: "`fill_ck` loads and the ones that read nothing, holes filled".
-/// Every `Db::stats` call reads no table file (ruling 1).
+/// `fill_ck` loads and the ones that read nothing, holes filled. Every
+/// `Db::stats` call reads no table file.
 #[test]
 fn fill_ck_and_hole_counters_match_a_hand_count() {
     let d = primed(9, 6, "e09's pages cached, scan from e06");
@@ -709,17 +703,17 @@ fn fill_ck_and_hole_counters_match_a_hand_count() {
         (1, 0, 0),
         "one fill_ck load that read [5, 7): {d:?}"
     );
-    // IL7's holes past the hint: `scan(e02, None, 2)` reads nothing for
-    // the hinted entries, then holes 4 and 5, one page each.
+    // Holes past the hint: `scan(e02, None, 2)` reads nothing for the hinted
+    // entries, then holes 4 and 5, one page each.
     let fx = fx_holes(true);
     let (db, log) = fx.open(|_| {});
     fx.cold_get(&db, &log, &gkey(1, 0), "prime the key page");
     log.clear();
-    let s0 = stats_io_free(&db, &log, "IL7's holes: before the scan").reads;
+    let s0 = stats_io_free(&db, &log, "two holes: before the scan").reads;
     db.scan(&gkey(1, 2), None, 2).expect("scan");
     let reads = fx.group_reads(&log.take());
-    assert_eq!(reads, vec![(4, 1), (5, 1)], "fixture: IL7's two holes");
-    let s1 = stats_io_free(&db, &log, "IL7's holes: after the scan").reads;
+    assert_eq!(reads, vec![(4, 1), (5, 1)], "fixture: the two holes");
+    let s1 = stats_io_free(&db, &log, "two holes: after the scan").reads;
     let d = reads_delta(&s0, &s1);
     assert_eq!(
         (d.fill_ck_loads, d.fill_ck_empty, d.holes_filled),
@@ -729,9 +723,8 @@ fn fill_ck_and_hole_counters_match_a_hand_count() {
     db.close().expect("close");
 }
 
-/// §I.6: "carried pages read apart" (IL6's shell scan of `fx_uniform`).
-/// Every `Db::stats` call reads no table file (ruling 1), so the scan's
-/// one-page reads are the log's.
+/// Carried pages read apart (a shell scan of `fx_uniform`). Every `Db::stats`
+/// call reads no table file, so the scan's one-page reads are the log's.
 #[test]
 fn carried_reads_apart_match_a_hand_count() {
     let fx = fx_uniform(600, true);
@@ -760,9 +753,9 @@ fn carried_reads_apart_match_a_hand_count() {
     db.close().expect("close");
 }
 
-/// §I.6: "shared pages reused by the memo". Uncached, a full forward
-/// scan: every covered page of every key page is hashed or lent under the
-/// memo, so the reuses are the covered pages less the hashes.
+/// Shared pages reused by the memo. Uncached, a full forward scan: every
+/// covered page of every key page is hashed or lent under the memo, so the
+/// reuses are the covered pages less the hashes.
 #[test]
 fn memo_reuses_match_a_hand_count() {
     let fx = fx_uniform(30, false);

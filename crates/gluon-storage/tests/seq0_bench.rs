@@ -1,16 +1,14 @@
-//! Slice 060 §6: the speed check of zeroed seqs and `NO_VEND` pages, A/B
-//! across binaries. `#[ignore]`: run by
-//! hand, release, on a RAM disk, nothing else heavy running.
+//! The speed of zeroed seqs and `NO_VEND` pages, measured against a revision
+//! without them. `#[ignore]`: run by hand, release, on a RAM disk, nothing
+//! else heavy running.
 //!
-//! **The two sides.** A is `main` with this file copied in; B is the
-//! branch. The file builds at `main` once every line marked
-//! `SEQ0_BENCH_B_ONLY` is deleted (they set `lean_pages`, a field `main`
-//! does not have); it uses no other API `main` lacks, and no test helper
-//! `main`'s `tests/g1_util`, `g2_util` or `g3a_util` lacks. A writes its
-//! pages and its store without the option (its only layout); B with it.
+//! **The two sides.** B is this tree. A is a revision without `lean_pages`,
+//! with this file copied in; the file builds there once every line marked
+//! `SEQ0_BENCH_B_ONLY` is deleted (they set `lean_pages`). A writes its pages
+//! and its store without the option (its only layout); B with it.
 //!
 //! ```sh
-//! # A: main with this file copied in, the B-only lines deleted:
+//! # A: the other revision with this file copied in, the B-only lines deleted:
 //! sed -i '' '/SEQ0_BENCH_B_ONLY/d' crates/gluon-storage/tests/seq0_bench.rs
 //! # Build both test binaries (--release --no-run), then, per side once:
 //! GLUON_SEQ0_BENCH_CELLS=load GLUON_SEQ0_BENCH_LABEL=A $A --ignored --nocapture --exact seq0_bench_cells
@@ -33,10 +31,10 @@
 //!   `C` = 2,048 (the column on both sides: the `has_vend` branch guard).
 //!
 //! Cells: `parse` (`KeyPageView::parse_with_kernels`), `validate`
-//! (`validate_key_page`), `get` (K3's `get` and the value location, per
-//! lookup, on a view parsed outside the timing) and `scan` (`entry_into`
-//! over every entry of a page). `c2048` runs `parse` and `get` only.
-//! B `seq0` against A `live` is computed from the rows.
+//! (`validate_key_page`), `get` (the page's `get` and the value location, per
+//! lookup, on a view parsed outside the timing) and `scan` (`entry_into` over
+//! every entry of a page). `c2048` runs `parse` and `get` only. B `seq0`
+//! against A `live` is computed from the rows.
 //!
 //! **Engine cells** on a store of 1,000,000 keys (16-byte keys, 1.5 KB
 //! values, `C` = 0) per side (`seq0-A`, `seq0-B` under

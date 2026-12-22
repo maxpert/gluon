@@ -1,58 +1,51 @@
-//! Slice 059c re-review 8 (§25, §26),
-//! ported from the reviewer's
-//! scratch test (`rv9_a` to `rv9_d`).
+//! What a repair that rebuilds the manifest leaves behind for later opens and
+//! repairs.
 //!
-//! 1. [`failed_rebuild_keeps_the_old_store_opening_as_before`] (M1,
-//!    `rv9_a`): after a `rebuild_manifest` repair that fails before its
-//!    commit (creating `CURRENT.tmp` fails) on a store whose chain stops at
-//!    a damaged, obsolete segment below the manifest floor, a strict and a
-//!    lenient open of the old store succeed and read what they read before
-//!    the run (§2.6, §17).
-//! 2. [`plain_rerun_after_a_failed_rebuild_equals_the_reference`] (M1,
-//!    `rv9_b`): the same store with 1,000 synced `yy` puts in the live WAL;
-//!    a plain repair after the failed rebuild merges what a plain repair of
-//!    the untouched store merges (1,000 records, 0 bytes lost) and reads
-//!    the same keys.
-//! 3. [`acked_writes_after_a_repair_survive_a_rebuild`] (M2, `rv9_c`): the
-//!    §23 sequence (a committed repair of the Middle store whose first
+//! 1. [`failed_rebuild_keeps_the_old_store_opening_as_before`]: after a
+//!    `rebuild_manifest` repair that fails before its commit (creating
+//!    `CURRENT.tmp` fails) on a store whose chain stops at a damaged, obsolete
+//!    segment below the manifest floor, a strict and a lenient open of the old
+//!    store succeed and read what they read before the run.
+//! 2. [`plain_rerun_after_a_failed_rebuild_equals_the_reference`]: the same
+//!    store with 1,000 synced `yy` puts in the live WAL; a plain repair after
+//!    the failed rebuild merges what a plain repair of the untouched store
+//!    merges (1,000 records, 0 bytes lost) and reads the same keys.
+//! 3. [`acked_writes_after_a_repair_survive_a_rebuild`]: a committed repair of
+//!    the Middle store (a damaged record in the middle segment) whose first
 //!    post-commit `sync_dir(wal/)` after a removal fails natively, then an
-//!    open) plus 200 synced `yy` puts in that open, then a crash, then a
-//!    `rebuild_manifest` repair: every `yy` key reads, and no `zz` key at
-//!    or past the damaged record does.
-//! 4. [`segments_a_boundary_stop_discards_are_kept`] (L1, `rv9_d`): a
-//!    `rebuild_manifest` repair whose replay meets a boundary (a middle
-//!    segment truncated) and a crash right after its commit, then an open:
-//!    every segment holding the intact records the repair discarded is
-//!    still in `wal/` or its bytes are in `lost/` (originals are never
-//!    deleted, §1, §2.6 step 4). The mutant is `repair.rs`'s
-//!    `out.lost_segs.extend(above_segs…)` removed.
+//!    open, plus 200 synced `yy` puts in that open, then a crash, then a
+//!    `rebuild_manifest` repair: every `yy` key reads, and no `zz` key at or
+//!    past the damaged record does.
+//! 4. [`segments_a_boundary_stop_discards_are_kept`]: a `rebuild_manifest`
+//!    repair whose replay meets a boundary (a middle segment truncated) and a
+//!    crash right after its commit, then an open: every segment holding the
+//!    intact records the repair discarded is still in `wal/` or its bytes are
+//!    in `lost/`, since originals are never deleted (`repair.rs`'s
+//!    `out.lost_segs.extend(above_segs…)`).
 //!
 //! Only visible outcomes are asserted: open results, keys read, the report's
-//! merged counts against the reference where §26 names them, and the
-//! contents of `wal/` and `lost/`. The M1 marker and the M2 retry are the
-//! implementer's choice and are not pinned.
+//! merged counts against the reference, and the contents of `wal/` and
+//! `lost/`.
 //!
-//! **The store builder** (`lingering`, from the scratch, in the reviewer's
-//! fixed form): an open of `wal_store` whose flush is cut by a power cut
-//! (then a Process crash) at its first removal of an obsolete segment, so
-//! the obsolete segments linger below the new floor. An EIO there instead
-//! would poison the store.
+//! **The store builder** (`lingering`): an open of `wal_store` whose flush is
+//! cut by a power cut (then a Process crash) at its first removal of an
+//! obsolete segment, so the obsolete segments linger below the new floor. An
+//! EIO there instead would poison the store.
 //!
-//! Decisions the rulings did not settle:
+//! How the checks work:
 //! - **Test 1, "reads what they read before"**: every fixture and `zz` key
 //!   is read; the strict open after the failure is compared with a strict
 //!   open of the untouched store, the lenient one with a lenient one.
 //! - **Test 2** compares `records_merged`, `bytes_lost`, `lost()`, the `yy`
 //!   keys and every fixture and `zz` key with the reference; the reference
-//!   itself is checked to merge exactly 1,000 records and lose 0 bytes (a
-//!   test-bug guard, §26's numbers).
-//! - **Test 3, "no key past the damage"**: no `zz` key at or past the
-//!   damaged record's key reads after the rebuild, and every `zz` key
-//!   below it reads (they are in the committed repair's tables). Both
-//!   crash kinds run, with `SimRng::new(7 + seed)` for each seed of
-//!   `GLUON_CRASH_SEEDS` (default 1; seed 0 is the scratch's
-//!   `SimRng::new(7)`). Only the power loss brings `T` back (fsyncgate);
-//!   the Process crash is a weaker case kept for coverage.
+//!   itself is checked to merge exactly 1,000 records and lose 0 bytes
+//!   (otherwise the test's store is wrong).
+//! - **Test 3, "no key past the damage"**: no `zz` key at or past the damaged
+//!   record's key reads after the rebuild, and every `zz` key below it reads
+//!   (they are in the committed repair's tables). Both crash kinds run, with
+//!   `SimRng::new(7 + seed)` for each seed of `GLUON_CRASH_SEEDS` (default 1).
+//!   Only the power loss brings `T` back; the Process crash is a weaker case
+//!   kept for coverage.
 //! - **Test 4** runs both crash kinds for each seed (default 1), and also
 //!   requires the open after the crash to succeed.
 
@@ -257,7 +250,7 @@ fn differing(a: &[Option<Vec<u8>>], b: &[Option<Vec<u8>>]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len())
 }
 
-// ─────────────────────────────── 1. M1, rv9_a ───────────────────────────────
+// ─────────────────────────────── 1. the old store still opens ───────────────────────────────
 
 #[test]
 fn failed_rebuild_keeps_the_old_store_opening_as_before() {
@@ -304,14 +297,14 @@ fn failed_rebuild_keeps_the_old_store_opening_as_before() {
     assert!(
         bad.is_empty(),
         "{ctx}: after a rebuild_manifest repair failed before its commit, the old store no \
-         longer opens as it did (§25 M1, §2.6: a failed repair leaves the old store as it was): \
+         longer opens as it did (a failed repair leaves the old store as it was): \
          {} (wal/ {:?})",
         bad.join("; "),
         wal_list(&failed)
     );
 }
 
-// ─────────────────────────────── 2. M1, rv9_b ───────────────────────────────
+// ─────────────────────────────── 2. a plain rerun ───────────────────────────────
 
 struct Outcome {
     rep: RepairReport,
@@ -391,12 +384,12 @@ fn plain_rerun_after_a_failed_rebuild_equals_the_reference() {
     assert!(
         bad.is_empty(),
         "{ctx}: a plain repair after a failed pre-commit rebuild_manifest repair salvages less \
-         than a plain repair of the untouched store (§25 M1, §17): {}",
+         than a plain repair of the untouched store: {}",
         bad.join("; ")
     );
 }
 
-// ─────────────────────────────── 3. M2, rv9_c ───────────────────────────────
+// ─────────────────────────────── 3. writes after a repair ───────────────────────────────
 
 /// `wal_store` with a bad record in the middle segment at or above the
 /// floor (the Middle store of `repair_review8_boundary`), and the index of
@@ -476,7 +469,7 @@ fn repair_with_native_wal_sync_eio(s: &SimFs, ctx: &str) -> SimFs {
     let rep = repair(hook.clone() as Arc<dyn Fs>, dir(), &ropts());
     hook.clear_hook();
     let rep = rep.unwrap_or_else(|e| {
-        panic!("{ctx}: the repair returned Err after its commit (review 1 H1): {e:?}")
+        panic!("{ctx}: the repair returned Err after its commit (past the commit nothing may fail): {e:?}")
     });
     assert!(
         fired.load(Ordering::Relaxed),
@@ -608,14 +601,14 @@ fn acked_writes_after_a_repair_survive_a_rebuild() {
     }
     assert!(
         failed.is_empty(),
-        "{what}: {} of {cases} cases failing (§25 M2: after a boundary stop, records on \
+        "{what}: {} of {cases} cases failing (after a boundary stop, records on \
          segments after the boundary are kept; replay one with GLUON_CRASH_SEED=n):\n{}",
         failed.len(),
         failed.join("\n")
     );
 }
 
-// ─────────────────────────────── 4. L1, rv9_d ───────────────────────────────
+// ─────────────────────────────── 4. discarded segments are kept ───────────────────────────────
 
 #[test]
 fn segments_a_boundary_stop_discards_are_kept() {
@@ -673,7 +666,7 @@ fn segments_a_boundary_stop_discards_are_kept() {
     }
     assert!(
         failed.is_empty(),
-        "{} of {cases} cases failing (§25 L1: originals are never deleted, §1, §2.6 step 4; \
+        "{} of {cases} cases failing (originals are never deleted; \
          replay one with GLUON_CRASH_SEED=n):\n{}",
         failed.len(),
         failed.join("\n")

@@ -1,6 +1,5 @@
-//! Slice 054, acceptance 3 (fallback): if `mlock` fails or the arena is
-//! exhausted, a frame is a plain boxed frame, as before the slice; the
-//! store counts the fallbacks (`Db::frame_stats().fallbacks`), and never
+//! If `mlock` fails or the arena is exhausted, a frame is a plain boxed frame;
+//! the store counts the fallbacks (`Db::frame_stats().fallbacks`), and never
 //! fails a read or the open.
 //!
 //! - [`an_mlock_failure_falls_back_and_reads_stay_correct`]. The test
@@ -13,8 +12,7 @@
 //!   the cache holds its own pages.
 //!
 //! The hook is process-wide: this file is its own test binary and its
-//! tests hold one lock. "Log once" (spec §2.3) is not checked: the engine
-//! has no log a test can read.
+//! tests hold one lock.
 
 mod g3c_util;
 mod g3d_util;

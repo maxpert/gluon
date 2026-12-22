@@ -1,5 +1,4 @@
-//! Slice 019, acceptance 2: a
-//! scan returning N pairs over sources holding M >> N hidden or shadowed
+//! A scan returning N pairs over sources holding M >> N hidden or shadowed
 //! entries allocates O(N) + O(sources) + the blocks it reads, not O(M).
 //!
 //! This binary installs a counting global allocator. Counts are per thread
@@ -34,17 +33,15 @@
 //!   its refills go from the first (smaller) one to full size. And the
 //!   whole scan stays within 2N + 16 + 8 per source.
 //!
-//! Readings of the slice these tests rely on (the spec leaves the
-//! constants open):
+//! The constants these tests use:
 //!
 //! - "O(sources)" is taken as at most 8 allocations per source for a whole
 //!   scan, and at most 2 per source of difference caused by hidden
 //!   entries; "O(N)" as 2 per output pair (its key and value) plus 16 for
 //!   the result vector's growth and fixed costs.
-//! - The memtable cursor may copy entries into a source-owned buffer
-//!   (requirement 1 borrows from "the memtable cursor buffer"), but that
-//!   buffer is reused: refilling it does not allocate once it has reached
-//!   its size, otherwise the allocations grow with M.
+//! - The memtable cursor may copy entries into a source-owned buffer, but that
+//!   buffer is reused: refilling it does not allocate once it has reached its
+//!   size, otherwise the allocations grow with M.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -155,7 +152,7 @@ fn opts() -> Options {
         o.level_multiplier = 10;
         o.sync_writes = false;
         o.block_cache_bytes = 512 << 20;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     }

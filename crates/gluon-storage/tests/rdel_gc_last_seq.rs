@@ -1,6 +1,5 @@
-//! Slice 049e, red-test answer 9 (§12): the recovered last sequence is at
-//! least every acknowledged sequence, even after GC dropped every table that
-//! held the newest one.
+//! The recovered last sequence is at least every acknowledged sequence, even
+//! after GC dropped every table that held the newest one.
 //!
 //! Each seed writes synced puts, then synced range deletes over every key
 //! (so the newest acknowledged sequence is a range delete's), flushes and

@@ -1,9 +1,8 @@
-//! Slice 054, §10 rulings R1, R2 and 5: with the frame arena on, the heap
-//! the arena holds tracks the frames it has handed out, plus at most one
-//! slab and the slabs' side tables. This is the property behind
-//! `table_cache_metadata::metadata_within_share` (the arena must not hold
-//! the block cache's whole capacity as heap while the cache is not full),
-//! at a small size, in a fast file.
+//! With the frame arena on, the heap the arena holds tracks the frames it has
+//! handed out, plus at most one slab and the slabs' side tables. This is the
+//! property behind `table_cache_metadata::metadata_within_share` (the arena
+//! must not hold the block cache's whole capacity as heap while the cache is
+//! not full), at a small size, in a fast file.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, tracks the net bytes allocated minus freed
@@ -23,22 +22,22 @@
 //! **What is asserted.**
 //!
 //! - Premise: both runs cache the same pages and charge the same bytes
-//!   after every get (the cache's charge is unchanged by the arena, §2).
-//! - The wired run's arena hands out the frames (`FrameStats::frames_out`
-//!   at least the pages cached, no fallback), and its slabs hold them: `slabs × 256 >=
-//!   frames_out`, with at most one slab beyond what they fill
-//!   (`slabs <= frames_out / 256 + 1`, ruling R1).
+//!   after every get (the cache's charge is unchanged by the arena).
+//! - The wired run's arena hands out the frames (`FrameStats::frames_out` at
+//!   least the pages cached, no fallback), and its slabs hold them: `slabs ×
+//!   256 >= frames_out`, with at most one slab beyond what they fill (`slabs
+//!   <= frames_out / 256 + 1`).
 //! - **The bound.** The boxed run is the oracle for everything but the
 //!   frames: it holds one 4 KiB heap frame per frame in use. So after each
 //!   get, the wired run's net heap is at most the boxed run's plus one slab
 //!   of frames (1 MiB, the one partly used) plus, per slab allocated, its
-//!   side table (4 bytes per frame, ruling R2) and one 16 KiB VM page of
+//!   side table (4 bytes per frame) and one 16 KiB VM page of
 //!   alignment slack, plus the staging slots allocated with the arena
-//!   ([`STAGING`], slice 058), plus [`SLACK`]. The same bound holds for the peak
+//!   ([`STAGING`]), plus [`SLACK`]. The same bound holds for the peak
 //!   over the whole open and fill.
 //!
-//! The eager arena of 4599bda allocates the cache's whole capacity at open
-//! (about 16.5 MiB here), so it fails the bound from the first get.
+//! An arena that allocated the cache's whole capacity at open (about 16.5 MiB
+//! here) would fail the bound from the first get.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -150,12 +149,12 @@ const SLAB_FRAMES: u64 = (1 << 20) / 4096;
 /// One slab's frames: the most of the arena's heap that is not frames in
 /// use (the slab partly used).
 const ONE_SLAB: i64 = 1 << 20;
-/// Per slab allocated: its side table (4 bytes per frame, ruling R2) and
-/// one 16 KiB VM page of alignment slack.
+/// Per slab allocated: its side table (4 bytes per frame) and one 16 KiB VM
+/// page of alignment slack.
 const PER_SLAB: i64 = 4 * SLAB_FRAMES as i64 + (16 << 10);
-/// Slice 058: the arena's packed staging slots, allocated with it (only
-/// with `wire_frames`): `SLOTS` x `SLOT_BYTES` (256 KiB) in one allocation,
-/// plus one 16 KiB VM page of alignment slack (16 KiB aligned).
+/// The arena's packed staging slots, allocated with it (only with
+/// `wire_frames`): `SLOTS` x `SLOT_BYTES` (256 KiB) in one allocation, plus
+/// one 16 KiB VM page of alignment slack (16 KiB aligned).
 const STAGING: i64 = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as i64 + (16 << 10);
 /// What the two runs may differ by beyond the arena: the arena's own small
 /// structures (its spare pools' shards, a slab directory) and noise.
@@ -259,7 +258,7 @@ fn fill(sim: SimFs, wire: bool) -> Run {
     .expect("fill thread")
 }
 
-/// Slice 054 (§10, rulings R1, R2 and 5): see the module notes.
+/// See the module notes.
 #[test]
 fn arena_heap_tracks_the_frames_in_use_through_a_fill() {
     let off = fill(build(), false);
@@ -335,7 +334,7 @@ fn arena_heap_tracks_the_frames_in_use_through_a_fill() {
     );
 
     // The arena hands out the frames, and its slabs hold them, with at
-    // most one slab beyond what they fill (ruling R1).
+    // most one slab beyond what they fill.
     assert!(
         st.arena_frames > 0 && st.fallbacks == 0,
         "premise: the wired run's frames all come from its arena: {st:?}"

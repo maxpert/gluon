@@ -1,4 +1,4 @@
-//! Slice 026, acceptance 2: no deletion on doubt (DUR-2, decision Q5).
+//! An open deletes no table that it cannot prove dead.
 //!
 //! At open, an unreferenced table is deleted only when a `RemoveTable` edit
 //! of the recovered manifest names it. Every other unreferenced table is
@@ -13,7 +13,7 @@
 //!
 //! The cases:
 //!
-//! - **Ruling 11.** A destroyed manifest tail (zeroed, overwritten with
+//! - **A destroyed manifest tail.** A manifest tail (zeroed, overwritten with
 //!   random bytes, truncated at or inside a record, or every frame of the
 //!   last records zeroed) after synced `AddTable` edits reads as a torn
 //!   tail. The tables only the destroyed edits named must end up in
@@ -23,7 +23,7 @@
 //!   segments are skipped, as if every delete were deferred, so that any
 //!   suffix of the manifest's edits can be destroyed and the store still
 //!   opens from the WAL. When the WAL behind destroyed edits is gone, open
-//!   fails with `Corruption` and moves nothing (a guard; green on main).
+//!   fails with `Corruption` and moves nothing (a guard).
 //! - **After the edit.** A compaction cut between its manifest sync and its
 //!   input deletes: the inputs are named by `RemoveTable`, so they are
 //!   deleted, not moved.
@@ -42,38 +42,36 @@
 //! cuts), `GLUON_CRASH_SEED=n` replays one.
 //! Every failure names its seed.
 //!
-//! Slice 030 knobs for the seeded harness (`GLUON_AUDIT_KNOBS`, see
-//! `tests/audit_util/mod.rs`), off by default: `tears` sets the model knobs
-//! on its `SimFs` (G5, G6, G9), and `open-cut` draws a reopen's cut from
-//! the whole open, measured on a fork (G1), instead of its first 60 ops.
-//! `faults` and `rot` are not wired into this harness (its `check_open`
-//! oracle has no notion of an injected error); `crash.rs` and
-//! `table_cache_crash.rs` carry them. Nor is `full` (slice 032), for the
-//! same reason: an open that runs out of space is an injected error to
-//! `check_open`; `full_disk_*` and `crash.rs` cover it, including the
-//! `lost/` copy on a full disk.
+//! Knobs for the seeded harness (`GLUON_AUDIT_KNOBS`, see
+//! `tests/audit_util/mod.rs`), off by default:
 //!
-//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
-//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
-//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
-//! v2 synced-length watermark tells such a tail from damage by proof.
+//! - `tears` sets the model knobs on its `SimFs`;
+//! - `open-cut` draws a reopen's cut from the whole open, measured on a fork,
+//!   instead of its first 60 ops;
+//! - `reorder` (the open's renames into `lost/` and its manifest install may
+//!   survive a power loss out of order), `stale` and `torn-sector` are
+//!   honoured through the harness's `SimFs`;
+//! - `faults`, `rot` and `full` are not honoured: the `check_open` oracle has
+//!   no notion of an injected error, and an open that runs out of space is
+//!   one. `crash.rs` and `table_cache_crash.rs` carry `faults` and `rot`;
+//!   `full_disk_*` and `crash.rs` cover a full disk, including the `lost/`
+//!   copy on it;
+//! - `evict` is not honoured: no sync fails in this suite, so a process image
+//!   never holds a lost write to evict (its firing counter stays 0).
 //!
-//! Slice 031 knobs, honoured by the seeded harness through its `SimFs`:
-//! `reorder` (G3: the open's renames into `lost/` and its manifest install
-//! may survive a power loss out of order), `stale` (G4) and `torn-sector`
-//! (G14). Not honoured: `evict` (G7): no sync fails in this suite, so a
-//! process image never holds a lost write to evict (its firing counter stays
-//! 0).
+//! Every reopen is paranoid, the store's default, and a refusal of a torn or
+//! stale unsynced WAL tail fails the seed: the records' `synced_end` tells
+//! such a tail from damage.
 //!
-//! Readings these tests rely on (see the slice report):
+//! What the checks rely on:
 //! - The recovered manifest is the one `CURRENT` names, up to its torn tail.
 //!   A table whose `RemoveTable` edit sits in an older manifest (an open
 //!   crashed after installing its new manifest and before its deletes) is
 //!   not provably dead for the next open, so it goes to `lost+found`; the
 //!   global checks allow either outcome for such a table, but never its
 //!   loss.
-//! - Rule (b) ("a table the same open has just rebuilt itself") never
-//!   applies: open builds no table today.
+//! - Open builds no table, so it never has a table of its own making to
+//!   delete.
 //! - `Db::lost_found` lists the file names moved by the open that returned
 //!   the `Db`, ascending.
 
@@ -103,7 +101,7 @@ fn dir() -> &'static Path {
 
 fn opts(mode: Background) -> Options {
     {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = Options::legacy_runs();
         o.memtable_bytes = 3 << 10;
         o.wal_segment_bytes = 2 << 10;
@@ -125,7 +123,7 @@ fn opts(mode: Background) -> Options {
 /// compactions happen only when a test asks.
 fn quiet() -> Options {
     {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = opts(Background::Manual);
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 1 << 20;
@@ -203,7 +201,7 @@ impl Fs for KeepFs {
 // ---------------------------------------------------------------------------
 // Destroying a manifest tail
 
-/// How a manifest tail is destroyed (ruling 11's shapes).
+/// How a manifest tail is destroyed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Damage {
     /// Every byte from the first destroyed record to the end is zero.
@@ -226,10 +224,9 @@ const DAMAGES: [Damage; 5] = [
     Damage::ZeroFrames,
 ];
 
-/// Destroys the current manifest from accepted record `from` (at least 1:
-/// the snapshot record stays) to the end, durably. Asserts that recovery
-/// reads it as a torn tail, i.e. that this is ruling 11's case, and returns
-/// the destroyed records' payloads.
+/// Destroys the current manifest from accepted record `from` (at least 1: the
+/// snapshot record stays) to the end, durably. Asserts that recovery reads it
+/// as a torn tail, and returns the destroyed records' payloads.
 fn destroy_tail(fs: &Arc<dyn Fs>, from: usize, how: Damage, rng: &mut SimRng) -> Vec<Vec<u8>> {
     let path = current_manifest(&**fs, dir());
     let mut b = fs.read_all(&path).unwrap();
@@ -257,7 +254,7 @@ fn destroy_tail(fs: &Arc<dyn Fs>, from: usize, how: Damage, rng: &mut SimRng) ->
     let got = accepted_records(&b);
     assert_eq!(got.len(), from, "{how:?}: records left after the damage");
     if let Err(e) = recover(fs, dir()) {
-        panic!("{how:?}: ruling 11: recovery must read a torn tail: {e}");
+        panic!("{how:?}: recovery must read a torn tail: {e}");
     }
     recs[from..].iter().map(|r| r.payload.clone()).collect()
 }
@@ -394,8 +391,7 @@ fn moves_are_durable_when_open_returns() {
 
 /// A file already in `lost+found` is never deleted, changed or opened as a
 /// table, even when its name is a table name that the version does not
-/// reference and its bytes are not a table. (Green on main: step 9 does not
-/// look into subdirectories.)
+/// reference and its bytes are not a table.
 #[test]
 fn guard_lost_found_content_is_never_touched() {
     let sim = SimFs::new();
@@ -620,12 +616,11 @@ fn compaction_cut_after_its_edit_deletes_the_inputs() {
     );
 }
 
-/// The table appends of the compaction that `compact()` runs over the
-/// store `build_l0(_, rng, 3, with_l1)` builds, counted on a dry run over a
-/// fresh `SimFs` (the build and the compaction are deterministic in
-/// `Manual` mode). Slice 040: a table v2 output is whole 4 KiB pages, one
-/// append each, so a small output makes as few as four appends; a fixed
-/// range of k (v1: 0..6, many small blocks) could miss the output.
+/// The table appends of the compaction that `compact()` runs over the store
+/// `build_l0(_, rng, 3, with_l1)` builds, counted on a dry run over a fresh
+/// `SimFs` (the build and the compaction are deterministic in `Manual` mode).
+/// A table is whole 4 KiB pages, one append each, so a small output makes as
+/// few as four appends; a fixed range of cut points could miss the output.
 fn output_appends(rng: &SimRng, with_l1: bool) -> u64 {
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
@@ -736,11 +731,11 @@ fn compaction_cut_before_its_edit_moves_the_outputs() {
     );
 }
 
-/// Ruling 11 with a real crash: a flush is cut after its edit is synced and
-/// before its WAL deletes, then the manifest tail holding that edit is
-/// destroyed. Recovery reads a torn tail, so the version lacks the flushed
-/// table; open moves it to `lost+found` byte-identical, and the store reads
-/// every write from the WAL.
+/// A destroyed manifest tail with a real crash: a flush is cut after its edit
+/// is synced and before its WAL deletes, then the manifest tail holding that
+/// edit is destroyed. Recovery reads a torn tail, so the version lacks the
+/// flushed table; open moves it to `lost+found` byte-identical, and the store
+/// reads every write from the WAL.
 #[test]
 fn flush_edit_lost_to_tail_damage_moves_its_table() {
     for_each_seed(
@@ -814,7 +809,7 @@ fn flush_edit_lost_to_tail_damage_moves_its_table() {
 /// When the WAL behind destroyed edits is gone (a flush's edit destroyed
 /// after its WAL segments were deleted), the floor segment is missing:
 /// open fails with `Corruption` and changes nothing, neither deleting nor
-/// moving any table. (Green on main.)
+/// moving any table.
 #[test]
 fn guard_destroyed_tail_without_its_wal_fails_open_and_moves_nothing() {
     for how in DAMAGES {
@@ -1005,7 +1000,7 @@ impl Run {
                 };
                 img.cut_power_after(n);
             }
-            // Slice 033: paranoid, with no WAL v1 tail tolerance.
+            // Paranoid, with no tolerance for a refused torn tail.
             let r = Db::open(
                 Arc::clone(&fs),
                 dir(),
@@ -1020,8 +1015,8 @@ impl Run {
                     let lf = lost_found_files(&*fs, dir());
                     let t = tables(&*fs, dir());
                     for (n, b) in must_keep {
-                        // Slice 030 (F6): or deleted, when lost+found holds
-                        // a copy of it under another name (`check_open`).
+                        // Or deleted, when lost+found holds a copy of it under
+                        // another name (`check_open`).
                         assert!(
                             lf.get(n) == Some(b)
                                 || lf.iter().any(|(m, x)| m != n && same_table_bytes(x, b)),
@@ -1181,7 +1176,7 @@ fn lost_found_crash_cycles() {
     });
     let s = seen.into_inner().unwrap_or_else(|e| e.into_inner());
     eprintln!("lost_found_crash_cycles: {s:?}",);
-    // Slice 031 (review L5): what the new knobs changed.
+    // What the knobs changed.
     eprintln!(
         "store_safety_lost_found: knob firings: {}",
         audit_util::knob_firings()

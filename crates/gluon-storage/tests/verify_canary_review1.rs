@@ -1,5 +1,4 @@
-//! Slice 059 review 1, L2 (§8):
-//! **planted-bug canaries** for the I/O class and the charges, in the
+//! **Planted-bug canaries** for the I/O class and the charges, in the
 //! pattern of `tests/verify_canary.rs`. Each planted bug
 //! (`gluon_storage::verify::canary::Canary`) must fail its named test
 //! (`verify_mem_util/named.rs`), and each named test must pass with

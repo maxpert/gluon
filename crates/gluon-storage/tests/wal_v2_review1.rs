@@ -1,6 +1,5 @@
-//! Slice 033 (WAL v2), review round 1, finding M1: a stale record from an
-//! older inode must not prove damage in an unsynced tail
-//! ("Review round 1 amendment").
+//! A stale record from an older inode must not prove damage in an unsynced
+//! tail.
 //!
 //! The shape: a power loss leaves a gap in the tail of segment X (a lost
 //! write before kept ones). Recovery stops at the gap, and the seal
@@ -9,12 +8,11 @@
 //! unsynced records are lost in a second power loss, and with stale reads
 //! (ext4 `data=writeback`, `SimFs::set_stale_reads`) the dropped region
 //! reads back as the old inode's bytes: valid records of X, whose
-//! `synced_end` lies past the new segment's first bad record. Before the
-//! amendment they counted as proof that synced bytes were damaged, and the
-//! paranoid open refused a torn tail. Each record is now bound to its
-//! segment by seed (`SEED_WAL_HEAD ^ N`, `SEED_WAL ^ N`, N the segment's
-//! number from its file name), so X's records (segment 1) never verify in
-//! segment 2.
+//! `synced_end` lies past the new segment's first bad record. Were they taken
+//! as proof that synced bytes were damaged, the paranoid open would refuse a
+//! torn tail. Each record is bound to its segment by seed (`SEED_WAL_HEAD ^
+//! N`, `SEED_WAL ^ N`, N the segment's number from its file name), so X's
+//! records (segment 1) never verify in segment 2.
 //!
 //! Two tests: one through `Db` (two power losses, paranoid opens) and one
 //! at the WAL API (`find_chain`, `Chain::tail_damaged`, `recover`).
@@ -75,12 +73,11 @@ fn missing_synced(db: &Db) -> Option<String> {
     })
 }
 
-/// M1 through `Db`, default options with `paranoid_checks` on and stale
+/// Through `Db`, default options with `paranoid_checks` on and stale
 /// reads on: 10 sync-acked puts and 50 unsynced ones, a power loss and a
 /// reopen; 50 more unsynced puts, a power loss and a reopen. Neither
 /// reopen may refuse (no write after the last sync is proven synced), and
-/// both serve every synced write. Before the amendment the second reopen
-/// refused in 227 of 300 seeds.
+/// both serve every synced write.
 #[test]
 fn m1_stale_records_of_an_older_inode_never_refuse_a_reopen() {
     let mut failures = Vec::new();
@@ -153,7 +150,7 @@ fn body(tag: u8, i: u64) -> Vec<u8> {
     b
 }
 
-/// M1 at the WAL API. The old tail X (segment 1): records 1..=10 synced,
+/// At the WAL API. The old tail X (segment 1): records 1..=10 synced,
 /// then 11..=60 handed to the OS; a power loss dropped record 11 but kept
 /// the later ones (a gap: record 11's bytes zeroed). Recovery stops at 11,
 /// the seal replaces X's inode (which goes to the graveyard with records
@@ -162,8 +159,7 @@ fn body(tag: u8, i: u64) -> Vec<u8> {
 /// reads, the dropped region may read as X's bytes. No sync ever covered a
 /// record of segment 2, so whenever it is the tail, `tail_damaged` is
 /// false; and recovery returns records 1..=10, then only a prefix of
-/// segment 2's own records (never one of X's). Before the amendment, 395
-/// of 400 seeds read as damaged.
+/// segment 2's own records (never one of X's).
 #[test]
 fn m1_stale_records_of_an_older_inode_prove_nothing_at_the_wal_api() {
     let dir = Path::new("/db");

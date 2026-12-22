@@ -1,14 +1,12 @@
-//! Slice 002, review round 1 regression tests (items 12 to 16 of
-//! slice 002).
+//! The older table format: where blocks are cut, and hostile blocks.
 //!
-//! - Item 12: exact cut rule; `cp_len` cap at 65,535, with a golden. Since
-//!   slice 033 (1 KiB keys engine-wide) the cap is a crafted table, which
-//!   the reader must reject as `Corruption`.
-//! - Item 13 + 14: hostile blocks whose frame checksum is recomputed, so only
-//!   the structural checks can catch them.
-//! - Item 16: guardrails G1 (filter density from the `GF1` header) and G2
-//!   (zero bytes after the value heap are accepted, anything else is not).
-//! - Tie-run sweep (ported from the lookup reviewer's scratch tests).
+//! - The exact block cut rule, and a crafted table whose keys are past the
+//!   1,024-byte limit, which the reader must reject as `Corruption`.
+//! - Hostile blocks whose frame checksum is recomputed, so only the structural
+//!   checks can catch them.
+//! - Guardrails: the filter density comes from the `GF1` header, and zero
+//!   bytes after the value heap are accepted, anything else is not.
+//! - A sweep of runs of tied heads.
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -252,7 +250,7 @@ const HEADS: usize = 0x80;
 const KEND: usize = 0x80 + 0x50;
 const KINDS: usize = 0x80 + 0x70;
 
-// ───────────────────── item 12: exact cut rule ─────────────────────
+// ───────────────────── exact cut rule ─────────────────────
 
 /// Sizes of the data blocks of a table: (entries, payload length).
 fn data_blocks(fs: &Arc<dyn Fs>, path: &Path) -> Vec<(usize, usize)> {
@@ -330,16 +328,14 @@ fn item12_cut_rule_is_exact() {
     }
 }
 
-// ───────────────────── item 12: cp_len cap ─────────────────────
+// ───────────────────── cp_len cap ─────────────────────
 //
-// Slice 033 (ruling on the engine-wide key limit): keys are at
-// most 1,024 bytes everywhere, the table layer included. The builder
-// refuses a longer key, so the cp_len cap (65,535, reached only by a key
-// longer than that) is no longer reachable through it. The cap scenario
-// moved to a crafted table: hand-built bytes (below, pinned as written by
-// the slice 002 builder when 64 KiB keys were legal) whose only defect is
-// a key past the limit. The reader must reject it with `Corruption`, never
-// panic.
+// Keys are at most 1,024 bytes everywhere, the table layer included. The
+// builder refuses a longer key, so the cp_len cap (65,535, reached only by a
+// key longer than that) is not reachable through it. These tables are
+// hand-built bytes (below, written by a builder that allowed 64 KiB keys)
+// whose only defect is a key past the limit. The reader must reject them with
+// `Corruption`, never panic.
 
 /// A piece of a crafted file: hex bytes, or a run of one byte.
 enum Piece {
@@ -374,9 +370,8 @@ fn cp_cap_entries() -> Vec<Entry> {
     vec![val(&k, 9, b"x"), tomb(&k, 8), val(&k, 7, b"yy")]
 }
 
-/// XXH3-64 (seed 0) of table 77's data block payload. Pinned from the
-/// slice 002 implementation; the fields it depends on are asserted by
-/// hand below.
+/// XXH3-64 (seed 0) of table 77's data block payload. The fields it depends on
+/// are asserted by hand below.
 const CP_CAP_GOLDEN: u64 = 17967044564330802880;
 
 /// Every frame checksum and the footer checksum of `file` verify, and the
@@ -508,7 +503,7 @@ fn item12_cp_len_cap_crafted_table_is_well_formed() {
     assert_eq!(file[ks..ke], [b'k'; 1025][..], "table 78 index key");
 }
 
-/// Slice 033: the reader rejects a table holding a key past the 1,024-byte
+/// The reader rejects a table holding a key past the 1,024-byte
 /// limit with `Corruption`, never a panic: the cp_len-capped table 77
 /// (65,536-byte keys) and table 78 (one key one byte past the limit).
 #[test]
@@ -528,7 +523,7 @@ fn item12_a_crafted_table_with_a_key_past_the_limit_is_corruption() {
     );
 }
 
-/// Slice 033: the table builder refuses a key past 1,024 bytes with
+/// The table builder refuses a key past 1,024 bytes with
 /// `InvalidArgument` (`FF` and `00` keys alike) and accepts one of 1,024,
 /// which round-trips.
 #[test]
@@ -549,7 +544,7 @@ fn item12_builder_refuses_a_key_past_the_limit() {
     assert_eq!(read_all(&t).unwrap(), es, "1,024-byte keys round-trip");
 }
 
-// ───────────────────── items 13 + 14: hostile blocks ─────────────────────
+// ───────────────────── hostile blocks ─────────────────────
 
 #[test]
 fn item14_seq_delta_above_span() {
@@ -673,7 +668,7 @@ fn item14_index_out_of_order() {
     expect_err(&file, &es, "index with a repeated internal key");
 }
 
-// ───────────────────── item 16: guardrails ─────────────────────
+// ───────────────────── guardrails ─────────────────────
 
 #[test]
 fn item16_g1_filter_density_is_a_builder_option() {
@@ -740,7 +735,7 @@ fn item16_g2_zero_tail_after_value_heap_is_accepted() {
     }
 }
 
-// ───────────────────── tie-run sweep (ported) ─────────────────────
+// ───────────────────── tie-run sweep ─────────────────────
 
 fn sweep_probes(es: &[Entry], extra: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut p: BTreeSet<Vec<u8>> = extra.iter().cloned().collect();
@@ -887,7 +882,7 @@ fn version_runs_at_group_edges() {
     }
 }
 
-// ───────────────────── review round 2 ─────────────────────
+// ───────────────────── flags that disagree with the entries ─────────────────────
 
 /// `get` on a forged block must be `Err(Corruption)` on every kernel level.
 fn assert_block_get_corrupt(b: &[u8], key: &[u8], snapshot: Seq, ctx: &str) {
@@ -901,7 +896,7 @@ fn assert_block_get_corrupt(b: &[u8], key: &[u8], snapshot: Seq, ctx: &str) {
     }
 }
 
-/// Finding 1, case 1: `k@9`, `k@5` with `SAME_KEY` cleared on entry 1 and
+/// `k@9`, `k@5` with `SAME_KEY` cleared on entry 1 and
 /// `UNIQUE_KEYS` set, so the flags agree with the bits. `get(k, 6)` must not
 /// be a miss: the next entry carries the same key.
 #[test]
@@ -922,8 +917,8 @@ fn r2_unique_keys_on_repeated_keys_without_same_key_bit() {
     );
 }
 
-/// Finding 1, case 2: `a@9`, `a@5`, `a@3`, `b@1` with `SAME_KEY` cleared on
-/// entry 2. `get(a, 4)` must not stop at entry 2 and report a miss.
+/// `a@9`, `a@5`, `a@3`, `b@1` with `SAME_KEY` cleared on entry 2. `get(a, 4)`
+/// must not stop at entry 2 and report a miss.
 #[test]
 fn r2_same_key_bit_missing_ends_run_early() {
     let es = vec![
@@ -940,7 +935,7 @@ fn r2_same_key_bit_missing_ends_run_early() {
     hostile_block(&es, "SAME_KEY missing on a repeated key", forge);
 }
 
-/// Finding 2: `SAME_KEY` on entry 0, in a block that really repeats a key
+/// `SAME_KEY` on entry 0, in a block that really repeats a key
 /// elsewhere, so `UNIQUE_KEYS` is clear and only the entry-0 rule applies.
 #[test]
 fn r2_same_key_on_entry_0_with_unique_keys_clear() {
@@ -952,7 +947,7 @@ fn r2_same_key_on_entry_0_with_unique_keys_clear() {
     assert!(BlockReader::parse(&b).is_err(), "parse must reject");
 }
 
-/// Finding 2: an unused kinds lane must be 0 (decision 1).
+/// An unused kinds lane must be 0.
 #[test]
 fn r2_unused_kinds_lane_rejected() {
     let es = vec![val(b"a", 10, b"1"), val(b"b", 5, b"2")];
@@ -967,9 +962,9 @@ fn r2_unused_kinds_lane_rejected() {
     }
 }
 
-// ───────────────────── crafted tables (item 12) ─────────────────────
+// ───────────────────── crafted tables ─────────────────────
 
-/// Table 77 (see [`cp_cap_entries`]), as the slice 002 builder wrote it.
+/// Table 77 (see [`cp_cap_entries`]), as a builder that allowed 64 KiB keys wrote it.
 const CP_CAP_TABLE: &[Piece] = &[
     Piece::Hex(
         "\

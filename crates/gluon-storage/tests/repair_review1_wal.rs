@@ -1,30 +1,31 @@
-//! Slice 059c review 1 (§9): the WAL.
+//! What repair does with damaged, unsynced and large WALs.
 //!
-//! - **H2** ([`a_damaged_segment_newer_than_the_tail_is_lost`]): 2,000
-//!   synced, acknowledged puts over segments of 64 KiB, then the newest
-//!   segment's header damaged, so recovery's tail is the segment before it
-//!   and the chain marks it damaged. Repair reports its bytes as lost
-//!   (`wal.bytes_lost` at least its bytes past the header), `lost()` is
-//!   true, and the segment is in `lost/` byte for byte. Its records are
-//!   not salvaged in this slice: the puts that survive are a prefix.
-//! - **L2** ([`an_unsynced_tail_is_sealed_before_the_commit`]): acknowledged
-//!   writes, then a write whose WAL sync fails (fsyncgate: its bytes stay
-//!   readable but no later sync persists them), then a process crash.
-//!   Repair of that image reads the failed write's record as recovery does;
-//!   a power cut just before `CURRENT.tmp` is created (before the commit,
-//!   after the new WAL segment that continues the old tail), then a power
-//!   loss. The old store must still open: repair must make the old tail
-//!   durable the engine's way (`wal::seal_recovered`, wal.rs decision 14:
-//!   rewrite it into a fresh file), not with a `sync_file` that a failed
-//!   sync made a no-op for those bytes.
-//! - **M4, the accepted part** ([`wal_range_tombstones_count_in_the_budget`]):
-//!   a store whose live WAL holds 3,000 range tombstones with bounds of
-//!   1 KiB each (over 6 MB of bounds) and one small table. Repaired with
-//!   options whose background share fits the cursors many times over but
-//!   not the WAL's range tombstones, repair returns `OverBudget` and
-//!   writes nothing; with a share well above both, it repairs.
+//! - **A damaged segment above the tail**
+//!   ([`a_damaged_segment_newer_than_the_tail_is_lost`]): 2,000 synced,
+//!   acknowledged puts over segments of 64 KiB, then the newest segment's
+//!   header damaged, so recovery's tail is the segment before it and the chain
+//!   marks it damaged. Repair reports its bytes as lost (`wal.bytes_lost` at
+//!   least its bytes past the header), `lost()` is true, and the segment is in
+//!   `lost/` byte for byte. Repair does not salvage its records: the puts that
+//!   survive are a prefix.
+//! - **An unsynced tail** ([`an_unsynced_tail_is_sealed_before_the_commit`]):
+//!   acknowledged writes, then a write whose WAL sync fails (its bytes stay
+//!   readable but no later sync persists them), then a process crash. Repair
+//!   of that image reads the failed write's record as recovery does; a power
+//!   cut just before `CURRENT.tmp` is created (before the commit, after the
+//!   new WAL segment that continues the old tail), then a power loss. The old
+//!   store must still open: repair must make the old tail durable the engine's
+//!   way (`wal::seal_recovered`: rewrite it into a fresh file), not with a
+//!   `sync_file` that a failed sync made a no-op for those bytes.
+//! - **The WAL's range tombstones**
+//!   ([`wal_range_tombstones_count_in_the_budget`]): a store whose live WAL
+//!   holds 3,000 range tombstones with bounds of 1 KiB each (over 6 MB of
+//!   bounds) and one small table. Repaired with options whose background share
+//!   fits the cursors many times over but not the WAL's range tombstones,
+//!   repair returns `OverBudget` and writes nothing; with a share well above
+//!   both, it repairs.
 //!
-//! Seeds (L2's power-loss images): `GLUON_CRASH_SEEDS` (default 4),
+//! Seeds (the power-loss images): `GLUON_CRASH_SEEDS` (default 4),
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed.
 
 mod audit_util;
@@ -62,7 +63,7 @@ fn reads_model(db: &Db, ctx: &str) {
     );
 }
 
-// ───────────────────────────── H2 ─────────────────────────────
+// ───────────────────────────── a damaged segment above the tail ─────────────────────────────
 
 fn zz(i: u64) -> Vec<u8> {
     format!("zz{i:08}").into_bytes()
@@ -118,8 +119,8 @@ fn a_damaged_segment_newer_than_the_tail_is_lost() {
     let floor = clean.len() as u64 - 64;
     assert!(
         r.wal.bytes_lost >= floor,
-        "{show}: wal.bytes_lost {} below the damaged segment's {floor} B past its header (§9 \
-         H2)",
+        "{show}: wal.bytes_lost {} below the damaged segment's {floor} B past its header (all \
+         of them are lost)",
         r.wal.bytes_lost
     );
     assert!(
@@ -159,7 +160,7 @@ fn a_damaged_segment_newer_than_the_tail_is_lost() {
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
 
-// ───────────────────────────── L2 ─────────────────────────────
+// ───────────────────────────── the old tail made durable ─────────────────────────────
 
 #[test]
 fn an_unsynced_tail_is_sealed_before_the_commit() {
@@ -230,7 +231,7 @@ fn an_unsynced_tail_is_sealed_before_the_commit() {
             let after = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(seed ^ 0x059C_0203));
             let db = Db::open(arc(&after), dir(), opts()).unwrap_or_else(|e| {
                 panic!(
-                    "{ctx}: the old store does not open: {e} (§9 L2: the old tail must be made \
+                    "{ctx}: the old store does not open: {e} (the old tail must be made \
                      durable with wal::seal_recovered before a segment builds on it)"
                 )
             });
@@ -256,7 +257,7 @@ fn an_unsynced_tail_is_sealed_before_the_commit() {
     );
 }
 
-// ───────────────────────────── M4 ─────────────────────────────
+// ───────────────────────────── the WAL's range tombstones ─────────────────────────────
 
 const RANGES: u64 = 3_000;
 const BOUND: usize = 1_024;
@@ -345,7 +346,7 @@ fn wal_range_tombstones_count_in_the_budget() {
     match repair(arc(&fs), dir(), &RepairOptions::new(small)) {
         Err(Error::OverBudget(_)) => {}
         other => panic!(
-            "{ctx}: want OverBudget (§9 M4: the WAL's range tombstones count), got {:?}",
+            "{ctx}: want OverBudget (the WAL's range tombstones count), got {:?}",
             other.map(|r| (r.wal, r.output_tables))
         ),
     }

@@ -1,20 +1,20 @@
-//! Slice 026, review 1 regressions.
+//! What an open moves to `lost/`, what it deletes, and in which order.
 //!
-//! - **F1.** Unreferenced tables go to `<dir>/lost/`. A plain
-//!   `lost+found` in the store directory (an ext4 mount root has one, owned
-//!   by root with mode 0700) is never listed, read or changed: open succeeds
-//!   with it unreadable, with or without a stray table to move.
-//! - **F2.** The tables a `RemoveTable` edit of the recovered manifest names
-//!   are deleted, and an open that dies deleting them leaves them in place
-//!   for the next open, which never loses them. Slice 030 (durability audit
-//!   F1) moved the deletes after step 8: they now follow the install of the
-//!   new manifest (`CURRENT` renamed, directory synced), and a directory
-//!   sync follows them.
-//! - **F3/F4.** The exact operation sequence of a move: create the
-//!   `lost/` directory, `sync_dir(dir)`, per table `sync_file` then
-//!   `rename`, `sync_dir(lost)`, `sync_dir(dir)`.
-//! - **F5.** Table numbers in `lost/` at or above `u64::MAX / 2` do not
-//!   count toward `next_file`: they stay inert instead of overflowing the
+//! - **`lost+found` is not the store's.** Unreferenced tables go to
+//!   `<dir>/lost/`. A plain `lost+found` in the store directory (an ext4 mount
+//!   root has one, owned by root with mode 0700) is never listed, read or
+//!   changed: open succeeds with it unreadable, with or without a stray table
+//!   to move.
+//! - **Provably dead tables.** The tables a `RemoveTable` edit of the
+//!   recovered manifest names are deleted, and an open that dies deleting them
+//!   leaves them in place for the next open, which never loses them. The
+//!   deletes follow the install of the new manifest (`CURRENT` renamed,
+//!   directory synced), and a directory sync follows them.
+//! - **The exact operation sequence of a move:** create the `lost/` directory,
+//!   `sync_dir(dir)`, per table `sync_file` then `rename`, `sync_dir(lost)`,
+//!   `sync_dir(dir)`.
+//! - **Huge numbers.** Table numbers in `lost/` at or above `u64::MAX / 2` do
+//!   not count toward `next_file`: they stay inert instead of overflowing the
 //!   counter and blocking every open.
 
 mod store_safety_util;
@@ -32,7 +32,7 @@ use store_safety_util::*;
 
 fn opts() -> Options {
     {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = Options::legacy_runs();
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 1 << 20;
@@ -173,7 +173,7 @@ fn build(fs: &Arc<dyn Fs>, d: &Path, seed: u64) -> Model {
 }
 
 // ---------------------------------------------------------------------------
-// F1: a plain lost+found is never touched
+// A plain lost+found is never touched
 
 #[cfg(unix)]
 fn plain_lost_found_untouched(stray: bool) {
@@ -242,11 +242,11 @@ fn plain_lost_found_is_never_touched_with_a_stray_std() {
 }
 
 // ---------------------------------------------------------------------------
-// F2: the RemoveTable proof survives an open that dies deleting
+// The RemoveTable proof survives an open that dies deleting
 
-/// The reviewer's repro: three L0 tables compacted while input removals
-/// are skipped; a reopen with every remove failing; then a normal reopen.
-/// The inputs are deleted, not moved to `lost/`.
+/// Three L0 tables compacted while input removals are skipped; a reopen with
+/// every remove failing; then a normal reopen. The inputs are deleted, not
+/// moved to `lost/`.
 #[test]
 fn remove_table_proof_survives_an_open_that_dies_deleting() {
     let sim = SimFs::new();
@@ -306,9 +306,8 @@ fn remove_table_proof_survives_an_open_that_dies_deleting() {
 }
 
 /// The deletes of provably dead tables come only after the new manifest is
-/// installed: `CURRENT` renamed, then `sync_dir(dir)`, then the removes,
-/// then another `sync_dir(dir)`. Slice 030 (durability audit F1) reversed
-/// slice 026's order, which deleted them before the new manifest.
+/// installed: `CURRENT` renamed, then `sync_dir(dir)`, then the removes, then
+/// another `sync_dir(dir)`.
 #[test]
 fn dead_tables_are_deleted_after_the_new_manifest() {
     let sim = SimFs::new();
@@ -355,7 +354,7 @@ fn dead_tables_are_deleted_after_the_new_manifest() {
 }
 
 // ---------------------------------------------------------------------------
-// F3/F4: the exact sequence of a move
+// The exact sequence of a move
 
 fn quiet_ops(log: &Log) -> Vec<(&'static str, PathBuf, Option<PathBuf>)> {
     log.iter()
@@ -425,7 +424,7 @@ fn a_move_is_exactly_create_sync_then_file_sync_rename_then_both_syncs() {
 }
 
 // ---------------------------------------------------------------------------
-// F5: huge numbers in lost/ are inert
+// Huge numbers in lost/ are inert
 
 fn huge_numbers_inert(fs: Arc<dyn Fs>, d: &Path, ctx: &str) {
     let mut m = build(&fs, d, 0x26_9400);

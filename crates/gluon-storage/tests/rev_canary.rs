@@ -1,8 +1,7 @@
-//! Slice 048b, acceptance §4.8: **canaries**. Each planted bug must fail a
-//! named test. Compiled only with the cfg `gluon_canary`; a planted bug
-//! applies to the planting thread (every scenario here runs its engine
-//! work on that thread: `Background::Inline`, or the table level
-//! directly):
+//! **Canaries** for reverse iteration. Each planted bug must fail a named
+//! test. Compiled only with the cfg `gluon_canary`; a planted bug applies to
+//! the planting thread (every scenario here runs its engine work on that
+//! thread: `Background::Inline`, or the table level directly):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \

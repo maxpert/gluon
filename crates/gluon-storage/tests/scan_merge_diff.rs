@@ -1,18 +1,15 @@
-//! Slice 019, acceptance 1 and 3:
-//! the scan merge against a copy of the `MergingIter`/`scan` it replaces,
-//! at every SIMD level this CPU has.
+//! The scan merge against a simple reference merge, at every SIMD level this
+//! CPU has.
 //!
-//! - **Oracle.** `OracleMerge` and `oracle_scan` below are a copy of
-//!   `iter::MergingIter` and `iter::scan` as of `76f9e82`: a linear pass
-//!   over the heads with `cmp_internal`, the earlier source winning a tie,
-//!   and the per-user-key `done` filter. They run over the entries the test
-//!   put into each source, so they do not depend on the cursor API the
-//!   slice changes. A naive `BTreeMap` model checks the oracle itself.
-//! - **Under test.** `gluon_storage::testing::scan_sources`, the slice's
-//!   hook: the engine's scan over explicit sources (memtables, L0 tables
-//!   and levels of non-overlapping tables), with the merge's comparisons
-//!   made through a chosen `Kernels`. The tables are opened with the same
-//!   kernels (`Table::open_with_kernels`).
+//! - **Oracle.** `OracleMerge` and `oracle_scan` below: a linear pass over the
+//!   heads with `cmp_internal`, the earlier source winning a tie, and a
+//!   per-user-key `done` filter. They run over the entries the test put into
+//!   each source, so they do not depend on the engine's cursors. A naive
+//!   `BTreeMap` model checks the oracle itself.
+//! - **Under test.** `gluon_storage::testing::scan_sources`: the engine's scan
+//!   over explicit sources (memtables, L0 tables and levels of non-overlapping
+//!   tables), with the merge's comparisons made through a chosen `Kernels`.
+//!   The tables are opened with the same kernels (`Table::open_with_kernels`).
 //! - **Inputs.** Random multi-source stores: 0-3 memtables (sometimes an
 //!   empty one, as `Db` always has), 0-3 L0 tables, 0-2 levels of 1-4
 //!   tables; overlapping keys with many versions and tombstones; block
@@ -42,9 +39,6 @@
 //! Seeds: `GLUON_SCAN_SEEDS=n` sets every seeded test's count;
 //! `GLUON_SCAN_SEED=n` replays one seed. A failure names its seed and the
 //! SIMD level.
-//!
-//! No golden-bytes or crash tests: the slice changes no persisted format
-//! and no durability path.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -758,8 +752,7 @@ fn differential(seed: u64, kernels: &'static Kernels) {
     }
 }
 
-/// Acceptance 1 and 3: random multi-source stores, every snapshot, at every
-/// SIMD level.
+/// Random multi-source stores, every snapshot, at every SIMD level.
 #[test]
 fn scan_matches_the_oracle_at_every_simd_level() {
     for_each_seed("scan_matches_the_oracle_at_every_simd_level", 24, |seed| {

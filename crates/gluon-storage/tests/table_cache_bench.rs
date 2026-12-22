@@ -1,16 +1,15 @@
-//! Slice 029, acceptance 4: speed unchanged when metadata fits
-//! (`#[ignore]`; a before/after hook, not a pass/fail check).
+//! Speed of cached gets when the metadata fits its share (`#[ignore]`; a
+//! before/after measurement, not a pass/fail check).
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test table_cache_bench -- --ignored --nocapture
-//! # and the cached point-read chain, as slice 024 measured it:
+//! # and the cached point-read chain:
 //! cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
 //! ```
 //!
-//! It uses only the `Db` API of the parent commit (no `max_open_files`,
-//! no table cache hooks), so this file and `tests/table_cache_util/`
-//! copied onto the parent commit give the "before" figures. Run both on the same machine, idle, and
-//! compare the medians.
+//! It uses no table cache hook and does not set `max_open_files`, so this file
+//! and `tests/table_cache_util/` copied onto another revision give figures to
+//! compare with. Run both on the same machine, idle, and compare the medians.
 //!
 //! The store is `get_chain_bench`'s: 1M keys of 16 bytes, 100-byte
 //! values, 4 KiB blocks, 64 MiB tables, loaded in key order and fully
@@ -19,9 +18,8 @@
 //! metadata share. Each cache size runs in its own child process: it opens
 //! the store with that block cache, warms it with a full scan, and times
 //! uniform random `Db::get` hits (`readrandom`), the median of 3 passes of
-//! `GLUON_TC_BENCH_GETS` gets (default 1,000,000). Cache sizes: 8 MiB and
-//! 256 MiB (acceptance 4's `readrandom`), and 2.5 GiB (every block
-//! cached, `get_chain_bench`'s setting).
+//! `GLUON_TC_BENCH_GETS` gets (default 1,000,000). Cache sizes: 8 MiB, 256 MiB
+//! and 2.5 GiB (every block cached, `get_chain_bench`'s setting).
 
 mod table_cache_util;
 

@@ -1,7 +1,6 @@
-//! Slice 054, acceptance 6 (canary), engine side: **each planted bug must
-//! fail a named test.** Compiled only with the cfg `gluon_canary`; a
-//! planted bug applies to the planting thread only, and the named tests
-//! carry it to the threads they spawn (`wired_util::on_threads`):
+//! **Each planted bug must fail a named test.** Compiled only with the cfg
+//! `gluon_canary`; a planted bug applies to the planting thread only, and the
+//! named tests carry it to the threads they spawn (`wired_util::on_threads`):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -15,8 +14,8 @@
 //! `gluon-sys` has no canary enum, so the canary is `page::Canary`'s; the
 //! engine plants it on its arena through the `gluon_canary`-only hook
 //! `gluon_sys::WiredFrames::plant_double_handout`, which `gluon-sys`'s own
-//! `tests/wired_frames_canary.rs` plants directly on acceptance 1's
-//! concurrency case.
+//! `tests/wired_frames_canary.rs` plants directly on the arena's concurrency
+//! test.
 
 #![cfg(gluon_canary)]
 

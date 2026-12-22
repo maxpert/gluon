@@ -1,15 +1,17 @@
-//! Slice 059 review 1 regression tests (§8), all but M1
-//! (`tests/verify_mem_wal.rs`) and L1 (`tests/verify_fsck_budget.rs`):
+//! What a verify charges, reads and reports, besides the WAL
+//! (`tests/verify_mem_wal.rs`) and `gluon-fsck`'s budget
+//! (`tests/verify_fsck_budget.rs`):
 //!
-//! - **M2:** a verify charges index level 0 as decoded (`Level0::memory_bytes`,
-//!   as `Table2::open` does) and the decoded range-delete `FragList`, not
-//!   twice the bytes of their pages. Keys that share a 1,000-byte prefix
-//!   make the decoded structures far larger than their pages.
-//! - **L2:** verify's reads are background I/O, and its charges are seen,
-//!   bounded and released (the named tests in
-//!   `verify_mem_util/named.rs`, which `tests/verify_canary_review1.rs`
-//!   plants bugs under).
-//! - **L3:** a listing error on `lost/` other than `NotFound` is a
+//! - **Decoded metadata:** a verify charges index level 0 as decoded
+//!   (`Level0::memory_bytes`, as `Table2::open` does) and the decoded
+//!   range-delete `FragList`, not twice the bytes of their pages. Keys that
+//!   share a 1,000-byte prefix make the decoded structures far larger than
+//!   their pages.
+//! - **I/O class and charges:** verify's reads are background I/O, and its
+//!   charges are seen, bounded and released (the named tests in
+//!   `verify_mem_util/named.rs`, which `tests/verify_canary_review1.rs` plants
+//!   bugs under).
+//! - **Listing errors:** a listing error on `lost/` other than `NotFound` is a
 //!   `Structure` problem naming the directory and the error; `NotFound`
 //!   (no `lost/`) is none.
 //!
@@ -34,7 +36,7 @@ use review1_named as named;
 use verify_mem_util::WatchFs;
 use verify_util::{arc, dir, fresh, open_rw, sim_tables};
 
-// ───────────────────────────── M2 ─────────────────────────────
+// ───────────────────────────── decoded metadata ─────────────────────────────
 
 /// The shared key prefix: 1,000 bytes.
 const PREFIX: usize = 1_000;
@@ -77,10 +79,10 @@ fn one_table(fill: impl FnOnce(&Db)) -> (SimFs, Arc<Db>, Arc<verify_mem_util::Wa
     (fs, db, watch)
 }
 
-/// M2: a table of 200,000 keys sharing a 1,000-byte prefix (8-byte
-/// values), so index level 0 outweighs the scratch plus twice the index
-/// pages: the test is red whether or not the scratch counts in the peak.
-/// Index level 0 holds each key page's last key whole: at least
+/// A table of 200,000 keys sharing a 1,000-byte prefix (8-byte values), so
+/// index level 0 outweighs the scratch plus twice the index pages: a verify
+/// that charges only the pages fails whether or not the scratch counts in the
+/// peak. Index level 0 holds each key page's last key whole: at least
 /// `key_pages × (1,008 + 22)` bytes (the key, and its `ends`, `seqs`,
 /// `pages`, `runs` and `fronts` columns), a lower bound of
 /// `Level0::memory_bytes()`. While the key pages are checked against it,
@@ -109,7 +111,7 @@ fn m2_index_level0_charged_as_decoded() {
     let meta_pages = u64::from(f.index_pages) + u64::from(f.rd.map_or(0, |r| r.pages));
     let (r, o) = watch.verify(&db);
     eprintln!(
-        "M2 level 0: {} key pages, {} index pages, {} pages in all; level 0 >= {level0_lb} B, \
+        "level 0: {} key pages, {} index pages, {} pages in all; level 0 >= {level0_lb} B, \
          2 x index pages = {} B; verify charge: base {} peak {} (delta {}), after {}",
         f.key_pages,
         f.index_pages,
@@ -139,13 +141,12 @@ fn m2_index_level0_charged_as_decoded() {
     assert_eq!(o.after, o.base, "verify released its charges");
 }
 
-/// M2 (a pin, green before the fix: the range-delete section stores its
-/// keys whole, so twice its pages already covers the decoded list): 4,000
-/// range deletes `[key(2i), key(2i + 1))`, keys sharing a 1,000-byte
-/// prefix, over an older table holding the keys `key(2i)` (so the flush
-/// keeps the tombstones). The decoded `FragList` of a table holds at least
-/// each fragment's start key whole, `fragments × 1,008` bytes, beside the
-/// scratch while that table is checked.
+/// The section stores its keys whole, so twice its pages already covers the
+/// decoded list; this pins the charge: 4,000 range deletes `[key(2i), key(2i +
+/// 1))`, keys sharing a 1,000-byte prefix, over an older table holding the
+/// keys `key(2i)` (so the flush keeps the tombstones). The decoded `FragList`
+/// of a table holds at least each fragment's start key whole, `fragments ×
+/// 1,008` bytes, beside the scratch while that table is checked.
 #[test]
 fn m2_range_del_frags_charged_as_decoded() {
     const K: u64 = 4_000;
@@ -188,7 +189,7 @@ fn m2_range_del_frags_charged_as_decoded() {
     let frags_lb = frags * (PREFIX as u64 + 8);
     let (r, o) = watch.verify(&db);
     eprintln!(
-        "M2 frags: {} tables; the largest section holds {frags} fragments in {pages} pages; \
+        "frags: {} tables; the largest section holds {frags} fragments in {pages} pages; \
          FragList >= {frags_lb} B, 2 x pages = {} B; verify charge: base {} peak {} (delta {}), \
          after {}",
         ts.len(),
@@ -211,7 +212,7 @@ fn m2_range_del_frags_charged_as_decoded() {
     assert_eq!(o.after, o.base, "verify released its charges");
 }
 
-// ───────────────────────────── L2 ─────────────────────────────
+// ───────────────────────────── I/O class and charges ─────────────────────────────
 
 #[test]
 fn l2_reads_are_background() {
@@ -223,13 +224,13 @@ fn l2_charge_observed() {
     named::charge_observed();
 }
 
-// ───────────────────────────── L3 ─────────────────────────────
+// ───────────────────────────── listing errors ─────────────────────────────
 
 fn is_lost(p: &Path) -> bool {
     p.file_name().is_some_and(|n| n == "lost")
 }
 
-/// L3: listing `lost/` fails with an error other than `NotFound`: one
+/// Listing `lost/` fails with an error other than `NotFound`: one
 /// `Structure` problem whose detail names the directory and the error.
 #[test]
 fn l3_lost_listing_error_is_structure() {
@@ -281,8 +282,7 @@ fn l3_lost_listing_error_is_structure() {
         .unwrap_or_else(|e| panic!("close after verify: {e}"));
 }
 
-/// L3's other half: `NotFound` on `lost/` (a store with no `lost/`) is
-/// not a problem.
+/// `NotFound` on `lost/` (a store with no `lost/`) is not a problem.
 #[test]
 fn l3_lost_not_found_is_clean() {
     let fs = fresh();

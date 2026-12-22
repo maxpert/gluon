@@ -1,5 +1,4 @@
-//! Slice 059c §4 tests 7 and 8:
-//! refusals and `dry_run`.
+//! Repair's refusals, and `dry_run`.
 //!
 //! - **Busy:** repair (and a dry run) of a store a `Db` holds open returns
 //!   `Error::Busy` (the same `LOCK` as `Db::open`) and changes nothing.
@@ -7,13 +6,13 @@
 //!   of about 60 run pages (values of 60,000 bytes), so the merge needs one
 //!   cursor per table, each holding a group. Repaired with options whose
 //!   background share (`budget::background_reserve`, the share repair is
-//!   charged to: see `repair_util`'s decisions) is under half the cursors'
+//!   charged to: see `repair_util`) is under half the cursors'
 //!   groups, repair returns `OverBudget` and writes nothing (every file's
 //!   name and bytes unchanged). The same store with a share well above the
 //!   need repairs (the control).
 //! - **Nothing to repair:** a directory with no table and no WAL returns
 //!   `Err` and creates no store file.
-//! - **dry_run** (test 8): on a damaged store, a clean store and a store
+//! - **dry_run**: on a damaged store, a clean store and a store
 //!   whose `CURRENT` is damaged, a dry run leaves every file's name and
 //!   bytes unchanged, and its report equals a real run's on an identical
 //!   copy, except `dry_run`.

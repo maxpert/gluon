@@ -1,9 +1,8 @@
-//! Slice 059 review 1, L2 (§8):
-//! the named tests (included by path, not a module of `verify_mem_util`).
-//! `tests/verify_review1.rs` runs each as a test;
-//! `tests/verify_canary_review1.rs` plants a bug in the checker
-//! (`gluon_storage::verify::canary`) and requires the named test to fail
-//! with it and pass without it.
+//! The named tests of a verify's I/O class and charges (included by path, not
+//! a module of `verify_mem_util`). `tests/verify_review1.rs` runs each as a
+//! test; `tests/verify_canary_review1.rs` plants a bug in the checker
+//! (`gluon_storage::verify::canary`) and requires the named test to fail with
+//! it and pass without it.
 //!
 //! Both run `verify` on the open fixture store (`verify_util::base`: L0
 //! and L1+ tables, value and run pages, range deletes, a live WAL) opened
@@ -37,7 +36,7 @@ fn fixture_verify() -> (gluon_storage::verify::VerifyReport, Observed, u64) {
     (r, o, largest_table)
 }
 
-/// L2 (I/O class): every read `verify` makes, of the tables and of the
+/// I/O class: every read `verify` makes, of the tables and of the
 /// WAL, runs in the background class (`fs::gate::with_class(Background,
 /// ..)`), none in the foreground class.
 pub fn reads_are_background() {
@@ -72,7 +71,7 @@ pub fn reads_are_background() {
     );
 }
 
-/// L2 (charges): the background charge seen during `verify` is above
+/// Charges: the background charge seen during `verify` is above
 /// what was charged before it by at least the scratch ([`SCRATCH_BYTES`],
 /// charged for the whole verify), and bounded: at most the scratch, plus
 /// the largest table file of the store (a bound on anything one table's

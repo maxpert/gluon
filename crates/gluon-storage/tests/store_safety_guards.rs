@@ -1,5 +1,4 @@
-//! Slice 026, acceptance 4: regression guards for the garbage rules the
-//! slice must not change. All green on main.
+//! What an open may delete or must leave alone, besides unreferenced tables:
 //!
 //! - Manifests other than the installed one are deleted at open, not
 //!   moved to `lost+found`.
@@ -10,8 +9,8 @@
 //! - A failed open (here: a referenced table is missing) deletes and moves
 //!   nothing, orphan tables included.
 //!
-//! Each runs over `SimFs` and `StdFs`. None calls `Db::lost_found` (a stub
-//! on main): each checks the directories instead.
+//! Each runs over `SimFs` and `StdFs`, and checks the directories, not
+//! `Db::lost_found`.
 
 mod store_safety_util;
 
@@ -26,7 +25,7 @@ use store_safety_util::*;
 
 fn opts() -> Options {
     {
-        // `Options` is `#[non_exhaustive]` (slice 028).
+        // `Options` is `#[non_exhaustive]`.
         let mut o = Options::legacy_runs();
         o.memtable_bytes = 3 << 10;
         o.wal_segment_bytes = 2 << 10;

@@ -1,12 +1,11 @@
-//! Slice 055 test helpers: the recorded YCSB C trace, the replay of the
-//! real `BlockCache` over a trace, and the cases that both
-//! `s3fifo_replay.rs` and `s3fifo_canary.rs` run.
+//! Shared helpers: the recorded YCSB C trace, the replay of the real
+//! `BlockCache` over a trace, and the cases that both `s3fifo_replay.rs` and
+//! `s3fifo_canary.rs` run.
 //!
 //! # The fixture `ycsb-c-1m-8m.gets`
 //!
-//! The block cache gets of the h2h YCSB C cell, recorded with
-//! `gluon-bench run --cache-trace` (slice 055's recorder) on `main`
-//! `59fcb35` + the recorder `5016f77`, and reduced to the gets alone:
+//! The block cache gets of a YCSB C benchmark run, recorded with `gluon-bench
+//! run --cache-trace` and reduced to the gets alone:
 //!
 //! ```sh
 //! gluon-bench load --dir s --keys 1000000 --key-size 16 --value-size 100 --seed 1 \
@@ -16,13 +15,12 @@
 //!   --cache-trace c.trace
 //! ```
 //!
-//! The record has 969,059 events, exactly as the 2026-12-16 baseline's, and
-//! `cache_replay` gives the same numbers on it: today 306,312 timed misses
-//! (equal to the run's `query_read_ops`, 0 replay mismatches), `s3fifo`
-//! 267,601 (-12.64%), `s3fifo-1` 268,300 (-12.41%). Every insert in it is a
-//! `Normal` insert after a missed get (a key page with no run), so the gets
-//! alone are the trace: the replay gets each key and inserts it `Normal`
-//! on a miss, as the engine does.
+//! The record has 969,059 events. `cache_replay` gives on it: CLOCK (the
+//! cache's policy when the trace was recorded) 306,312 timed misses, equal to
+//! the run's `query_read_ops`; `s3fifo` 267,601 (-12.64%); `s3fifo-1` 268,300
+//! (-12.41%). Every insert in it is a `Normal` insert after a missed get (a
+//! key page with no run), so the gets alone are the trace: the replay gets
+//! each key and inserts it `Normal` on a miss, as the engine does.
 //!
 //! Layout (little-endian): `b"g055gets"`; `u32` version 1; `u32` file
 //! count `n` (at most 2); `n` × `u64` table file numbers, ascending; `u32`
@@ -42,7 +40,7 @@ pub const YCSB_C: &[u8] = include_bytes!("ycsb-c-1m-8m.gets");
 /// XXH3-64 (seed 0) of [`YCSB_C`]: the fixture is the one calibrated.
 pub const YCSB_C_XXH3: u64 = 0xa361_880e_5027_e0be;
 
-/// The h2h cache: 8 MiB in 16 shards of 512 KiB (121 pages each), the
+/// The recorded run's cache: 8 MiB in 16 shards of 512 KiB (121 pages each), the
 /// default shares (`key_page_share` 100, `meta_page_share` 50).
 pub const H2H_CAPACITY: u64 = 8 << 20;
 pub const H2H_SHARDS: usize = 16;
@@ -110,7 +108,7 @@ pub fn replay(cache: &ReplayCache, t: &Trace) -> u64 {
     misses
 }
 
-/// The h2h cache, made as the engine's (16 shards, default shares).
+/// The cache of the recorded run, made as the engine's (16 shards, default shares).
 pub fn h2h_cache() -> ReplayCache {
     let c = ReplayCache::with_shares(H2H_CAPACITY, H2H_SHARDS, 100, 50);
     assert_eq!(c.shards(), H2H_SHARDS);
@@ -119,29 +117,29 @@ pub fn h2h_cache() -> ReplayCache {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1 (a): the recorded YCSB C trace.
+// Case (a): the recorded YCSB C trace.
 
-/// Today's policy (CLOCK, slice 043) on the fixture: `cache_replay`'s
-/// "today (replayed)" row, and this file's red run on `main`.
+/// CLOCK's misses on the fixture, from `cache_replay`: the baseline S3-FIFO
+/// must beat.
 pub const C_OLD_MISSES: u64 = 306_312;
 /// `cache_replay`'s `s3fifo` model (promotion when the count is above 1)
 /// on the fixture, 121 pages per shard, ghost uncharged.
 pub const C_S3FIFO_MODEL: u64 = 267_601;
-/// `cache_replay`'s `s3fifo-1` model (promotion when the count is above
-/// 0, the rule of the slice's §2.1) on the fixture.
+/// `cache_replay`'s `s3fifo-1` model (promotion when the count is above 0, as
+/// `BlockCache` does) on the fixture.
 pub const C_S3FIFO_1_MODEL: u64 = 268_300;
 
-/// Checks the misses of the real cache on the fixture against the gates:
-/// at most the `s3fifo` model + 1%, and at most 0.90 × today's.
+/// Checks the misses of the real cache on the fixture against the limits: at
+/// most the `s3fifo` model + 1%, and at most 0.90 × CLOCK's.
 pub fn check_c_gate(misses: u64) -> Result<(), String> {
     let model_gate = C_S3FIFO_MODEL * 101 / 100;
     let old_gate = C_OLD_MISSES * 9 / 10;
     let pct = |m: u64, base: u64| 100.0 * (m as f64 - base as f64) / base as f64;
     if misses > model_gate || misses > old_gate {
         return Err(format!(
-            "YCSB C replay: {misses} timed misses ({:+.2}% vs today's {C_OLD_MISSES}, {:+.2}% vs \
-             the s3fifo model's {C_S3FIFO_MODEL}); gates: at most {model_gate} (model + 1%) and \
-             at most {old_gate} (0.90 x today)",
+            "YCSB C replay: {misses} timed misses ({:+.2}% vs CLOCK's {C_OLD_MISSES}, {:+.2}% vs \
+             the s3fifo model's {C_S3FIFO_MODEL}); limits: at most {model_gate} (model + 1%) and \
+             at most {old_gate} (0.90 x CLOCK)",
             pct(misses, C_OLD_MISSES),
             pct(misses, C_S3FIFO_MODEL),
         ));
@@ -149,8 +147,8 @@ pub fn check_c_gate(misses: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Test 1 (a), as a case: the fixture through the real h2h cache meets
-/// the gates; then the shards' S3-FIFO state is consistent.
+/// Case (a): the fixture through a cache of the recorded run's size meets the
+/// limits; then the shards' S3-FIFO state is consistent.
 pub fn ycsb_c_case() {
     let t = ycsb_c();
     let c = h2h_cache();
@@ -162,9 +160,9 @@ pub fn ycsb_c_case() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1 (b): a hot set through a stream of one-hit pages.
+// Case (b): a hot set through a stream of one-hit pages.
 
-/// One shard of the h2h cache (512 KiB, 121 pages).
+/// One shard of that cache (512 KiB, 121 pages).
 pub const HOT_CAPACITY: u64 = 512 << 10;
 /// Hot pages: about 40% of the shard.
 pub const HOT_PAGES: u64 = 48;
@@ -201,15 +199,13 @@ pub fn hot_set_trace() -> Trace {
 
 /// The timed one-hit pages: compulsory misses under any policy.
 pub const HOT_COMPULSORY: u64 = HOT_ROUNDS * HOT_PAGES * HOT_FRESH;
-/// `cache_replay`'s `s3fifo` and `s3fifo-1` models on this trace (121
-/// pages; also at 120): 12,000, the compulsory misses alone. The models'
-/// code, ported line by line and checked to give the tool's numbers on the
-/// fixture, also gives 13,350 with promotion out of the small FIFO
-/// removed (the canary `S3fifoNeverPromotes`).
+/// `cache_replay`'s `s3fifo` and `s3fifo-1` models on this trace (121 pages;
+/// also at 120): 12,000, the compulsory misses alone. With promotion out of
+/// the small FIFO removed (the canary `S3fifoNeverPromotes`) the model gives
+/// 13,350.
 pub const HOT_S3FIFO_MODEL: u64 = 12_000;
-/// Today's policy (CLOCK, slice 043) on this trace: 14,365, measured by
-/// the red run of `s3fifo_replay.rs` on `main` `59fcb35` (of the 2,400 timed
-/// hot gets, 2,365 miss).
+/// CLOCK's misses on this trace: 14,365 (of the 2,400 timed hot gets, 2,365
+/// miss).
 pub const HOT_OLD_MISSES: u64 = 14_365;
 
 pub fn check_hot_gate(misses: u64) -> Result<(), String> {
@@ -217,16 +213,16 @@ pub fn check_hot_gate(misses: u64) -> Result<(), String> {
     let old_gate = HOT_OLD_MISSES * 9 / 10;
     if misses > model_gate || misses > old_gate {
         return Err(format!(
-            "hot set replay: {misses} timed misses ({} of them one-hit pages); today's policy \
-             {HOT_OLD_MISSES}, the s3fifo model {HOT_S3FIFO_MODEL}; gates: at most {model_gate} \
-             (model + 1%) and at most {old_gate} (0.90 x today)",
+            "hot set replay: {misses} timed misses ({} of them one-hit pages); CLOCK's \
+             {HOT_OLD_MISSES}, the s3fifo model {HOT_S3FIFO_MODEL}; limits: at most {model_gate} \
+             (model + 1%) and at most {old_gate} (0.90 x CLOCK)",
             HOT_COMPULSORY
         ));
     }
     Ok(())
 }
 
-/// Test 1 (b), as a case.
+/// Case (b).
 pub fn hot_set_case() {
     let t = hot_set_trace();
     let c = ReplayCache::with_shares(HOT_CAPACITY, 1, 100, 50);

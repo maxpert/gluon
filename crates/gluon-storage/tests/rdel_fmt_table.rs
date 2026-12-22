@@ -1,6 +1,5 @@
-//! Slice 049a §4.2:
-//! the range-tombstone section round trip (design 05 §2.2, decisions 1
-//! and 2).
+//! The range-tombstone section round trip through the table builder and
+//! reader.
 //!
 //! Per seed, a canonical list of 1 to 2,000 fragments (keys of 0 to 1,024
 //! bytes, lists of 1 to 16 sequences) and 0 to 300 point keys (0: an
@@ -12,9 +11,9 @@
 //!   `index_first = rd_first + rd_pages`, the root at `pages − 2`; the
 //!   footer's `rd` fields are the list's; the point fields describe the
 //!   entries only;
-//! - open Full: `range_dels()` equals the input; `extended_bounds` follows
-//!   §2.4; every entry reads back through `get`, `get_value` and
-//!   `Table2Iter` forward and reverse;
+//! - open Full: `range_dels()` equals the input; `extended_bounds` covers the
+//!   entries and the fragments; every entry reads back through `get`,
+//!   `get_value` and `Table2Iter` forward and reverse;
 //! - open, shell (the engine with `metadata_limit` forcing shells, and
 //!   Full): the same answers;
 //! - two reads: `Table2::open` reads exactly twice (flagged, entry-free,
@@ -26,9 +25,9 @@
 //! - an empty list is no list;
 //! - entry-free tables find nothing and read nothing after the load.
 //!
-//! Table-level reads are raw (`Table2` does not apply fragments; design 05
-//! §5.2), so they assert on every entry. Engine-level fixtures keep
-//! fragments off point keys.
+//! Table-level reads are raw (`Table2` does not apply fragments; the engine
+//! does), so they assert on every entry. Engine-level fixtures keep fragments
+//! off point keys.
 
 mod g1_util;
 mod g2_util;
@@ -112,8 +111,8 @@ fn check_rd_fields(rd: &FooterRd, l: &FragList, n_pages: u32, ctx: &str) {
     );
 }
 
-/// §4.2: every SIMD level builds the reference's bytes; the layout, the
-/// footer's `rd` fields and the point fields; `Table2Meta::range_dels`.
+/// Every SIMD level builds the reference's bytes; the layout, the footer's
+/// `rd` fields and the point fields; `Table2Meta::range_dels`.
 #[test]
 fn every_level_builds_the_reference_bytes() {
     rdel_fmt_util::for_each_seed("every_level_builds_the_reference_bytes", &seeds(), |seed| {
@@ -142,7 +141,7 @@ fn every_level_builds_the_reference_bytes() {
             );
         }
 
-        // Layout (decision 1).
+        // Layout: the section sits between the filter and the index.
         let f = &want.footer;
         let rd = f.rd.expect("flagged");
         assert_eq!(rd.pages, n_rd, "rd_pages = ceil(stream / 4,064)");
@@ -235,8 +234,9 @@ fn reads_every_entry(t: &Table2, model: &Model, ctx: &str) {
     assert!(rev == want, "{ctx}: reverse scan ({} entries)", rev.len());
 }
 
-/// §4.2, open Full: `range_dels()` is the input list fragment by fragment;
-/// `extended_bounds` is §2.4's; every entry reads back.
+/// Open Full: `range_dels()` is the input list fragment by fragment;
+/// `extended_bounds` covers the entries and the fragments; every entry reads
+/// back.
 #[test]
 fn full_open_reads_the_list_and_every_entry() {
     rdel_fmt_util::for_each_seed(
@@ -273,10 +273,10 @@ fn keys_model(ks: &[&[u8]]) -> Model {
     m
 }
 
-/// §4.2 and design 05 §2.4: the three cases of the extended largest, `e =
-/// p` among them, and the extended smallest; `extended_bounds` without a
-/// list is the point bounds.
-/// `(what, entries, fragments, (smallest, largest, bound_flags))`.
+/// The three cases of the extended largest (inclusive, exclusive, unbounded),
+/// with a last fragment that ends exactly at the largest key among them, and
+/// the extended smallest; `extended_bounds` without a list is the point
+/// bounds. `(what, entries, fragments, (smallest, largest, bound_flags))`.
 type BoundsCase<'a> = (&'a str, &'a Model, Vec<Frag>, (&'a [u8], &'a [u8], u8));
 
 #[test]
@@ -356,7 +356,7 @@ fn extended_bounds_follow_the_three_cases() {
     );
 }
 
-/// §4.2: a record may cross a page boundary; the reader joins the pages.
+/// A record may cross a page boundary; the reader joins the pages.
 #[test]
 fn records_crossing_pages_read_back() {
     let frags: Vec<Frag> = (0..5u8)
@@ -385,8 +385,8 @@ fn records_crossing_pages_read_back() {
     }
 }
 
-/// §4.2: `Table2::open` reads exactly twice: flagged with entries,
-/// entry-free, and unflagged.
+/// `Table2::open` reads exactly twice: with a section and entries, entry-free,
+/// and without a section.
 #[test]
 fn table_open_is_two_reads() {
     let (frags, model) = case(7);
@@ -415,7 +415,7 @@ fn table_open_is_two_reads() {
     }
 }
 
-/// §4.2: a non-canonical list (touching fragments with equal lists) is
+/// A non-canonical list (touching fragments with equal lists) is
 /// `InvalidArgument`, and the builder is poisoned: `finish` fails too.
 #[test]
 fn builder_refuses_a_non_canonical_list() {
@@ -438,8 +438,8 @@ fn builder_refuses_a_non_canonical_list() {
     }
 }
 
-/// §4.2: `finish` with no entries and no list is `InvalidArgument`, as
-/// today, also after an empty list.
+/// `finish` with no entries and no list is `InvalidArgument`, also after an
+/// empty list.
 #[test]
 fn finish_with_nothing_is_invalid_argument() {
     let b = Table2Builder::new(MemSink::default(), o(), ID).unwrap();
@@ -456,8 +456,8 @@ fn finish_with_nothing_is_invalid_argument() {
     );
 }
 
-/// §4.2: an empty list is no list: the bytes equal a build without
-/// `range_dels`, and `range_dels` is `None` in the meta and at open.
+/// An empty list is no list: the bytes equal a build without `range_dels`, and
+/// `range_dels` is `None` in the meta and at open.
 #[test]
 fn an_empty_list_is_no_list() {
     let model = rdel_fmt_util::e200();
@@ -481,10 +481,10 @@ fn an_empty_list_is_no_list() {
     }
 }
 
-/// §4.2: an entry-free table: `get`, `get_value` and every `Table2Iter`
-/// call (`seek`, `seek_for_prev`, a fresh `next` as `seek_to_first`,
-/// `seek_to_last`, `next`, `prev`) find nothing, and the table reads
-/// nothing after the open.
+/// An entry-free table: `get`, `get_value` and every `Table2Iter` call
+/// (`seek`, `seek_for_prev`, a fresh `next` as `seek_to_first`,
+/// `seek_to_last`, `next`, `prev`) find nothing, and the table reads nothing
+/// after the open.
 #[test]
 fn entry_free_table_finds_nothing_and_reads_nothing() {
     let frags = vec![fr(b"", Some(b"m"), &[7]), fr(b"x", Some(b"z"), &[9, 3])];
@@ -622,8 +622,8 @@ fn latest(model: &Model) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
         .collect()
 }
 
-/// §4.2, open shell and Full at the engine: every point read, and a
-/// forward and a reverse scan, give the model's answers.
+/// Shell and Full tables at the engine: every point read, and a forward and a
+/// reverse scan, give the model's answers.
 #[test]
 fn engine_full_and_shell_read_the_same_answers() {
     rdel_fmt_util::for_each_seed(
@@ -652,7 +652,7 @@ fn engine_full_and_shell_read_the_same_answers() {
                     assert_eq!(&got, v, "{form}: get({})", show(k));
                 }
                 // The form the gets read, checked before the scans, which
-                // may evict a shell (slice 050).
+                // may evict a shell.
                 if form == "shell" {
                     let ch = db.table_charges();
                     let c = ch
@@ -691,8 +691,8 @@ fn engine_full_and_shell_read_the_same_answers() {
     );
 }
 
-/// The reads of table 100 from before `Db::open`, which loads it (slice
-/// 050 F1), through the first `get` of `key`.
+/// The reads of table 100 from before `Db::open`, which loads it, through the
+/// first `get` of `key`.
 fn first_load_reads(
     fs: &gluon_storage::fs::SimFs,
     o: gluon_storage::Options,
@@ -709,9 +709,9 @@ fn first_load_reads(
         .collect()
 }
 
-/// §4.2, two reads at the engine: a Full load of a flagged table reads as
-/// often as the unflagged table's; a flagged shell reads once more than
-/// an unflagged shell, and that read is exactly `[rd_first, index_first)`.
+/// Reads at the engine: a Full load of a table with a section reads as often
+/// as one without; a shell with a section reads once more than one without,
+/// and that read is exactly `[rd_first, index_first)`.
 #[test]
 fn engine_loads_read_the_section_in_one_read() {
     let model = rdel_fmt_util::e200();

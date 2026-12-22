@@ -1,5 +1,5 @@
-//! Versions that span key pages (acceptance §4.3, D03 §6.8): fixtures and
-//! named scenarios, shared by `rev_pages.rs` and `rev_canary.rs`.
+//! Versions that span key pages: fixtures and named scenarios, shared by
+//! `rev_pages.rs` and `rev_canary.rs`.
 //!
 //! Included as `#[path = "rev_util/pages.rs"] mod rev_pages_util;` by
 //! files that also declare `mod bg_util; mod iter_util; mod rev_util;

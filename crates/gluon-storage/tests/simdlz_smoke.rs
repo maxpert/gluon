@@ -1,5 +1,5 @@
-//! Slice CA, part C1 (design 06 §6.4 "Gluon, C1"; §6.2 "Dependency",
-//! "MSRV", "What comes with it", "Memory"): the vendored simdlz `59e5575`.
+//! The vendored simdlz `59e5575`: its public API, its memory constants and its
+//! package.
 //!
 //! - one 4 KiB block with a 64 KiB (65,535 B) dictionary round-trips with
 //!   identical bytes on every available `Isa`, through the public API only
@@ -84,9 +84,9 @@ fn dict_and_block() -> (Vec<u8>, Vec<u8>) {
     (dict, block)
 }
 
-/// Golden: XXH3-64 of the encoder's block for `dict_and_block()` (the same
-/// on every level), pinned to the vendored revision. Regenerated only by a
-/// "bump simdlz" slice (design 06 §6.4).
+/// Golden: XXH3-64 of the encoder's block for `dict_and_block()` (the same on
+/// every level), pinned to the vendored revision. Regenerated only when the
+/// vendored simdlz is updated.
 const GOLDEN_BLOCK_XXH3: u64 = 0x5533_fc67_55e1_6823;
 /// Golden: XXH3-64 of the trained dictionary of `train_samples()`.
 const GOLDEN_TRAINED_XXH3: u64 = 0x01b2_a24d_8650_a533;
@@ -144,7 +144,7 @@ fn block_4k_dict_64k_roundtrips_identically_on_every_isa() {
         assert_eq!(dst, block, "{}: decompress_block_into", isa.name());
         let r = d.decompress_block_ref(&scalar, block.len()).unwrap();
         assert_eq!(r, &block[..], "{}: decompress_block_ref", isa.name());
-        // F7: any other raw_len is an error, never a panic.
+        // Any other raw_len is an error, never a panic.
         for bad in [block.len() - 1, block.len() + 1] {
             assert!(
                 d.decompress_block_ref(&scalar, bad).is_err(),
@@ -213,9 +213,9 @@ fn no_dictionary_roundtrips_identically_on_every_isa() {
 
 const RESERVE: usize = 65_536;
 
-/// The pinned constants (§6.2 "Memory": every context calls
-/// `reserve(65_536)` at creation, and `memory_bytes()` is then the
-/// charged constant). Derived from simdlz `59e5575`'s scratch layout.
+/// The pinned constants: every context calls `reserve(65_536)` at creation,
+/// and `memory_bytes()` is then what the engine charges for it. Derived from
+/// simdlz `59e5575`'s scratch layout.
 const COMPRESSOR_BYTES: usize = 125_802;
 const DICT_DECOMPRESSOR_64K_BYTES: usize = 197_087;
 const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 131_552;
@@ -431,7 +431,7 @@ fn no_c_build() {
         .collect();
     assert_eq!(
         seen, want,
-        "simdlz's dependency closure (one transitive dependency, §6.2)"
+        "simdlz's dependency closure (one transitive dependency)"
     );
     // simdlz is the vendored path package (no registry source).
     let simdlz_entry = lock
@@ -556,6 +556,6 @@ fn vendored_tree_is_unchanged() {
     assert_eq!(
         got, GOLDEN_VENDOR_TREE_XXH3,
         "vendored tree changed: got {got:#018x} over {n} files; vendored files are never edited \
-         (a new revision is a \"bump simdlz\" slice)"
+         (replace them only by a new revision)"
     );
 }

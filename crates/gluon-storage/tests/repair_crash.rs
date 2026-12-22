@@ -1,5 +1,4 @@
-//! Slice 059c §4 test 6: crash
-//! safety of the install order (§2.6).
+//! Crash safety of the order in which repair installs its result.
 //!
 //! The store: the fixture (`repair_util`) with the middle key page of an
 //! L1 table damaged, so the old store and the repaired one differ. A
@@ -31,12 +30,11 @@
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed or its
 //! step.
 //!
-//! Slice CC (IL9+IL10 minor 7): `GLUON_CRASH_ILV=<max_back>` builds the
-//! fixture and repairs under `Interleaved { max_back }`
-//! (`repair_util::crash_ilv_layout`), so the same steps and cycles crash
-//! repairs of ILV tables (their 16 pages behind, carried pages and the
-//! `owned` buffer); unset, `Runs`, as before. Packed tables are crashed by
-//! `tests/cc_repair.rs`.
+//! `GLUON_CRASH_ILV=<max_back>` builds the fixture and repairs under
+//! `Interleaved { max_back }` (`repair_util::crash_ilv_layout`), so the same
+//! steps and cycles crash repairs of interleaved tables (their 16 pages
+//! behind, carried pages and the `owned` buffer); unset, the layout is `Runs`.
+//! Packed tables are crashed by `tests/cc_repair.rs`.
 
 mod audit_util;
 mod bg_util;

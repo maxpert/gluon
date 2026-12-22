@@ -1,11 +1,10 @@
-//! Slice 055, acceptance 2: **the S3-FIFO policy's rules**, on one shard
-//! (so the order is observable) through the `#[doc(hidden)]` diagnostics
-//! `BlockCache::s3fifo_place` (an entry's queue and frequency, read
-//! without counting as a hit) and `s3fifo_ghost_holds`.
+//! **The S3-FIFO policy's rules**, on one shard (so the order is observable)
+//! through the `#[doc(hidden)]` diagnostics `BlockCache::s3fifo_place` (an
+//! entry's queue and frequency, read without counting as a hit) and
+//! `s3fifo_ghost_holds`.
 //!
-//! Every entry here is admitted `Normal` (slice §2.1: "each shard's policy
-//! for pages admitted as Normal becomes S3-FIFO") and charged
-//! `PAGE_CHARGE + ENTRY_OVERHEAD`; the caches hold a whole number of
+//! Every entry here is admitted `Normal`, the priority S3-FIFO governs, and
+//! charged `PAGE_CHARGE + ENTRY_OVERHEAD`; the caches hold a whole number of
 //! entries plus half an entry of room, for the ghost's charge.
 //!
 //! - a new entry starts on the small FIFO with frequency 0;
@@ -25,23 +24,16 @@
 //!   one, once full), the most recent evictions: the newest evicted key is
 //!   in it and a key evicted twice the shard's entries ago is not.
 //!
-//! **Readings the slice did not settle:**
+//! **What is and is not checked:**
 //!
-//! - §2.1 and §4.2 say promotion out of small at **frequency > 0**; the
-//!   tool's `s3fifo` model, whose -12.6% the slice names as the target,
-//!   promotes at **> 1** (its `s3fifo-1` is the > 0 rule, -12.4%). These
-//!   tests follow the slice text: one hit promotes
-//!   (`a_hit_entry_moves_from_small_to_main`). The other tests warm with
-//!   two or three hits, so they hold under either rule.
-//! - "A ghost ... sized like the main queue's entry count": read as main's
-//!   target count (as in the model, `cap - cap / 10`); only bounds that
-//!   hold under either reading (target or current count) are asserted,
-//!   after main has filled.
-//! - Whether a key that main evicts goes to the ghost: not pinned (the
-//!   model does not put it there).
-//! - Whether promotion to main resets the frequency: not pinned.
-//!
-//! Red on `main`: the diagnostics are `todo!` stubs.
+//! - One hit is enough to promote an entry out of small
+//!   (`a_hit_entry_moves_from_small_to_main`). The other tests warm with two
+//!   or three hits, so they would also hold if promotion needed two.
+//! - The ghost is sized for main's target entry count (`cap - cap / 10`); the
+//!   tests assert only bounds that hold for main's current count too, after
+//!   main has filled.
+//! - Whether a key that main evicts goes to the ghost: not checked.
+//! - Whether promotion to main resets the frequency: not checked.
 //!
 //! Run: `cargo test -p gluon-storage --release --test s3fifo_policy`.
 

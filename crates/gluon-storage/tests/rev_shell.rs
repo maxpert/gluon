@@ -1,38 +1,33 @@
-//! Slice 048b (implementer's test, R4 on shells): the reverse walk over
-//! tables held as **shells** (slice 050), whose index level 0 is paged
-//! through the block cache rather than resident. A reverse walk on a shell
-//! descends to its last (or target) key page and steps back across index
-//! level 0 pages (B4 mirrored: the page before, checked against the held
-//! one). Not in the red set: the slice file says "level 0 is resident",
-//! which slice 050 made untrue for shells.
+//! The reverse walk over tables held as **shells**, whose index level 0 is
+//! paged through the block cache rather than resident. A reverse walk on a
+//! shell descends to its last (or target) key page and steps back across index
+//! level 0 pages, checking each page before against the one it holds.
 //!
-//! Per case, slice 050's differential data (`meta_util::named::diff_build`:
-//! plain keys with inline, run and large values; two hot keys whose
-//! version chains cross key pages; deletes under snapshots; `compact_all`)
-//! at a metadata share that holds some or all tables as shells (`M / 2`,
-//! where slice 050's reference asserts a shell; the shell charges + 64 KiB;
-//! half of them), with the block cache off, cold (64 pages) and warm; and its long-key variant (1 KiB
-//! keys), whose index level 0 spans many pages. Checked
-//! against the model, at the latest seq and at the first and last
+//! Per case, the data of `meta_util::named::diff_build` (plain keys with
+//! inline, run and large values; two hot keys whose version chains cross key
+//! pages; deletes under snapshots; `compact_all`) at a metadata share that
+//! holds some or all tables as shells (`M / 2`; the shell charges + 64 KiB;
+//! half of them), with the block cache off, cold (64 pages) and warm; and its
+//! long-key variant (1 KiB keys), whose index level 0 spans many pages.
+//! Checked against the model, at the latest seq and at the first and last
 //! snapshots: a full reverse walk; `seek_for_prev` at random keys (present,
-//! hot, absent) with `prev` steps; direction switches. And slice 050's
-//! forged successor (`forge::forged_successor`: an index level 0 page whose
-//! first entry no longer follows the page before's last), which a reverse
-//! walk through a shell must report as `Corruption`, never a panic.
+//! hot, absent) with `prev` steps; direction switches. And a forged successor
+//! (`forge::forged_successor`: an index level 0 page whose first entry no
+//! longer follows the page before's last), which a reverse walk through a
+//! shell must report as `Corruption`, never a panic.
 //!
-//! Review rulings (slice 048b, after review 1), each through `Db::iter`
-//! over a store whose every table is a shell (`forge::PAGED_LIMIT`), the
-//! bad pages patched in after open (`LogFs::patch`), the block cache cold
-//! (64 pages) and warm (8 MiB, the walk run twice so the second meets
-//! what the first cached), and off:
+//! Then damaged pages, each through `Db::iter` over a store whose every table
+//! is a shell (`forge::PAGED_LIMIT`), the bad pages patched in after open
+//! (`LogFs::patch`), the block cache cold (64 pages) and warm (8 MiB, the walk
+//! run twice so the second meets what the first cached), and off:
 //!
-//! - **Ruling 2, within one level 0 page:** a key page whose first entry
+//! - **Out of order within one level 0 page:** a key page whose first entry
 //!   is replaced by an earlier key of the group before it on the same
 //!   level 0 page (the page rebuilt by the reference writer, restamped,
 //!   resealed; it agrees with its own level 0 entry: separator, `run`,
 //!   `front`). Only the reverse step's `order_across` against the level 0
 //!   entry before it catches it.
-//! - **Ruling 2, across level 0 pages:** a level 0 page that ends one
+//! - **A gap between level 0 pages:** a level 0 page that ends one
 //!   group early (its last entry dropped, re-encoded), so the next level 0
 //!   page's `aux` is not where it ends. Its first entry still follows the
 //!   shortened page's last, so only crossing back's `aux` check catches
@@ -42,12 +37,11 @@
 //!   back with `prev`, every pair checked against the fixture's model, and
 //!   must end in `Corruption` within a bound, never a wrong pair, a clean
 //!   end or a panic.
-//! - **Ruling 4 (red):** a level 0 page that fails crossing back's checks
-//!   (the `aux` case above, and one whose last entry is forged past the
-//!   next page's first: `order_across`) is not admitted to the block
-//!   cache: slice 050's `Fresh` contract, "a failed walk caches none of
-//!   [the pages it read]". Observed as `forge::check_paged` does: the
-//!   repeat walk (warm cache) reads that page from the file again.
+//! - **A bad page is not cached:** a level 0 page that fails crossing back's
+//!   checks (the `aux` case above, and one whose last entry is forged past the
+//!   next page's first: `order_across`) is not admitted to the block cache.
+//!   Observed as `forge::check_paged` does: the repeat walk (warm cache) reads
+//!   that page from the file again.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rev_shell`.
 
@@ -184,7 +178,7 @@ fn check(run: &named::DiffRun, seed: u64, ctx: &str) {
 fn case(seed: u64, shape: DiffShape, share: Share, cache: Cache) {
     let ctx = format!("seed {seed}, {share:?}, cache {cache:?}");
     let (m, shell, n) = diff_reference(seed, shape, cache);
-    // Slice 058: a named share holds the staging slots on top.
+    // A named share holds the staging slots on top.
     let limit = match share {
         Share::TwoX => cache.staging() + m / 2,
         Share::ShellsOnly => cache.staging() + n * shell + 64 * KIB,
@@ -235,7 +229,7 @@ fn reverse_below_the_shells_matches_the_model_cache_warm() {
 
 /// 1 KiB keys: index pages hold few entries, so a table's index level 0
 /// spans many pages and the reverse walk crosses back from one to the one
-/// before (B4 mirrored).
+/// before.
 #[test]
 fn reverse_over_shells_with_long_keys_crosses_index_pages() {
     for_each_seed(
@@ -248,10 +242,10 @@ fn reverse_over_shells_with_long_keys_crosses_index_pages() {
     );
 }
 
-/// Slice 050's forged index level 0 pages (the B4 cases: the page after a
-/// chain's link out of order, or with `CONT_PREV` cleared), read in
-/// reverse through shells: a full reverse walk is `Corruption`, never a
-/// panic and never a clean end. Cache off and warm.
+/// Forged index level 0 pages (the page after a chain's link out of order, or
+/// with `CONT_PREV` cleared), read in reverse through shells: a full reverse
+/// walk is `Corruption`, never a panic and never a clean end. Cache off and
+/// warm.
 #[test]
 fn a_forged_index_level0_page_is_corruption_in_reverse() {
     for c in forge::forged_successor() {
@@ -283,7 +277,7 @@ fn a_forged_index_level0_page_is_corruption_in_reverse() {
 }
 
 // ---------------------------------------------------------------------------
-// Review rulings 2 and 4: forged pages a reverse walk through a shell meets
+// Forged pages a reverse walk through a shell meets
 
 /// The index of present key `k` in `s` (keys ascend with the index).
 fn index_of(s: &Store, k: &[u8]) -> u64 {
@@ -352,20 +346,19 @@ struct Forged {
     case: forge::Case,
     /// The walk's `seek_for_prev` target: just after the damage.
     from: Vec<u8>,
-    /// The level 0 page crossing back reads (rulings 2b and 4), if any.
+    /// The level 0 page crossing back reads, if any.
     crossed: Option<u32>,
 }
 
 /// A table entry, owned: key, seq, kind, value.
 type Owned = (Vec<u8>, u64, g3a_util::Kind, Vec<u8>);
 
-/// Ruling 2 (a): in the long-key fixture (1 KiB keys: about three
-/// entries per key page and per level 0 page), groups `a` and `b`
-/// adjacent on one level 0 page (`b` not its first), both one key page.
-/// Key page `b` is rebuilt with its first key replaced by `a`'s
-/// second-to-last key (same length, so the layout, `front` and `run` are
-/// unchanged; asserted against `b`'s level 0 entry), restamped and
-/// resealed. The walk starts at `b`'s last key.
+/// In the long-key fixture (1 KiB keys: about three entries per key page and
+/// per level 0 page), groups `a` and `b` adjacent on one level 0 page (`b` not
+/// its first), both one key page. Key page `b` is rebuilt with its first key
+/// replaced by `a`'s second-to-last key (same length, so the layout, `front`
+/// and `run` are unchanged; asserted against `b`'s level 0 entry), restamped
+/// and resealed. The walk starts at `b`'s last key.
 fn forged_order_within_level0_page() -> Forged {
     use g3a_util::{Model as RModel, kind_of, ref_table, topts_co};
     let s = long();
@@ -491,11 +484,11 @@ fn crossing(
     (t, lv, j)
 }
 
-/// Ruling 2 (b): level 0 page `j` ends one group early (its last entry
-/// dropped, re-encoded; it parses on its own), so page `j + 1`'s `aux` is
-/// not where page `j` ends. Page `j + 1`'s first entry still follows page
-/// `j`'s new last entry (`order_across` holds), and every group page `j`
-/// still names is where it says.
+/// Level 0 page `j` ends one group early (its last entry dropped, re-encoded;
+/// it parses on its own), so page `j + 1`'s `aux` is not where page `j` ends.
+/// Page `j + 1`'s first entry still follows page `j`'s new last entry
+/// (`order_across` holds), and every group page `j` still names is where it
+/// says.
 fn forged_aux() -> Forged {
     let s = small();
     let (t, lv, j) = crossing(s);
@@ -524,10 +517,9 @@ fn forged_aux() -> Forged {
     }
 }
 
-/// Ruling 4's second case: level 0 page `j`'s last entry forged past page
-/// `j + 1`'s first (its key with a 0 byte appended; still the largest on
-/// its page, so the page parses), so crossing back from `j + 1` fails
-/// `order_across`.
+/// Level 0 page `j`'s last entry forged past page `j + 1`'s first (its key
+/// with a 0 byte appended; still the largest on its page, so the page parses),
+/// so crossing back from `j + 1` fails `order_across`.
 fn forged_order_across_level0_pages() -> Forged {
     let s = small();
     let (t, lv, j) = crossing(s);
@@ -570,9 +562,9 @@ fn open_forged(c: &forge::Case, cache: Cache) -> (Db, LogFs) {
     (db, fs)
 }
 
-/// Ruling 2: the walk from just after the damage ends in `Corruption`
-/// (never a wrong pair, a clean end or a panic), with the cache off, cold
-/// and warm; warm, twice (the second walk meets what the first cached).
+/// The walk from just after the damage ends in `Corruption` (never a wrong
+/// pair, a clean end or a panic), with the cache off, cold and warm; warm,
+/// twice (the second walk meets what the first cached).
 fn assert_reverse_corruption(f: &Forged) {
     for cache in [Cache::Off, Cache::Cold, Cache::Warm] {
         let ctx = format!("{}, cache {cache:?}", f.case.name);
@@ -602,10 +594,10 @@ fn a_level0_page_whose_successor_aux_disagrees_is_corruption_in_reverse() {
     assert_reverse_corruption(&forged_aux());
 }
 
-/// Ruling 4 (red): a level 0 page that fails crossing back's checks is not
-/// cached. Warm cache: the first walk is `Corruption`; the repeat walk is
-/// `Corruption` again and reads that page from the file again (a cached
-/// copy would be a hit, with no read).
+/// A level 0 page that fails crossing back's checks is not cached. Warm cache:
+/// the first walk is `Corruption`; the repeat walk is `Corruption` again and
+/// reads that page from the file again (a cached copy would be a hit, with no
+/// read).
 #[test]
 fn a_level0_page_that_fails_crossing_back_is_not_cached() {
     let mut fails = Vec::new();

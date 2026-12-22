@@ -1,5 +1,5 @@
-//! Slice 048b, acceptance §4.2: **random walks with direction switches**, plus
-//! the fixed behaviour of §2 in reverse.
+//! **Random walks with direction switches**, plus the fixed behaviour of
+//! reverse iteration.
 //!
 //! Each seed runs a random workload of puts, deletes, batches, flushes,
 //! compactions (`compact`, `compact_all`, `Manual` steps), snapshots
@@ -26,14 +26,14 @@
 //!   (`tomb`: written and compacted, then deleted in the memtable or in a
 //!   flushed L0 table).
 //!
-//! Variations per seed: `Inline` or `Manual`; the block cache off, 8 MiB
-//! or 8 pages; the 048a key universe (empty key, `00`/`FF` keys, 8- and
-//! 16-byte prefix ties, `FF` runs, 1,024-byte keys) and its values
-//! (inline, run and large).
+//! Variations per seed: `Inline` or `Manual`; the block cache off, 8 MiB or 8
+//! pages; the keys of `iter_diff` (empty key, `00`/`FF` keys, 8- and 16-byte
+//! prefix ties, `FF` runs, 1,024-byte keys) and its values (inline, run and
+//! large).
 //!
-//! **The reader cap (048a ruling B2)** is handled as in `iter_diff`: on
-//! `OverBudget`, the oldest parked iterator is dropped (or the pending
-//! `Manual` work runs) and the call is retried.
+//! **The reader cap** (the memory open iterators may hold) is handled as in
+//! `iter_diff`: on `OverBudget`, the oldest parked iterator is dropped (or the
+//! pending `Manual` work runs) and the call is retried.
 //!
 //! Seeds: `GLUON_REV_WALK_SEEDS` (default 50; Medium 1,000),
 //! `GLUON_REV_WALK_SEED=n` replays one. A failure names its seed.
@@ -465,7 +465,7 @@ fn memtable_reverse_walk_across_refills() {
 type Bounds = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 // ---------------------------------------------------------------------------
-// Fixed behaviour (§2)
+// Fixed behaviour
 
 fn small_store(cache: u64, ctx: &str) -> (Db, VModel, Seq) {
     let sim = SimFs::new();

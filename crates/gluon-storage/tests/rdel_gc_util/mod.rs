@@ -1,22 +1,18 @@
-//! Slice 049e: shared
-//! helpers for `tests/rdel_gc_*.rs`. They share no code with `range_del`
-//! or `compaction`: every expectation is computed on plain data.
+//! Shared helpers for `tests/rdel_gc_*.rs`. They share no code with
+//! `range_del` or `compaction`: every expectation is computed on plain data.
 //!
-//! - **The kept set** of §2.1 ([`kept_set`], [`kept_by_gc`]): from 049d's
-//!   multi-version model (`rdel_e2e_util::model`, read-only), a version
-//!   `(k, p)` is written exactly when `p > oldest`, or `p` is `k`'s newest
-//!   version at or below `oldest`, `gc(k) < p`, and it is not a point
-//!   tombstone with `bottom` set; `gc(k)` is the newest range op at or
-//!   below `oldest` that holds `k`.
-//! - **The output list** of §2.2 ([`expected_gc`]):
-//!   `canonical(prune(merge(tombs), oldest, drop floor where beneath(start,
-//!   end) is false))`, by brute force over raw tombstones. `merge` splits
-//!   at every edge of every tombstone and keeps every piece apart (049b's
-//!   `merge` "splits at every boundary of every input" and is not
-//!   canonical): the floor decision is per fragment of `M`, before
-//!   `canonical`. A caller that passes the inputs' fragments as the
-//!   tombstones gets exactly the engine's `M` (§2.2: "The decision is
-//!   made per fragment of `M`").
+//! - **The kept set** ([`kept_set`], [`kept_by_gc`]): from the multi-version
+//!   model of `rdel_e2e_util::model`, a version `(k, p)` is written exactly
+//!   when `p > oldest`, or `p` is `k`'s newest version at or below `oldest`,
+//!   `gc(k) < p`, and it is not a point tombstone with `bottom` set; `gc(k)`
+//!   is the newest range op at or below `oldest` that holds `k`.
+//! - **The output list** ([`expected_gc`]): `canonical(prune(merge(tombs),
+//!   oldest, drop floor where beneath(start, end) is false))`, by brute force
+//!   over raw tombstones. `merge` splits at every edge of every tombstone and
+//!   keeps every piece apart, as `range_del::merge` does (its output is not
+//!   canonical): the floor decision is per fragment of the merged list `M`,
+//!   before `canonical`. A caller that passes the inputs' fragments as the
+//!   tombstones gets exactly the engine's `M`.
 //! - **"Nothing beneath"** ([`meets`], [`deeper`], [`beneath_of`]): from
 //!   the manifest (`disk::tables`), each deeper table's extended bounds
 //!   (tag 8's `bound_flags`: inclusive, exclusive or unbounded end).
@@ -25,12 +21,12 @@
 //!   versions read with `Table2::iter`, and each output's section against
 //!   `clip(want, cut[i-1], cut[i])`.
 //! - **A counting file system** ([`CountingFs`]): opens and reads per file
-//!   name, over a `SimFs`, for §2.4's "never read".
+//!   name, over a `SimFs`, to show that a skipped input is never read.
 //!
 //! Every binary that includes this module also includes `rdel_e2e_util`
 //! and `rdel_util`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! db::RangeDelStats { .., gc_versions_dropped, gc_floors_dropped, inputs_skipped }
@@ -64,7 +60,7 @@ use crate::rdel_e2e_util::model::{Model, holds, show};
 use crate::rdel_util::oracle::{Frag, Tomb, canon};
 
 // ---------------------------------------------------------------------------
-// §2.1: the kept set
+// The kept set
 
 /// Every point version of `k` in `m`, newest first: `(seq, is a point
 /// tombstone)`.
@@ -81,9 +77,9 @@ pub fn versions(m: &Model, k: &[u8]) -> Vec<(Seq, bool)> {
     out
 }
 
-/// `gc(k)` of §2: the newest range op at or below `oldest` holding `k`, or
-/// 0 (for a compaction whose inputs hold every range op of `m`). The
-/// maximum over every range op, whatever the order they were applied in.
+/// `gc(k)`: the newest range op at or below `oldest` holding `k`, or 0 (for a
+/// compaction whose inputs hold every range op of `m`). The maximum over every
+/// range op, whatever the order they were applied in.
 pub fn gc_of(m: &Model, k: &[u8], oldest: Seq) -> Seq {
     m.ranges()
         .iter()
@@ -93,8 +89,8 @@ pub fn gc_of(m: &Model, k: &[u8], oldest: Seq) -> Seq {
         .unwrap_or(0)
 }
 
-/// §2.1's kept set for a compaction of every version and every range op
-/// of `m` at `oldest`: per key, the sequences written, newest first.
+/// The kept set for a compaction of every version and every range op of `m` at
+/// `oldest`: per key, the sequences written, newest first.
 pub fn kept_set(m: &Model, oldest: Seq, bottom: bool) -> BTreeMap<Vec<u8>, Vec<Seq>> {
     let mut out = BTreeMap::new();
     for k in m.keys() {
@@ -126,7 +122,7 @@ pub fn kept_by_gc(m: &Model, oldest: Seq, bottom: bool) -> u64 {
         .sum()
 }
 
-/// The versions §2.1 drops in a compaction of every version of `m` at
+/// The covered versions a compaction of every version of `m` drops at
 /// `oldest`: `(k, p)` with `gc(k) > p`.
 pub fn gc_dropped(m: &Model, oldest: Seq) -> u64 {
     let mut n = 0;
@@ -138,7 +134,7 @@ pub fn gc_dropped(m: &Model, oldest: Seq) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// §2.2: the output list
+// The output list
 
 /// The range ops of `m` above `after` as raw tombstones.
 pub fn model_tombs(m: &Model, after: Seq) -> Vec<Tomb> {
@@ -216,7 +212,7 @@ fn prune_one(f: &Frag, oldest: Seq, drop_floor: bool) -> Vec<Seq> {
     f.seqs[..keep].to_vec()
 }
 
-/// §2.2's `O`: `canonical(prune(M, oldest, nothing_beneath))`, where
+/// The output list, `canonical(prune(M, oldest, nothing_beneath))`, where
 /// `beneath(start, end)` says a deeper table meets `[start, end)` (so the
 /// floor stays).
 pub fn expected_gc(
@@ -243,9 +239,9 @@ pub fn expected_bottom(tombs: &[Tomb], oldest: Seq) -> Vec<Frag> {
     expected_gc(tombs, oldest, |_, _| false)
 }
 
-/// The fragments of `M` whose floor §2.2 drops (`gc_floors_dropped`'s
-/// expected rise): those holding a sequence at or below `oldest` that no
-/// deeper table meets.
+/// The fragments of `M` whose floor is dropped (`gc_floors_dropped`'s expected
+/// rise): those holding a sequence at or below `oldest` that no deeper table
+/// meets.
 pub fn floors_dropped(
     tombs: &[Tomb],
     oldest: Seq,
@@ -257,7 +253,7 @@ pub fn floors_dropped(
         .count() as u64
 }
 
-/// §3.3's clip on plain data.
+/// `range_del::clip` on plain data.
 pub fn clip(frags: &[Frag], lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<Frag> {
     frags
         .iter()
@@ -832,7 +828,7 @@ pub fn open_probed(fs: &SimFs, o: &Options, ctx: &str) -> (Arc<Db>, Arc<Probe>) 
 // ---------------------------------------------------------------------------
 // Keys
 
-/// `d{i:08}{c}`: 049d's disjoint-delete keys (M-A).
+/// `d{i:08}{c}`: the keys of the disjoint-delete fixtures.
 pub fn dkey(i: u64, c: u8) -> Vec<u8> {
     let mut k = format!("d{i:08}").into_bytes();
     k.push(c);

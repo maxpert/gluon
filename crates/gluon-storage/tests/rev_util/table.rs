@@ -1,16 +1,16 @@
-//! The table-level reverse walk (acceptance §4.4, R4): fixtures, the
-//! reverse read-ahead rule as a model, and the named scenarios the
-//! canaries `RevSpanStartsAtGroup` and `RevSkipsContCheck` must fail.
-//! Shared by `rev_table.rs` and `rev_canary.rs`.
+//! The table-level reverse walk: fixtures, the reverse read-ahead rule as a
+//! model, and the named scenarios the canaries `RevSpanStartsAtGroup` and
+//! `RevSkipsContCheck` must fail. Shared by `rev_table.rs` and
+//! `rev_canary.rs`.
 //!
-//! Included as `#[path = "rev_util/table.rs"] mod rev_table_util;` by
-//! files that also declare `mod g1_util; mod g2_util; mod g3a_util; mod
-//! g3d_util;` (slice 038's reference writer and counting `Fs`, slice
-//! 041's geometry, counting cache and read-ahead model).
+//! Included as `#[path = "rev_util/table.rs"] mod rev_table_util;` by files
+//! that also declare `mod g1_util; mod g2_util; mod g3a_util; mod g3d_util;`
+//! (the reference writer, the counting `Fs`, the group geometry, the counting
+//! cache and the forward read-ahead model).
 //!
 //! # The reverse read-ahead rule ([`RevReadAhead`])
 //!
-//! Slice 041's rule mirrored (R4), written from the slice file:
+//! The forward rule mirrored:
 //!
 //! - a miss at group `k` reads the whole groups `[k - n + 1, k]` as one
 //!   ascending `read_block` that **ends** at group `k` (so reads go at
@@ -21,8 +21,7 @@
 //!   `n` and the next group down still fits in 64 pages (`k` itself is
 //!   always taken);
 //! - a seek outside the span resets `n` to 1; inside it, nothing is read;
-//! - `Direct` (`Table2::iter`): 64 pages from the first read (slice 041's
-//!   `Direct`, mirrored).
+//! - `Direct` (`Table2::iter`): 64 pages from the first read.
 //!
 //! Only groups the walk reaches are verified and inserted.
 
@@ -115,7 +114,7 @@ impl<'g> RevReadAhead<'g> {
 }
 
 // ---------------------------------------------------------------------------
-// Fixtures (slice 041's `g3d_growth`, at C = 512)
+// Fixtures (as in `g3d_growth`, at C = 512)
 
 pub fn fixture(n: u64, len: impl Fn(u64) -> usize) -> Model {
     let mut rng = SimRng::new(0x0041_6A0E ^ n);
@@ -421,7 +420,7 @@ pub fn assert_reverse_hostile(pages: &[PageBuf], n_pages: u32, model: &Model, wh
 }
 
 /// A middle key page's `CONT_NEXT` cleared and the page resealed; the next
-/// page keeps `CONT_PREV` (`g3a_hostile`'s ruling 2(c)). Every page is
+/// page keeps `CONT_PREV` (as in `g3a_hostile`). Every page is
 /// valid by itself, and `order_across` holds across the pair (equal keys,
 /// `CONT_PREV` set, seq descending): only the check that `CONT_NEXT` of a
 /// page equals `CONT_PREV` of the next catches it, in reverse when the

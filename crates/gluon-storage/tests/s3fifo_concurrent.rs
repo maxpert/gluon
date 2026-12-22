@@ -1,6 +1,5 @@
-//! Slice 055, acceptance 4 (concurrency): **a hit raises the frequency
-//! under the read lock only**, and **8 threads lose no entries and keep
-//! the charge exact.**
+//! **A hit raises the frequency under the read lock only**, and **8 threads
+//! lose no entries and keep the charge exact.**
 //!
 //! The seam for "no write lock on a hit" is the `#[doc(hidden)]` counter
 //! `BlockCache::write_locks()`: the times any shard's write lock was
@@ -26,9 +25,6 @@
 //! The threads start at a barrier; nothing sleeps. Seeds:
 //! `GLUON_S3FIFO_SEEDS` (default 2), `GLUON_S3FIFO_SEED=n` replays one;
 //! every failure names its seed and thread.
-//!
-//! Red on `main`: `write_locks`, `s3fifo_place` and `s3fifo_stats` are
-//! `todo!` stubs.
 //!
 //! Run: `cargo test -p gluon-storage --release --test s3fifo_concurrent`.
 

@@ -1,6 +1,6 @@
-//! Slice 059 §3 test 7: `verify`
-//! runs while writers, flushes and compactions run (`Background::Threads`)
-//! and reports no problem and no missing table, across seeds.
+//! `verify` runs while writers, flushes and compactions run
+//! (`Background::Threads`) and reports no problem and no missing table, across
+//! seeds.
 //!
 //! Per seed: two writer threads (puts of mixed sizes, range deletes,
 //! flushes, a compaction each) and one verifier thread that calls `verify`

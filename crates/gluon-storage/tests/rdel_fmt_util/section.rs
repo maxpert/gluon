@@ -1,6 +1,5 @@
-//! The reference encoder of the range-tombstone section (design 05 §2.2,
-//! with slice 049a's decisions 1 and 2), written from the spec and
-//! independent of `table2.rs`.
+//! The reference encoder of the range-tombstone section (FORMAT.md section
+//! 5.9), independent of `table2.rs`.
 //!
 //! ```text
 //! [ group region ][ large region ][ filter ][ section: rd_pages ][ index ][ footer ]
@@ -15,10 +14,10 @@
 //!         0xE0 u64 rd_key_bytes; 0xE8..0x100 zero
 //! ```
 //!
-//! An entry-free table (decision 2) is the section and the footer: every
-//! field of §2.2's list zero, `filter_hash` and `filter_millibits_per_key`
-//! zero, `index_first = rd_pages`, `index_pages = index_root = 0`,
-//! `tcp_len = 0`, `(C, O)` the writer's.
+//! An entry-free table is the section and the footer: every field that
+//! describes entries is zero, `filter_hash` and `filter_millibits_per_key`
+//! zero, `index_first = rd_pages`, `index_pages = index_root = 0`, `tcp_len =
+//! 0`, `(C, O)` the writer's.
 
 use std::ops::Range;
 
@@ -116,9 +115,9 @@ pub fn footer_rd(frags: &[Frag], pages: u32) -> FooterRd {
     }
 }
 
-/// The footer page of `f` at `page_no`, sealed: g3a's reference encoder
-/// (which writes the flag and the `rd_*` fields when `f.rd` is `Some`),
-/// with `filter_hash` 0 for an entry-free table (decision 2).
+/// The footer page of `f` at `page_no`, sealed: `g3a_util`'s reference encoder
+/// (which writes the flag and the `rd_*` fields when `f.rd` is `Some`), with
+/// `filter_hash` 0 for an entry-free table.
 pub fn encode_footer_rd(f: &Footer, page_no: u32, id: &ObjectIdentity) -> PageBuf {
     let mut b = encode_footer_raw(f);
     if f.entries == 0 {
@@ -128,7 +127,7 @@ pub fn encode_footer_rd(f: &Footer, page_no: u32, id: &ObjectIdentity) -> PageBu
     b
 }
 
-/// Design 05 §2.4's extended bounds of a table with point keys
+/// The extended bounds (FORMAT.md section 3.3) of a table with point keys
 /// `points` (`None`: entry-free) and fragments `frags` (non-empty).
 pub fn extended(points: Option<(&[u8], &[u8])>, frags: &[Frag]) -> (Vec<u8>, Vec<u8>, u8) {
     let first = frags.first().expect("a flagged table has fragments");

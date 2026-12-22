@@ -1,10 +1,8 @@
-//! Slice 054, "Speed proof" 1 (spec §5.1): the targeted microbenchmark of
-//! the wired frame arena (`#[ignore]`; not a red test). `getpath_bench`'s
-//! `miss_dev` cell (point misses through `StdFs::uncached()`, an 8 MiB
-//! cache, uniform gets of present keys), run with `Options::wire_frames`
-//! on and off on the same binary, interleaved, at 1/4/8 readers.
-//! (`getpath_bench` builds against `52377eb`'s API, which has no
-//! `wire_frames`, so the arms live here.)
+//! A microbenchmark of the wired frame arena (`#[ignore]`: run it by hand).
+//! `getpath_bench`'s `miss_dev` cell (point misses through
+//! `StdFs::uncached()`, an 8 MiB cache, uniform gets of present keys), run
+//! with `Options::wire_frames` on and off on the same binary, interleaved, at
+//! 1/4/8 readers.
 //!
 //! Store: `GLUON_WIRED_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //! 100 B values, loaded once (cell `load`) through `StdFs::uncached()`
@@ -32,7 +30,7 @@
 //! keys=.. cache=.. ops=.. ns_per_op=.. kops=.. reads_per_s=..
 //! misses_per_op=.. wired=.. wired_bytes=.. fallbacks=..`: `ns_per_op` is
 //! wall time per get per reader, `reads_per_s` the table file reads per
-//! second of the timed run (the device-read rate the gate judges).
+//! second of the timed run (the device-read rate).
 
 use std::hint::black_box;
 use std::io;

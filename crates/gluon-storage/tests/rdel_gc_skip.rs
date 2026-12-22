@@ -1,9 +1,9 @@
-//! Slice 049e §5.3 (design 05
-//! §6.5): the input skip of §2.4. A lower input inside one run of
-//! touching upper fragments, each with `gc` above both its `max_seq` and
-//! its `rd_max_seq`, is never loaded or read (a counting file system
-//! over `SimFs`, with the table cache emptied first); the edit removes
-//! it, and its file is deleted after the synced edit (or deferred, 048a).
+//! A compaction skips a lower input whose every entry and fragment is covered.
+//! A lower input inside one run of touching upper fragments, each with `gc`
+//! above both its `max_seq` and its `rd_max_seq`, is never loaded or read (a
+//! counting file system over `SimFs`, with the table cache emptied first); the
+//! edit removes it, and its file is deleted after the synced edit (or later,
+//! while a reader holds the old version).
 //!
 //! - `skip_never_reads_covered_input`;
 //! - `skip_disabled_under_snapshot` (the `SkipIgnoresSnapshot` case);

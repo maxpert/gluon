@@ -1,11 +1,12 @@
-//! Slice 059 §3 tests 5 and 6, and §4's "runs as background I/O":
+//! `verify` changes nothing: not the files, not the block cache, not the
+//! foreground I/O.
 //!
-//! - **Test 5:** `verify` writes nothing: a hash of every file, the
+//! - **Files:** `verify` writes nothing: a hash of every file, the
 //!   directory listing and `SimFs`'s count of mutating operations are the
 //!   same before and after, on a clean and on a corrupt store, opened
 //!   read-write and read-only. (`gluon-fsck`'s half is in
 //!   `tests/verify_fsck.rs`.)
-//! - **Test 6:** the block cache's entries and usage, per table too, are
+//! - **Block cache:** the block cache's entries and usage, per table too, are
 //!   unchanged across a `verify` of a store larger than the cache.
 //! - **Background I/O:** `verify` reads every table byte as background
 //!   I/O through the store's gate, and no foreground table op.
@@ -20,7 +21,7 @@ use verify_util::{
     sim_tables, table_where, verify,
 };
 
-/// Test 5: before and after `verify`, on every combination of a clean or
+/// Before and after `verify`, on every combination of a clean or
 /// corrupt store and a read-write or read-only open.
 #[test]
 fn verify_writes_nothing() {
@@ -69,7 +70,7 @@ fn cache_state(db: &Db, numbers: &[u64]) -> CacheState {
     )
 }
 
-/// Test 6: a warm block cache of 1 MiB over a store several times larger;
+/// A warm block cache of 1 MiB over a store several times larger;
 /// `verify` (twice) leaves its entries, usage, protected usage and every
 /// table's pages unchanged.
 #[test]
@@ -99,8 +100,8 @@ fn verify_leaves_the_block_cache_untouched() {
     }
 }
 
-/// §4 "runs as background I/O": across one `verify`, the gate counts no
-/// foreground table op, and at least every table byte as background.
+/// Across one `verify`, the gate counts no foreground table op, and at least
+/// every table byte as background.
 #[test]
 fn verify_reads_tables_as_background_io() {
     let fs = fresh();

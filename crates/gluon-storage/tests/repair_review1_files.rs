@@ -1,5 +1,4 @@
-//! Slice 059c review 1 (§9 M2):
-//! bounded open files.
+//! Repair keeps the number of open files bounded.
 //!
 //! A store of at least 200 tables (64 KiB tables, `max_open_files` 16) on a
 //! `SimFs`, seen through `table_cache_util::CapFs`, which counts the
@@ -100,7 +99,7 @@ fn many_tables_repair_under_a_handle_limit() {
     );
     let r = repair(cap.arc(), dir(), &RepairOptions::new(many_opts())).unwrap_or_else(|e| {
         panic!(
-            "{ctx}: repair returned Err: {e:?}; handles {:?} (§9 M2: planning opens, probes and \
+            "{ctx}: repair returned Err: {e:?}; handles {:?} (planning opens, probes and \
              closes one table at a time; the merge holds one file per cursor)",
             cap.snap()
         )

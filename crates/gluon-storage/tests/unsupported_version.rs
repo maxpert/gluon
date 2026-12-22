@@ -1,18 +1,17 @@
-//! Slice FMT-A: a store
-//! a newer build wrote is refused with [`Error::UnsupportedVersion`] and
-//! left byte for byte as it was; it is never read as torn or damaged.
+//! A store a newer build wrote is refused with [`Error::UnsupportedVersion`]
+//! and left byte for byte as it was; it is never read as torn or damaged.
 //!
 //! One builder ([`base`]), one list of mutations ([`cases`]), each resealed,
 //! and one checker ([`refused_untouched`]): read-write opens, a read-only
 //! open and the three repairs, every file compared before and after. Each
-//! mutation's unsealed twin (the same edit, a checksum left stale) must
-//! behave as before the slice.
+//! mutation's unsealed twin (the same edit, a checksum left stale) must read
+//! as torn or corrupt.
 //!
 //! Key pages are not read by an open, so they have their own test: the
 //! refusal shows in reads, compactions, verify and repair.
 //!
-//! The sweeps are green before the slice and must stay so: a cut or rotten
-//! WAL tail, of this version or a newer one, is never a newer store.
+//! The sweeps check the reverse: a cut or rotten WAL tail, of this version or
+//! a newer one, is never a newer store.
 
 mod audit_util;
 mod verify_util;
@@ -152,7 +151,7 @@ fn frames(b: &[u8]) -> Vec<usize> {
     out
 }
 
-/// The WAL key of a store that is not the one on `fs` (slice FMT-W).
+/// The WAL key of a store that is not the one on `fs`.
 fn other_key(fs: &SimFs) -> u64 {
     !wal_store_key(&state(&arc(fs), dir()).identity.store_uuid)
 }
@@ -186,7 +185,7 @@ enum Found {
     Any,
 }
 
-/// What the unsealed twin does under a default open, as before the slice.
+/// What the unsealed twin does under a default open.
 #[derive(Debug, Clone, Copy)]
 enum Twin {
     /// It opens, with this many of the WAL's keys.
@@ -225,7 +224,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
         ("flag bit 0", 0x06, 1, Found::Bit(1)),
         ("flag bit 15", 0x07, 0x80, Found::Bit(1 << 15)),
         ("op 4", body + 4, 4, Found::Is(4)),
-        // Ruling 5.
+        // A keyspace this build does not know.
         ("keyspace 1", body + 5, 1, Found::Is(1)),
     ];
     for (place, seg, rec, twin) in [
@@ -257,8 +256,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
         }
     }
 
-    // WAL segment headers. FMT-W ruling 3: whose key a newer one holds does
-    // not matter.
+    // WAL segment headers. Whose key a newer one holds does not matter.
     let other = Some(other_key(fs));
     for (what, at, v, key, found) in [
         ("version 3", 0x08, 3, None, Found::Version(3, 2)),
@@ -352,7 +350,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
             found: Found::Is(9),
             twin,
         });
-        // Ruling 5: another record type, under both of its checksums.
+        // Another record type, under both of its checksums.
         let mut raw = clean.clone();
         raw[at + 4] = 2;
         let mut sealed = raw.clone();
@@ -371,7 +369,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
     }
 
     // `CURRENT`: another form, whose last line is still the hash of all
-    // before it. That is all today's hash can tell.
+    // before it. That is all this build's hash can tell.
     let path = dir().join("CURRENT");
     let clean = fs.read_all(&path).expect("CURRENT");
     let hash = clean[26..].to_vec();
@@ -626,8 +624,8 @@ fn a_newer_store_is_refused_and_untouched() {
     report(&bad);
 }
 
-/// Rule 1: the same edits with a stale checksum do what they did before the
-/// slice, and repair does not call them newer.
+/// The same edits with a stale checksum are torn or corrupt, and repair does
+/// not call them newer.
 #[test]
 fn the_same_edits_unsealed_are_torn_or_corrupt_as_before() {
     let base = base();
@@ -657,7 +655,7 @@ fn the_same_edits_unsealed_are_torn_or_corrupt_as_before() {
     report(&bad);
 }
 
-/// Rule 2: without `CURRENT`, a newer build's segment is not the leftover
+/// Without `CURRENT`, a newer build's segment is not the leftover
 /// of an unfinished first open, which an open removes.
 #[test]
 fn a_newer_segment_without_current_is_not_wiped() {
@@ -683,9 +681,9 @@ fn a_newer_segment_without_current_is_not_wiped() {
     report(&bad);
 }
 
-/// The FMT-A review's cases: a newer build's manifest that no `CURRENT`
-/// names is not the leftover of an unfinished first open, and a newer
-/// build's table that no readable manifest lists is not repaired by guess.
+/// A newer build's manifest that no `CURRENT` names is not the leftover of an
+/// unfinished first open, and a newer build's table that no readable manifest
+/// lists is not repaired by guess.
 #[test]
 fn a_newer_file_without_current_is_refused_and_untouched() {
     let mut bad = Vec::new();
@@ -737,8 +735,8 @@ fn newest_manifest(fs: &SimFs) -> u64 {
     u64::from_str_radix(max, 16).expect("a manifest number")
 }
 
-/// FMT-A review: a file an open could not read, from its `k`-th read on, is
-/// not known to be garbage: it is left where it is, whatever the open does.
+/// A file an open could not read, from its `k`-th read on, is not known to be
+/// garbage: it is left where it is, whatever the open does.
 #[test]
 fn an_open_deletes_nothing_it_could_not_read() {
     let base = base();
@@ -862,8 +860,8 @@ fn another_stores_segment_is_never_replayed() {
     report(&bad);
 }
 
-/// FMT-W rule 5: with no manifest and no table, the key most segments'
-/// headers hold is the store's.
+/// With no manifest and no table, the key most segments' headers hold is the
+/// store's.
 #[test]
 fn a_repair_without_manifest_or_table_takes_the_key_most_segments_hold() {
     let fs = build(false);
@@ -880,9 +878,8 @@ fn a_repair_without_manifest_or_table_takes_the_key_most_segments_hold() {
     assert_eq!(wal_store_key(&new), k, "the rebuilt store's key");
 }
 
-/// FMT-W rule 4: another store's segment where the chain needs one is
-/// `Corruption` that says so, and nothing changes. The spec does not give
-/// the words; "another store" is this test's.
+/// Another store's segment where the chain needs one is `Corruption` that says
+/// so ("another store"), and nothing changes.
 #[test]
 fn another_stores_segment_on_the_chain_is_corruption() {
     let base = base();
@@ -916,7 +913,7 @@ fn another_stores_segment_on_the_chain_is_corruption() {
     report(&bad);
 }
 
-/// FMT-W rule 4: another store's header over this store's synced records is
+/// Another store's header over this store's synced records is
 /// damage to this store's segment: the key that judges the records is the
 /// manifest's, not the header's.
 #[test]
@@ -940,9 +937,9 @@ fn another_stores_header_over_this_stores_records_is_damage() {
     }
 }
 
-/// Rule 2: a damaged record that only a newer build's record proves synced
-/// is not a tear. The spec does not say which error it is, as the newer
-/// record's link cannot be checked past the damage.
+/// A damaged record that only a newer build's record proves synced is not a
+/// tear. Either error is accepted, as the newer record's link cannot be
+/// checked past the damage.
 #[test]
 fn damage_before_a_newer_record_is_not_a_tear() {
     let base = base();
@@ -965,7 +962,7 @@ fn damage_before_a_newer_record_is_not_a_tear() {
     }
 }
 
-/// Ruling 3, wherever damage hides a newer build's record from the strict
+/// Wherever damage hides a newer build's record from the strict
 /// read: every open and every repair refuses, and touches nothing, not even
 /// a leftover of a crash that an open cleans up.
 #[test]
@@ -1065,7 +1062,7 @@ fn an_image_of_a_newer_record_in_a_value_is_not_one() {
     }
 }
 
-/// Rule 3: a bit a reader may ignore (the u32 at 0x20) is ignored: the
+/// A bit a reader may ignore (the u32 at 0x20) is ignored: the
 /// store opens, reads and writes.
 #[test]
 fn a_manifest_bit_a_reader_may_ignore_is_ignored() {
@@ -1101,7 +1098,7 @@ fn key_page_cases(fs: &SimFs) -> Vec<Case> {
         .collect()
 }
 
-/// Rule 4: an open does not read key pages. A read and a compaction that
+/// An open does not read key pages. A read and a compaction that
 /// meet a newer one return the refusal, the table is not isolated, and
 /// repair refuses before it changes anything.
 #[test]
@@ -1158,10 +1155,10 @@ fn a_newer_key_page_is_refused_where_it_is_read() {
     report(&bad);
 }
 
-/// Ruling 8: a compaction refused for a newer page neither poisons the
-/// store nor isolates the table. Writes, flushes and reads go on, in every
-/// background mode, and a write that only that compaction could let through
-/// is refused with the same error, not left waiting.
+/// A compaction refused for a newer page neither poisons the store nor
+/// isolates the table. Writes, flushes and reads go on, in every background
+/// mode, and a write that only that compaction could let through is refused
+/// with the same error, not left waiting.
 #[test]
 fn a_refused_compaction_neither_poisons_nor_isolates() {
     let base = base();
@@ -1213,7 +1210,7 @@ fn a_refused_compaction_neither_poisons_nor_isolates() {
     }
 }
 
-/// Rule 6: verify, on a store whose file became a newer one after the open,
+/// Verify, on a store whose file became a newer one after the open,
 /// reports it once, for that file, and as none of the kinds of damage.
 #[test]
 fn verify_reports_a_newer_file_as_its_own_finding() {
@@ -1261,11 +1258,11 @@ fn verify_reports_a_newer_file_as_its_own_finding() {
 
 // ───────────────────────────── the sweeps ─────────────────────────────
 
-/// What a default open gives for the tail segment `b`, damaged from
-/// `clean` (header, five records): the slice 030 and 033 rules. Damage a
-/// later intact record's `synced_end` proves synced is `Corruption`, as is
-/// a damaged header above an intact record; else the log ends at the first
-/// damaged record, or at the segment before a bad header.
+/// What a default open gives for the tail segment `b`, damaged from `clean`
+/// (header, five records). Damage a later intact record's `synced_end` proves
+/// synced is `Corruption`, as is a damaged header above an intact record; else
+/// the log ends at the first damaged record, or at the segment before a bad
+/// header.
 fn tail_model(clean: &[u8], b: &[u8]) -> Twin {
     let intact = |(at, end): (usize, usize)| b.get(at..end) == Some(&clean[at..end]);
     let recs = wal_records(clean);
@@ -1321,8 +1318,8 @@ fn check_sweep(fs: &SimFs, path: &Path, what: &str, b: &[u8], want: Twin, bad: &
     }
 }
 
-/// The reverse mistake: a torn or rotten tail of this version is never a
-/// newer store, and gives what it gave before the slice.
+/// The reverse mistake: a torn or rotten tail of this version is never a newer
+/// store, and gives what [`tail_model`] says.
 #[test]
 fn a_damaged_tail_is_never_a_newer_store() {
     let fs = build(false);
@@ -1335,7 +1332,7 @@ fn a_damaged_tail_is_never_a_newer_store() {
 }
 
 /// A newer record, or a newer segment's header, that is itself cut or
-/// rotten is not authentic: a tear, or garbage, as before the slice.
+/// rotten is not authentic: a tear, or garbage.
 #[test]
 fn a_damaged_newer_tail_is_a_tear() {
     let fs = build(false);

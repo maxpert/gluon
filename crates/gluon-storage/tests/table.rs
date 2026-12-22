@@ -1,31 +1,27 @@
-//! Slice 002 acceptance tests: `GB1` blocks, `GF1` filters and table files.
+//! `GB1` blocks, `GF1` filters and table files (the older table format).
 //!
-//! Criteria are from slice 002 and are cited as C1..C7.
-//! Formats are from m0-plan §P3 and design §6.1, §6.3, §6.5.
-//!
-//! The `spec` module below is an encoder written from the spec text only. It is
-//! the oracle for byte-exact checks; the hand-assembled goldens check the
-//! oracle itself.
+//! The `spec` module below is an encoder that shares no code with the crate.
+//! It is the oracle for byte-exact checks; the hand-assembled goldens check
+//! the oracle itself.
 //!
 //! Seeds: `GLUON_TABLE_SEEDS` sets how many seeds the randomized tests run
 //! (default below); `GLUON_TABLE_SEED` replays one seed. Every failure message
 //! names its seed.
 //!
-//! Spec gaps, recorded rather than guessed (see the slice report):
-//! - `kinds` byte of an unused lane is not stated in §6.3. Those bytes are
-//!   masked out of byte comparisons, and no hashed golden has unused lanes.
-//! - Whether a block ends with zero padding to a multiple of 8 is not stated.
-//!   Golden inputs end 8-aligned, and the oracle adds no trailing padding.
-//! - Whether the entry that crosses the block target is kept in the block is
-//!   not stated (D-M6). Cut tests assert only what both readings share.
-//! - Index `len` and footer `filter_len` / `index_len`: payload length, or
-//!   payload plus the 16-byte trailer? Not stated. The file parser accepts
-//!   either; the whole-file golden will pin the choice once it is made.
+//! What the checks leave open:
+//! - The `kinds` byte of an unused lane: masked out of byte comparisons, and
+//!   no hashed golden has unused lanes.
+//! - Zero padding at the end of a block to a multiple of 8: golden inputs end
+//!   8-aligned, and the oracle adds no trailing padding.
+//! - Whether the entry that crosses the block target is kept in the block: the
+//!   cut tests allow both.
+//! - Whether index `len` and footer `filter_len` / `index_len` count the
+//!   16-byte trailer: the file parser accepts either; the whole-file golden
+//!   pins the choice.
 //! - `SAME_KEY` on entry 0 of a block whose previous block ends with the same
-//!   user key (E-B4 item 3) is not stated for M0. Byte-exact table tests use
-//!   inputs where no user key spans a block boundary.
-//! - `cp_len` for keys longer than 65,535 bytes (D-M6) is not stated. No test
-//!   uses such keys.
+//!   user key: byte-exact table tests use inputs where no user key spans a
+//!   block boundary.
+//! - `cp_len` for keys longer than 65,535 bytes: no test uses such keys.
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -132,7 +128,7 @@ fn hex(b: &[u8]) -> String {
         .join(" ")
 }
 
-/// Byte-for-byte comparison, skipping offsets in `skip` (bytes the spec leaves open).
+/// Byte-for-byte comparison, skipping offsets in `skip` (bytes the oracle leaves open).
 fn assert_bytes_eq(actual: &[u8], expected: &[u8], skip: &[usize], ctx: &str) {
     assert_eq!(
         actual.len(),
@@ -164,9 +160,9 @@ fn xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
 }
 
-// ───────────────────────── spec oracle ─────────────────────────
+// ───────────────────────── reference encoder ─────────────────────────
 
-/// Encoders written from the spec text, independent of the crate.
+/// Reference encoders, independent of the crate.
 mod spec {
     use super::*;
 
@@ -182,12 +178,12 @@ mod spec {
         xxh3(key, SEED_TABLE)
     }
 
-    /// Design §6.2.
+    /// The one-byte tag of a key.
     pub fn tag(key: &[u8]) -> u8 {
         (key_hash(key).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
     }
 
-    /// Design §6.1: `[b3, b2, b1, b0 ^ 0x80]` of the zero-padded first 4 bytes.
+    /// `[b3, b2, b1, b0 ^ 0x80]` of the zero-padded first 4 bytes.
     pub fn stored_head(rest: &[u8]) -> [u8; 4] {
         let mut b = [0u8; 4];
         let v = rest.len().min(4);
@@ -213,8 +209,8 @@ mod spec {
         }
     }
 
-    /// The `GB1` data block for `entries` (design §6.3 with the P3 `WIDE`
-    /// rule), plus the offsets the spec leaves open (`kinds` of unused lanes).
+    /// The `GB1` data block for `entries`, `WIDE` when the value heap needs
+    /// it, plus the offsets left open (`kinds` of unused lanes).
     pub fn gb1(entries: &[Entry]) -> (Vec<u8>, Vec<usize>) {
         let n = entries.len();
         assert!((1..=256).contains(&n), "oracle: n = {n}");
@@ -222,7 +218,7 @@ mod spec {
         let first = &entries[0].key;
         let last = &entries[n - 1].key;
         let cp = first.iter().zip(last).take_while(|(a, b)| a == b).count();
-        assert!(cp <= 65_535, "oracle: cp_len {cp} needs the D-M6 rule");
+        assert!(cp <= 65_535, "oracle: cp_len {cp} is past 65,535");
         let g = n.div_ceil(16);
 
         let mut kheap = first[..cp].to_vec();
@@ -325,7 +321,7 @@ mod spec {
         (n_keys * millibits).div_ceil(256_000).max(1)
     }
 
-    /// The `GF1` filter over `hashes` (design §6.5), `n_keys = hashes.len()`.
+    /// The `GF1` filter over `hashes`, `n_keys = hashes.len()`.
     pub fn gf1(hashes: &[u64], millibits: u64) -> Vec<u8> {
         let nb = gf1_blocks(hashes.len() as u64, millibits);
         let mut b = vec![0u8; 0x40 + 32 * nb as usize];
@@ -346,7 +342,7 @@ mod spec {
     }
 }
 
-// ─────────────────────── C1: GB1 golden bytes ───────────────────────
+// ─────────────────────── GB1 golden bytes ───────────────────────
 
 fn golden_narrow_entries() -> Vec<Entry> {
     vec![
@@ -369,8 +365,8 @@ fn golden_narrow_entries() -> Vec<Entry> {
     ]
 }
 
-/// The narrow golden block, assembled by hand from §6.3. Only the tags are
-/// computed (XXH3); every other byte is written out.
+/// The narrow golden block, assembled by hand. Only the tags are computed
+/// (XXH3); every other byte is written out.
 fn golden_narrow_bytes() -> Vec<u8> {
     let e = golden_narrow_entries();
     let mut x: Vec<u8> = Vec::new();
@@ -473,8 +469,7 @@ fn golden_wide_entries() -> Vec<Entry> {
         .collect()
 }
 
-/// The `WIDE` golden block, assembled by hand from §6.3 and the P3 rule
-/// (vheap_len 70,120 > 65,535).
+/// The `WIDE` golden block, assembled by hand (vheap_len 70,120 > 65,535).
 fn golden_wide_bytes() -> Vec<u8> {
     let e = golden_wide_entries();
     let mut x: Vec<u8> = Vec::new();
@@ -611,10 +606,9 @@ fn c1_wide_threshold_is_exactly_65535() {
         assert_eq!(got[2] & 0x04 != 0, wide, "vheap_len {len}");
         check_against_oracle(&entries, &format!("vheap_len {len}"));
     }
-    // kheap_len = sum of (L_i - 4) with cp = 0. Slice 033: keys are at most
-    // 1,024 bytes, so 64 keys of 1,024 bytes (64 x 1,020 = 65,280) and a
-    // last key of L bytes reach the threshold (was two keys of 40,000 and
-    // about 25,000 bytes).
+    // kheap_len = sum of (L_i - 4) with cp = 0. Keys are at most 1,024 bytes,
+    // so 64 keys of 1,024 bytes (64 x 1,020 = 65,280) and a last key of L
+    // bytes reach the threshold.
     for (l_last, wide) in [(259usize, false), (260, true)] {
         let mut entries: Vec<Entry> = (0..64u8)
             .map(|i| {
@@ -701,7 +695,7 @@ fn c1_block_builder_is_reusable_after_finish() {
     assert_eq!(b.finish(), first);
 }
 
-// ─────────────────────── C1: GB1 load checks ───────────────────────
+// ─────────────────────── GB1 load checks ───────────────────────
 
 #[test]
 fn c1_gb1_header_checked_on_load() {
@@ -829,7 +823,7 @@ fn c6_corrupt_block_never_panics() {
     }
 }
 
-// ───────────────── C2 + C7: block seek and get vs a model ─────────────────
+// ───────────────── block seek and get vs a model ─────────────────
 
 /// Probe keys around `entries`: every key, neighbours of each key, and extremes.
 fn probe_keys(rng: &mut SimRng, entries: &[Entry]) -> Vec<Vec<u8>> {
@@ -892,7 +886,7 @@ fn random_key(rng: &mut SimRng, shape: u64) -> Vec<u8> {
         }
         // Many equal heads ("tie!") with sentinels that keep cp_len at 0.
         // The 8-symbol alphabet gives 585 distinct "tie!" keys, so a block
-        // of 256 distinct keys can always be drawn (review item 15).
+        // of 256 distinct keys can always be drawn.
         2 => match rng.below(16) {
             0 => vec![rng.below(3) as u8],
             1 => vec![0xFF; 1 + rng.below(6) as usize],
@@ -1125,7 +1119,7 @@ fn c2_block_keys_shorter_than_head_after_prefix() {
 
 #[test]
 fn c2_block_long_shared_prefix() {
-    // Slice 033: keys are at most 1,024 bytes (was a 2,000-byte prefix).
+    // Keys are at most 1,024 bytes.
     let prefix = vec![0x5A; 1000];
     let entries: Vec<Entry> = (0..40u32)
         .map(|i| {
@@ -1165,7 +1159,7 @@ fn c2_block_tie_runs_cross_group_boundaries() {
 
 #[test]
 fn c2_block_get_e_m1_tie_run_continues_into_next_group() {
-    // E-M1: entries 14 and 15 are "aaaa1", "aaaa2"; entry 16 is "aaaa3".
+    // Entries 14 and 15 are "aaaa1", "aaaa2"; entry 16 is "aaaa3".
     // get("aaaa3") must not stop at group 0 for want of a tag match.
     let mut entries = vec![val(b"0", 1, b"lo")];
     for i in 1..14 {
@@ -1187,7 +1181,7 @@ fn c2_block_get_e_m1_tie_run_continues_into_next_group() {
         );
         assert_eq!(r.seek(b"aaaa3").unwrap(), 16);
     }
-    check_block_named(entries, "E-M1 example");
+    check_block_named(entries, "heads tied across a group boundary");
 }
 
 #[test]
@@ -1203,7 +1197,7 @@ fn c2_block_shapes_at_every_size() {
     }
 }
 
-// ─────────────────────────── C4: GF1 ───────────────────────────
+// ─────────────────────────── GF1 ───────────────────────────
 
 #[test]
 fn c4_salts_match_spec() {
@@ -1342,7 +1336,7 @@ fn c4_gf1_bad_headers_are_errors() {
     }
 }
 
-// ─────────────────────── table file parsing (spec) ───────────────────────
+// ─────────────────────── table file parsing ───────────────────────
 
 const TRAILER: usize = 16;
 const FOOTER: usize = 64;
@@ -1385,8 +1379,8 @@ fn trailer_ok(file: &[u8], p: usize, t: usize, block_type: u8) -> bool {
 }
 
 /// The payload of the block at `off` described by a handle length `len`, and
-/// the offset just past its trailer. P3 leaves open whether `len` counts the
-/// trailer, so either reading is accepted (a 64-bit checksum decides).
+/// the offset just past its trailer. Whether `len` counts the
+/// trailer is left open: either is accepted (a 64-bit checksum decides).
 fn framed(file: &[u8], off: u64, len: u64, block_type: u8, what: &str) -> (Vec<u8>, usize) {
     let (off, len) = (off as usize, len as usize);
     if trailer_ok(file, off, off + len, block_type) {
@@ -1412,7 +1406,7 @@ fn read_varint(b: &[u8], pos: &mut usize) -> u64 {
     panic!("varint too long");
 }
 
-/// Parses a table file by the P3 layout and checks every framing rule:
+/// Parses a table file independently of the crate and checks every framing rule:
 /// footer, trailers, block order and contiguity.
 fn parse_table_file(file: &[u8], number: u64) -> ParsedTable {
     assert!(file.len() >= FOOTER, "file shorter than a footer");
@@ -1541,7 +1535,7 @@ fn distinct_keys(entries: &[Entry]) -> Vec<Vec<u8>> {
     ks
 }
 
-// ───────────────── C1, C4, C5: table layout, byte-exact ─────────────────
+// ───────────────── table layout, byte-exact ─────────────────
 
 /// 130 keys x 4 versions = 520 entries: blocks of 256, 256 and 8 entries,
 /// every block cut on a key boundary.
@@ -1563,8 +1557,8 @@ fn layout_entries() -> Vec<Entry> {
 
 /// XXH3-64 (seed 0) of the whole table file built from `layout_entries()`
 /// with default options and file number 7.
-// GOLDEN: filled from the implementer's first green run (slice 002); every
-// data block and the filter are checked byte-exact against the oracle above.
+// Recorded from the crate's output; every data block and the filter are
+// checked byte-exact against the oracle above.
 const TABLE_GOLDEN: u64 = 1436339804832286492;
 
 #[test]
@@ -1639,7 +1633,7 @@ fn c5_table_path_format() {
     );
 }
 
-// ─────────────────────── C1: block cut rule ───────────────────────
+// ─────────────────────── block cut rule ───────────────────────
 
 fn data_block_sizes(fs: &Arc<dyn Fs>, path: &Path, number: u64) -> Vec<(usize, usize)> {
     let file = fs.read_all(path).unwrap();
@@ -1682,9 +1676,9 @@ fn c1_block_cut_oversized_entries_one_per_block() {
 
 #[test]
 fn c1_block_cut_at_target_size() {
-    // 200-byte values: the size target, not the count, cuts. Whether the entry
-    // crossing the target stays in the block is open (D-M6), so the bounds
-    // allow one entry of slack either way.
+    // 200-byte values: the size target, not the count, cuts. The bounds allow
+    // one entry of slack either way: the entry crossing the target may stay in
+    // the block or not.
     for target in [1024usize, 4096, 8192] {
         let (_sim, fs) = new_fs();
         let entries: Vec<Entry> = (0..300u32)
@@ -1716,7 +1710,7 @@ fn c1_block_cut_at_target_size() {
     }
 }
 
-// ───────────────────── C5 + C7: table round trip vs a model ─────────────────────
+// ───────────────────── table round trip vs a model ─────────────────────
 
 fn random_table_entries(rng: &mut SimRng, n_keys: usize) -> Vec<Entry> {
     let mut used: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -1905,7 +1899,7 @@ fn c7_table_results_identical_under_scalar() {
     }
 }
 
-// ───────────────── C3: many versions across blocks and tables ─────────────────
+// ───────────────── many versions across blocks and tables ─────────────────
 
 #[test]
 fn c3_versions_span_blocks_and_tables() {
@@ -1975,7 +1969,7 @@ fn c3_versions_span_blocks_and_tables() {
     }
 }
 
-// ───────────────────── C5: footer binding and durability ─────────────────────
+// ───────────────────── footer binding and durability ─────────────────────
 
 #[test]
 fn c5_open_with_wrong_number_is_corruption() {
@@ -2013,7 +2007,7 @@ fn c5_finish_syncs_the_file() {
     }
 }
 
-// ───────────────────── C6: corruption is an error, never a panic ─────────────────────
+// ───────────────────── corruption is an error, never a panic ─────────────────────
 
 fn small_table_entries() -> Vec<Entry> {
     let mut v = vec![
@@ -2078,7 +2072,7 @@ fn c6_every_flipped_byte_is_an_error() {
     let entries = small_table_entries();
     let (_sim, fs) = new_fs();
     // 400-byte target: three data blocks (9 + 4 + 4 entries) under the cut
-    // rule. The red test used 600, which gives two (test fix).
+    // rule.
     let (path, _) = write_table(&fs, 5, opts(400), &entries);
     let good = fs.read_all(&path).unwrap();
     let parsed = parse_table_file(&good, 5);

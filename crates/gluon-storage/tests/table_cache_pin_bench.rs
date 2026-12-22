@@ -1,4 +1,4 @@
-//! Slice 029 review fix 2: cached gets on pinned and on unpinned tables.
+//! Cached gets on pinned and on unpinned tables.
 //!
 //! A store of 500k keys in 1 KiB blocks (8 tables) has about 7.5 MiB of
 //! table metadata: between a quarter of the 16 MiB metadata share and all
@@ -8,17 +8,13 @@
 //! block in the block cache, are timed in both, alternating passes, eight
 //! rounds.
 //!
-//! Before review fix 2 the tables loaded once `live` passed a quarter of
-//! the share were unpinned at floor, and a get on them read the table
-//! through the handle's `ArcSwap` guard. With the reserve rule (the share
-//! less `pin_reserve`'s metadata) every table is pinned there too: the
-//! fixture asserts it. Wall clock here cannot resolve a 1% gap (two fully
-//! pinned copies differ by up to 9% from run to run), so
+//! A table that is not pinned is read through its handle's `ArcSwap` guard,
+//! which costs about 4% more instructions per get. The share pins tables up to
+//! all but `pin_reserve`'s metadata, so every table is pinned at the floor
+//! too: the fixture asserts it. Wall clock here cannot resolve a 1% gap (two
+//! fully pinned copies differ by up to 9% from run to run), so
 //! [`one_store_for_instruction_counts`] runs one store per process for
-//! instruction counts. Measured on the review fix (Apple M-series, 23
-//! tables, 15 pinned at floor before the fix): before, roomy 2612.7 and at
-//! floor 2722.1 instructions per get (+109.4, +4.2%); after, 2614.3 and
-//! 2614.3.
+//! instruction counts: 2,614.3 per get in both, on an Apple M-series machine.
 //!
 //! Ignored: run with
 //! `cargo test -p gluon-storage --release --test
@@ -65,9 +61,8 @@ fn options(budget: u64) -> Options {
     o
 }
 
-/// The budget that leaves the metadata share at its floor with `CACHE`,
-/// after the decoder pool (slice CC, C7, m5: taken from the metadata
-/// share).
+/// The budget that leaves the metadata share at its floor with `CACHE`, after
+/// the decoder pool (taken from the metadata share).
 fn floor_budget(dir: &Path) -> u64 {
     let probe = options(1 << 40);
     let pool = gluon_storage::budget::decoder_pool_bytes(&probe);

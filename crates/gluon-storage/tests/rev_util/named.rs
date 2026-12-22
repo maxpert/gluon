@@ -1,7 +1,7 @@
-//! Named scenarios through `DbIter` that the canaries of `rev_canary.rs`
-//! must fail (acceptance §4.8), each also a test of its own file
-//! (`rev_walk.rs`). Each panics on a wrong observation and returns on
-//! success; none needs anything but `bg_util` and `iter_util`.
+//! Named scenarios through `DbIter` that the canaries of `rev_canary.rs` must
+//! fail, each also a test of its own file (`rev_walk.rs`). Each panics on a
+//! wrong observation and returns on success; none needs anything but `bg_util`
+//! and `iter_util`.
 
 use std::sync::Arc;
 

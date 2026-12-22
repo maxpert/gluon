@@ -1,15 +1,15 @@
-//! Slice 019, review 1: regression tests for two low findings.
+//! The scan merge: key prefixes kept between decodes, and ties on equal
+//! internal keys.
 //!
-//! - **L2.** `TableIter` keeps a block's common prefix in its key buffers
-//!   between decodes from the same block, tagged with a per-block number
-//!   that `seek` must bump. A seek that lands in another block whose
-//!   prefix differs must not reuse the old prefix. The test decodes,
-//!   re-seeks into other blocks and into the same block, at every SIMD
-//!   level, and checks every key and value against the model.
-//! - **L1.** On equal internal keys `(key, seq)` the earlier (newer)
-//!   source wins, as the oracle (`MergingIter` at `76f9e82`) does. Unique
-//!   seqs rule this out in a real store, but the order must still be the
-//!   oracle's exactly.
+//! - **Key prefixes.** `TableIter` keeps a block's common prefix in its key
+//!   buffers between decodes from the same block, tagged with a per-block
+//!   number that `seek` must bump. A seek that lands in another block whose
+//!   prefix differs must not reuse the old prefix. The test decodes, re-seeks
+//!   into other blocks and into the same block, at every SIMD level, and
+//!   checks every key and value against the model.
+//! - **Ties.** On equal internal keys `(key, seq)` the earlier (newer) source
+//!   wins, as in the oracle of `scan_merge_diff.rs`. Unique seqs rule this out
+//!   in a real store, but the order must still be the oracle's exactly.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -61,7 +61,7 @@ fn write(fs: &Arc<dyn Fs>, number: u64, m: &Model, block_bytes: usize) {
     b.finish().unwrap();
 }
 
-/// L2: decode, then re-seek to keys in other blocks and in the current
+/// Decode, then re-seek to keys in other blocks and in the current
 /// block, comparing every entry with the model.
 #[test]
 fn table_iter_reseek_into_other_and_same_block_decodes_exactly() {
@@ -114,7 +114,7 @@ fn table_iter_reseek_into_other_and_same_block_decodes_exactly() {
     }
 }
 
-/// L1: the same `(key, seq)` in several sources with different values: the
+/// The same `(key, seq)` in several sources with different values: the
 /// earliest source's value is returned, whatever kind of source holds it
 /// and however many sources there are.
 #[test]

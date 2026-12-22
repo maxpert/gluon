@@ -1,6 +1,6 @@
-//! Slice 049b, acceptance §4.1 and §4.2: `FragList`, its builder, and the
-//! fragmenter (`insert`, `merge`, `prune`, `clip`, `canonical`) against the
-//! brute-force oracle `rdel_util::oracle::Raw`.
+//! `FragList`, its builder, and the fragmenter (`insert`, `merge`, `prune`,
+//! `clip`, `canonical`) against the brute-force oracle
+//! `rdel_util::oracle::Raw`.
 //!
 //! **How "after every call" is checked.** After every call the output is
 //! checked structurally (`rdel_util::check_list`) and compared with the
@@ -14,13 +14,13 @@
 //! (`prune`) are compared after joining touching equal lists on both
 //! sides.
 //!
-//! **Review 1, M1** (`merge` is bounded): `merged_totals` equals the
-//! merged list's totals; `merge` at exactly its limit succeeds and one
-//! byte under returns `TooLarge`; the blow-up case (one fragment of 2,000
-//! sequences merged with 2,000 single-key fragments inside it) is counted
-//! exactly and refused. The `u32`-offset refusal needs the unit-test hook
-//! and is in `src/range_del/guard_tests.rs`; the "allocates nothing" half
-//! is in `tests/rdel_frag_alloc.rs`.
+//! **`merge` is bounded:** `merged_totals` equals the merged list's totals;
+//! `merge` at exactly its limit succeeds and one byte under returns
+//! `TooLarge`; the blow-up case (one fragment of 2,000 sequences merged with
+//! 2,000 single-key fragments inside it) is counted exactly and refused. The
+//! `u32`-offset refusal needs the unit-test hook and is in
+//! `src/range_del/guard_tests.rs`; the "allocates nothing" half is in
+//! `tests/rdel_frag_alloc.rs`.
 //!
 //! Seeds: `GLUON_RDEL_SEEDS` (default 50), `GLUON_RDEL_SEED=n` replays one.
 //!
@@ -146,7 +146,7 @@ fn push_two(
     b.push(second.0, second.1, second.2)
 }
 
-/// §4.1: each structural violation is its `FragError`, never a panic.
+/// Each structural violation is its `FragError`, never a panic.
 #[test]
 fn builder_rejects_each_violation() {
     let long = vec![b'a'; 1025];
@@ -300,8 +300,8 @@ fn builder_accepts_the_edges() {
 // ---------------------------------------------------------------------------
 // `locate` and the structural invariants over built lists
 
-/// §4.1: `locate` equals a brute-force scan for every probe, over lists
-/// built by `insert` and by the builder.
+/// `locate` equals a brute-force scan for every probe, over lists built by
+/// `insert` and by the builder.
 #[test]
 fn locate_matches_brute_force() {
     for_each_seed("locate_matches_brute_force", &seeds(), |seed| {
@@ -323,9 +323,9 @@ fn locate_matches_brute_force() {
 // ---------------------------------------------------------------------------
 // `insert`
 
-/// §4.2: a list built by `insert` from empty, tombstone by tombstone in
-/// sequence order, gives `cover = Raw::cover`, and is canonical, after
-/// every call. The input of every call is unchanged.
+/// A list built by `insert` from empty, tombstone by tombstone in sequence
+/// order, gives `cover = Raw::cover`, and is canonical, after every call. The
+/// input of every call is unchanged.
 #[test]
 fn insert_matches_oracle() {
     for_each_seed("insert_matches_oracle", &seeds(), |seed| {
@@ -358,9 +358,9 @@ fn insert_matches_oracle() {
 /// One refused insert: what, start, end, sequence.
 type BadInsert<'a> = (&'a str, &'a [u8], Option<&'a [u8]>, Seq);
 
-/// §2 "Semantics": `insert` needs `1 <= r <= MAX_SEQ`, `r > max_seq()`,
-/// bounds of at most 1,024 bytes and `start < end` when bounded; otherwise
-/// `InvalidArgument`, and the input is unchanged.
+/// `insert` needs `1 <= r <= MAX_SEQ`, `r > max_seq()`, bounds of at most
+/// 1,024 bytes and `start < end` when bounded; otherwise `InvalidArgument`,
+/// and the input is unchanged.
 #[test]
 fn insert_rejects_invalid_arguments() {
     let l = build_by_insert(&[
@@ -432,9 +432,9 @@ fn shuffle<T>(rng: &mut SimRng, v: &mut [T]) {
     }
 }
 
-/// §4.2: the tombstones split at random into 1 to 8 lists, each built by
-/// `insert`; `merge` of those equals the oracle of the union, and equals
-/// the list built from all of them by `insert`. The inputs are unchanged.
+/// The tombstones split at random into 1 to 8 lists, each built by `insert`;
+/// `merge` of those equals the oracle of the union, and equals the list built
+/// from all of them by `insert`. The inputs are unchanged.
 #[test]
 fn merge_matches_oracle() {
     for_each_seed("merge_matches_oracle", &seeds(), |seed| {
@@ -597,7 +597,7 @@ fn check_pruned(ctx: &str, l: &FragList, oldest: Seq) {
     }
 }
 
-/// §4.2 `prune` at a random `oldest`:
+/// `prune` at a random `oldest`:
 /// - with `|_, _| false`, `cover` is unchanged for every snapshot `>= oldest`;
 /// - with a random predicate, fragments where it holds answer `c` when
 ///   `c > oldest` and 0 otherwise (`c` the oracle's answer);
@@ -669,7 +669,7 @@ fn prune_matches_oracle() {
     });
 }
 
-/// `prune` on the §1.3 example.
+/// `prune` on three nested tombstones, with `oldest` 25 and 0.
 #[test]
 fn prune_fixed() {
     let l = build_by_insert(&[
@@ -753,10 +753,10 @@ fn pick_bound(rng: &mut SimRng, c: &gens::Case) -> Option<Vec<u8>> {
     }
 }
 
-/// §4.2 `clip` at random `lo` and `hi` (each `None` sometimes): `cover`
-/// equals the oracle inside `[lo, hi)` and is 0 outside; a fragment that
-/// spanned a bound appears as its piece, with the whole list. Also over a
-/// pruned (not necessarily canonical) list, and clip of a clip.
+/// `clip` at random `lo` and `hi` (each `None` sometimes): `cover` equals the
+/// oracle inside `[lo, hi)` and is 0 outside; a fragment that spanned a bound
+/// appears as its piece, with the whole list. Also over a pruned (not
+/// necessarily canonical) list, and clip of a clip.
 #[test]
 fn clip_matches_oracle() {
     for_each_seed("clip_matches_oracle", &seeds(), |seed| {
@@ -932,8 +932,8 @@ fn check_canonical_of(
     sweep(ctx, &c.probes, &c.snaps, |k, s| y.cover(k, s), raw_cover);
 }
 
-/// §4.2 `canonical`: `cover` unchanged; `is_canonical()`; idempotent. Over
-/// a canonical list, a split (non-canonical) one, and pruned ones.
+/// `canonical`: `cover` unchanged; `is_canonical()`; idempotent. Over a
+/// canonical list, a split (non-canonical) one, and pruned ones.
 #[test]
 fn canonical_matches_oracle() {
     for_each_seed("canonical_matches_oracle", &seeds(), |seed| {
@@ -977,10 +977,10 @@ fn canonical_matches_oracle() {
     });
 }
 
-/// §4.2 uniqueness (§2.2, "a function of the set of facts"): the same
-/// tombstones split into lists in two random ways (one list of each way
-/// split further into touching equal pieces), merged in two random orders,
-/// give byte-equal `canonical` outputs, equal to the oracle's.
+/// The canonical list depends only on the set of tombstones: the same
+/// tombstones split into lists in two random ways (one list of each way split
+/// further into touching equal pieces), merged in two random orders, give
+/// byte-equal `canonical` outputs, equal to the oracle's.
 #[test]
 fn canonical_is_unique() {
     for_each_seed("canonical_is_unique", &seeds(), |seed| {
@@ -1010,7 +1010,7 @@ fn canonical_is_unique() {
 }
 
 // ---------------------------------------------------------------------------
-// Review 1, M1: `merge` is bounded
+// `merge` is bounded
 
 /// Fence keys over a list's starts from byte `.1` on, to price its fence
 /// from outside.
@@ -1028,10 +1028,10 @@ impl FenceKeys for Starts<'_> {
     }
 }
 
-/// Heap bytes of a list's fence: `FenceIndex::build` over its starts when
-/// it has more than 16 fragments, else none. §5 bench ruling B1 builds the
-/// fence over the starts past their common prefix `cp` instead: when the
-/// list's heap beyond its columns is that fence's, that is the price.
+/// Heap bytes of a list's fence: `FenceIndex::build` over its starts when it
+/// has more than 16 fragments, else none. The fence may instead be built over
+/// the starts past their common prefix `cp`: when the list's heap beyond its
+/// columns is that fence's, that is the price.
 fn fence_bytes(l: &FragList) -> u64 {
     if l.len() <= FENCE_ABOVE {
         return 0;
@@ -1076,10 +1076,9 @@ fn merge_inputs(seed: u64) -> (Vec<FragList>, FragList) {
     (lists, full)
 }
 
-/// M1: `merged_totals` is exactly the merged list's totals (fragments,
-/// sequences, key bytes), and its column bytes plus the fence are the
-/// merged list's `memory_bytes`. Also for no input, empty inputs and one
-/// input.
+/// `merged_totals` is exactly the merged list's totals (fragments, sequences,
+/// key bytes), and its column bytes plus the fence are the merged list's
+/// `memory_bytes`. Also for no input, empty inputs and one input.
 #[test]
 fn merged_totals_match_merge() {
     assert_eq!(range_del::merged_totals(&[]), Totals::default(), "no input");
@@ -1117,11 +1116,11 @@ fn merged_totals_match_merge() {
     });
 }
 
-/// M1: the limit is exact. `merge` with `limit_bytes` equal to the
-/// output's column bytes succeeds and gives the merged list; one byte
-/// under, it returns `TooLarge` and leaves its inputs as they were. The
-/// same for one input (the output is a copy of it) and for no input (an
-/// empty output fits a limit of 0).
+/// The limit is exact. `merge` with `limit_bytes` equal to the output's column
+/// bytes succeeds and gives the merged list; one byte under, it returns
+/// `TooLarge` and leaves its inputs as they were. The same for one input (the
+/// output is a copy of it) and for no input (an empty output fits a limit of
+/// 0).
 #[test]
 fn merge_limit_is_exact() {
     assert_eq!(
@@ -1177,12 +1176,11 @@ fn merge_limit_is_exact() {
     });
 }
 
-/// M1, the blow-up (measured in review 1): one fragment `[a, z)` holding
-/// 2,000 sequences, merged with 2,000 single-key fragments inside it,
-/// gives 4,001 fragments and 8,004,000 sequences. `merged_totals` counts
-/// them exactly without building them, and `merge` with a limit far below
-/// them (16 times the inputs' heap, or one byte under the output's
-/// columns) returns `TooLarge`.
+/// The blow-up: one fragment `[a, z)` holding 2,000 sequences, merged with
+/// 2,000 single-key fragments inside it, gives 4,001 fragments and 8,004,000
+/// sequences. `merged_totals` counts them exactly without building them, and
+/// `merge` with a limit far below them (16 times the inputs' heap, or one byte
+/// under the output's columns) returns `TooLarge`.
 #[test]
 fn merge_blowup_is_counted_and_refused() {
     let (a, b) = rdel_util::blowup(2000, 2000);

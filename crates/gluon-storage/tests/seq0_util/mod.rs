@@ -1,20 +1,18 @@
-//! Slice 060:
-//! shared helpers for `tests/seq0_*.rs` and `tests/lean_off_identity.rs`.
-//! They share no code with `compaction` or `page`: every expectation is
-//! computed on plain data.
+//! Shared helpers for `tests/seq0_*.rs` and `tests/lean_off_identity.rs`. They
+//! share no code with `compaction` or `page`: every expectation is computed on
+//! plain data.
 //!
-//! # The rule under test (§2.1)
+//! # The rule under test
 //!
-//! With `Options::lean_pages` set (Z0), a compaction whose output has
-//! nothing below it (Z1, `bottom`) writes a kept version `(k, p, kind)`
-//! with seq 0 exactly when `p ≤ oldest` (Z2), it is not a tombstone (Z3)
-//! and every carried fragment covering `k` is above `oldest` (Z4). At the
-//! bottom, 049e's kept set (§2.1 of 049e) leaves at most one version per
-//! key at or below `oldest`, a value, under no fragment at or below
-//! `oldest`; so [`expected_bottom`] is: 049e's kept set, with each kept
-//! version at or below `oldest` stored as 0.
+//! With `Options::lean_pages` set, a compaction whose output has nothing below
+//! it (`bottom`) writes a kept version `(k, p, kind)` with seq 0 exactly when
+//! `p ≤ oldest`, it is not a tombstone, and every carried fragment covering
+//! `k` is above `oldest`. At the bottom, compaction GC leaves at most one
+//! version per key at or below `oldest`, a value, under no fragment at or
+//! below `oldest`; so [`expected_bottom`] is: the versions GC keeps, with each
+//! one at or below `oldest` stored as 0.
 //!
-//! # The interface under test (this red commit's stubs)
+//! # The interface under test
 //!
 //! ```text
 //! Options::lean_pages: bool                  (db.rs; default false)
@@ -26,10 +24,9 @@
 //! gluon_simd::page::canary::Canary::NoVendKernelReadsHeader
 //! ```
 //!
-//! Ruled (§12, 2026-12-20): R2 (i), footer and manifest `max_seq` is the
-//! largest *original* seq of the table's entries and `min_seq` the
-//! smallest *stored* seq; R3, repair breaks a `(key, seq)` tie by the
-//! higher table number; R5, repair does not zero.
+//! A table's footer and manifest `max_seq` is the largest *original* seq of
+//! its entries and `min_seq` the smallest *stored* seq; repair breaks a `(key,
+//! seq)` tie by the higher table number, and does not zero.
 //!
 //! Every store runs `Background::Inline` on the calling thread unless a
 //! test says otherwise, so a canary planted on the test thread reaches the
@@ -61,7 +58,7 @@ pub fn dir() -> &'static Path {
     Path::new(DIR)
 }
 
-/// `NO_VEND`, key-page header flag bit 8 (§0 item 1).
+/// `NO_VEND`, key-page header flag bit 8.
 pub const NO_VEND: u16 = 1 << 8;
 
 // ---------------------------------------------------------------------------
@@ -460,8 +457,7 @@ pub fn all_entries(ts: &[StoredTable]) -> Vec<Ent> {
 // ---------------------------------------------------------------------------
 // The expected bottom
 
-/// `gc(k)` of 049e: the newest range op at or below `oldest` holding `k`,
-/// or 0.
+/// `gc(k)`: the newest range op at or below `oldest` holding `k`, or 0.
 pub fn gc_of(m: &Model, k: &[u8], oldest: Seq) -> Seq {
     m.ranges()
         .iter()
@@ -488,11 +484,11 @@ pub fn versions(m: &Model, k: &[u8]) -> Vec<(Seq, Option<Vec<u8>>)> {
 /// One expected bottom entry: `(key, stored seq, original seq, value)`.
 pub type Exp = (Vec<u8>, Seq, Seq, Option<Vec<u8>>);
 
-/// What a bottom level holds after a compaction of every version and
-/// range op of `m` at `oldest` (049e's kept set: every version above
-/// `oldest`, and the newest at or below it when `gc(k)` is below it and it
-/// is not a point tombstone), each kept version at or below `oldest`
-/// stored as 0 when `zero` (`lean_pages`), else as its own seq.
+/// What a bottom level holds after a compaction of every version and range op
+/// of `m` at `oldest`: every version above `oldest`, and the newest at or
+/// below it when `gc(k)` is below it and it is not a point tombstone; each
+/// kept version at or below `oldest` stored as 0 when `zero` (`lean_pages`),
+/// else as its own seq.
 pub fn expected_bottom(m: &Model, oldest: Seq, zero: bool) -> Vec<Exp> {
     let mut out = Vec::new();
     for k in m.keys() {
@@ -600,9 +596,9 @@ pub fn assert_none_zero(ts: &[StoredTable], ctx: &str) {
     }
 }
 
-/// R2 (i): each table's footer and manifest `max_seq` is the largest
-/// original seq of its entries (from `want`, matched by key and stored
-/// seq), and `min_seq` the smallest stored seq.
+/// Each table's footer and manifest `max_seq` is the largest original seq of
+/// its entries (from `want`, matched by key and stored seq), and `min_seq` the
+/// smallest stored seq.
 #[track_caller]
 pub fn assert_seq_bounds(ts: &[StoredTable], want: &[Exp], ctx: &str) {
     let orig: BTreeMap<(&[u8], Seq), Seq> = want
@@ -639,11 +635,11 @@ pub fn assert_seq_bounds(ts: &[StoredTable], want: &[Exp], ctx: &str) {
         );
         assert_eq!(
             t.footer.max_seq, max_orig,
-            "{what}: footer max_seq (R2 (i): the largest original seq)"
+            "{what}: footer max_seq (the largest original seq)"
         );
         assert_eq!(
             t.meta.max_seq, max_orig,
-            "{what}: manifest max_seq (R2 (i): the largest original seq)"
+            "{what}: manifest max_seq (the largest original seq)"
         );
     }
 }

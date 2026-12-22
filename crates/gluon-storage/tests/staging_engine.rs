@@ -1,10 +1,9 @@
-//! Slice 058, the engine: packed read staging (spec §2.2, §2.3 and the
-//! engine items of §3).
+//! Packed read staging in the engine.
 //!
 //! A single-page point miss (`ReadScratch::read_frame`) claims a slot of
 //! the store's `gluon_sys::StagingSlots`, reads the page into it, copies
 //! it into the cache frame and frees the slot before it returns. With no
-//! slot free it reads straight into the frame, as before the slice.
+//! slot free it reads straight into the frame.
 //!
 //! # The interface under test
 //!
@@ -30,16 +29,15 @@
 //! - Bytes: every `get` matches the model, on the miss (the page copied out
 //!   of its slot and verified in the frame) and again from the cache.
 //!
-//! - [`staged_point_misses_return_the_same_bytes`]: acceptance "a page read
-//!   through `read_frame` has the same bytes as before".
-//! - [`staged_grows_by_one_per_single_page_miss`]: "`staged` grows on
-//!   misses".
-//! - [`with_every_slot_held_reads_go_direct_and_count_staging_full`]:
-//!   "with every slot held, the read still succeeds, through the direct
-//!   path, and `staging_full` counts it".
-//! - [`a_failed_read_recycles_the_frame_and_frees_the_slot`]: "a failed
-//!   read under `SimFs` fault injection still recycles the frame and
-//!   releases the slot".
+//! - [`staged_point_misses_return_the_same_bytes`]: a page read through
+//!   `read_frame` has the bytes of the file.
+//! - [`staged_grows_by_one_per_single_page_miss`]: `staged` grows on misses.
+//! - [`with_every_slot_held_reads_go_direct_and_count_staging_full`]: with
+//!   every slot held, the read still succeeds, through the direct path, and
+//!   `staging_full` counts it.
+//! - [`a_failed_read_recycles_the_frame_and_frees_the_slot`]: a failed read
+//!   under `SimFs` fault injection still recycles the frame and releases the
+//!   slot.
 //! - [`concurrent_misses_are_staged_and_free_every_slot`]: eight readers
 //!   at once (at most eight slots held), against the model.
 //!
@@ -340,7 +338,7 @@ fn a_failed_read_recycles_the_frame_and_frees_the_slot() {
     let keys = cold_keys(&s, 60);
     let (free, full) = keys.split_at(keys.len() / 2);
 
-    // Phase 1, every slot free: the staged read fails.
+    // First, every slot free: the staged read fails.
     for (i, k) in free.iter().enumerate() {
         let ctx = format!("{ctx}: staged, key {i} {}", show(k));
         let before = db.frame_stats();
@@ -390,7 +388,7 @@ fn a_failed_read_recycles_the_frame_and_frees_the_slot() {
         );
     }
 
-    // Phase 2, every slot held: the direct read fails; the frame still
+    // Then every slot held: the direct read fails; the frame still
     // goes back, and releasing the held slots leaves every slot free.
     let held = hold_all(&db, ctx);
     assert_eq!(held.len(), N, "{ctx}: slots claimed");

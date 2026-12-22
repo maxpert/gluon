@@ -1,19 +1,19 @@
-//! Slice 049a §4.4:
-//! manifest tag 8 `AddTable3` (design 05 §2.4).
+//! Manifest tag 8, `AddTable3`: a table with range tombstones (`AddTableRd` in
+//! FORMAT.md section 3.3).
 //!
 //! - Round trip: tag 8 records with each `bound_flags`, `entries = 0`,
 //!   `rd_covered` 0, 1 and `u64::MAX`, through the writer and `recover`,
-//!   byte-equal to the spec encoder (`rdel_fmt_util::tag8`); tag 7 still
-//!   written for `rd = None`.
+//!   byte-equal to the reference encoder (`rdel_fmt_util::tag8`); a table with
+//!   `rd = None` is written as tag 7.
 //! - A roll writes tag 8 in the snapshot record and in the carry record,
 //!   for each `bound_flags`, and `recover` returns them equal.
-//! - Validation, each §2.4 rule: `InvalidArgument` from the writer
-//!   (`create` and `append`) with nothing written; `Corruption` from
-//!   `recover` of a spec-built manifest.
+//! - Validation, each rule of the record: `InvalidArgument` from the writer
+//!   (`create` and `append`) with nothing written; `Corruption` from `recover`
+//!   of a hand-built manifest.
 //! - Recovery's last sequence (`tombstone_only_table_holds_last_seq`).
 //!
-//! `manifest_crash.rs` gains tag 8 in its spec encoder, its random edits
-//! (`crash_cycles_with_tag8`) and `tag8_records_round_trip`.
+//! `manifest_crash.rs` covers tag 8 in its random edits
+//! (`crash_cycles_with_tag8`) and in `tag8_records_round_trip`.
 
 mod g1_util;
 mod g2_util;
@@ -62,7 +62,7 @@ fn t8(n: u64, flags: u8, entries: u64, covered: u64) -> TableMeta {
     m
 }
 
-/// Every valid tag 8 shape of §4.4.
+/// Every valid tag 8 shape.
 fn valid_tag8() -> Vec<(u8, TableMeta)> {
     let mut v = Vec::new();
     let mut n = 100;
@@ -117,9 +117,9 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// §4.4: tag 8 records through `create` (the snapshot) and `append` (an
-/// edit) recover equal, `rd` included; each is written as the spec encodes
-/// it; a table with `rd = None` is still tag 7.
+/// Tag 8 records through `create` (the snapshot) and `append` (an edit)
+/// recover equal, `rd` included; each is written as the reference encoder
+/// writes it; a table with `rd = None` is still tag 7.
 #[test]
 fn tag8_round_trips_through_the_writer() {
     let tables = valid_tag8();
@@ -148,7 +148,7 @@ fn tag8_round_trips_through_the_writer() {
         );
         assert!(
             contains(&file, &tag8::add_tag(*l, m)),
-            "table {} is written as the spec encodes it ({})",
+            "table {} is written as the reference encodes it ({})",
             m.number,
             if m.rd.is_some() { "tag 8" } else { "tag 7" }
         );
@@ -168,8 +168,8 @@ fn tag8_round_trips_through_the_writer() {
     );
 }
 
-/// §4.4: a roll writes tag 8 in the snapshot record and in the carry
-/// record (`awaiting_deletion`), each `bound_flags`; `recover` and
+/// A roll writes tag 8 in the snapshot record and in the carry record
+/// (`awaiting_deletion`), each `bound_flags`; `recover` and
 /// `recover_with_dead` return them equal.
 #[test]
 fn a_roll_writes_tag8_in_the_snapshot_and_the_carry() {
@@ -226,8 +226,7 @@ fn a_roll_writes_tag8_in_the_snapshot_and_the_carry() {
     }
 }
 
-/// The invalid tag 8 records of §2.4's validation (and §4.5 "Manifest"):
-/// `(what, table)`.
+/// The invalid tag 8 records: `(what, table)`.
 fn invalid_tag8() -> Vec<(&'static str, TableMeta)> {
     let base = t8(300, 1, 4, 0);
     let with = |f: &dyn Fn(&mut TableMeta)| {
@@ -298,9 +297,9 @@ fn invalid_tag8() -> Vec<(&'static str, TableMeta)> {
     ]
 }
 
-/// §4.4: the writer refuses each invalid tag 8 record with
-/// `InvalidArgument` and writes nothing: in `create`'s snapshot (no file)
-/// and in an `append` (the file unchanged). The control appends.
+/// The writer refuses each invalid tag 8 record with `InvalidArgument` and
+/// writes nothing: in `create`'s snapshot (no file) and in an `append` (the
+/// file unchanged). The control appends.
 #[test]
 fn the_writer_refuses_invalid_tag8() {
     let good = t8(300, 1, 4, 0);
@@ -365,8 +364,8 @@ fn spec_store(raw: Vec<u8>) -> SimFs {
     g3b_util::build_store(7, &b.bytes)
 }
 
-/// §4.4: `recover` of a spec-built manifest holding each invalid tag 8
-/// record is `Corruption`, never a panic. The control recovers equal.
+/// `recover` of a hand-built manifest holding each invalid tag 8 record is
+/// `Corruption`, never a panic. The control recovers equal.
 #[test]
 fn recover_refuses_invalid_tag8() {
     let good = t8(300, 1, 4, 0);
@@ -396,7 +395,7 @@ fn recover_refuses_invalid_tag8() {
     }
 }
 
-/// §4.4: recovery's last sequence counts `rd_max_seq`.
+/// Recovery's last sequence counts `rd_max_seq`.
 #[test]
 fn tombstone_only_table_holds_last_seq() {
     rdel_fmt_util::named::tombstone_only_table_holds_last_seq();

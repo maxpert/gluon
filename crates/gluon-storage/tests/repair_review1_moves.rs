@@ -1,7 +1,6 @@
-//! Slice 059c review 1 (§9): what
-//! happens around the commit point.
+//! What repair does around its commit point (the switch of `CURRENT`).
 //!
-//! - **H1, EIO on a footer** ([`eio_on_a_footer_does_not_fail_the_repair`]):
+//! - **EIO on a footer** ([`eio_on_a_footer_does_not_fail_the_repair`]):
 //!   every read of one L1+ table's footer page fails with `EIO` (a bad
 //!   sector), the manifest intact. Repair salvages the table without its
 //!   footer and returns `Ok`; `lost/` exists, durably, when `CURRENT` is
@@ -9,19 +8,20 @@
 //!   moves do not re-read the file); nothing is lost; `Db::open` on the
 //!   result, through the same failing file system, succeeds and reads the
 //!   model.
-//! - **H1, a failed move after the commit**
+//! - **A failed move after the commit**
 //!   ([`a_failed_move_after_the_commit_is_reported`]): the rename of one
 //!   input table into `lost/` fails after the commit. Repair still returns
 //!   `Ok` with the full report: the table is in `not_moved` with no
 //!   `lost_name`, `lost()` is true, every other input is moved or listed;
 //!   `Db::open` succeeds and reads the model; no original is gone.
-//! - **M3** ([`crash_after_the_commit_keeps_unmerged_originals`]): a store
-//!   whose WAL lost bytes (a bad record mid-segment); a crash (power loss
-//!   and process crash) right after the commit's directory sync, before
-//!   any later step. `Db::open` succeeds, and the old manifest and the WAL
-//!   segment that lost bytes are in `lost/` byte for byte.
+//! - **A crash after the commit**
+//!   ([`crash_after_the_commit_keeps_unmerged_originals`]): a store whose WAL
+//!   lost bytes (a bad record mid-segment); a crash (power loss and process
+//!   crash) right after the commit's directory sync, before any later step.
+//!   `Db::open` succeeds, and the old manifest and the WAL segment that lost
+//!   bytes are in `lost/` byte for byte.
 //!
-//! Seeds (M3's crash images): `GLUON_CRASH_SEEDS` (default 4),
+//! Seeds (the crash images): `GLUON_CRASH_SEEDS` (default 4),
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed.
 
 mod audit_util;
@@ -57,14 +57,14 @@ fn reads_model(db: &Db, ctx: &str) {
     );
 }
 
-// ───────────────────────────── H1 ─────────────────────────────
+// ───────────────────────────── EIO on a footer, a failed move ─────────────────────────────
 
 #[test]
 fn eio_on_a_footer_does_not_fail_the_repair() {
     let fs = repair_util::fresh();
     let ts = sim_tables(&fs);
     // An L1+ table without range deletes: its footer's loss alone loses
-    // nothing (§8 ruling 4).
+    // nothing.
     let t = ts
         .iter()
         .filter(|t| t.level > 0 && t.footer.rd.is_none() && t.footer.entries > 0)
@@ -124,7 +124,7 @@ fn eio_on_a_footer_does_not_fail_the_repair() {
     let r = repair(Arc::clone(&fsd), dir(), &ropts()).unwrap_or_else(|e| {
         panic!(
             "{ctx}: repair returned Err: {e:?} (install phase reached: {:?}; past the commit \
-             nothing may fail, §9 H1)",
+             nothing may fail)",
             commit.phase()
         )
     });
@@ -138,12 +138,12 @@ fn eio_on_a_footer_does_not_fail_the_repair() {
         seen.unwrap_or_else(|| panic!("{show}: the repair never renamed onto CURRENT"));
     assert!(
         live,
-        "{show}: lost/ did not exist when CURRENT was switched (§9 H1: create it before the \
+        "{show}: lost/ did not exist when CURRENT was switched (create it before the \
          commit)"
     );
     assert!(
         durable,
-        "{show}: lost/ was not durable when CURRENT was switched (§9 H1: create and sync it \
+        "{show}: lost/ was not durable when CURRENT was switched (create and sync it \
          before the commit)"
     );
 
@@ -159,7 +159,7 @@ fn eio_on_a_footer_does_not_fail_the_repair() {
     assert!(!tr.range_dels_lost, "{show}: range_dels_lost");
     assert!(
         r.not_moved.is_empty(),
-        "{show}: not_moved {:?}: repair's moves must not re-read its inputs (§9 H1)",
+        "{show}: not_moved {:?}: repair's moves must not re-read its inputs",
         r.not_moved
     );
     let name = tr
@@ -218,7 +218,7 @@ fn a_failed_move_after_the_commit_is_reported() {
     let r = repair(Arc::clone(&fsd), dir(), &ropts()).unwrap_or_else(|e| {
         panic!(
             "{ctx}: repair returned Err: {e:?} (install phase reached: {:?}; past the commit \
-             a failed move is reported, not returned, §9 H1)",
+             a failed move is reported, not returned)",
             commit.phase()
         )
     });
@@ -271,7 +271,7 @@ fn a_failed_move_after_the_commit_is_reported() {
     assert_originals_kept(&*arc(&fs), &originals, &ctx);
 }
 
-// ───────────────────────────── M3 ─────────────────────────────
+// ───────────────────────────── a crash after the commit ─────────────────────────────
 
 /// Files by name, with their bytes.
 type Files = Vec<(String, Vec<u8>)>;
@@ -365,7 +365,7 @@ fn crash_after_the_commit_keeps_unmerged_originals() {
                 for (n, b) in &manifests {
                     assert!(
                         lost_holding(&*arc(&img), b).is_some(),
-                        "{ctx}: the old manifest {n} is not in lost/ byte for byte (§9 M3: \
+                        "{ctx}: the old manifest {n} is not in lost/ byte for byte (it must be \
                          copied before the commit); lost/ holds, besides tables, {lost:?}"
                     );
                 }
@@ -373,7 +373,7 @@ fn crash_after_the_commit_keeps_unmerged_originals() {
                     assert!(
                         lost_holding(&*arc(&img), b).is_some(),
                         "{ctx}: the WAL segment {n}, which lost bytes, is not in lost/ byte \
-                         for byte (§9 M3: copied before the commit); lost/ holds, besides tables, {lost:?}"
+                         for byte (it must be copied before the commit); lost/ holds, besides tables, {lost:?}"
                     );
                 }
             }));

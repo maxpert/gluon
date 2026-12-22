@@ -1,31 +1,26 @@
-//! Slice 033: WAL v2, red tests 1, 2
-//! and 6. (Red test 3 is in `durability_g14_torn.rs` and
-//! `durability_g4_stale.rs`, 4 in the wired crash suites and `audit_util`,
-//! 5 in `durability_audit_f3.rs` and `durability_audit_rulings.rs`, 7 in
-//! the unit tests of `src/wal.rs`.)
+//! WAL v2: golden bytes, refusals and forgery. (Torn and stale tails are in
+//! `durability_g14_torn.rs` and `durability_g4_stale.rs`; unit tests are in
+//! `src/wal.rs`.)
 //!
-//! - **Golden bytes** (red test 1): byte-exact hex of a v2 segment header,
-//!   of one record per kind and flag combination (kind 1, flags 0 is the
-//!   only one the slice defines), of `synced_end` across create, append,
-//!   sync and rollover, and of a sealed tail. Each vector is computed by
-//!   the reference encoder below, written from the slice file's layout and
-//!   not from `src/wal.rs`; a test first checks the encoder against the
-//!   hex, then the engine against both, and parses the fields at their
-//!   offsets on their own.
-//! - **Refusals** (red test 2): a v1 segment is refused with
-//!   `InvalidArgument` naming the WAL version; a record one past each limit
-//!   (key, value, body, ops) is refused at write and is a bad record at
-//!   recovery. Rulings on the slice: a v1 segment header is
-//!   refused anywhere, including newer than the v2 chain (ruling 6); a
-//!   record whose `synced_end` is past its own offset, or lower than the
-//!   previous record's in the segment, is a bad record (ruling 7).
-//! - **Forgery** (red test 6): a value that embeds a valid v2 record image,
-//!   with any `synced_end`, never makes a synced damaged record read as a
-//!   tear and is never replayed; a tear in the embedding record's own
-//!   header may refuse, and then a non-paranoid open recovers the prefix.
+//! - **Golden bytes**: byte-exact hex of a v2 segment header, of one record
+//!   per kind and flag combination (kind 1, flags 0 is the only one defined),
+//!   of `synced_end` across create, append, sync and rollover, and of a sealed
+//!   tail. Each vector is computed by the reference encoder below, written
+//!   from the layout and not from `src/wal.rs`; a test first checks the
+//!   encoder against the hex, then the engine against both, and parses the
+//!   fields at their offsets on their own.
+//! - **Refusals**: a v1 segment is refused with `InvalidArgument` naming the
+//!   WAL version; a record one past each limit (key, value, body, ops) is
+//!   refused at write and is a bad record at recovery. A v1 segment header is
+//!   refused anywhere, including newer than the v2 chain; a record whose
+//!   `synced_end` is past its own offset, or lower than the previous record's
+//!   in the segment, is a bad record.
+//! - **Forgery**: a value that embeds a valid v2 record image, with any
+//!   `synced_end`, never makes a synced damaged record read as a tear and is
+//!   never replayed; a tear in the embedding record's own header may refuse,
+//!   and then a non-paranoid open recovers the prefix.
 //!
-//! The record layout (version 2, 32-byte header, little-endian; the
-//! 32-byte ruling on the slice):
+//! The record layout (version 2, 32-byte header, little-endian):
 //!
 //! ```text
 //! 0x00 u32 body_len  0x04 u8 version = 2  0x05 u8 kind  0x06 u16 flags
@@ -37,14 +32,10 @@
 //!      or the segment header's checksum for the first record)
 //! ```
 //!
-//! `N` is the segment's number, parsed from its file name (u64): the
-//! review round 1 amendment of the slice binds each record to its segment
-//! by seed. Every golden vector below was regenerated from this encoder,
-//! never from the engine.
-//!
-//! Decision the slice file leaves open, taken here (see the slice report):
-//! `SEED_WAL_HEAD` is `u64::from_le_bytes(*b"GLN-WALH")`, in the style of
-//! the other seeds of `src/coding.rs`. Every golden vector depends on it.
+//! `N` is the segment's number, parsed from its file name (u64): each record
+//! is bound to its segment by seed. Every golden vector below comes from this
+//! encoder, never from the engine, and depends on `SEED_WAL_HEAD` =
+//! `u64::from_le_bytes(*b"GLN-WALH")`.
 
 mod audit_util;
 
@@ -58,7 +49,7 @@ use gluon_storage::wal::{WalWriter, find_chain, recover, seal_recovered, segment
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 // ---------------------------------------------------------------------------
-// Reference encoder (slice 033 layout), independent of `src/wal.rs`.
+// Reference encoder, independent of `src/wal.rs`.
 // ---------------------------------------------------------------------------
 
 const SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
@@ -83,8 +74,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
 enum Op {
     Put(Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
-    /// Slice 049a: op 3 (design 05 §2.1), `[start, end)`; `None` is no
-    /// upper bound (`end_len = 0`).
+    /// Batch op 3, `[start, end)`; `None` is no upper bound (`end_len = 0`).
     Range(Vec<u8>, Option<Vec<u8>>),
 }
 
@@ -153,8 +143,8 @@ fn header_checksum(seg: &[u8]) -> u64 {
     u64::from_le_bytes(seg[0x38..0x40].try_into().unwrap())
 }
 
-/// The seeds of the records of segment `n` (its number, from its file
-/// name; review round 1 amendment): `(SEED_WAL_HEAD ^ n, SEED_WAL ^ n)`.
+/// The seeds of the records of segment `n` (its number, from its file name):
+/// `(SEED_WAL_HEAD ^ n, SEED_WAL ^ n)`.
 fn seeds_of(n: u64) -> (u64, u64) {
     (SEED_WAL_HEAD ^ n, SEED_WAL ^ n)
 }
@@ -169,12 +159,9 @@ fn seg_number(path: &Path) -> u64 {
     u64::from_str_radix(&name[..16], 16).unwrap()
 }
 
-/// The seeds of the 3bc7f69 encoding, before the amendment: the plain
-/// `SEED_WAL_HEAD` and `SEED_WAL`, bound to no segment (they equal the
-/// seeds of number 0, which no segment has). A record image with these
-/// seeds is one no segment's writer produces any more; tests use it as a
-/// foreign image (one that today's engine still accepts, so that they fail
-/// before the amendment is implemented).
+/// Seeds bound to no segment: the plain `SEED_WAL_HEAD` and `SEED_WAL` (they
+/// equal the seeds of number 0, which no segment has). No writer produces a
+/// record image with these seeds; tests use it as a foreign image.
 const UNBOUND: (u64, u64) = (SEED_WAL_HEAD, SEED_WAL);
 
 /// Appends a v2 record to `out`, seeded with `seeds` (`(head_check seed,
@@ -235,8 +222,7 @@ fn record_seeded(
     (r, link)
 }
 
-/// A v1 record (m0-plan §P1): 24-byte header, no `synced_end` or
-/// `head_check`.
+/// A v1 record: 24-byte header, no `synced_end` or `head_check`.
 fn record_v1(seq: Seq, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
     let mut h = (body.len() as u32).to_le_bytes().to_vec();
     h.extend_from_slice(&[1, 1, 0, 0]);
@@ -428,7 +414,7 @@ fn invalid_argument<T: std::fmt::Debug>(r: gluon_storage::Result<T>, ctx: &str) 
 }
 
 // ---------------------------------------------------------------------------
-// Red test 1: golden bytes.
+// Golden bytes.
 // ---------------------------------------------------------------------------
 
 /// The segment header of `WalWriter::create(0x0123456789abcdef,
@@ -438,7 +424,7 @@ const GOLDEN_HEADER: &str = "\
     98badcfe0000000067452301efcdab00000000000000000067156897616acd6d";
 
 /// Segment 7 (prev 6, `prev_end` 0x1234, `first_seq` 100) with one record
-/// of kind 1 and flags 0 (the only combination the slice defines) per body
+/// of kind 1 and flags 0 (the only combination defined) per body
 /// shape: an empty put, a put of an `FF` key and a delete, a delete of an
 /// `FF` key, and a put of a 60-byte value; all appended before the one
 /// sync, so every `synced_end` is 64.
@@ -490,8 +476,8 @@ const GOLDEN_SEALED: &str = "\
     5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a020002\
     736185c88d66f79b25ba";
 
-/// Red test 1: the v2 segment header, byte for byte. Version 2 at 0x08;
-/// the field at 0x30, the store key, is 0 in a segment of no store.
+/// The v2 segment header, byte for byte. Version 2 at 0x08; the field at 0x30,
+/// the store key, is 0 in a segment of no store.
 #[test]
 fn golden_v2_segment_header() {
     let (n, prev, prev_end, first) = (
@@ -527,8 +513,8 @@ fn golden_records() -> Vec<(Seq, Vec<u8>)> {
     ]
 }
 
-/// Red test 1: one record per kind and flag combination, byte for byte,
-/// and each field at its offset.
+/// One record per kind and flag combination, byte for byte, and each field at
+/// its offset.
 #[test]
 fn golden_v2_records() {
     let recs = golden_records();
@@ -574,7 +560,7 @@ fn golden_v2_records() {
     assert_eq!(at, file.len());
 }
 
-/// Red test 1: `synced_end` across create, append, sync and rollover. The
+/// `synced_end` across create, append, sync and rollover. The
 /// script: segment 1 created; A and B appended (64: right after create);
 /// a sync; C appended (B's end: the length when the sync started); two
 /// syncs with nothing between them; D appended (C's end); a rollover to
@@ -653,9 +639,9 @@ fn golden_v2_synced_end_across_create_append_sync_and_rollover() {
     }
 }
 
-/// Red test 1: `seal_recovered`. A and B are synced, C is appended, and a
-/// tear cuts C (its last byte is lost). Recovery ends at B; the seal
-/// rewrites `[0, B's end)` byte for byte, with every field as written.
+/// `seal_recovered`. A and B are synced, C is appended, and a tear cuts C (its
+/// last byte is lost). Recovery ends at B; the seal rewrites `[0, B's end)`
+/// byte for byte, with every field as written.
 #[test]
 fn golden_v2_seal_recovered() {
     let bodies = [
@@ -702,7 +688,7 @@ fn golden_v2_seal_recovered() {
 }
 
 // ---------------------------------------------------------------------------
-// Red test 2: refusals.
+// Refusals.
 // ---------------------------------------------------------------------------
 
 /// Whether `m` names the WAL version.
@@ -710,9 +696,9 @@ fn names_version(m: &str) -> bool {
     m.to_lowercase().contains("version")
 }
 
-/// Red test 2: a v1 segment is refused with `InvalidArgument` naming the
-/// WAL version: alone with records, alone with none, and below a v2
-/// segment on the chain. Formats are unfrozen: there is no migration.
+/// A v1 segment is refused with `InvalidArgument` naming the WAL version:
+/// alone with records, alone with none, and below a v2 segment on the chain.
+/// There is no migration.
 #[test]
 fn a_v1_segment_is_refused_with_invalid_argument() {
     let a = (1, batch(&[put(b"k", b"v")]));
@@ -751,10 +737,10 @@ fn a_v1_segment_is_refused_with_invalid_argument() {
     }
 }
 
-/// Red test 2, through `Db::open`: a store whose WAL segments are all v1
-/// (each header rewritten as version 1, its records dropped) is refused
-/// with `InvalidArgument` naming the WAL version, with `paranoid_checks`
-/// on and off.
+/// Through `Db::open`: a store whose WAL segments are all v1 (each header
+/// rewritten as version 1, its records dropped) is refused with
+/// `InvalidArgument` naming the WAL version, with `paranoid_checks` on and
+/// off.
 #[test]
 fn a_store_with_a_v1_wal_is_refused_by_open() {
     let fs = SimFs::new();
@@ -787,11 +773,11 @@ fn a_store_with_a_v1_wal_is_refused_by_open() {
     }
 }
 
-/// Ruling 6 (slice 033): a v1 segment header is refused with
-/// `InvalidArgument` wherever it is, including as a segment newer than the
-/// v2 chain that would otherwise be garbage: off the chain (`prev_end`
-/// does not match), past a gap, on the chain as the tail, with and without
-/// records, and with the floor at the v2 segment.
+/// A v1 segment header is refused with `InvalidArgument` wherever it is,
+/// including as a segment newer than the v2 chain that would otherwise be
+/// garbage: off the chain (`prev_end` does not match), past a gap, on the
+/// chain as the tail, with and without records, and with the floor at the v2
+/// segment.
 #[test]
 fn a_v1_segment_newer_than_the_v2_chain_is_refused() {
     let v2 = segment_v2(1, 0, 0, 1, &[(1, HDR as u64, batch(&[put(b"k", b"v")]))]);
@@ -829,10 +815,10 @@ fn a_v1_segment_newer_than_the_v2_chain_is_refused() {
     }
 }
 
-/// Ruling 6 through `Db::open`: a store with v2 segments and one more,
-/// newer segment with a v1 header (off the chain: `prev_end` 0) is refused
-/// with `InvalidArgument` naming the WAL version, with `paranoid_checks`
-/// on and off, and the open changes no file.
+/// Through `Db::open`: a store with v2 segments and one more, newer segment
+/// with a v1 header (off the chain: `prev_end` 0) is refused with
+/// `InvalidArgument` naming the WAL version, with `paranoid_checks` on and
+/// off, and the open changes no file.
 #[test]
 fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
     let fs = SimFs::new();
@@ -879,11 +865,10 @@ fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
     }
 }
 
-/// The 32-byte-header ruling: `synced_end` is a u32 segment
-/// offset, so `wal_segment_bytes` above `u32::MAX` is refused at open with
-/// `InvalidArgument` (one past, 2^33, and `u64::MAX`), on a new store and
-/// on an existing one, and the refused open creates or changes no file;
-/// `u32::MAX` itself is accepted.
+/// `synced_end` is a u32 segment offset, so `wal_segment_bytes` above
+/// `u32::MAX` is refused at open with `InvalidArgument` (one past, 2^33, and
+/// `u64::MAX`), on a new store and on an existing one, and the refused open
+/// creates or changes no file; `u32::MAX` itself is accepted.
 #[test]
 fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
     let over = [u64::from(u32::MAX) + 1, 1 << 33, u64::MAX];
@@ -919,13 +904,13 @@ fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
     assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
 }
 
-/// Ruling 7 (slice 033): a record whose `synced_end` is bad is
-/// a bad record, though its checksum, `head_check` and link verify. Bad
-/// means past the record's own offset, or lower than the `synced_end` of
-/// the record before it in the same segment. In the tail, the tail ends
-/// before it; on the chain (before a successor's `prev_end`) it is
-/// `Corruption`. Equal to its own offset, and equal to the previous
-/// record's, are valid (the fixture without the bad record round-trips).
+/// A record whose `synced_end` is bad is a bad record, though its checksum,
+/// `head_check` and link verify. Bad means past the record's own offset, or
+/// lower than the `synced_end` of the record before it in the same segment. In
+/// the tail, the tail ends before it; on the chain (before a successor's
+/// `prev_end`) it is `Corruption`. Equal to its own offset, and equal to the
+/// previous record's, are valid (the fixture without the bad record
+/// round-trips).
 fn bad_synced_end(what: &str, recs: &[(Seq, u64, Vec<u8>)], bad: usize) {
     // `recs` is valid but for record `bad`; the guard: with record `bad`
     // and those after it dropped, every record and the tail end recover.
@@ -963,7 +948,7 @@ fn bad_synced_end(what: &str, recs: &[(Seq, u64, Vec<u8>)], bad: usize) {
     }
 }
 
-/// Ruling 7: `synced_end` one past the record's own offset is a bad record.
+/// `synced_end` one past the record's own offset is a bad record.
 #[test]
 fn a_synced_end_past_the_records_own_offset_is_a_bad_record() {
     let a = batch(&[put(b"a", b"1")]);
@@ -980,9 +965,9 @@ fn a_synced_end_past_the_records_own_offset_is_a_bad_record() {
     bad_synced_end("first record, synced_end 65", &recs, 0);
 }
 
-/// Ruling (slice 033, open item 2): a `synced_end` below the
-/// segment header's length (64) is a bad record: on the first record (63
-/// and 0) and on a later one (0, also lower than the previous record's).
+/// A `synced_end` below the segment header's length (64) is a bad record: on
+/// the first record (63 and 0) and on a later one (0, also lower than the
+/// previous record's).
 #[test]
 fn a_synced_end_below_the_segment_header_is_a_bad_record() {
     for low in [HDR as u64 - 1, 0] {
@@ -999,7 +984,7 @@ fn a_synced_end_below_the_segment_header_is_a_bad_record() {
     bad_synced_end("second record, synced_end 0", &recs, 1);
 }
 
-/// Ruling 7: `synced_end` lower than the previous record's in the same
+/// `synced_end` lower than the previous record's in the same
 /// segment is a bad record (one lower, and back to 64).
 #[test]
 fn a_synced_end_lower_than_the_previous_records_is_a_bad_record() {
@@ -1050,7 +1035,7 @@ fn body_over_256_mib() -> Vec<u8> {
     b
 }
 
-/// Red test 2, at write: a record one past each limit is refused with
+/// At write: a record one past each limit is refused with
 /// `InvalidArgument`, writes nothing and leaves the writer usable; one at
 /// the limit is accepted. Key ≤ 1,024 bytes, value ≤ 64 MiB, at most 2²⁰
 /// ops; body ≤ 256 MiB (one past only: a body at the limit needs 256 MiB
@@ -1095,10 +1080,9 @@ fn append_refuses_a_record_one_past_each_limit() {
     assert!(r.records == want, "the records at the limits round-trip");
 }
 
-/// Red test 2, at recovery: a record one past a limit, with valid
-/// checksums, `head_check` and link, is a bad record. In the tail, the
-/// tail ends before it; on the chain (before a successor's `prev_end`), it
-/// is `Corruption`.
+/// At recovery: a record one past a limit, with valid checksums, `head_check`
+/// and link, is a bad record. In the tail, the tail ends before it; on the
+/// chain (before a successor's `prev_end`), it is `Corruption`.
 fn bad_at_recovery(what: &str, bad: Vec<u8>, chain_too: bool) {
     let a = batch(&[put(b"a", b"1")]);
     let c = batch(&[put(b"c", b"3")]);
@@ -1166,7 +1150,7 @@ fn a_body_past_the_limit_is_a_bad_record() {
 }
 
 // ---------------------------------------------------------------------------
-// Red test 6: forgery.
+// Forgery.
 // ---------------------------------------------------------------------------
 
 const DIR: &str = "/db";
@@ -1193,7 +1177,7 @@ fn db_put(db: &Db, k: &[u8], v: &[u8], sync: bool) {
 /// The forged key: present only if the image were replayed.
 const FORGED: &[u8] = b"forged";
 
-/// Whose seeds a record image carries (review round 1 amendment).
+/// Whose seeds a record image carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImageSeeds {
     /// The seeds of the segment it is written into: a forgery made by
@@ -1203,13 +1187,13 @@ enum ImageSeeds {
     /// copied from another segment, such as a backup of WAL bytes. It
     /// must never verify.
     Other,
-    /// The unbound seeds of 3bc7f69 (see [`UNBOUND`]): it must never
-    /// verify either; today's engine still accepts it.
+    /// Seeds bound to no segment (see [`UNBOUND`]): it must never verify
+    /// either.
     Unbound,
 }
 
 /// The seeds `which` names, for an image written into segment `n` of the
-/// store with the WAL key `key` (slice FMT-W).
+/// store with the WAL key `key`.
 fn image_seeds(which: ImageSeeds, n: u64, key: u64) -> (u64, u64) {
     match which {
         ImageSeeds::Own => seeds_of(n ^ key),
@@ -1316,12 +1300,12 @@ fn served(fs: &SimFs, paranoid: bool) -> Result<Vec<&'static str>, Error> {
     Ok(got)
 }
 
-/// Red test 6: a synced D, damaged in its body outside the image, in its
+/// A synced D, damaged in its body outside the image, in its
 /// header, or in its link, is never read as a tear, whatever the image's
 /// `synced_end`: the paranoid open refuses with `Corruption`, and the
 /// non-paranoid one recovers `k0` alone (never the image's key) and keeps
 /// the segment in `lost/`. The image carries this segment's seeds: a
-/// forgery by someone who knows the segment (review round 1, item 5).
+/// forgery by someone who knows the segment.
 #[test]
 fn a_forged_image_never_turns_synced_damage_into_a_tear() {
     let mut failures = Vec::new();
@@ -1372,12 +1356,11 @@ fn a_forged_image_never_turns_synced_damage_into_a_tear() {
     );
 }
 
-/// Red test 6: D and `k2` are unsynced, and a crash tears D. A tear in D's
-/// own header (zeroed whole, or bytes 4..8 only) may refuse; then a
-/// non-paranoid open recovers `k0` alone. A tear in D's body (a sector
-/// after the image dropped, or D cut short), with D's header intact, never
-/// refuses. No open ever serves the image's key. The image carries this
-/// segment's seeds (review round 1, item 5).
+/// D and `k2` are unsynced, and a crash tears D. A tear in D's own header
+/// (zeroed whole, or bytes 4..8 only) may refuse; then a non-paranoid open
+/// recovers `k0` alone. A tear in D's body (a sector after the image dropped,
+/// or D cut short), with D's header intact, never refuses. No open ever serves
+/// the image's key. The image carries this segment's seeds.
 #[test]
 fn a_forged_image_in_a_torn_record() {
     let mut failures = Vec::new();
@@ -1421,15 +1404,13 @@ fn a_forged_image_in_a_torn_record() {
     );
 }
 
-/// Review round 1, item 5 (the amendment's remaining limits): "Images
-/// copied from other segments, such as backups of WAL bytes, never
-/// verify." D and `k2` are unsynced and a crash tears D, as in
+/// Images copied from other segments, such as backups of WAL bytes, never
+/// verify. D and `k2` are unsynced and a crash tears D, as in
 /// [`a_forged_image_in_a_torn_record`], but the image in D's value carries
-/// another segment's seeds ([`ImageSeeds::Other`]: another segment
-/// number) or the unbound seeds of 3bc7f69
-/// ([`ImageSeeds::Unbound`]). Such an image is no record of this segment,
-/// so even a tear in D's own header, which hides D's extent, never
-/// refuses: every paranoid open serves `k0` alone.
+/// another segment's seeds ([`ImageSeeds::Other`]: another segment number) or
+/// seeds bound to no segment ([`ImageSeeds::Unbound`]). Such an image is no
+/// record of this segment, so even a tear in D's own header, which hides D's
+/// extent, never refuses: every paranoid open serves `k0` alone.
 #[test]
 fn an_image_copied_from_another_segment_never_verifies() {
     let mut failures = Vec::new();
@@ -1468,16 +1449,15 @@ fn an_image_copied_from_another_segment_never_verifies() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 1 (slice file, "Review round 1 amendment" and recovery rule
-// 3): records bound to their segment by seed, and the framed walk from D's
-// end.
+// Records bound to their segment by seed, and the walk over framed records
+// from the end of the damaged one.
 // ---------------------------------------------------------------------------
 
-/// The seq the image of M2 carries: far above any seq of the store.
+/// The seq the image in R3's value carries: far above any seq of the store.
 const M2_IMAGE_SEQ: Seq = 1000;
 
-/// The fixture of M2: a crash image, the segment, its three records'
-/// ranges and the image's range.
+/// The fixture of [`store_with_image_in_r3`]: a crash image, the segment, its
+/// three records' ranges and the image's range.
 type R3Store = (SimFs, PathBuf, Vec<(usize, usize)>, (usize, usize));
 
 /// A store with `k0` (sync-acked: R1), then `big` (R2, 300 bytes) and
@@ -1553,18 +1533,16 @@ fn tail_damaged_at(fs: &SimFs, dir: &Path) -> bool {
         .unwrap_or_else(|e| panic!("tail_damaged: {e}"))
 }
 
-/// Review round 1, M2 (recovery rule 3): R1 is synced; R2 (D) and R3 are
-/// unsynced, and a crash tears D's body (its header intact). R3's value
-/// holds a record image with `synced_end` at its own offset (past D) and
-/// seq 1000. From D's end the scan walks framed records: R3's `head_check`
-/// and checksum verify, so R3 is jumped over whole and the image inside
-/// its value is never a candidate. Nothing proves D synced: a tear, so the
-/// paranoid open, which refuses a damaged tail, recovers `k0` alone.
+/// R1 is synced; R2 (D) and R3 are unsynced, and a crash tears D's body (its
+/// header intact). R3's value holds a record image with `synced_end` at its
+/// own offset (past D) and seq 1000. From D's end the scan walks framed
+/// records: R3's `head_check` and checksum verify, so R3 is jumped over whole
+/// and the image inside its value is never a candidate. Nothing proves D
+/// synced: a tear, so the paranoid open, which refuses a damaged tail,
+/// recovers `k0` alone.
 ///
-/// The image carries this segment's seeds (the M2 case: a forgery by
-/// someone who knows the segment), and, so that this fails before the
-/// amendment is implemented, the unbound seeds of 3bc7f69 (which the
-/// current byte scan into R3's value accepts).
+/// The image carries this segment's seeds (a forgery by someone who knows the
+/// segment) or seeds bound to no segment.
 #[test]
 fn m2_an_image_in_a_later_records_value_is_jumped_over() {
     let mut failures = Vec::new();
@@ -1590,13 +1568,13 @@ fn m2_an_image_in_a_later_records_value_is_jumped_over() {
     );
 }
 
-/// Review round 1, M2 control (the remaining limit "a value that embeds a
-/// forged record image, carrying this segment's seed, can make a tear read
-/// as damage when the image lies in a torn record or past one"): R3 itself
-/// is torn in its header, so its extent is unknown and the image in its
-/// value may count. A refusal is the documented limit; then a
-/// non-paranoid open recovers the prefix, `k0` and `big`, and never the
-/// image's key. Without a refusal, the paranoid open recovers the same.
+/// The control. A value that embeds a forged record image, carrying this
+/// segment's seed, can make a tear read as damage when the image lies in a
+/// torn record or past one. Here R3 itself is torn in its header, so its
+/// extent is unknown and the image in its value may count. A refusal is the
+/// documented limit; then a non-paranoid open recovers the prefix, `k0` and
+/// `big`, and never the image's key. Without a refusal, the paranoid open
+/// recovers the same.
 #[test]
 fn m2_control_an_image_in_a_torn_record_may_refuse_then_the_prefix_recovers() {
     let mut failures = Vec::new();
@@ -1653,21 +1631,18 @@ fn r1_then_unsynced_d() -> (Vec<u8>, (usize, usize)) {
     (b, (d, end))
 }
 
-/// Review round 1, item 3 (rule 2, "its seq is greater than the last good
-/// seq"; `candidate_at`'s `seq < min_seq.max(1)`): R1 (seq 1) is synced,
-/// D (seq 2) is torn, and after D lies a record V whose `head_check` and
-/// checksum verify, whose `synced_end` is its own offset (past D), but
-/// whose seq is not greater than the last good seq (1, or 0). V is no
-/// proof: D is a tear. D is torn in its body (its header intact: the scan
-/// starts at D's end) or in its header (zeroed: the scan starts after D's
+/// A record is proof that earlier bytes were synced only if its seq is greater
+/// than the last good seq (`candidate_at`'s `seq < min_seq.max(1)`): R1 (seq
+/// 1) is synced, D (seq 2) is torn, and after D lies a record V whose
+/// `head_check` and checksum verify, whose `synced_end` is its own offset
+/// (past D), but whose seq is not greater than the last good seq (1, or 0). V
+/// is no proof: D is a tear. D is torn in its body (its header intact: the
+/// scan starts at D's end) or in its header (zeroed: the scan starts after D's
 /// first byte).
 ///
-/// V carries this segment's seeds, and the unbound seeds of 3bc7f69, which
-/// the current engine verifies: so a mutant that drops the seq check fails
-/// here today, and, once the amendment is implemented, through the bound
-/// V. The control, last: the same V with seq 2 (the seq D should have
-/// had) and this segment's seeds is a proof (it fails until the seeding
-/// is implemented).
+/// V carries this segment's seeds, or seeds bound to no segment. The control,
+/// last: the same V with seq 2 (the seq D should have had) and this segment's
+/// seeds is a proof.
 #[test]
 fn a_record_whose_seq_is_not_above_the_last_good_one_is_no_proof() {
     let (base, d) = r1_then_unsynced_d();
@@ -1714,14 +1689,13 @@ fn a_record_whose_seq_is_not_above_the_last_good_one_is_no_proof() {
     }
 }
 
-/// Review round 1, item 4 (the amendment): a valid record copied byte for
-/// byte from segment N (number 7) into segment M (number 8), as the next
-/// record after M's last one, does not verify in M. Both segments are
-/// written by the engine with the same first two records, so the copy
-/// lands at the offset it had in N, with the seq M expects next and a
-/// `synced_end` (its own offset) that M accepts. Only the seeds (numbers
-/// 7 and 8) tell them apart: the copy keeps N's link, or (so that the link
-/// does not decide) gets M's.
+/// A valid record copied byte for byte from segment N (number 7) into segment
+/// M (number 8), as the next record after M's last one, does not verify in M.
+/// Both segments are written by the engine with the same first two records, so
+/// the copy lands at the offset it had in N, with the seq M expects next and a
+/// `synced_end` (its own offset) that M accepts. Only the seeds (numbers 7 and
+/// 8) tell them apart: the copy keeps N's link, or (so that the link does not
+/// decide) gets M's.
 ///
 /// - As M's next record: recovery stops before it (M's two records).
 /// - As a proof: in a segment 8 whose second record D is unsynced and
@@ -1831,15 +1805,14 @@ fn h_flips(seg: &[u8]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// Review round 1, the ruling on the seed (main 2357551): records are
-/// seeded with the segment number from the file name, not with the
+/// Records are seeded with the segment number from the file name, not with the
 /// header's stored checksum H, so that a damaged header leaves its records
-/// provable. The newest segment holds the sync-acked `k1` and `k2`; any
-/// byte of its H flipped (and all 8 of them) makes its header bad, and its
-/// records still prove it synced: the paranoid open fails with
-/// `Corruption` and changes no file, never a silent loss of `k1` and `k2`;
-/// the non-paranoid open serves `k0`, keeps the segment in `lost/` byte
-/// for byte and reports it (ruling 7, as `r7_damaged_header_*` expect).
+/// provable. The newest segment holds the sync-acked `k1` and `k2`; any byte
+/// of its H flipped (and all 8 of them) makes its header bad, and its records
+/// still prove it synced: the paranoid open fails with `Corruption` and
+/// changes no file, never a silent loss of `k1` and `k2`; the non-paranoid
+/// open serves `k0`, keeps the segment in `lost/` byte for byte and reports
+/// it.
 #[test]
 fn a_damaged_header_checksum_leaves_the_segments_records_provable() {
     let base = SimFs::new();
@@ -1942,19 +1915,18 @@ fn a_damaged_header_checksum_leaves_the_records_provable_at_the_wal_api() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 031 review, finding L4: a misdirected write.
+// A misdirected write.
 // ---------------------------------------------------------------------------
 
-/// Review finding L4, through `Db::open`: the newest segment N's sector 0
-/// is overwritten by segment M's sector 0 (a misdirected write). M's first
-/// record claims more bytes than precede N's last record, so, read in N,
-/// its extent covers the start of every one of N's records; its checksum
-/// fails there. N's header now names M, so it is bad; N's records past
-/// sector 0, each sync-acked, carry a `synced_end` that proves synced
-/// bytes: N is damaged, not garbage (ruling 7). The paranoid open refuses
-/// with `Corruption` and changes nothing; the non-paranoid one recovers
-/// what M holds and keeps N in `lost/`, reported. (The cost bound for the
-/// same shape is pinned in `src/wal.rs`,
+/// Through `Db::open`: the newest segment N's sector 0 is overwritten by
+/// segment M's sector 0 (a misdirected write). M's first record claims more
+/// bytes than precede N's last record, so, read in N, its extent covers the
+/// start of every one of N's records; its checksum fails there. N's header now
+/// names M, so it is bad; N's records past sector 0, each sync-acked, carry a
+/// `synced_end` that proves synced bytes: N is damaged, not garbage. The
+/// paranoid open refuses with `Corruption` and changes nothing; the
+/// non-paranoid one recovers what M holds and keeps N in `lost/`, reported.
+/// (The cost bound for the same shape is pinned in `src/wal.rs`,
 /// `a_misdirected_sector_0_does_not_hide_the_segments_records`.)
 ///
 /// The store: `wal_segment_bytes` 32 KiB, so M's one 33,000-byte record
@@ -2043,9 +2015,8 @@ fn a_misdirected_sector_0_on_the_newest_segment_is_damage() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049a: batch op 3 in the WAL (design 05 §2.1). No `RECORD_VERSION`
-// bump: a record holding op 3 is framed as any record; `validate_body`
-// accepts it at append and at recovery.
+// Batch op 3 in the WAL. A record holding op 3 is framed as any record;
+// `validate_body` accepts it at append and at recovery.
 // ---------------------------------------------------------------------------
 
 fn range(s: &[u8], e: Option<&[u8]>) -> Op {
@@ -2054,8 +2025,8 @@ fn range(s: &[u8], e: Option<&[u8]>) -> Op {
 
 /// Segment 7 (prev 6, `prev_end` 0x1234, `first_seq` 200) with one record
 /// at seq 200 whose batch is `put(p, v)`, `delete_range(a, Some(c))` and
-/// `delete_range(x, None)`; `synced_end` 64. Pinned at the red commit from
-/// the reference encoder above (slice 049a §4.6).
+/// `delete_range(x, None)`; `synced_end` 64. Computed by the reference encoder
+/// above.
 const GOLDEN_RANGE_RECORDS: &str = "\
     474c554f4e57414c020000000000000007000000000000000600000000000000\
     3412000000000000c8000000000000000000000000000000d29df7eed41c7f22\
@@ -2067,9 +2038,9 @@ fn golden_range_batch() -> Vec<u8> {
     batch(&[put(b"p", b"v"), range(b"a", Some(b"c")), range(b"x", None)])
 }
 
-/// Slice 049a §4.6: one record holding op 3, byte for byte, through
-/// `WalWriter`, and each field at its offset; the record's body is the
-/// reference batch, its three ops one sequence each.
+/// One record holding op 3, byte for byte, through `WalWriter`, and each field
+/// at its offset; the record's body is the reference batch, its three ops one
+/// sequence each.
 #[test]
 fn golden_v2_range_records() {
     let body = golden_range_batch();
@@ -2082,7 +2053,7 @@ fn golden_v2_range_records() {
             &[3, 0, 1, 0, b'x'],
         ]
         .concat(),
-        "the reference encoding of op 3 (design 05 §2.1)"
+        "the reference encoding of op 3"
     );
     let expected = segment_v2(7, 6, 0x1234, 200, &[(200, HDR as u64, body.clone())]);
     // The reference encoder against the pinned vector first (no engine).
@@ -2117,9 +2088,9 @@ fn golden_v2_range_records() {
     assert_eq!(r.max_seq, 202, "op 3 takes one sequence per op");
 }
 
-/// Slice 049a §4.1: `wal::recover` returns records holding op 3 intact:
-/// bounded, unbounded, `delete_range("", None)`, 1,024-byte bounds, beside
-/// puts and deletes, across a rollover.
+/// `wal::recover` returns records holding op 3 intact: bounded, unbounded,
+/// `delete_range("", None)`, 1,024-byte bounds, beside puts and deletes,
+/// across a rollover.
 #[test]
 fn records_holding_op3_recover_intact() {
     let k1024 = vec![0xFF; 1024];
@@ -2154,11 +2125,10 @@ fn records_holding_op3_recover_intact() {
     assert_eq!(r.max_seq, seq - 1);
 }
 
-/// Slice 049a §4.1 and §4.5 ("Batch"): `WalWriter::append` refuses a body
-/// that breaks op 3's limits or is malformed (`InvalidArgument`, nothing
-/// written), and recovery treats such a record, with valid checksums, as a
-/// bad record by today's rules (the tail ends before it; on the chain it is
-/// `Corruption`). The control appends.
+/// `WalWriter::append` refuses a body that breaks op 3's limits or is
+/// malformed (`InvalidArgument`, nothing written), and recovery treats such a
+/// record, with valid checksums, as a bad record (the tail ends before it; on
+/// the chain it is `Corruption`). The control appends.
 #[test]
 fn malformed_or_oversized_op3_is_refused_and_a_bad_record() {
     let one = |op: &[u8]| {
@@ -2198,18 +2168,18 @@ fn malformed_or_oversized_op3_is_refused_and_a_bad_record() {
     }
     w.append(1, &batch(&[range(b"a", Some(b"b"))]))
         .unwrap_or_else(|e| panic!("control: a well-formed op 3: {e}"));
-    // Slice FMT-A: an unknown op or (ruling 5) a keyspace other than 0 in an
-    // authentic record is another build's, not a bad record
-    // (`wal_decisions.rs`, "unknown op" and "keyspace 1").
+    // An unknown op or a keyspace other than 0 in an authentic record is
+    // another build's, not a bad record (`wal_decisions.rs`, "unknown op" and
+    // "keyspace 1").
     let newer = ["op 4", "keyspace 1"];
     for (what, body) in cases.into_iter().filter(|(what, _)| !newer.contains(what)) {
         bad_at_recovery(what, body, true);
     }
 }
 
-/// Slice 049a §4.1: a torn record holding op 3 (the tail cut at every
-/// offset of it) recovers the records before it, and a flipped byte in it
-/// ends the tail before it, by today's rules.
+/// A torn record holding op 3 (the tail cut at every offset of it) recovers
+/// the records before it, and a flipped byte in it ends the tail before it, as
+/// for any record.
 #[test]
 fn torn_or_damaged_op3_record_follows_todays_rules() {
     let a = batch(&[put(b"a", b"1")]);

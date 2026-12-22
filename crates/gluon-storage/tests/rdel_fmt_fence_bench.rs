@@ -1,8 +1,6 @@
-//! Slice 049a, ruling 8: the targeted microbenchmark of
-//! `FenceIndex::build` (`#[ignore]`; not a red test; a long benchmark: run it
-//! by hand). It uses only the public `fence` API,
-//! unchanged since slice 017, so the same file builds A (`main` with this
-//! file copied in) and B (the slice head).
+//! Microbenchmark of `FenceIndex::build` (`#[ignore]`: it is long, so run it
+//! by hand). It uses only the public `fence` API, so the same file can be
+//! built against two revisions, A and B, to compare them.
 //!
 //! Cells, single-threaded (a build runs on the thread that loads a table
 //! or finishes a list): `build` over `n` keys of each shape, ns per build

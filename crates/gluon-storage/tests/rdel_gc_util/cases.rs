@@ -1,8 +1,7 @@
-//! Slice 049e §5.1 to §5.3:
-//! the named cases of `tests/rdel_gc_drop.rs`, `tests/rdel_gc_beneath.rs`
-//! and `tests/rdel_gc_skip.rs`, shared with `tests/rdel_gc_canary.rs`.
+//! The named cases of `tests/rdel_gc_drop.rs`, `tests/rdel_gc_beneath.rs` and
+//! `tests/rdel_gc_skip.rs`, shared with `tests/rdel_gc_canary.rs`.
 //!
-//! Included by path beside `built.rs`, 049a's utilities, `rdel_e2e_util`,
+//! Included by path beside `built.rs`, `rdel_fmt_util`, `rdel_e2e_util`,
 //! `rdel_util` and `rdel_gc_util`:
 //!
 //! ```ignore
@@ -74,9 +73,9 @@ pub fn counters(db: &Db) -> (u64, u64, u64) {
 // ---------------------------------------------------------------------------
 // One triggered pick over a hand-built store
 
-/// What a pick over hand-built tables must write: per key, the versions of
-/// the input tables `inputs` that §2.1 keeps at `oldest` against the
-/// inputs' fragments `tombs`, newest first; and how many it drops.
+/// What a pick over hand-built tables must write: per key, the versions of the
+/// input tables `inputs` that GC keeps at `oldest` against the inputs'
+/// fragments `tombs`, newest first; and how many it drops.
 pub fn expected_versions(
     inputs: &[&Spec],
     tombs: &[Tomb],
@@ -154,7 +153,7 @@ pub struct Picked {
 /// - the inputs are gone from the manifest, and every new table is at the
 ///   output level;
 /// - the outputs' sections are the expected list clipped at the cuts;
-/// - the outputs' versions are §2.1's kept set of the inputs' versions;
+/// - the outputs' versions are the kept set of the inputs' versions;
 /// - `gc_versions_dropped` and `gc_floors_dropped` rose by the expected
 ///   counts;
 /// - every read path equals the model; after a reopen (`check_version`)
@@ -224,7 +223,7 @@ pub fn run_pick(c: &PickCase) -> Picked {
     }
     assert!(
         got_versions == want_versions,
-        "{ctx}: the outputs' versions (§2.1)\n  got  {}\n  want {}",
+        "{ctx}: the outputs' versions\n  got  {}\n  want {}",
         show_versions(&got_versions),
         show_versions(&want_versions)
     );
@@ -232,13 +231,13 @@ pub fn run_pick(c: &PickCase) -> Picked {
     assert_eq!(
         v1 - v0,
         dropped,
-        "{ctx}: gc_versions_dropped rose by {}, want {dropped} (§2.1)",
+        "{ctx}: gc_versions_dropped rose by {}, want {dropped}",
         v1 - v0
     );
     assert_eq!(
         f1 - f0,
         floors,
-        "{ctx}: gc_floors_dropped rose by {}, want {floors} (§2.2)",
+        "{ctx}: gc_floors_dropped rose by {}, want {floors}",
         f1 - f0
     );
     check::full(&db, &m, At::latest(&db), &format!("{ctx}: after the pick"));
@@ -263,9 +262,8 @@ pub fn show_versions(v: &BTreeMap<Vec<u8>, Vec<Seq>>) -> String {
 }
 
 /// After a pick: `compact_all` takes every table to the bottom, where no
-/// fragment keeps its floor (no snapshot): no fragment remains, the
-/// tables hold §2.1's kept set at the bottom, and every read equals the
-/// model.
+/// fragment keeps its floor (no snapshot): no fragment remains, the tables
+/// hold the kept set at the bottom, and every read equals the model.
 pub fn then_compact_all(p: &Picked, ctx: &str) {
     p.db.compact_all()
         .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
@@ -283,17 +281,16 @@ pub fn then_compact_all(p: &Picked, ctx: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// §5.1: version drop
+// Version drop
 
-/// §5.1 `gc_drops_covered_versions` (replaces 049d's `no_gc`, same
-/// fixture): 600 random batches over 200 keys, flushed every 150, then
-/// `compact_all` with no snapshot. A snapshot is held from the open until
-/// after the last flush, so that no flush drops a shadowed version
-/// (slice 022) and the compaction's inputs hold every version the model
-/// has; it is dropped before `compact_all`. Then: the outputs' entries
-/// (manifest) equal `kept_by_gc(m.last, true)`; the model had covered
-/// versions; `gc_versions_dropped` equals their count; no fragment
-/// remains; every read equals the model.
+/// 600 random batches over 200 keys, flushed every 150, then `compact_all`
+/// with no snapshot. A snapshot is held from the open until after the last
+/// flush, so that no flush drops a shadowed version and the compaction's
+/// inputs hold every version the model has; it is dropped before
+/// `compact_all`. Then: the outputs' entries (manifest) equal
+/// `kept_by_gc(m.last, true)`; the model had covered versions;
+/// `gc_versions_dropped` equals their count; no fragment remains; every read
+/// equals the model.
 pub fn gc_drops_covered_versions() {
     crate::rdel_e2e_util::for_each_seed(
         "gc_drops_covered_versions",
@@ -335,7 +332,7 @@ pub fn gc_drops_covered_versions() {
             let want = kept_by_gc(&m, m.last, true);
             assert_eq!(
                 entries, want,
-                "{ctx}: the outputs' entries after compact_all, against §2.1's kept set \
+                "{ctx}: the outputs' entries after compact_all, against the kept set \
                  ({covered} covered versions in the model)"
             );
             let got = store_versions(&fs);
@@ -385,15 +382,14 @@ fn snapshot_fixture(db: &Db, m: &mut Model, ctx: &str) -> gluon_storage::Snapsho
     snap
 }
 
-/// §5.1 `gc_keeps_versions_for_a_snapshot` (the `GcIgnoresOldest` case):
-/// a snapshot `S` between two range deletes, then `compact_all`. The
-/// covered versions `S` reads stay (`gc` uses sequences at or below
-/// `oldest` only); the tables hold `kept_set(S, true)` and their entries
-/// equal `kept_by_gc(S, true)`; `get_at`, `scan_at` and `DbIter` at `S`
-/// equal its model before and after. After `S` drops (and a write, so
-/// that the next `compact_all` rewrites the level), a second
-/// `compact_all` drops them: `kept_set(m.last, true)`, no fragment left.
-/// The fixed store, then seeded ones (`GLUON_RDEL_SEEDS`, default 10).
+/// The `GcIgnoresOldest` case: a snapshot `S` between two range deletes, then
+/// `compact_all`. The covered versions `S` reads stay (`gc` uses sequences at
+/// or below `oldest` only); the tables hold `kept_set(S, true)` and their
+/// entries equal `kept_by_gc(S, true)`; `get_at`, `scan_at` and `DbIter` at
+/// `S` equal its model before and after. After `S` drops (and a write, so that
+/// the next `compact_all` rewrites the level), a second `compact_all` drops
+/// them: `kept_set(m.last, true)`, no fragment left. The fixed store, then
+/// seeded ones (`GLUON_RDEL_SEEDS`, default 10).
 pub fn gc_keeps_versions_for_a_snapshot() {
     let ctx = "gc_keeps_versions_for_a_snapshot: fixed";
     let o = store::opts();
@@ -441,7 +437,7 @@ fn snapshot_case(fs: &SimFs, db: &Db, m: &mut Model, snap: gluon_storage::Snapsh
     let got = store_versions(fs);
     assert!(
         got == want,
-        "{ctx}: the tables' versions after compact_all with S={s} held (§2.1: a version \
+        "{ctx}: the tables' versions after compact_all with S={s} held (a version \
          covered only above oldest stays)\n  got  {}\n  want {}",
         show_versions(&got),
         show_versions(&want)
@@ -499,8 +495,8 @@ fn snapshot_case(fs: &SimFs, db: &Db, m: &mut Model, snap: gluon_storage::Snapsh
     );
 }
 
-/// §5.1 `gc_point_tombstones_and_values` (the `GcAfterFloorDrop` case):
-/// one L0 pick into L1, which is not the bottom (L2 holds `a5` and `k`).
+/// The `GcAfterFloorDrop` case: one L0 pick into L1, which is not the bottom
+/// (L2 holds `a5` and `k`).
 ///
 /// - `[a, l) @ 12` covers L1's point tombstone `k @ 5` and its value
 ///   `k2 @ 6`: both dropped (a covered point tombstone goes like a value).
@@ -544,15 +540,14 @@ pub fn gc_point_tombstones_and_values() {
     then_compact_all(&p, ctx);
 }
 
-/// §5.1 `gc_same_key_mixed`: one key `k` with versions below, between and
-/// above two covering range deletes, one at or below `oldest` (`r1`) and
-/// one above it (`r2`, above the snapshot `S`):
-/// `k@1 k@2 r1@3 k@4 | S | k@5 r2@6 k@7`. With `S` held, `compact_all`
-/// keeps `k@7` and `k@5` (above `oldest`) and `k@4` (the newest at or
-/// below it, above `gc = r1`), and drops `k@2` and `k@1` (below `gc`).
-/// A second key `n` is wholly covered at or below `oldest`: every version
-/// goes. Reads at `S` and at the latest equal the model; after `S` drops
-/// (and a write), a second `compact_all` keeps `k@7` alone.
+/// One key `k` with versions below, between and above two covering range
+/// deletes, one at or below `oldest` (`r1`) and one above it (`r2`, above the
+/// snapshot `S`): `k@1 k@2 r1@3 k@4 | S | k@5 r2@6 k@7`. With `S` held,
+/// `compact_all` keeps `k@7` and `k@5` (above `oldest`) and `k@4` (the newest
+/// at or below it, above `gc = r1`), and drops `k@2` and `k@1` (below `gc`). A
+/// second key `n` is wholly covered at or below `oldest`: every version goes.
+/// Reads at `S` and at the latest equal the model; after `S` drops (and a
+/// write), a second `compact_all` keeps `k@7` alone.
 pub fn gc_same_key_mixed() {
     let ctx = "gc_same_key_mixed";
     let fs = SimFs::new();
@@ -688,7 +683,7 @@ pub fn gc_same_key_mixed() {
 }
 
 // ---------------------------------------------------------------------------
-// §5.2: "nothing beneath"
+// "Nothing beneath"
 
 /// `floor_kept_with_data_beneath_L{out}` (the `DropWithDataBeneath` case
 /// at L2): one pick into L`out` (from L0 for L1, else from L`out-1`); a
@@ -731,10 +726,9 @@ pub fn floor_kept_with_data_beneath(out: u8) {
     then_compact_all(&p, &name);
 }
 
-/// §5.2 `floor_dropped_nothing_beneath_non_bottom`: L2 holds `[k800,
-/// k900]`, so the output L1 is not the bottom; nothing meets `[k100,
-/// k200) @ 20`, whose floor is dropped, while `[k850, k860) @ 22`, which
-/// L2 meets, keeps its own. The versions under both go.
+/// L2 holds `[k800, k900]`, so the output L1 is not the bottom; nothing meets
+/// `[k100, k200) @ 20`, whose floor is dropped, while `[k850, k860) @ 22`,
+/// which L2 meets, keeps its own. The versions under both go.
 pub fn floor_dropped_nothing_beneath_non_bottom() {
     let specs = vec![
         spec(0, 50)
@@ -794,8 +788,8 @@ fn edge(name: &str, frag: (Vec<u8>, Option<Vec<u8>>), deep: Spec, kept: bool) ->
     p
 }
 
-/// §5.2 edge: a deeper table whose smallest key equals the fragment's
-/// exclusive end does not meet it: the floor is dropped.
+/// A deeper table whose smallest key equals the fragment's exclusive end does
+/// not meet it: the floor is dropped.
 pub fn edge_deeper_smallest_at_fragment_end() {
     let p = edge(
         "edge: deeper smallest == the fragment's exclusive end",
@@ -812,8 +806,8 @@ pub fn edge_deeper_smallest_at_fragment_end() {
     );
 }
 
-/// §5.2 edge: a deeper table whose inclusive largest key equals the
-/// fragment's start meets it: the floor is kept.
+/// A deeper table whose inclusive largest key equals the fragment's start
+/// meets it: the floor is kept.
 pub fn edge_deeper_inclusive_largest_at_fragment_start() {
     let p = edge(
         "edge: deeper inclusive largest == the fragment's start",
@@ -826,8 +820,8 @@ pub fn edge_deeper_inclusive_largest_at_fragment_start() {
     assert_eq!(p.db.get(&kk(100)).unwrap(), None, "k100 stays hidden");
 }
 
-/// §5.2 edge: a deeper tag 8 table whose exclusive extended end equals
-/// the fragment's start does not meet it: the floor is dropped.
+/// A deeper tag 8 table whose exclusive extended end equals the fragment's
+/// start does not meet it: the floor is dropped.
 pub fn edge_deeper_exclusive_end_at_fragment_start() {
     let p = edge(
         "edge: deeper tag 8 exclusive end == the fragment's start",
@@ -850,8 +844,8 @@ pub fn edge_deeper_exclusive_end_at_fragment_start() {
     );
 }
 
-/// §5.2 edge: an unbounded fragment and a deeper table far to its right:
-/// they meet, the floor is kept.
+/// An unbounded fragment and a deeper table far to its right: they meet, the
+/// floor is kept.
 pub fn edge_unbounded_fragment_far_right_table() {
     let p = edge(
         "edge: unbounded fragment, deeper table far right",
@@ -864,7 +858,7 @@ pub fn edge_unbounded_fragment_far_right_table() {
     assert_eq!(p.db.get(&kk(900)).unwrap(), None, "k900 stays hidden");
 }
 
-/// §5.2 edge: a fragment met in part keeps its floor over its whole range.
+/// A fragment met in part keeps its floor over its whole range.
 pub fn edge_fragment_met_in_part() {
     let p = edge(
         "edge: a fragment met in part",
@@ -885,11 +879,10 @@ pub fn edge_fragment_met_in_part() {
     );
 }
 
-/// §5.2 `floor_above_oldest_never_dropped`: a snapshot `S` at the store's
-/// last sequence, then range deletes written above it and flushed
-/// (`store::opts()`: no trigger fires); `compact()` runs the one L0 pick
-/// into L1, the bottom (nothing beneath anything). Every sequence above `oldest`
-/// stays; every floor at or below it goes.
+/// A snapshot `S` at the store's last sequence, then range deletes written
+/// above it and flushed (`store::opts()`: no trigger fires); `compact()` runs
+/// the one L0 pick into L1, the bottom (nothing beneath anything). Every
+/// sequence above `oldest` stays; every floor at or below it goes.
 pub fn floor_above_oldest_never_dropped() {
     let ctx = "floor_above_oldest_never_dropped";
     let specs = vec![
@@ -974,12 +967,11 @@ pub fn floor_above_oldest_never_dropped() {
     check::full(&db, &m, At::latest(&db), &format!("{ctx}: reopened"));
 }
 
-/// §5.2 `clip_keeps_both_pieces_over_data_beneath` (`ClipDropsPiece`,
-/// after GC): `[k100, k900) @ 500` in L0 with newer entries at every key
-/// but `k700..k749`, so the pick into L1 (4 KiB tables) cuts several
-/// outputs inside the fragment; L2's `k720 @ 1` lies beneath its second
-/// half, so the floor stays on the whole fragment, every output gets its
-/// piece with the whole list, and `k720` stays hidden in the output that
+/// The `ClipDropsPiece` case, after GC: `[k100, k900) @ 500` in L0 with newer
+/// entries at every key but `k700..k749`, so the pick into L1 (4 KiB tables)
+/// cuts several outputs inside the fragment; L2's `k720 @ 1` lies beneath its
+/// second half, so the floor stays on the whole fragment, every output gets
+/// its piece with the whole list, and `k720` stays hidden in the output that
 /// covers it.
 ///
 /// A second fragment `[k950, k960) @ 500`, with L2's `k955 @ 2` beneath it
@@ -1046,7 +1038,7 @@ pub fn clip_keeps_both_pieces_over_data_beneath() {
 }
 
 // ---------------------------------------------------------------------------
-// §5.3: input skip
+// Input skip
 
 /// The skip store: L1 tables `L` (number 10: `k200..k299` at 1..100) and
 /// 11 (`k380..k420` at 101..141), last 141; opened through a
@@ -1120,12 +1112,11 @@ pub fn compact_counted(s: &SkipStore, l: u64, ctx: &str) -> (u64, u64, u64) {
     (reads, loads(&s.db) - l0, k1 - k0)
 }
 
-/// §5.3 `skip_never_reads_covered_input`: `L` lies inside the L0 run,
-/// whose `gc` (142, 143) is above `L`'s sequences (at most 100; no
-/// fragments). With the table cache emptied, `compact()` reads nothing of
-/// `L`'s file and loads it not once; `inputs_skipped` rises by 1; the edit
-/// removes `L` and its file is gone after the job; every read equals the
-/// model.
+/// `L` lies inside the L0 run, whose `gc` (142, 143) is above `L`'s sequences
+/// (at most 100; no fragments). With the table cache emptied, `compact()`
+/// reads nothing of `L`'s file and loads it not once; `inputs_skipped` rises
+/// by 1; the edit removes `L` and its file is gone after the job; every read
+/// equals the model.
 pub fn skip_never_reads_covered_input() {
     let ctx = "skip_never_reads_covered_input";
     let s = skip_store(false, ctx);
@@ -1160,10 +1151,10 @@ pub fn skip_never_reads_covered_input() {
     check::full(&s.db, &s.model, At::latest(&s.db), &format!("{ctx}: after"));
 }
 
-/// §5.3 `skip_disabled_under_snapshot` (the `SkipIgnoresSnapshot` case):
-/// the same store with a snapshot below the covering tombstones, so their
-/// `gc` is 0: `L` is read and merged, `inputs_skipped` does not change,
-/// and at the snapshot the reads equal its model before and after.
+/// The `SkipIgnoresSnapshot` case: the same store with a snapshot below the
+/// covering tombstones, so their `gc` is 0: `L` is read and merged,
+/// `inputs_skipped` does not change, and at the snapshot the reads equal its
+/// model before and after.
 pub fn skip_disabled_under_snapshot() {
     let ctx = "skip_disabled_under_snapshot";
     let s = skip_store(true, ctx);
@@ -1255,15 +1246,15 @@ fn l_with(a: u64, b: u64, first: Seq) -> Spec {
     l
 }
 
-/// §5.3 `skip_conditions` (the `SkipIgnoresRdSeq` case: "gc at or below
-/// `L.rd_max_seq`"). No skip when `L` extends past the run; when the run
-/// has a gap; when one fragment's `gc` is at or below `L.max_seq`; when
-/// `gc` is at or below `L.rd_max_seq` (an `L` with fragments of its own,
-/// with entries and entry-free); when the only fragment over `L` is its
-/// own (a lower input's). A skip for an unbounded `L` inside an unbounded
-/// run, and for an exclusive-end `L` inside a run that ends at its end.
-/// Every store keeps §1.4's source order (each L0 sequence above every L1
-/// sequence about the same key).
+/// When an input is skipped and when not (the `SkipIgnoresRdSeq` case is "`gc`
+/// at or below `L.rd_max_seq`"). No skip when `L` extends past the run; when
+/// the run has a gap; when one fragment's `gc` is at or below `L.max_seq`;
+/// when `gc` is at or below `L.rd_max_seq` (an `L` with fragments of its own,
+/// with entries and entry-free); when the only fragment over `L` is its own (a
+/// lower input's). A skip for an unbounded `L` inside an unbounded run, and
+/// for an exclusive-end `L` inside a run that ends at its end. In every store
+/// each L0 sequence is above every L1 sequence about the same key, as the
+/// engine guarantees.
 pub fn skip_conditions() {
     // No skip.
     skip_case(
@@ -1343,12 +1334,12 @@ pub fn skip_conditions() {
     );
 }
 
-/// §5.3 `skip_with_held_iterator`: a `DbIter` opened before the
-/// compaction (it registers no snapshot, so the skip still fires) keeps
-/// the version holding `L`. After the skip `L`'s file stays (deferred,
-/// 048a); the iterator then walks through `L`'s range against the model
-/// at its sequence, reading `L` through its pinned version. Once it
-/// drops, the next flush's purge deletes `L`'s file.
+/// A `DbIter` opened before the compaction (it registers no snapshot, so the
+/// skip still fires) keeps the version holding `L`. After the skip `L`'s file
+/// stays, since the iterator can still read it; the iterator then walks
+/// through `L`'s range against the model at its sequence, reading `L` through
+/// its pinned version. Once it drops, the next flush's purge deletes `L`'s
+/// file.
 pub fn skip_with_held_iterator() {
     let ctx = "skip_with_held_iterator";
     let mut s = skip_store(false, ctx);

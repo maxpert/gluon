@@ -1,7 +1,6 @@
-//! Slice 049e §5.7 (design 05
-//! §7): the compaction-GC cases the crash suites gain, one function per
-//! suite, each run by a new `#[test]` in that suite's file over 049d's
-//! harness (`rdel_e2e_util::crash`, read-only).
+//! Compaction-GC cases for the crash suites, one function per suite, each run
+//! by a `#[test]` in that suite's file over the harness of
+//! `rdel_e2e_util::crash`.
 //!
 //! Included by path, beside `mod rdel_e2e_util;` (it uses nothing else):
 //!
@@ -153,16 +152,16 @@ fn walk_whole(it: &mut gluon_storage::DbIter<'_>, m: &Model, s: u64, ctx: &str) 
 // ---------------------------------------------------------------------------
 // compact_all_crash
 
-/// `compact_all_crash`: `compact_all` that drops covered versions and
-/// floors (§2.1 to §2.3: everything goes to one level, the bottom), cuts
-/// aimed inside it. Snapshots come and go; before half the `compact_all`
-/// calls every snapshot is dropped. After each `compact_all` that returned
-/// `Ok` with no snapshot held: no fragment remains (`range_del_stats`),
-/// and the tables' entries (`shape().entries`) equal the live view's
-/// keys, one version each (no covered version, no shadowed one, no point
-/// tombstone). Each such `compact_all` follows a [`MARKER`] put, so it
-/// rewrites every table (round 1 ruling 1). After each reopen the harness checks that no covered
-/// version is visible and every answer equals the model.
+/// `compact_all_crash`: `compact_all` that drops covered versions and floors
+/// (everything goes to one level, the bottom), cuts aimed inside it. Snapshots
+/// come and go; before half the `compact_all` calls every snapshot is dropped.
+/// After each `compact_all` that returned `Ok` with no snapshot held: no
+/// fragment remains (`range_del_stats`), and the tables' entries
+/// (`shape().entries`) equal the live view's keys, one version each (no
+/// covered version, no shadowed one, no point tombstone). Each such
+/// `compact_all` follows a [`MARKER`] put, so it rewrites every table. After
+/// each reopen the harness checks that no covered version is visible and every
+/// answer equals the model.
 pub fn compact_all_gc() {
     let mut o = small(Background::Inline);
     o.table_bytes = 4096;
@@ -185,15 +184,14 @@ pub fn compact_all_gc() {
                 }
                 let none = t.snaps.is_empty();
                 if none {
-                    // Round 1 ruling 1: a marker put, which `compact_all`
-                    // seals and flushes to L0 under its floor, so its first
-                    // step takes every table of the level below (and so on
-                    // down): with the store already in one level, a
-                    // `compact_all` with nothing in L0 runs no job and the
-                    // GC a dropped snapshot allows waits (out of scope,
-                    // §9). No `flush()` first: its triggered compactions
-                    // could move the marker's table out of L0 alone. The
-                    // marker is a live key of the model like any other.
+                    // A marker put, which `compact_all` seals and flushes to
+                    // L0 under its floor, so its first step takes every table
+                    // of the level below (and so on down): with the store
+                    // already in one level, a `compact_all` with nothing in L0
+                    // runs no job and the GC a dropped snapshot allows waits.
+                    // No `flush()` first: its triggered compactions could move
+                    // the marker's table out of L0 alone. The marker is a live
+                    // key of the model like any other.
                     t.write(db, &[Op::Put(MARKER.to_vec(), b"m".to_vec())], false)?;
                 }
                 counted(db, &seen, || aimed(fs, t, rng, 80, |t| t.compact_all(db)))?;
@@ -235,7 +233,7 @@ pub fn compact_all_gc() {
     assert!(spaces.get() > 0, "{}: no space check ran", case.name);
     assert!(
         v > 0 && f > 0,
-        "{}: compact_all dropped {v} versions and {f} floors over every seed (§2.1, §2.2)",
+        "{}: compact_all dropped {v} versions and {f} floors over every seed",
         case.name
     );
 }
@@ -369,7 +367,7 @@ pub fn snapshot_then_release_gc() {
     assert!(s.landed > 0, "{}: no aimed cut landed: {s:?}", case.name);
     assert!(
         rv > 0,
-        "{}: no version dropped after the snapshot's release (§2.1)",
+        "{}: no version dropped after the snapshot's release",
         case.name
     );
 }
@@ -377,16 +375,15 @@ pub fn snapshot_then_release_gc() {
 // ---------------------------------------------------------------------------
 // iter_crash
 
-/// `iter_crash`: iterators held across compactions that skip inputs
-/// (§2.4): each step puts `k100..k119` (300-byte values, so they fill
-/// their own 4 KiB L1 tables; no other key lies near them) and moves them
-/// to L1 (`compact`), then writes a range delete over `[k090, k130)` and a
-/// flush, opens an
-/// iterator (it registers no snapshot), runs `compact()` (L1's tables
-/// inside the delete are skipped: deferred while the iterator holds them),
-/// walks the iterator against the model at its sequence, drops it, and
-/// writes a key `z…` and flushes (the purge). Cuts land anywhere: between the edit's
-/// sync and the purge too.
+/// `iter_crash`: iterators held across compactions that skip inputs: each step
+/// puts `k100..k119` (300-byte values, so they fill their own 4 KiB L1 tables;
+/// no other key lies near them) and moves them to L1 (`compact`), then writes
+/// a range delete over `[k090, k130)` and a flush, opens an iterator (it
+/// registers no snapshot), runs `compact()` (L1's tables inside the delete are
+/// skipped: deferred while the iterator holds them), walks the iterator
+/// against the model at its sequence, drops it, and writes a key `z…` and
+/// flushes (the purge). Cuts land anywhere: between the edit's sync and the
+/// purge too.
 pub fn iterators_across_skipping_compactions() {
     let mut o = small(Background::Inline);
     o.table_bytes = 4096;
@@ -439,11 +436,7 @@ pub fn iterators_across_skipping_compactions() {
     let (_, _, k) = seen.get();
     eprintln!("{}: {s:?}; {k} inputs skipped", case.name);
     assert!(s.cycles > 0, "{}: {s:?}", case.name);
-    assert!(
-        k > 0,
-        "{}: no input skipped over every seed (§2.4)",
-        case.name
-    );
+    assert!(k > 0, "{}: no input skipped over every seed", case.name);
 }
 
 // ---------------------------------------------------------------------------
@@ -506,7 +499,7 @@ pub fn roll_while_gc_job_waits() {
     assert!(s.cycles > 0, "{}: {s:?}", case.name);
     assert!(
         v > 0,
-        "{}: compact_all dropped no version over every seed (§2.1)",
+        "{}: compact_all dropped no version over every seed",
         case.name
     );
 }

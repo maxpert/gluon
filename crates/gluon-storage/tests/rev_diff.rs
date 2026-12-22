@@ -1,5 +1,4 @@
-//! Slice 048b, acceptance §4.1: **reverse equals reversed forward**, the
-//! core oracle.
+//! **Reverse equals reversed forward**, the main check of reverse iteration.
 //!
 //! Each seed builds a random store by puts, deletes, batches, flushes,
 //! compactions (`compact`, `compact_all`, `Manual` steps), memtable
@@ -15,14 +14,13 @@
 //!   equals its pairs `>= k`, for random probes `k` (present, absent,
 //!   below and above the bounds).
 //!
-//! Variations, drawn per seed: `Inline` or `Manual`; the block cache off,
-//! 8 MiB or 8 pages; the 048a key universe (key lengths 0..=24 and
-//! 1,024, 8- and 16-byte prefix ties, `FF` runs); a hot key written
-//! hundreds of times under a snapshot, so its versions span key pages;
-//! tombstones at every level (deletes before flushes and compactions);
-//! inline, run and `LargeValue` values (65,537 B). `GLUON_SIMD=scalar` runs
-//! in a child process ([`scalar_simd_child`]); this process runs the
-//! native level.
+//! Variations, drawn per seed: `Inline` or `Manual`; the block cache off, 8
+//! MiB or 8 pages; the keys of `iter_diff` (key lengths 0..=24 and 1,024, 8-
+//! and 16-byte prefix ties, `FF` runs); a hot key written hundreds of times
+//! under a snapshot, so its versions span key pages; tombstones at every level
+//! (deletes before flushes and compactions); inline, run and `LargeValue`
+//! values (65,537 B). `GLUON_SIMD=scalar` runs in a child process
+//! ([`scalar_simd_child`]); this process runs the native level.
 //!
 //! Seeds: `GLUON_REV_DIFF_SEEDS` (default 50; Medium 1,000),
 //! `GLUON_REV_DIFF_SEED=n` replays one. A failure names its seed.
@@ -298,13 +296,12 @@ fn scalar_simd_child() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.2: range deletes (new function only; the workload lives in
-// `rdel_e2e_util::iters`).
+// Range deletes (the workload lives in `rdel_e2e_util::iters`).
 
-/// §4.2 and §5.6: with range deletes, whole reverse walks equal reversed
-/// forward walks and the model, at the latest sequence and every live
-/// snapshot, with random bounds; and random walks with direction
-/// switches. Seeds as [`reverse_equals_reversed_forward`].
+/// With range deletes, whole reverse walks equal reversed forward walks and
+/// the model, at the latest sequence and every live snapshot, with random
+/// bounds; and random walks with direction switches. Seeds as
+/// [`reverse_equals_reversed_forward`].
 #[test]
 fn reverse_equals_reversed_forward_with_range_deletes() {
     for_each_seed(50, rdel_e2e_util::iters::reverse_walks);

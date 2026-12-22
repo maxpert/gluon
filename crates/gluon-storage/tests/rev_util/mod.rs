@@ -1,15 +1,14 @@
-//! Slice 048b: shared
-//! helpers for `tests/rev_*.rs`.
+//! Shared helpers for `tests/rev_*.rs`.
 //!
-//! Every file that includes this module declares `mod bg_util; mod
-//! iter_util; mod rev_util;` (048a's helpers: the store options, the
-//! versioned model `VModel`, `walk_all`, the hang guard).
+//! Every file that includes this module declares `mod bg_util; mod iter_util;
+//! mod rev_util;` (the store options, the versioned model `VModel`,
+//! `walk_all`, the hang guard).
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
-//! DbIter::{seek_to_last, seek_for_prev(key), prev}            (public, §2)
-//! Table2Iter::{prev, seek_for_prev(key), seek_to_last}         (public, §2)
+//! DbIter::{seek_to_last, seek_for_prev(key), prev}            (public)
+//! Table2Iter::{prev, seek_for_prev(key), seek_to_last}         (public)
 //! page::canary::Canary::{RevKeepsOldest, RevIgnoresContPrev, RevMergeIgnoresSeq,
 //!     RevSwitchNoSkip, RevSpanStartsAtGroup, RevSkipsContCheck, MemRevInclusive}
 //!                                                              (--cfg gluon_canary)
@@ -17,29 +16,25 @@
 //!
 //! # The model cursor ([`ModelCursor`])
 //!
-//! The spec's semantics (§2), over the sorted live pairs at the
-//! iterator's seq within its bounds `[lower, upper)`:
+//! What `DbIter` must do, over the sorted live pairs at the iterator's seq
+//! within its bounds `[lower, upper)`:
 //!
 //! - `seek(k)`: the first pair `>= max(k, lower)`; `seek_to_first`: the
 //!   first pair.
 //! - `seek_for_prev(k)`: the last pair `<= k` (so `k >= upper` lands on
 //!   the last pair `< upper`, and a result below `lower` is none);
 //!   `seek_to_last`: the last pair.
-//! - `next` / `prev`: one pair on; past either end the iterator is
-//!   invalid. On an unpositioned or invalid iterator both are `Ok` and it
-//!   stays invalid (§2: "On an unpositioned or exhausted iterator: Ok,
-//!   still invalid"; an iterator that ran off either end is exhausted).
+//! - `next` / `prev`: one pair on; past either end the iterator is invalid. On
+//!   an unpositioned or invalid iterator both are `Ok` and it stays invalid.
 //! - A direction switch (`next` after `prev`, `prev` after `next`, either
 //!   right after a seek of either kind) moves exactly one pair, as on this
 //!   cursor.
 //!
-//! # Readings of the spec these helpers fix
+//! # Where `DbIter` differs from RocksDB
 //!
 //! - **Exhausted, then the other direction.** RocksDB leaves `Next` on an
-//!   invalid iterator undefined. Here §2's "On an unpositioned or
-//!   exhausted iterator: Ok, still invalid" is read for both `next` and
-//!   `prev`, whichever end the iterator ran off: an invalid iterator stays
-//!   invalid until a seek.
+//!   invalid iterator undefined. Here an iterator that ran off either end
+//!   stays invalid until a seek, for both `next` and `prev`.
 
 #![allow(dead_code)]
 
@@ -278,7 +273,7 @@ impl Step {
 }
 
 // ---------------------------------------------------------------------------
-// Keys and values (048a's `iter_diff` universe)
+// Keys and values (as in `iter_diff`)
 
 pub fn rand_bytes(rng: &mut SimRng, n: usize, alphabet: &[u8]) -> Vec<u8> {
     (0..n)

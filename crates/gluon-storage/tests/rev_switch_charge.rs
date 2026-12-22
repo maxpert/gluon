@@ -1,16 +1,15 @@
-//! Slice 048b, review ruling 5 (red): **a direction switch charges what
-//! it grows** (R5 "both are charged as 048a P3"; 048a P3: the charge is
+//! **A direction switch charges what it grows.** An iterator's charge is
 //! recomputed after every positioning call and after any step in which a
-//! source's buffer grew).
+//! source's buffer grew, and a switch must do the same.
 //!
 //! A switch re-seeks every source (`seek_rev_before` turning back, `seek`
 //! turning forward). A source the switch re-seeks onto an entry larger
 //! than any it held before grows its buffers there (the entry copied into
 //! its cursor and, for a large value, the table iterator's value buffer).
 //! The test: right after the switching call returns, the iterator's charge
-//! (observed as `memory_usage().metadata.live`, 048a's reading) already
-//! includes that growth, as it does right after a positioning call
-//! (checked too, as the control).
+//! The test: right after the switching call returns, the iterator's charge
+//! (observed as `memory_usage().metadata.live`) already includes that growth,
+//! as it does right after a positioning call (checked too, as the control).
 //!
 //! The store: two L0 tables (no compaction: a high trigger), `t1` with
 //! `a/000` ..= `a/099` (100-byte values) and `t2` with two keys between

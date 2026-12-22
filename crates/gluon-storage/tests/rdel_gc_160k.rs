@@ -1,13 +1,12 @@
-//! Slice 049e §5.5, acceptance (a), from 049d M-A
-//! (ruling 8: this file is
-//! the one exception to the 60 s rule, up to 120 s in release, under a
-//! watchdog; its debug run is skipped).
+//! 160,000 disjoint range deletes at the default options never stop writes,
+//! and GC then drops them all. These tests are long (up to 120 s in release,
+//! under a watchdog); do not run them in a debug build.
 //!
-//! **`gc_160k_random_disjoint_{inline,threads}`**: 049d's `m_a_case`
-//! fixture (`rdel_e2e_review2`): default options, no snapshot, a key put
-//! under (`d{i}a`, "dead") and beside (`d{i}c`, "live") every 100th
-//! delete, then 160,000 disjoint range deletes `[d{i}a, d{i}b)` in random
-//! order (seed 49_045), each its own write.
+//! **`gc_160k_random_disjoint_{inline,threads}`**: the fixture of
+//! `rdel_e2e_review2`'s `m_a_case`: default options, no snapshot, a key put
+//! under (`d{i}a`, "dead") and beside (`d{i}c`, "live") every 100th delete,
+//! then 160,000 disjoint range deletes `[d{i}a, d{i}b)` in random order (seed
+//! 49_045), each its own write.
 //!
 //! - **Writes never stop:** every write returns `Ok`; under `Threads` none
 //!   blocks past the watchdog; under `Inline` L0 holds at most
@@ -22,20 +21,18 @@
 //!   none; the model is computed directly, not through 160,000 range ops);
 //!   every 100th delete's key reads absent, the key beside it live.
 //!
-//! **The phase 0 trigger (§13.1), a measurement, ignored:**
-//! `phase0_trigger_160k_under_snapshot_{inline,threads}`: the same
-//! fixture with a snapshot taken after the puts and held across the
-//! 160,000 deletes, so GC can drop nothing and the carried lists grow as
-//! in 049d. Under option B a refusal may fire that GC cannot clear; that
-//! is the measurement that decides whether phase 0 (the streaming merge)
-//! returns. It reports `carry_refusals`, the writes refused (count, first
-//! index and text), L0's peak and the shape, and asserts nothing about
-//! them; it asserts only what holds either way: no write hangs past the
-//! watchdog, a refused write is `OverBudget` (decision 3, no poison), and
-//! every acknowledged delete's key reads absent. It is a long run;
-//! start it by hand:
-//! `cargo test -p gluon-storage --release --test rdel_gc_160k -- --ignored
-//! phase0_trigger`.
+//! **Under a held snapshot, a measurement, ignored:**
+//! `phase0_trigger_160k_under_snapshot_{inline,threads}`: the same fixture
+//! with a snapshot taken after the puts and held across the 160,000 deletes,
+//! so GC can drop nothing and the carried lists grow. A compaction carries its
+//! inputs' whole fragment lists in memory, so one may be refused that GC
+//! cannot clear; the test measures how often that happens. It reports
+//! `carry_refusals`, the writes refused (count, first index and text), L0's
+//! peak and the shape, and asserts nothing about them; it asserts only what
+//! holds either way: no write hangs past the watchdog, a refused write is
+//! `OverBudget` and does not poison the store, and every acknowledged delete's
+//! key reads absent. It is a long run; start it by hand: `cargo test -p
+//! gluon-storage --release --test rdel_gc_160k -- --ignored phase0_trigger`.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_gc_160k`.
 
@@ -90,12 +87,12 @@ fn sample(db: &Db, o: &Options, ctx: &str) {
     assert_eq!(
         u.carry_refusals,
         0,
-        "{ctx}: a carry was refused (049e: no permanent refusal without GC); {u:?}; {:?}",
+        "{ctx}: a carry was refused (none may be when GC can drop everything); {u:?}; {:?}",
         db.shape()
     );
     if o.background == Background::Inline {
         let l0 = db.shape().tables.first().copied().unwrap_or(0);
-        // `l0_stop_trigger` raised to `l0_compaction_trigger` (slice 018).
+        // `l0_stop_trigger` raised to `l0_compaction_trigger`.
         let stop = o.l0_stop_trigger.max(o.l0_compaction_trigger);
         assert!(
             l0 <= stop,
@@ -163,12 +160,12 @@ fn case(mode: Background) {
     });
 }
 
-/// §13.1's phase 0 trigger: [`case`]'s fixture with a snapshot held
-/// across the deletes (see the module docs). A measurement: reports, and
-/// asserts only what holds whatever the carry does.
+/// [`case`]'s fixture with a snapshot held across the deletes (see the module
+/// docs). A measurement: reports, and asserts only what holds whether or not a
+/// compaction is refused.
 fn snapshot_case(mode: Background) {
     let name =
-        format!("phase 0 trigger: 160,000 random disjoint deletes, snapshot held ({mode:?})");
+        format!("gc_160k snapshot: 160,000 random disjoint deletes, snapshot held ({mode:?})");
     watch(&name.clone(), Duration::from_secs(300), move |step| {
         let ctx = name.as_str();
         let mut o = Options::legacy_runs();
@@ -193,7 +190,7 @@ fn snapshot_case(mode: Background) {
                     assert!(
                         matches!(e, gluon_storage::Error::OverBudget(_)),
                         "{ctx} (seed {SEED}): delete {j} (d{i:08}): a refused write is \
-                         OverBudget (decision 3): {e}"
+                         OverBudget: {e}"
                     );
                     refused += 1;
                     if first.is_none() {
@@ -262,16 +259,16 @@ fn gc_160k_random_disjoint_threads() {
     case(Background::Threads);
 }
 
-/// §13.1 (measurement; ignored; run it by hand).
+/// A measurement; ignored; run it by hand.
 #[test]
-#[ignore = "measurement for the phase 0 decision (§13.1); above Small"]
+#[ignore = "a long measurement of refused compactions; run it by hand"]
 fn phase0_trigger_160k_under_snapshot_inline() {
     snapshot_case(Background::Inline);
 }
 
-/// §13.1 (measurement; ignored; run it by hand).
+/// A measurement; ignored; run it by hand.
 #[test]
-#[ignore = "measurement for the phase 0 decision (§13.1); above Small"]
+#[ignore = "a long measurement of refused compactions; run it by hand"]
 fn phase0_trigger_160k_under_snapshot_threads() {
     snapshot_case(Background::Threads);
 }

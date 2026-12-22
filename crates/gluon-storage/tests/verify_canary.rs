@@ -1,10 +1,9 @@
-//! Slice 059 §3 test 10:
-//! **planted-bug canaries**. Each planted bug
+//! **Planted-bug canaries** for `Db::verify`. Each planted bug
 //! (`gluon_storage::verify::canary::Canary`) must fail its named test
-//! (`verify_util::named`), and each named test must pass with nothing
-//! planted. Compiled only with the cfg `gluon_canary`; a planted bug
-//! applies to the planting thread, which is the thread that calls
-//! `Db::verify` (the fixture uses `Background::Inline`):
+//! (`verify_util::named`), and each named test must pass with nothing planted.
+//! Compiled only with the cfg `gluon_canary`; a planted bug applies to the
+//! planting thread, which is the thread that calls `Db::verify` (the fixture
+//! uses `Background::Inline`):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \

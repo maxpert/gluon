@@ -1,7 +1,5 @@
-//! Slice 059 §3 tests 9 and 5's `gluon-fsck` half
-//! (§2.2): the built binary
-//! (`CARGO_BIN_EXE_gluon-fsck`) on stores in `StdFs` directories under
-//! `$TMPDIR` (the RAM disk):
+//! The built `gluon-fsck` binary (`CARGO_BIN_EXE_gluon-fsck`) on stores in
+//! `StdFs` directories under `$TMPDIR`:
 //!
 //! - exit 0 on a clean store, 1 on a corrupt one with the problem printed,
 //!   2 on a directory that is not a store (and a missing path), with the
@@ -336,7 +334,7 @@ fn json_object(o: &Output) -> Json {
     }
 }
 
-// ───────────────────────────── test 9 ─────────────────────────────
+// ───────────────────────────── exit codes and output ─────────────────────────────
 
 #[test]
 fn clean_store_exits_0() {
@@ -413,7 +411,7 @@ fn json_output_parses() {
     );
 }
 
-// ───────────────────────────── test 5 (gluon-fsck) ─────────────────────────────
+// ───────────────────────────── it writes nothing ─────────────────────────────
 
 #[test]
 fn fsck_writes_nothing() {

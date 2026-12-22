@@ -1,4 +1,4 @@
-//! Slice 029, acceptance 5: old limits now work.
+//! A store of far more tables than descriptors.
 //!
 //! A store of 600 or more tables is built on a `SimFs` with no cap, then
 //! reopened under a [`CapFs`] that refuses any handle past 64, as a
@@ -7,13 +7,11 @@
 //! take writes, flushes and compactions, close, and reopen, with nothing
 //! refused and the handle peaks within `max_open_files + FIXED_HANDLES`.
 //!
-//! On the parent commit the reopen fails: every table is opened at open
-//! and kept open, so the 62nd table open past the WAL, manifest and lock is
-//! refused.
+//! An engine that opened every table at open and kept it open would be refused
+//! at the 62nd table, past the WAL, manifest and lock.
 //!
-//! `max_open_files` is set explicitly, to 48: the derived default is at
-//! least 64, which with the fixed handles would not fit a 64-handle cap
-//! (see the report's ambiguity note).
+//! `max_open_files` is set explicitly, to 48: the derived default is at least
+//! 64, which with the fixed handles would not fit a 64-handle cap.
 //!
 //! Seeds: `GLUON_TC_SEEDS` (default 1), `GLUON_TC_SEED=n` replays one.
 

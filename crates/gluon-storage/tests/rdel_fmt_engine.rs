@@ -1,15 +1,14 @@
-//! Slice 049a §4.7 and §4.3's exact charges: the engine reads
-//! tag 8 tables (decision 5).
+//! The engine reads tables with range tombstones (manifest tag 8), and charges
+//! their fragment lists exactly.
 //!
 //! The store (hand-built, `rdel_fmt_util::store`):
 //! - L1: `A` (tag 7, `b000`..`b049`), `T` (tag 8, `m000`..`m049` with
-//!   fragments `[c, d)` and `[m049\0, p000)`, so its extended end is
-//!   exclusive at `C`'s smallest; decision 6, slice 049c), `C` (tag 7,
-//!   `p000`..`p049`);
+//!   fragments `[c, d)` and `[m049\0, p000)`, so its extended end is exclusive
+//!   at `C`'s smallest), `C` (tag 7, `p000`..`p049`);
 //! - L0: `E`, an entry-free tag 8 table `[f, g)`, between `A` and `T`.
 //!
-//! No fragment holds a point key, so no answer here depends on whether
-//! the engine applies fragments (049d).
+//! No fragment holds a point key, so no answer here depends on whether the
+//! engine applies fragments.
 //!
 //! - The store opens (read-write and read-only); `recover` returns the
 //!   records unchanged, before and after an open and a close.
@@ -171,9 +170,9 @@ fn records_unchanged(f: &Fixture, ctx: &str) {
     }
 }
 
-/// §4.7: the store opens, read-write and read-only, Full and shells; the
-/// records recover unchanged before and after; reads and scans return
-/// the entries.
+/// The store opens, read-write and read-only, with Full tables and with
+/// shells; the records recover unchanged before and after; reads and scans
+/// return the entries.
 #[test]
 fn the_engine_reads_tag8_tables() {
     let f = fixture(true);
@@ -286,18 +285,19 @@ fn loaded(db: &Db) -> TableCharge {
 }
 
 /// [`store::opts`] with a metadata share under which `T` loads Full but
-/// unpinned, so that it can be demoted (slice 050 F4: a pinned table never
-/// is). The limit is 4 × `T`'s Full charge less 1 (measured on a fork):
-/// `T`'s own charge passes a quarter of it, and the pin reserve's
-/// hundreds of MiB pass the rest; every table of the fixture still loads
-/// Full, with room for `T`'s promotion and its `limit / 16`. Slice 058:
-/// plus the page cache's staging slots (`StagingSlots`, `SLOTS` x
-/// `SLOT_BYTES`), charged to metadata at open while the cache has a frame
-/// arena (`block_cache_bytes > 0` and `wire_frames`), and their part of
-/// the promotion margin: `limit / 16` is of the whole share, staging slots
-/// included, so `ceil(staging / 15)` more leaves the promotion the room
-/// `4 x charge - 1` left it before slice 058 (`L - L / 16 - staging >=
-/// 15 (4c - 1) / 16`).
+/// unpinned, so that it can be demoted (a pinned table never is). The limit is
+/// 4 × `T`'s Full charge less 1 (measured on a fork): `T`'s own charge passes
+/// a quarter of it, and the pin reserve's hundreds of MiB pass the rest; every
+/// table of the fixture still loads Full, with room for `T`'s promotion and
+/// its `limit / 16`.
+///
+/// The limit also covers the page cache's staging slots (`StagingSlots`,
+/// `SLOTS` x `SLOT_BYTES`), which are charged to metadata at open while the
+/// cache has a frame arena (`block_cache_bytes > 0` and `wire_frames`), and
+/// their part of the promotion margin: `limit / 16` is of the whole share,
+/// staging slots included, so the limit `L` needs `ceil(staging / 15)` more to
+/// leave the promotion the same room (`L - L / 16 - staging >= 15 (4c - 1) /
+/// 16`, with `c` the charge).
 fn unpinned_opts(f: &Fixture) -> gluon_storage::Options {
     let db = store::open(&f.fs.fork(), store::opts()).unwrap();
     let c = loaded(&db);
@@ -313,7 +313,7 @@ fn unpinned_opts(f: &Fixture) -> gluon_storage::Options {
     o
 }
 
-/// §4.3, exact charges: Full and shell, after a demotion and a promotion.
+/// Exact charges, Full and shell, after a demotion and a promotion.
 #[test]
 fn a_flagged_table_charges_its_list() {
     let flagged = fixture(true);
@@ -355,7 +355,7 @@ fn a_flagged_table_charges_its_list() {
         sp.charge + mem,
         "a demoted shell: + memory_bytes ({mem})"
     );
-    // A demotion learned the exact Full charge (slice 050 G).
+    // A demotion learned the exact Full charge.
     assert_eq!(
         sf.wanted, cf.charge,
         "a demoted shell wants its Full charge"
@@ -401,7 +401,7 @@ fn a_flagged_table_charges_its_list() {
     );
 }
 
-/// §4.3: `implied_bytes <= resident_bytes()` for flagged tables (random
+/// `implied_bytes <= resident_bytes()` for tables with a section (random
 /// lists, with entries and entry-free), and `implied_bytes` adds
 /// `column_bytes` of the footer's totals.
 #[test]

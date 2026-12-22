@@ -1,8 +1,7 @@
-//! Slice 059c re-review 9 (§27, §28):
-//! a floor marker (`lost/<w>.repair-floor`) left behind by a repair that
-//! never committed must not make a later `rebuild_manifest` repair drop
-//! acknowledged, synced writes; and the marker of a repair whose manifest
-//! is live stays.
+//! A floor marker (`lost/<w>.repair-floor`) left behind by a repair that never
+//! committed must not make a later `rebuild_manifest` repair drop
+//! acknowledged, synced writes; and the marker of a repair whose manifest is
+//! live stays.
 //!
 //! The store is `repair_review9_marker.rs`'s `lingering(1_000)`: a chain
 //! stop below the manifest floor (a damaged, obsolete segment), 1,000
@@ -10,32 +9,28 @@
 //! makes the link open crosses, so it creates the marker for its new floor
 //! segment `w` between the segment and the manifest commit.
 //!
-//! 1. §28 test 1, the `rv10_marker_left_by_failed_sync` port, widened to
-//!    every event from the marker's creation through the commit's
-//!    directory sync: [`an_error_after_the_marker_drops_no_synced_write`].
-//!    One `EIO` at that event; the repair returns `Err`. When the live
-//!    manifest is still the old one (`log_number < w`), no marker is left
-//!    (§27 (a)), the old store opens and reads every `yy` key, and after
-//!    100 synced `xx` puts, a crash and a `rebuild_manifest` repair, every
-//!    `yy` and `xx` key reads. When the live manifest is the new one
-//!    (`log_number == w`), the marker stays.
-//! 2. §28 test 1, the `rv10_marker_left_by_crash` port, widened the same
-//!    way: [`a_crash_after_the_marker_drops_no_synced_write`]. Power cut at
-//!    each event of the window (the scratch's point, the first event after
-//!    the marker's `sync_dir(lost/)`, among them), then a `PowerLoss` or
-//!    `Process` crash image per seed; the same checks without (a), which a
-//!    crash cannot honour (§27 (b) covers it).
-//! 3. §28 test 2, part (b) alone, with no error path:
-//!    [`a_marker_above_the_live_floor_is_ignored`]. A marker planted for
-//!    a segment above the live manifest's `log_number` of a plain WAL
-//!    store; a `rebuild_manifest` repair reads exactly what it reads
-//!    without the marker.
-//! 4. §28 test 3, the L2 pin: [`a_live_repair_manifest_keeps_its_marker`].
-//!    `EIO` on the commit's directory sync (after the rename onto
-//!    `CURRENT`): `ManifestWriter::create` returns `Err`, but the live
-//!    manifest is the repair's (`log_number == w`), so the cleanup guard
-//!    `st.log_number != w` keeps the marker. Its mutant is the guard made
-//!    `(st.log_number != w || true)`.
+//! 1. [`an_error_after_the_marker_drops_no_synced_write`]: one `EIO` at each
+//!    event from the marker's creation through the commit's directory sync;
+//!    the repair returns `Err`. When the live manifest is still the old one
+//!    (`log_number < w`), no marker is left, the old store opens and reads
+//!    every `yy` key, and after 100 synced `xx` puts, a crash and a
+//!    `rebuild_manifest` repair, every `yy` and `xx` key reads. When the live
+//!    manifest is the new one (`log_number == w`), the marker stays.
+//! 2. [`a_crash_after_the_marker_drops_no_synced_write`]: power cut at each
+//!    event of the same window (the first event after the marker's
+//!    `sync_dir(lost/)` among them), then a `PowerLoss` or `Process` crash
+//!    image per seed; the same checks, except that a marker may be left: a
+//!    crash gives the repair no chance to remove it, so the later repair must
+//!    ignore it.
+//! 3. [`a_marker_above_the_live_floor_is_ignored`]: a marker planted for a
+//!    segment above the live manifest's `log_number` of a plain WAL store,
+//!    with no error path; a `rebuild_manifest` repair reads exactly what it
+//!    reads without the marker.
+//! 4. [`a_live_repair_manifest_keeps_its_marker`]: `EIO` on the commit's
+//!    directory sync (after the rename onto `CURRENT`):
+//!    `ManifestWriter::create` returns `Err`, but the live manifest is the
+//!    repair's (`log_number == w`), so the cleanup guard `st.log_number != w`
+//!    keeps the marker. A cleanup without that guard fails this test.
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 3) or `GLUON_CRASH_SEED` to replay
 //! one; every failure names its seed, crash kind and event.
@@ -178,9 +173,9 @@ fn lingering() -> SimFs {
 
 /// Where the marker sits in a successful `rebuild_manifest` repair of
 /// [`lingering`]: the index of its creation, of the first event after its
-/// `sync_dir(lost/)`, of the commit's directory sync (every event counted
-/// from 0), and the segment `w` it names. The event order is deterministic
-/// (§8 ruling 8).
+/// `sync_dir(lost/)`, of the commit's directory sync (every event counted from
+/// 0), and the segment `w` it names. A repair issues its events in a
+/// deterministic order.
 #[derive(Debug, Clone, Copy)]
 struct Window {
     create: usize,
@@ -307,7 +302,7 @@ fn faulted(at: usize, fault: Fault) -> (SimFs, String, Option<bool>) {
 
 /// The checks after a fault at the window's event (see the module docs);
 /// returns what failed. `eio`: the fault was an error, not a crash, so no
-/// marker may be left by an uncommitted run (§27 (a)).
+/// marker may be left by an uncommitted run.
 fn check_after(
     failed: &SimFs,
     w: u64,
@@ -320,7 +315,7 @@ fn check_after(
     let live = state(&arc(failed), dir()).log_number;
     let left = markers(failed);
     if live >= w {
-        // The repair's manifest is live: its marker stays (§25 M1, §27 L2).
+        // The repair's manifest is live: its marker stays.
         if !left.contains(&marker_name(w)) {
             bad.push(format!(
                 "the live manifest is the repair's (log_number {live:#x}), but its floor \
@@ -333,7 +328,7 @@ fn check_after(
     if eio && !left.is_empty() {
         bad.push(format!(
             "the repair failed before its commit (live log_number {live:#x} < w {w:#x}) and \
-             left floor markers {left:?} (§27 (a))"
+             left floor markers {left:?}"
         ));
     }
     // The operator opens the old store: it opens and reads every yy key.
@@ -486,7 +481,7 @@ fn a_marker_above_the_live_floor_is_ignored() {
             let n = got.iter().zip(&control.0).filter(|(a, b)| a != b).count();
             failed.push(format!(
                 "{ctx}: {n} keys read otherwise than without the marker; merged {} (without \
-                 {}), lost() {} (without {}) (§27 (b): a marker above a live manifest's \
+                 {}), lost() {} (without {}) (a marker above a live manifest's \
                  log_number is ignored)",
                 r.wal.records_merged,
                 control.2,
@@ -515,7 +510,7 @@ fn a_live_repair_manifest_keeps_its_marker() {
     assert!(
         left.contains(&marker_name(win.w)),
         "{ctx}: the live manifest is the repair's (log_number {live:#x}), but the error path \
-         removed its floor marker {} (markers {left:?}; §27 L2: the guard \
+         removed its floor marker {} (markers {left:?}; the guard \
          `st.log_number != w`)",
         marker_name(win.w)
     );

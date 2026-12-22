@@ -1,6 +1,5 @@
-//! Shared helpers for the slice 029 tests (`tests/table_cache_*.rs`): the
-//! table cache, bounded open files and paged metadata
-//! (MEM-2).
+//! Shared helpers for `tests/table_cache_*.rs`: the table cache, bounded open
+//! files and paged metadata.
 //!
 //! # The seam: `CapFs`
 //!
@@ -25,7 +24,7 @@
 //!
 //! Besides the table cache's handles (at most `max_open_files` while the
 //! tables a reader pins fit it), a store holds [`FIXED_HANDLES`] handles at
-//! most, named here as acceptance 1 asks:
+//! most:
 //!
 //! | Handle | At most |
 //! |---|---|
@@ -36,14 +35,12 @@
 //! | the table a compaction is writing | 1 |
 //! | a transient directory sync, file sync or listing per thread that can run one (the writer, the flush worker, the compaction worker), or a WAL segment or manifest read at open | 3 |
 //!
-//! So [`FIXED_HANDLES`] is 9. None of these changes in slice 029 ("This
-//! slice changes no format and no durability path"). On the parent commit
-//! `table_cache_bounded`'s workload peaks at 5 non-table handles in
-//! `Inline` and `Manual` modes and 6 in `Threads` (3 at rest: the lock,
-//! the WAL segment and the manifest). Table handles are counted apart
-//! ([`Snap::peak_tables`]), so the cache's own bound is checked exactly:
-//! at most `max_open_files` table files open at any instant, a table
-//! opened to replace an evicted one included.
+//! So [`FIXED_HANDLES`] is 9, an upper bound: `table_cache_bounded`'s workload
+//! was seen to peak at 5 non-table handles in `Inline` and `Manual` modes and
+//! 6 in `Threads` (3 at rest: the lock, the WAL segment and the manifest).
+//! Table handles are counted apart ([`Snap::peak_tables`]), so the cache's own
+//! bound is checked exactly: at most `max_open_files` table files open at any
+//! instant, a table opened to replace an evicted one included.
 
 #![allow(dead_code)]
 
@@ -392,9 +389,8 @@ impl Fs for CapFs {
     }
 }
 
-/// Asserts the handle bound of acceptance 1 on `s`: no call refused, at
-/// most `max_open` table handles at once, and at most `max_open +`
-/// [`FIXED_HANDLES`] handles in all.
+/// Asserts the handle bound on `s`: no call refused, at most `max_open` table
+/// handles at once, and at most `max_open +` [`FIXED_HANDLES`] handles in all.
 pub fn assert_handles_bounded(s: &Snap, max_open: u64, ctx: &str) {
     assert_eq!(
         s.refused, 0,
@@ -668,9 +664,8 @@ pub fn nofile_limits() -> (Option<u64>, Option<u64>) {
     (soft, hard)
 }
 
-/// The `max_open_files` a store derives from a soft limit (slice 029,
-/// requirement "The cache is bounded twice"): half of it, at least 64, at
-/// most 65,536. An unlimited soft limit derives the maximum.
+/// The `max_open_files` a store derives from a soft limit: half of it, at
+/// least 64, at most 65,536. An unlimited soft limit derives the maximum.
 pub fn derived_max_open_files(soft: Option<u64>) -> u64 {
     soft.map_or(65_536, |s| (s / 2).clamp(64, 65_536))
 }

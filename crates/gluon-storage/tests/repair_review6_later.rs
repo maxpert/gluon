@@ -1,23 +1,23 @@
-//! Slice 059c re-review 5 (§19 M1),
-//! added by the implementer: the invariant holds across *later* passes
-//! that take the old WAL segments out of `wal/`, not only the repair's own.
+//! Once a repair has committed, no sequence of later faults lets a repair or
+//! an open replay a WAL record that lies past a damaged record of the old
+//! chain. This holds across *later* passes that take the old WAL segments out
+//! of `wal/`, not only the repair's own.
 //!
-//! §19 M1's invariant: once a repair has committed, no sequence of later
-//! faults lets a repair or an open replay a WAL record that lies past a
-//! damaged record of the old chain. `repair_review6_link.rs` covers the
-//! committing repair's own removals. Here every post-commit removal or
-//! move of a segment in `j..=T` (the damaged segment to the old tail)
-//! fails with EIO, so all of them stay in `wal/`, the new floor segment
-//! `w` still linking to `T`. Then a later pass takes them out and is cut:
+//! `repair_review6_link.rs` covers the committing repair's own removals. Here
+//! every post-commit removal or move of a segment in `j..=T` (the damaged
+//! segment to the old tail) fails with EIO, so all of them stay in `wal/`, the
+//! new floor segment `w` still linking to `T`. Then a later pass takes them
+//! out and is cut:
 //!
-//! 1. [`open_cut_at_each_leftover_removal_then_rebuild_matches_the_reference`]:
-//!    a strict `Db::open` removes them as segments below its floor (its
-//!    step 9). Before this fix it removed them in listing order
-//!    (ascending): `j` first, so a cut after it left `w → T → … → j + 1`,
-//!    a chain that a `rebuild_manifest` repair took from floor `j + 1`.
+//! 1.
+//!    [`open_cut_at_each_leftover_removal_then_rebuild_matches_the_reference`]:
+//!    a strict `Db::open` removes them as segments below its floor. If it
+//!    removed them in ascending order, `j` first, a cut after it would leave
+//!    `w → T → … → j + 1`, a chain that a `rebuild_manifest` repair would take
+//!    from floor `j + 1`.
 //! 2. [`rerun_cut_at_each_leftover_move_then_rebuild_matches_the_reference`]:
-//!    a rerun of the repair (manifest path) moves them into `lost/` after
-//!    its own commit. Before this fix it moved them in ascending order.
+//!    a rerun of the repair (manifest path) moves them into `lost/` after its
+//!    own commit, and must not go in ascending order either.
 //!
 //! Each cut is a power cut at that event, then a Process crash and a power
 //! loss, over `GLUON_CRASH_SEEDS` seeds (default 2); then a
@@ -192,7 +192,7 @@ fn check(fs: &SimFs, s: &Store, r: &Reference, ctx: &str) {
     }
     assert!(
         bad.is_empty(),
-        "{ctx}: {} (rebuild: records_merged {}, bytes_lost {}; §19 M1)",
+        "{ctx}: {} (rebuild: records_merged {}, bytes_lost {})",
         bad.join("; "),
         r1.wal.records_merged,
         r1.wal.bytes_lost

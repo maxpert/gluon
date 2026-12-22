@@ -1,8 +1,7 @@
-//! The fixed cases of slice 049b §4.1 and §4.3, by name. Each panics on a
-//! failure. `tests/rdel_frag_oracle.rs` and `tests/rdel_frag_mem.rs` run
-//! them as tests; `tests/rdel_frag_canary.rs` runs them with a bug
-//! planted. Everything here runs on the calling thread (a planted bug
-//! applies to the planting thread).
+//! The fixed cases of the fragment library, by name. Each panics on a failure.
+//! `tests/rdel_frag_oracle.rs` and `tests/rdel_frag_mem.rs` run them as tests;
+//! `tests/rdel_frag_canary.rs` runs them with a bug planted. Everything here
+//! runs on the calling thread (a planted bug applies to the planting thread).
 
 use gluon_storage::key::MAX_SEQ;
 use gluon_storage::range_del::{self, MemFrags, Seq};
@@ -48,9 +47,8 @@ fn nested() -> Vec<Tomb> {
     vec![tomb(b"a", Some(b"z"), 10), tomb(b"c", Some(b"f"), 20)]
 }
 
-/// §1.3: `[a, z) @ 10` and `[c, f) @ 20` give `[a, c) {10}`,
-/// `[c, f) {20, 10}`, `[f, z) {10}`. `cover(d, 15) = 10`,
-/// `cover(d, MAX_SEQ) = 20`, `cover(d, 9) = 0`.
+/// `[a, z) @ 10` and `[c, f) @ 20` give `[a, c) {10}`, `[c, f) {20, 10}`, `[f,
+/// z) {10}`. `cover(d, 15) = 10`, `cover(d, MAX_SEQ) = 20`, `cover(d, 9) = 0`.
 pub fn snapshot_reads_nested_tombstones() {
     let ctx = "snapshot_reads_nested_tombstones";
     let tombs = nested();
@@ -306,11 +304,11 @@ fn mk(i: u64) -> Vec<u8> {
     format!("k{i:04}").into_bytes()
 }
 
-/// §4.3: a `MemFrags` captured before 100 further inserts answers exactly
-/// as it did, at every snapshot; and every later value answers an old
-/// reader (a snapshot at or below the captured value's `max_seq`) as the
-/// captured value did (§1.3: "a reader that loaded an older `visible` may
-/// load the list after a later write").
+/// A `MemFrags` captured before 100 further inserts answers exactly as it did,
+/// at every snapshot; and every later value answers an old reader (a snapshot
+/// at or below the captured value's `max_seq`) as the captured value did: a
+/// reader that loaded an older `visible` may load the list after a later
+/// write.
 pub fn old_reader_keeps_its_answer() {
     let ctx = "old_reader_keeps_its_answer";
     // A wide tombstone, then 60 narrow ones inside it: about 120
@@ -413,16 +411,16 @@ pub fn old_reader_keeps_its_answer() {
     });
 }
 
-/// §5 bench ruling B1 (heads and fences past the starts' common prefix
-/// `cp`): starts sharing `ab`, the first of them `ab` itself, the last
-/// `abz` and unbounded; 3 fragments (one leaf, `rank16_u64`), 20 (a
-/// fence) and 40 (two `MemFrags` leaves). A key shorter than `cp` that is
-/// a prefix of it (`a`) is below every start; a key equal to it (`ab`) is
-/// in the first fragment; a key diverging inside it below (`aa…`) is
-/// below every start, and above (`ac`, `b`, `FF`) is at or after the last
-/// start, so the unbounded last fragment covers it. Checked on the list
-/// built by `insert`, by the builder and by `MemFrags::insert`, through
-/// `cover` and through `cover_with` at every available level.
+/// Heads and fences are built past the starts' common prefix `cp`. Starts
+/// sharing `ab`, the first of them `ab` itself, the last `abz` and unbounded;
+/// 3 fragments (one leaf, `rank16_u64`), 20 (a fence) and 40 (two `MemFrags`
+/// leaves). A key shorter than `cp` that is a prefix of it (`a`) is below
+/// every start; a key equal to it (`ab`) is in the first fragment; a key
+/// diverging inside it below (`aa…`) is below every start, and above (`ac`,
+/// `b`, `FF`) is at or after the last start, so the unbounded last fragment
+/// covers it. Checked on the list built by `insert`, by the builder and by
+/// `MemFrags::insert`, through `cover` and through `cover_with` at every
+/// available level.
 pub fn prefix_divergence() {
     let ctx = "prefix_divergence";
     for n in [3u64, 20, 40] {

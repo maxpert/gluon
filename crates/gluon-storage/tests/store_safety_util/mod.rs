@@ -1,17 +1,15 @@
-//! Shared helpers for the slice 026 tests (`tests/store_safety_*.rs`):
-//! store safety at open and close (the store lock, `lost+found`, and
-//! `close` syncing the WAL).
+//! Shared helpers for `tests/store_safety_*.rs`: store safety at open and
+//! close (the store lock, `lost+found`, and `close` syncing the WAL).
 //!
 //! - Seeds: `GLUON_CRASH_SEEDS` (count) and `GLUON_CRASH_SEED` (replay one),
 //!   as the other crash harnesses. Every failure names its seed.
 //! - Scratch directories for `StdFs`: `$TMPDIR/gluon-026-<name>-<random>`.
-//! - Child processes: [`run_child`] re-executes this test binary on one
-//!   test, as slice 024's `get_chain_util::run_child`.
+//! - Child processes: [`run_child`] re-executes this test binary on one test.
 //! - File trees and table sets through the `Fs` API, so the same checks
 //!   run over `SimFs` and `StdFs`.
-//! - A reader of the manifest's accepted records (decision 7, the frame v1
-//!   rules), to know which tables a `RemoveTable` edit in the recovered
-//!   manifest names: the "provably dead" rule (a) of the slice.
+//! - A reader of the manifest's accepted records, to know which tables a
+//!   `RemoveTable` edit in the recovered manifest names: those are provably
+//!   dead, and may be deleted.
 
 #![allow(dead_code)]
 
@@ -411,9 +409,8 @@ pub fn payload_tables(p: &[u8]) -> (Vec<u64>, Vec<u64>) {
                 removes.push(u64_at(p, at));
                 at += 8;
             }
-            // Slice 039: `Identity` (32 bytes) and `AddTable2` (level,
-            // number, u32 pages, nonce, 16 B uuid, u32 shard, two keys,
-            // three u64s).
+            // `Identity` (32 bytes) and `AddTable2` (level, number, u32 pages,
+            // nonce, 16 B uuid, u32 shard, two keys, three u64s).
             6 => at += 32,
             7 => {
                 at += 1;
@@ -477,13 +474,11 @@ pub fn pre_open(fs: &Arc<dyn Fs>, dir: &Path) -> PreOpen {
 /// A table v2's page size.
 pub const TABLE_PAGE: usize = 4096;
 
-/// Whether `a` and `b` are the same table for F6: the same length, and,
-/// when they are whole 4 KiB pages, equal but for what binds a table v2 to
-/// one object (slice 040 re-baseline; v1 left out the footer's file number
-/// and checksum, its last 16 bytes): in every page the trailer's
-/// `object_id` (`0xFE8..0xFF0`) and checksum (`0xFF8..0x1000`), and in the
-/// footer (the last page) `object_id` and `nonce` (`0x10..0x20`); otherwise
-/// wholly equal.
+/// Whether `a` and `b` are the same table under two names: the same length,
+/// and, when they are whole 4 KiB pages, equal but for what binds a table to
+/// one object: in every page the trailer's `object_id` (`0xFE8..0xFF0`) and
+/// checksum (`0xFF8..0x1000`), and in the footer (the last page) `object_id`
+/// and `nonce` (`0x10..0x20`); otherwise wholly equal.
 pub fn same_table_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -505,29 +500,27 @@ pub fn same_table_bytes(a: &[u8], b: &[u8]) -> bool {
         })
 }
 
-/// Checks the rule of slice 026 after a successful open of the image `pre`
-/// describes:
+/// Checks what a successful open of the image `pre` describes did with its
+/// tables:
 ///
 /// - a table of the recovered version stays, byte-identical;
 /// - an unreferenced table that a `RemoveTable` edit of the recovered
 ///   manifest names is deleted (not moved);
 /// - every other unreferenced table is moved to `lost+found/<name>`,
-///   byte-identical, and is no longer in the store directory; except
-///   (slice 030, F6) one that `lost+found` already holds: a file there
-///   before the open, or one this open moved, of the same length and
-///   equal to it but for what binds it to one object
-///   ([`same_table_bytes`]), may be
-///   deleted instead, and is then not listed;
+///   byte-identical, and is no longer in the store directory; except one that
+///   `lost+found` already holds: a file there before the open, or one this
+///   open moved, of the same length and equal to it but for what binds it to
+///   one object ([`same_table_bytes`]), may be deleted instead, and is then
+///   not listed;
 /// - what `lost+found` held is untouched;
 /// - `Db::lost_found` lists exactly the tables this open moved.
 pub fn check_open(fs: &Arc<dyn Fs>, dir: &Path, db: &Db, pre: &PreOpen, ctx: &str) {
     check_open_with_wal_copies(fs, dir, db, pre, ctx, &[]);
 }
 
-/// [`check_open`], where the open may also have copied the WAL segments
-/// `wal` (names in `lost+found`) there: slice 031, ruling 1, an open with
-/// `paranoid_checks` off after a WAL v1 tail refusal copies the refused
-/// segment (`RecoveryReport::damaged_wal`). Those names may appear in
+/// [`check_open`], where the open may also have copied the WAL segments `wal`
+/// (names in `lost+found`) there: an open with `paranoid_checks` off copies a
+/// damaged segment (`RecoveryReport::damaged_wal`). Those names may appear in
 /// `lost+found` and in `Db::lost_found`, besides the tables.
 pub fn check_open_with_wal_copies(
     fs: &Arc<dyn Fs>,
@@ -575,8 +568,8 @@ pub fn check_open_with_wal_copies(
             }
         }
     }
-    // F6: a deleted unreferenced table must have a copy in lost+found, one
-    // that was there before the open or one this open moved there.
+    // A deleted unreferenced table must have a copy in lost+found, one that
+    // was there before the open or one this open moved there.
     for name in deduped {
         let bytes = &pre.tables[name];
         let held = pre

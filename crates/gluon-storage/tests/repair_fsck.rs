@@ -1,7 +1,6 @@
-//! Slice 059c §4 test 10 (§2.8):
-//! `gluon-fsck --repair [--dry-run] [--rebuild-manifest] [--json]`, the
-//! built binary (`CARGO_BIN_EXE_gluon-fsck`) on copies of the fixture
-//! (`repair_util`) in `StdFs` directories under `$TMPDIR` (the RAM disk).
+//! `gluon-fsck --repair [--dry-run] [--rebuild-manifest] [--json]`, the built
+//! binary (`CARGO_BIN_EXE_gluon-fsck`) on copies of the fixture
+//! (`repair_util`) in `StdFs` directories under `$TMPDIR`.
 //!
 //! - Exit 0 when nothing was lost (a clean store; `--rebuild-manifest` on
 //!   a clean store too, with `manifest_rebuilt` and `leftover_risk` in the
@@ -149,7 +148,7 @@ fn field_bool(v: &Json, k: &str, o: &Output) -> bool {
         .unwrap_or_else(|| panic!("the JSON has no boolean {k:?}; {}", text(o)))
 }
 
-/// The report's fields the JSON must carry (§2.1).
+/// The report's fields the JSON must carry.
 const FIELDS: [&str; 10] = [
     "manifest_rebuilt",
     "dry_run",

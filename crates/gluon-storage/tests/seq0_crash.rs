@@ -1,5 +1,4 @@
-//! Slice 060 §4.3:
-//! crashes around zeroing bottom compactions, on `SimFs`.
+//! Crashes around zeroing bottom compactions, on `SimFs`.
 //!
 //! Each seed runs several cycles on one lean store (`lean_pages`, `C` = 0,
 //! synced writes, so every acknowledged op is durable and the store after
@@ -14,8 +13,9 @@
 //!    the store directory sync, the manifest append (before the edit) and
 //!    sync, a table removal after the edit (before or while inputs are
 //!    deleted). The aim is drawn from the seed; one aim in five is none.
-//! 3. When the call completed: every held snapshot reads the model at its
-//!    seq, and the bottom is §2.1's (stored seqs included).
+//! 3. When the call completed: every held snapshot reads the model at its seq,
+//!    and the bottom is what the zeroing rule gives (stored seqs included; see
+//!    `seq0_util`).
 //! 4. A crash: `CrashKind::PowerLoss` or `Process` (a process crash, then
 //!    a power loss, one time in three), reopen; the store equals the
 //!    model, stray tables are gone (the old non-zeroed inputs of an
@@ -28,9 +28,6 @@
 //!    replayed versions shadow k@0.
 //!
 //! Background modes rotate with the seed: `Inline`, `Manual`, `Threads`.
-//!
-//! Red at the red commit: step 5 finds no zeroed entry (step 3's bottom
-//! check too, when the cut did not fire).
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 12), or `GLUON_CRASH_SEED` to replay one. Every
 //! failure message names its seed, cycle and aim. Run:

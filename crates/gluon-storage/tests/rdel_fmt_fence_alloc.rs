@@ -1,10 +1,9 @@
-//! Slice 049a, red-test ruling 8: `FenceIndex::build` sizes its buffers
-//! exactly. Under a counting `GlobalAlloc` (per thread, forwarding to
-//! `System`), a build over `n` keys allocates in total at most the bytes
-//! the index keeps (`memory_bytes`) plus one transient of `4 n` bytes (the
-//! head-A column), which is no more than the index's own bytes; it grows
-//! and shrinks no buffer (no `realloc`), and the bytes it leaves live are
-//! `memory_bytes`.
+//! `FenceIndex::build` sizes its buffers exactly. Under a counting
+//! `GlobalAlloc` (per thread, forwarding to `System`), a build over `n` keys
+//! allocates in total at most the bytes the index keeps (`memory_bytes`) plus
+//! one transient of `4 n` bytes (the head-A column), which is no more than the
+//! index's own bytes; it grows and shrinks no buffer (no `realloc`), and the
+//! bytes it leaves live are `memory_bytes`.
 //!
 //! Shapes: sequential keys (no long run), shape-3 keys (one head-B run per
 //! tenant), one key at many seqs (one run of `n`), a short common prefix

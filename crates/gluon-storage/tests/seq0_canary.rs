@@ -1,9 +1,8 @@
-//! Slice 060 §4.5:
-//! **canaries**. Each planted bug must fail its named test, and each named
-//! test must pass with nothing planted. Compiled only with the cfg
-//! `gluon_canary`. A planted bug applies to the planting thread: every
-//! named test runs its store (`Background::Inline`), its fill and its
-//! kernels on this thread.
+//! **Canaries** for zeroed seqs and `NO_VEND` pages. Each planted bug must
+//! fail its named test, and each named test must pass with nothing planted.
+//! Compiled only with the cfg `gluon_canary`. A planted bug applies to the
+//! planting thread: every named test runs its store (`Background::Inline`),
+//! its fill and its kernels on this thread.
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -12,18 +11,14 @@
 //!
 //! | Canary | Planted bug | Named test |
 //! |---|---|---|
-//! | `page::Seq0AboveOldest` | zeroes a version above `oldest` | 4.1.2 (`seq0_util/cases::one_snapshot_held`) |
-//! | `page::Seq0NotBottom` | zeroes when `bottom` is false | 4.1.3 (`cases::not_the_bottom`) |
-//! | `page::Seq0Tombstone` | zeroes a kept tombstone | 4.1.5 (`cases::kept_tombstone_keeps_its_seq`) |
-//! | `page::Seq0KeepsFloor` | keeps the fragment floor at the bottom while zeroing (PA bug 1) | 4.1.6 (`cases::range_i` .. `range_iv`) |
-//! | `entry_cache::Seq0FillsZero` | the fill keeps `vseq` = 0 | 4.2.3 (`seq0_util/race::stalled_reader`) and 4.1.7 (`cases::fill_of_a_zeroed_version`) |
-//! | `page::Seq0IgnoresOption` | zeroes at the bottom although `lean_pages` is false (drops Z0) | `lean_off_identity`'s engine case (`seq0_util/identity`) |
-//! | `gluon_simd::page::NoVendKernelReadsHeader` | K17 scalar reads `page[0..2n]` when `vend_off` = 0 | `novend_kernels` (`gluon-simd/tests/novend_util`) |
+//! | `page::Seq0AboveOldest` | zeroes a version above `oldest` | `seq0_util/cases::one_snapshot_held` |
+//! | `page::Seq0NotBottom` | zeroes when `bottom` is false | `cases::not_the_bottom` |
+//! | `page::Seq0Tombstone` | zeroes a kept tombstone | `cases::kept_tombstone_keeps_its_seq` |
+//! | `page::Seq0KeepsFloor` | keeps the fragment floor at the bottom while zeroing | `cases::range_i` .. `range_iv` |
+//! | `entry_cache::Seq0FillsZero` | the fill keeps `vseq` = 0 | `seq0_util/race::stalled_reader` and `cases::fill_of_a_zeroed_version` |
+//! | `page::Seq0IgnoresOption` | zeroes at the bottom although `lean_pages` is false | `lean_off_identity`'s engine case (`seq0_util/identity`) |
+//! | `gluon_simd::page::NoVendKernelReadsHeader` | the scalar kernel reads `page[0..2n]` when `vend_off` = 0 | `novend_kernels` (`gluon-simd/tests/novend_util`) |
 //! | `page::NoVendIgnoresHeap` | the parser accepts `NO_VEND` with `vheap_len` > 0 | `novend_page`'s `hostile_no_vend_with_a_value_heap` (`novend_page_util`) |
-//!
-//! Red at the red commit: every named test fails with nothing planted
-//! (the slice is not implemented), which each canary reports as "must pass
-//! with nothing planted".
 
 #![cfg(gluon_canary)]
 

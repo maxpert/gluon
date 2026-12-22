@@ -1,16 +1,14 @@
-//! Slice 060 §4.2 races, deterministic through hooks (shared by
+//! Races around zeroing, deterministic through hooks (shared by
 //! `tests/seq0_race.rs` and the `Seq0FillsZero` canary of
-//! `tests/seq0_canary.rs`, each including it with `#[path]` next to
-//! `mod bg_util; mod seq0_util;`). Every wait is on a channel or a gate: no
-//! sleep, no timeout.
+//! `tests/seq0_canary.rs`, each including it with `#[path]` next to `mod
+//! bg_util; mod seq0_util;`). Every wait is on a channel or a gate: no sleep,
+//! no timeout.
 //!
-//! - 4.2.1 and 4.2.2 park the compaction of a `compact_all` at its first
-//!   output table create (a `HookFs` hook): after the job's `oldest` was
-//!   taken (at pick time, §2.1 Z2), before any entry is merged.
-//! - 4.2.3 parks a reader at `entry_cache::Point::GetSeqLoaded` (new in
-//!   this slice: a cached `get` loaded `S` and is about to probe). At the
-//!   red commit the point is declared but never reached, so the reader
-//!   does not park and the test fails saying so.
+//! - The two snapshot races park the compaction of a `compact_all` at its
+//!   first output table create (a `HookFs` hook): after the job's `oldest` was
+//!   taken (at pick time), before any entry is merged.
+//! - The stalled reader parks at `entry_cache::Point::GetSeqLoaded` (a cached
+//!   `get` loaded `S` and is about to probe).
 
 #![allow(dead_code)]
 
@@ -92,14 +90,14 @@ fn compact_all_parked(s: &Store, hook: &Arc<HookFs>, mid: impl FnOnce()) {
     hook.clear_hook();
 }
 
-/// 4.2.1: a snapshot taken after the compaction loaded `oldest`, before
+/// A snapshot taken after the compaction loaded `oldest`, before
 /// the merge. Its seq is at least the `oldest` used (no write ran between
 /// the start and the snapshot, so `oldest` is the last seq; `compact_all`
 /// holds the writer, so no write can run while it is parked). After the
 /// merge, writes go above it; its reads equal the model at its seq, and
 /// the bottom is the rule's at that `oldest`.
 pub fn snapshot_taken_mid_merge() {
-    let ctx = "4.2.1";
+    let ctx = "snapshot taken mid-merge";
     let (mut s, hook) = hooked_store(ctx, 120);
     let oldest = s.m.last;
     let mut snap = None;
@@ -130,11 +128,11 @@ pub fn snapshot_taken_mid_merge() {
     drop(snap);
 }
 
-/// 4.2.2: a snapshot released mid-merge changes nothing: the compaction
+/// A snapshot released mid-merge changes nothing: the compaction
 /// keeps the `oldest` it took at its start (the snapshot's seq), so the
 /// versions above it keep their seqs.
 pub fn snapshot_released_mid_merge() {
-    let ctx = "4.2.2";
+    let ctx = "snapshot released mid-merge";
     let (mut s, hook) = hooked_store(ctx, 120);
     let snap = s.db().snapshot();
     let at = snap.seq();
@@ -161,15 +159,14 @@ pub fn snapshot_released_mid_merge() {
     s.check_reads(&[], &[], "after the merge");
 }
 
-/// 4.2.3: the stalled reader (§2.2 row 2). Reader R loads `S` (k = v0
-/// then) and parks before its probe. Then: put k = v at p > S, flush,
-/// `compact_all` (k zeroed to k@0), and reader B fills k. Resumed, R must
-/// return v0, its answer at `S`, not v.
+/// The stalled reader. Reader R loads `S` (k = v0 then) and parks before its
+/// probe. Then: put k = v at p > S, flush, `compact_all` (k zeroed to k@0),
+/// and reader B fills k. Resumed, R must return v0, its answer at `S`, not v.
 ///
 /// A `VersionPin` is held across the compaction so it defers deleting its
 /// inputs instead of waiting for R's pin (which would never be released).
 pub fn stalled_reader() {
-    let ctx = "4.2.3";
+    let ctx = "stalled reader";
     let mut s = Store::new(crate::seq0_util::cases::cache_opts(), ctx);
     let k = b"stalled".to_vec();
     let v0 = val(&k, 1, 70);

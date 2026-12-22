@@ -1,6 +1,6 @@
-//! Slice 049a §4.3:
-//! the charge comes before the allocation, under a counting `GlobalAlloc`
-//! (per thread, forwarding to `System`; `rdel_fmt_util/alloc.rs`).
+//! A range-tombstone section is charged before it is allocated, checked under
+//! a counting `GlobalAlloc` (per thread, forwarding to `System`;
+//! `rdel_fmt_util/alloc.rs`).
 //!
 //! - `charge_before_section_allocation`: inside `Table2::open_charged`'s
 //!   `before_meta(&footer)`, `Table2::implied_bytes(&footer, pages)`
@@ -10,9 +10,9 @@
 //!   at most the raw section pages, `memory_bytes`, the list's `Arc` block
 //!   and one transient as large as the fence more than the same table
 //!   without a section. With entries and entry-free.
-//! - Hostile totals cannot size an allocation: a one-page section whose
-//!   footer claims the largest `rd_fragments`, `rd_seqs` or `rd_key_bytes`
-//!   rule 3 allows fails with at most 64 KiB plus one page allocated.
+//! - Hostile totals cannot size an allocation: a one-page section whose footer
+//!   claims the largest `rd_fragments`, `rd_seqs` or `rd_key_bytes` one page
+//!   allows fails with at most 64 KiB plus one page allocated.
 //!
 //! Not observable here: the order of the charge and the decode inside the
 //! engine's loads (`full_estimate`, `shell_charge`). The engine's charges

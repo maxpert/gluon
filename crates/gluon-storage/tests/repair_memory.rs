@@ -1,10 +1,10 @@
-//! Slice 059c §4 test 9: repair
-//! streams. A counting `GlobalAlloc` (forwarding to `System`; the only
-//! test in this binary, so nothing else allocates meanwhile) measures the
-//! peak heap of `repair` on two stores built with the same options, one
-//! about 6 MiB and one at least ten times the background share repair is
-//! charged to (`budget::background_reserve` of `RepairOptions::open`,
-//! about 3.2 MiB here; see `repair_util`'s decisions):
+//! Repair streams: its memory does not grow with the store. A counting
+//! `GlobalAlloc` (forwarding to `System`; the only test in this binary, so
+//! nothing else allocates meanwhile) measures the peak heap of `repair` on two
+//! stores built with the same options, one about 6 MiB and one at least ten
+//! times the background share repair is charged to
+//! (`budget::background_reserve` of `RepairOptions::open`, about 3.2 MiB here;
+//! see `repair_util`):
 //!
 //! - the large store's peak is within the share plus a fixed allowance
 //!   ([`ALLOWANCE`]: the report, the version, the output's index and

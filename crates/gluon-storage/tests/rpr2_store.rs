@@ -1,13 +1,13 @@
-//! Slice RPR-2, what is not repair:
+//! Converting a store's codec, failed checkpoints, and dead WAL segments.
 //!
-//! - **Item 4:** `compact_all` alone rewrites the tables whose codec differs
-//!   from the options', and stops there: a call with nothing to change
-//!   writes no table, also when values were stored raw because compression
-//!   did not help them.
-//! - **Item 5:** a failed `Db::checkpoint` holds the copy's lock until its
+//! - **Codec:** `compact_all` alone rewrites the tables whose codec differs
+//!   from the options', and stops there: a call with nothing to change writes
+//!   no table, also when values were stored raw because compression did not
+//!   help them.
+//! - **Checkpoint:** a failed `Db::checkpoint` holds the copy's lock until its
 //!   clean-up is done; a dangling symlink is `InvalidArgument`.
-//! - **Item 6** (the FMT-W review's missing test about an open): a dead
-//!   segment numbered below one that could not be read stays too.
+//! - **Dead segments:** a dead segment numbered below one that could not be
+//!   read stays too.
 
 mod audit_util;
 mod bg_util;
@@ -32,7 +32,7 @@ use verify_util::{TableInfo, arc, dir, live_segments, state};
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
-// ───────────────────────────── item 4 ─────────────────────────────
+// ───────────────────────────── codec ─────────────────────────────
 
 fn codecs(layout: ValueLayout, codec: Codec, bottommost: Option<Codec>) -> Options {
     let mut o = ce_util::opts(layout, codec);
@@ -60,7 +60,7 @@ fn compacted(o: &Options, pairs: &Pairs, what: &str) -> SimFs {
 /// Reopened with another codec and with no key written, the first
 /// `compact_all` converts every table, and neither the second one nor one
 /// after a reopen writes any. The codec of what it writes is the bottommost
-/// one (design 06 §I.6).
+/// one.
 #[test]
 fn compact_all_alone_converts_to_the_codec_once() {
     use Codec::{None as Raw, Simdlz};
@@ -241,7 +241,7 @@ fn idle_opens_do_not_sink_a_store_of_raw_tables() {
     }
 }
 
-// ───────────────────────────── item 5 ─────────────────────────────
+// ───────────────────────────── checkpoint ─────────────────────────────
 
 /// The last step of a checkpoint fails, when the copy is already a store
 /// that opens. Until the clean-up has removed it all, nobody else can lock
@@ -303,7 +303,7 @@ fn a_dangling_symlink_is_no_place_for_a_checkpoint() {
     assert!(!nowhere.exists(), "the link's target was created");
 }
 
-// ───────────────────────────── item 6 ─────────────────────────────
+// ───────────────────────────── dead segments ─────────────────────────────
 
 /// Segments leave `wal/` from the highest number down, and stop at one that
 /// could not be read: what is below it may be needed with it. The read that
