@@ -159,8 +159,9 @@
 //! - **The purge** (`Core::purge`) takes out every deferred compaction's
 //!   inputs once none of their handles is alive
 //!   ([`DeferredTables::take_unreferenced`]) and deletes them exactly as a
-//!   compaction does: their cached pages erased, each file removed, one
-//!   directory sync, then the manifest told they are gone
+//!   compaction does: their cached pages erased, the files removed oldest
+//!   data first with a directory sync after each group (slice RPR-1,
+//!   `Core::delete_tables`), then the manifest told they are gone
 //!   (`ManifestWriter::tables_deleted`; until then every roll carries
 //!   their proof). It runs at the end of every flush and compaction, in
 //!   `run_background_once`, on the compaction worker when a long-lived pin
@@ -182,7 +183,7 @@
 //! ([`TableCache::wake`]).
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -193,6 +194,7 @@ use arc_swap::ArcSwapOption;
 
 use crate::budget::{self, Charge, Ledger};
 use crate::cache::{Pages, SharedPages};
+use crate::compaction::build_path;
 use crate::error::{Error, Result};
 use crate::fs::{BlockBuf, Fs, ReadableFile};
 use crate::key::{Kind, Seq};
@@ -516,6 +518,10 @@ pub(crate) struct TableCache {
     /// Slice 050 (F1): handles made by [`TableCache::handle`] whose table
     /// has never loaded (`TableHandle::unloaded`).
     unloaded: AtomicU64,
+    /// Slice RPR-1: the tables that still have their `build-` names
+    /// ([`TableCache::register_build`]). A leaf lock, taken only to open a
+    /// file.
+    building: Mutex<BTreeSet<u64>>,
     /// Table files pinned open (see "Pinned files" in the module docs);
     /// changed under the lock, or when a pinned file closes.
     pinned_files: AtomicU64,
@@ -593,6 +599,7 @@ impl TableCache {
             scratch: (0..SCRATCH_SHARDS)
                 .map(|_| ScratchShard::default())
                 .collect(),
+            building: Mutex::default(),
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
@@ -830,6 +837,24 @@ impl TableCache {
         Ok(h)
     }
 
+    /// [`TableCache::register`] of an L0 table that still has its `build-`
+    /// name (slice RPR-1: an open's replay renames its flushes together,
+    /// after the last one). Its file opens under that name until
+    /// [`TableCache::placed`].
+    pub(crate) fn register_build(self: &Arc<Self>, meta: TableMeta) -> Result<Arc<TableHandle>> {
+        self.building().insert(meta.number);
+        self.register(meta, true)
+    }
+
+    /// Every table of [`TableCache::register_build`] has its final name.
+    pub(crate) fn placed(&self) {
+        self.building().clear();
+    }
+
+    fn building(&self) -> MutexGuard<'_, BTreeSet<u64>> {
+        self.building.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Loads `h`'s table, or waits for the thread loading it. On success
     /// the table is in the handle's slot.
     fn load(self: &Arc<Self>, h: &Arc<TableHandle>) -> Result<Arc<LoadedTable>> {
@@ -925,7 +950,9 @@ impl TableCache {
             self.waiters.fetch_sub(1, Ordering::SeqCst);
         };
         drop(held);
-        let r = self.fs.open(&table_path(&self.dir, slot.number));
+        let building = self.building().contains(&slot.number);
+        let path = if building { build_path } else { table_path };
+        let r = self.fs.open(&path(&self.dir, slot.number));
         let mut held = self.lock();
         slot.opening.store(false, Ordering::Relaxed);
         let mut token = token;
@@ -1512,7 +1539,8 @@ impl TableCache {
 /// One compaction's inputs whose deletion a long-lived reader deferred.
 #[derive(Debug)]
 struct Deferred {
-    numbers: Vec<u64>,
+    /// In the groups they are deleted in (slice RPR-1).
+    numbers: Vec<Vec<u64>>,
     /// Slice OPS-2: the size of their files.
     bytes: u64,
     handles: Vec<Weak<TableHandle>>,
@@ -1530,9 +1558,9 @@ pub(crate) struct DeferredTables {
 }
 
 impl DeferredTables {
-    /// Defers one compaction's inputs: `numbers`, the size of their files
-    /// and their handles.
-    pub(crate) fn push(&self, numbers: Vec<u64>, bytes: u64, handles: Vec<Weak<TableHandle>>) {
+    /// Defers one compaction's inputs: `numbers`, in the groups they are
+    /// deleted in, the size of their files and their handles.
+    pub(crate) fn push(&self, numbers: Vec<Vec<u64>>, bytes: u64, handles: Vec<Weak<TableHandle>>) {
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         l.push(Deferred {
             numbers,
@@ -1557,15 +1585,15 @@ impl DeferredTables {
     }
 
     /// Takes out every entry none of whose handles is alive and returns
-    /// their table numbers, in the order they were deferred. With
+    /// their groups of table numbers, in the order they were deferred. With
     /// `ignore_weak` (the `PurgeIgnoresWeak` canary) every entry.
-    pub(crate) fn take_unreferenced(&self, ignore_weak: bool) -> Vec<u64> {
+    pub(crate) fn take_unreferenced(&self, ignore_weak: bool) -> Vec<Vec<u64>> {
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
-        l.retain(|d| {
+        l.retain_mut(|d| {
             let gone = ignore_weak || d.handles.iter().all(|w| w.strong_count() == 0);
             if gone {
-                out.extend_from_slice(&d.numbers);
+                out.append(&mut d.numbers);
             }
             !gone
         });
@@ -2193,6 +2221,27 @@ pub(crate) fn shell_charge(f: &crate::table2::Footer) -> u64 {
         + rd
 }
 
+/// Slice RPR-1: the manifest's record of table `meta` is its footer `f`: the
+/// entries, the sequence numbers and, for a table without range tombstones,
+/// the bounds (one with them: [`check_record_bounds`]). A record with
+/// narrower bounds would make `get` miss a key `scan` returns.
+fn check_record(meta: &TableMeta, f: &crate::table2::Footer) -> Result<()> {
+    let n = meta.number;
+    if (meta.entries, meta.min_seq, meta.max_seq) != (f.entries, f.min_seq, f.max_seq) {
+        return Err(Error::corruption(format!(
+            "table {n}: the manifest's entries, min_seq, max_seq ({}, {}, {}) are not the \
+             table's ({}, {}, {})",
+            meta.entries, meta.min_seq, meta.max_seq, f.entries, f.min_seq, f.max_seq
+        )));
+    }
+    if meta.rd.is_none() && (&meta.smallest, &meta.largest) != (&f.smallest, &f.largest) {
+        return Err(Error::corruption(format!(
+            "table {n}: the manifest's smallest or largest key is not the table's"
+        )));
+    }
+    Ok(())
+}
+
 /// Slice 049a, design 05 §2.3 rule 12, before anything is decoded: table
 /// `meta`'s record is tag 8 exactly when its footer `f` is flagged, and
 /// tag 8's `rd_fragments`, `rd_min_seq` and `rd_max_seq` are the footer's
@@ -2296,6 +2345,7 @@ impl LoadedTable {
         let kernels = gluon_simd::kernels();
         let mut tail = Table2::read_tail(&*file, pages, &identity(meta), kernels)?;
         check_record_rd(meta, tail.footer())?;
+        check_record(meta, tail.footer())?;
         let est = full_estimate(tail.footer(), pages);
         let mut charge = MetaCharge::in_cache(cache);
         // F1 keeps room for every other table not loaded yet to load as a

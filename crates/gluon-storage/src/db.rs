@@ -6,7 +6,11 @@
 //! ```text
 //! <dir>/CURRENT             names the manifest (manifest.rs)
 //! <dir>/MANIFEST-{n:016x}   the manifest (manifest.rs)
-//! <dir>/{n:016x}.gtb        tables (table.rs)
+//! <dir>/{n:016x}.gtb        tables (table2.rs)
+//! <dir>/build-{n:016x}.gtb  a table a flush or a compaction is writing
+//!                           (slice RPR-1), renamed right before the
+//!                           manifest edit that lists it; a leftover one is
+//!                           removed by open
 //! <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
 //! <dir>/LOCK                the store lock (slice 026); empty, never deleted
 //! <dir>/RESERVE             zeros kept free for a full disk (slice 032);
@@ -14,7 +18,9 @@
 //! <dir>/LOST.tmp            a copy on its way into lost/ (slice 032
 //!                           follow-up); a leftover one is removed by open
 //! <dir>/lost/              lost files: unreferenced tables open could not
-//!                           prove dead (slice 026), kept as LevelDB's and
+//!                           prove dead (slice 026; since RPR-1 a process
+//!                           kill leaves one only between a step's first
+//!                           rename and its edit), kept as LevelDB's and
 //!                           RocksDB's `RepairDB` keep `<db>/lost/`, and WAL
 //!                           segments open found damaged (slice 030); never
 //!                           deleted or changed by the engine, only read to
@@ -128,6 +134,7 @@
 //! [`Error::ReadOnly`].
 
 pub use crate::page::ValueLayout;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
@@ -1793,8 +1800,8 @@ pub struct RecoveryReport {
     /// Slice 032: a read-only open only (empty otherwise). The store files
     /// a read-write open would delete or move to `lost/`, left in place:
     /// unreferenced tables in the store directory, and `wal/` segments off
-    /// the chain or below its floor and stray seals (as `wal/{name}`).
-    /// Ascending.
+    /// the chain or below its floor and stray seals (as `wal/{name}`). Not
+    /// listed: temporary files and `build-` files. Ascending.
     pub unreferenced: Vec<String>,
     /// Slice 031 (the 032 lows): the most the open charged to the
     /// background share of the memory budget at once, among them the
@@ -1896,6 +1903,12 @@ pub(crate) fn parse_table_name(name: &str) -> Option<u64> {
     parse_suffixed(name, ".gtb")
 }
 
+/// The number of a table being written: `build-{n:016x}.gtb` (slice RPR-1,
+/// [`compaction::build_path`]).
+fn parse_build_name(name: &str) -> Option<u64> {
+    parse_table_name(name.strip_prefix("build-")?)
+}
+
 pub(crate) fn parse_manifest_name(name: &str) -> Option<u64> {
     parse_hex16(name.strip_prefix("MANIFEST-")?)
 }
@@ -1908,10 +1921,12 @@ fn parse_seal_name(name: &str) -> Option<u64> {
     parse_suffixed(name, ".seal")
 }
 
-/// The number in any store file name (`*.gtb`, `MANIFEST-*` in the store
-/// directory; `*.log`, `*.seal` in `wal/`).
+/// The number in any store file name (`*.gtb`, `build-*.gtb`, `MANIFEST-*`
+/// in the store directory; `*.log`, `*.seal` in `wal/`).
 fn top_number(name: &str) -> Option<u64> {
-    parse_table_name(name).or_else(|| parse_manifest_name(name))
+    parse_table_name(name)
+        .or_else(|| parse_build_name(name))
+        .or_else(|| parse_manifest_name(name))
 }
 
 fn wal_number(name: &str) -> Option<u64> {
@@ -1932,11 +1947,10 @@ fn lost_table_number(name: &str) -> Option<u64> {
     parse_table_name(stem)
 }
 
-/// The largest number of any store file present: tables and manifests in
-/// the store directory (`top`), segments and seals in `wal/`, and tables in
-/// `lost/`. Open
-/// sets `next_file` above it; slice 059c's repair numbers its files above
-/// it too.
+/// The largest number of any store file present: tables, also ones being
+/// written, and manifests in the store directory (`top`), segments and seals
+/// in `wal/`, and tables in `lost/`. Open sets `next_file` above it; slice
+/// 059c's repair numbers its files above it too.
 pub(crate) fn present_max(
     top: &[String],
     wal_names: &[String],
@@ -2710,6 +2724,27 @@ fn table_last_seq(t: &TableMeta) -> Seq {
     t.max_seq.max(rd)
 }
 
+/// The order replaced tables, each with its level, are deleted in (slice
+/// RPR-1): the oldest data first, so the deepest level first, as one group,
+/// and L0's tables last, each a group, the oldest first. With a directory
+/// sync between groups, no power loss keeps an old version of a key and
+/// loses a newer one, or the delete that hid it; a repair without the
+/// manifest, which reads every table there is, would show the old one.
+fn deletion_groups(tables: &[(u8, TableMeta)]) -> Vec<Vec<u64>> {
+    let mut order: Vec<(Reverse<u8>, Seq, u64)> = tables
+        .iter()
+        .map(|(l, t)| {
+            let age = if *l == 0 { table_last_seq(t) } else { 0 };
+            (Reverse(*l), age, t.number)
+        })
+        .collect();
+    order.sort_unstable();
+    order
+        .chunk_by(|a, b| a.0 == b.0 && a.0 != Reverse(0))
+        .map(|g| g.iter().map(|t| t.2).collect())
+        .collect()
+}
+
 fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     for (l, tables) in levels.iter().enumerate() {
         for t in tables {
@@ -2790,16 +2825,25 @@ struct TableOut<'a> {
     encode: Option<compaction::Encode>,
 }
 
+/// [`build_l0_table`], renamed, its directory entry synced, and registered
+/// in the table cache, loaded (slice 029: an L0 table's metadata stays
+/// loaded until a compaction removes it).
+fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
+    let meta = build_l0_table(out, imm, n, oldest)?;
+    compaction::place_tables(&**out.fs, out.dir, [n])?;
+    out.fs.sync_dir(out.dir)?;
+    out.tables.register(meta, true)
+}
+
 /// Writes `imm` as table `n` (table v2, slice 040) in L0 order, keeping
 /// per user key every version above `oldest` and the newest at or below it
-/// (see `Core::build_l0`), syncs it and the directory, and registers it in
-/// the table cache, loaded (slice 029: an L0 table's metadata stays loaded
-/// until a compaction removes it). The table's identity is its number, the
+/// (see `Core::build_l0`), and syncs it. It has its `build-` name (slice
+/// RPR-1): the caller renames it. The table's identity is its number, the
 /// store's uuid and shard and its own `Fs::nonce` draw (slice 039). What
 /// the builder buffers (the open group, the large region, the filter
 /// hashes, the index entries) counts against the background share while
-/// it runs; the loaded table against the metadata share.
-fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
+/// it runs.
+fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<TableMeta> {
     let mut b = Output::create_encoded(
         out.fs,
         out.dir,
@@ -2839,9 +2883,7 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
     // Every user key of `imm` keeps a version (the rule keeps the newest
     // at or below `oldest`, and every newer one), so these are the
     // table's keys; the builder checks their count.
-    let meta = b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))?;
-    out.fs.sync_dir(out.dir)?;
-    out.tables.register(meta, true)
+    b.finish_with_key_hashes(|f| imm.for_each_key_hash(f))
 }
 
 /// Slice 049d (design 05 §6.1, decision 4): gives the builder `b` the
@@ -2905,11 +2947,13 @@ fn flush_range_dels(
 /// raw bytes), so even a log written under the same options can get there
 /// at its last segment ends: open then writes at most one extra L0 table,
 /// and nothing is lost. Beyond that, a log written with larger memtables,
-/// or read from a floor a damaged manifest put back, may. The table is synced with its directory entry; the manifest
-/// snapshot open writes next references it with the new floor, and only
-/// then are the segments below the floor deleted. A crash before the
-/// snapshot leaves an unreferenced table, which the next open moves to
-/// `lost/` (slice 026).
+/// or read from a floor a damaged manifest put back, may. The table is
+/// synced under its `build-` name; the open renames all of them, and syncs
+/// the directory, right before the manifest snapshot that references them
+/// with the new floor (slice RPR-1), and only then are the segments below the
+/// floor deleted. A crash before the renames leaves files the next open
+/// deletes; one between them and the snapshot, unreferenced tables, which it
+/// moves to `lost/` (slice 026).
 ///
 /// The bound is per segment: between two checks the replay holds the
 /// memtable plus one segment's records, and the segment's raw bytes while
@@ -3026,8 +3070,8 @@ impl Replay<'_> {
             )));
         }
         let n = alloc_number(self.next_file)?;
-        self.flushed
-            .push(write_l0(&self.out, &self.cur, n, last_seq)?);
+        let meta = build_l0_table(&self.out, &self.cur, n, last_seq)?;
+        self.flushed.push(self.out.tables.register_build(meta)?);
         // Drops the flushed memtable, releasing its charge.
         self.cur = Memtable::charged(Arc::clone(self.out.tables.ledger()));
         Ok(true)
@@ -3385,8 +3429,8 @@ impl Db {
     ///    (slice 028). When, at a segment end, the memtable passes the
     ///    memtables share plus the metadata share's unused bytes
     ///    (`Ledger::replay_over`), it is flushed to an L0 table (synced,
-    ///    its directory entry synced) and the floor raised to the next
-    ///    segment; the snapshot of step 8 records both.
+    ///    under its `build-` name) and the floor raised to the next segment;
+    ///    the snapshot of step 8 records both.
     ///
     ///    Missing or damaged evidence (slice 030), each `Corruption` before
     ///    anything is written:
@@ -3413,8 +3457,9 @@ impl Db {
     ///    it. A damaged tail (F3, `paranoid_checks` off) is first copied
     ///    whole into `lost/` the same way.
     /// 7. Creates WAL segment N continuing the tail.
-    /// 8. Installs manifest M with a snapshot of the version, the recovered
-    ///    `log_number` and `next_file` above every number in use or present,
+    /// 8. Renames the replay's tables to their final names and syncs `dir`
+    ///    (slice RPR-1). Installs manifest M with a snapshot of the version,
+    ///    the recovered `log_number` and `next_file` above every number in use or present,
     ///    tables in `lost/` included (suffixed names too; numbers at or
     ///    above `u64::MAX / 2` excepted), so a table restored from `lost/`
     ///    later never collides with a newer one. M also carries the proof
@@ -3433,20 +3478,24 @@ impl Db {
     ///    table is moved to the lost-files directory `<dir>/lost/` (see
     ///    [`Db::lost_files`]), never overwriting a file there, unless a file
     ///    there holds the same table (F6), when it is deleted instead. WAL
-    ///    segments off the chain, stray seals, old manifests, `CURRENT.tmp`
-    ///    and a leftover `LOST.tmp` are deleted; the damaged segments among
-    ///    them only now, after M is current, as their copies are in `lost/`
+    ///    segments off the chain, stray seals, old manifests, `CURRENT.tmp`,
+    ///    a leftover `LOST.tmp` and the `build-` files of interrupted flushes
+    ///    and compactions (slice RPR-1) are deleted; the damaged segments
+    ///    among them only now, after M is current, as their copies are in `lost/`
     ///    since step 6. Then the directories are synced: `lost/` before the
     ///    source. Slice FMT-W: a segment off the chain that is another
     ///    store's (its header names another store's key, and no record in it
-    ///    is this store's) is moved to `lost/` as a stray table is, and one
+    ///    is this store's) is moved to `lost/` as a stray table is, as is
+    ///    (slice RPR-1) one with a bad header that is longer than a header
+    ///    and holds no record of this store, and one
     ///    that could not be read is left where it is, with every one below
     ///    it.
     ///
     ///    So no WAL segment that holds a record is deleted without a durable
     ///    copy in `lost/`, unless it is garbage the WAL chain decides: below
     ///    the floor with a valid header, or off the chain with a valid
-    ///    header of this store (`wal::find_chain_keyed`).
+    ///    header of this store (`wal::find_chain_keyed`). The dead tables go
+    ///    in the order of [`deletion_groups`], `dir` synced between groups.
     ///
     /// 10. Slice 032: `<dir>/RESERVE` (see [`Options::reserve_bytes`]),
     ///     the last write of the open: created if missing or of another
@@ -3983,6 +4032,10 @@ impl Db {
         // `lost/`, and leaves the second.
         let mut others: BTreeSet<u64> = BTreeSet::new();
         let mut unread: BTreeSet<u64> = BTreeSet::new();
+        // Slice RPR-1: and those with a bad header that are longer than it
+        // and hold no record of ours, which step 9 moves too: a torn create
+        // leaves at most a header, so something else wrote those bytes.
+        let mut bad_headers: BTreeSet<u64> = BTreeSet::new();
         {
             // Their bytes count against the memtables share, as the
             // replay's do (`Held`).
@@ -3992,13 +4045,25 @@ impl Db {
                     continue;
                 }
                 // Slice FMT-D: also where `below_damaged` skips the reads.
-                if let Err(e @ Error::Corruption(_)) = wal::header_valid_keyed(fs, &dir, s, key) {
+                let header = wal::header_valid_keyed(fs, &dir, s, key);
+                if let Err(e @ Error::Corruption(_)) = header {
                     return Err(e.into());
                 }
                 let path = wal::segment_path(&dir, s);
                 match wal::is_another_stores(fs, &path, s, key, &mut |b| held.set(b)) {
                     Ok(true) => {
                         others.insert(s);
+                    }
+                    Ok(false)
+                        if matches!(header, Ok(false))
+                            && !chain.damaged.contains(&s)
+                            && !below_damaged.contains(&s) =>
+                    {
+                        match fs.open(&path) {
+                            Ok(f) if f.len() > wal::HEADER_LEN as u64 => bad_headers.insert(s),
+                            Ok(_) => false,
+                            Err(_) => unread.insert(s),
+                        };
                     }
                     // A WAL version 1 segment was read.
                     Ok(false) | Err(Error::InvalidArgument(_)) => {}
@@ -4145,6 +4210,7 @@ impl Db {
             ..
         } = replay;
         drop(held);
+        let built: Vec<u64> = flushed.iter().map(|h| h.meta.number).collect();
         if !flushed.is_empty() {
             if version.levels.is_empty() {
                 version.levels.push(Vec::new());
@@ -4284,6 +4350,12 @@ impl Db {
             // Slice 039: the store's identity, copied unchanged.
             identity,
         };
+        //    Slice RPR-1: the replay's tables get their names only now.
+        if !built.is_empty() {
+            compaction::place_tables(&**wfs, &dir, built)?;
+            wfs.sync_dir(&dir)?;
+            tables.placed();
+        }
         let manifest = ManifestWriter::create_carrying(wfs, &dir, m, &snapshot, &carry)?;
 
         // 9. Garbage, now that the new manifest is installed. First the
@@ -4293,10 +4365,17 @@ impl Db {
         //    WAL segments below the floor were flushed by the replay
         //    (slice 028). `RESERVE` (slice 032) is no store file: it is
         //    neither removed nor moved here.
+        //    Slice RPR-1: the oldest data first, `dir` synced between groups
+        //    (the last one's sync is below).
         let mut removed_top = false;
-        for (_, meta) in &carry {
-            wfs.remove(&table_path(&dir, meta.number))?;
-            removed_top = true;
+        for group in deletion_groups(&carry) {
+            if removed_top {
+                wfs.sync_dir(&dir)?;
+            }
+            for t in group {
+                wfs.remove(&table_path(&dir, t))?;
+                removed_top = true;
+            }
         }
         let mut wal_segments: Vec<u64> = chain
             .chain
@@ -4317,7 +4396,11 @@ impl Db {
                 Some(x) => x != m && !unread_manifests.contains(&name),
                 // A leftover `LOST.tmp` is a crash's: step 6 removed or
                 // renamed any it made.
-                None => name == CURRENT_TMP || name == LOST_TMP,
+                // Slice RPR-1: a flush's or a compaction's that never got
+                // its name: no manifest can list it.
+                None => {
+                    name == CURRENT_TMP || name == LOST_TMP || parse_build_name(&name).is_some()
+                }
             };
             if dead {
                 wfs.remove(&dir.join(&name))?;
@@ -4334,7 +4417,11 @@ impl Db {
         //    Slice FMT-W (ruling 10): another store's segments, in the same
         //    order: `lost/` synced before `wal/`. The damaged ones hold
         //    records of this store, so they are not among them.
-        let other_logs: Vec<String> = others.iter().map(|s| format!("{s:016x}.log")).collect();
+        //    Slice RPR-1: with them, the long ones with a bad header.
+        let other_logs: Vec<String> = others
+            .union(&bad_headers)
+            .map(|s| format!("{s:016x}.log"))
+            .collect();
         lost.move_in(&wal_dir, &other_logs, Mask::None, &mut aside.lost_files)?;
         drop(lost);
         //    The damaged segments' originals (copied into lost/ in step 6)
@@ -5800,6 +5887,14 @@ impl Core {
         }
     }
 
+    /// Keeps the cause of a failed manifest call, which poisons the manifest,
+    /// before the caller lets go of the state lock (slice RPR-1): the other
+    /// step can then meet the poisoned manifest, poison the store, and show
+    /// `Poisoned`.
+    fn caused<T>(&self, r: Result<T>) -> Result<T> {
+        r.inspect_err(|e| self.keep_cause(e))
+    }
+
     /// Slice OPS-2 (`Options::count_reads`): one point get's result, as one
     /// count in the reader thread's shard. Out of line: the default is off.
     #[inline(never)]
@@ -6604,7 +6699,8 @@ impl Core {
 
     /// The flush protocol, for the oldest sealed memtable.
     ///
-    /// 1. Build the table, sync it, sync the directory, open it. No lock.
+    /// 1. Build the table under its `build-` name, sync it, rename it (slice
+    ///    RPR-1), sync the directory, open it. No lock.
     /// 2. Under the state lock: append and sync the manifest edit (the
     ///    table, the memtable's log number R and last seq, `next_file`),
     ///    then install the table in L0 (newest first: the memtables are
@@ -6627,7 +6723,7 @@ impl Core {
                 .log_number(job.log_number)
                 .last_seq(job.last_seq)
                 .next_file(self.next_file.load(Ordering::Relaxed));
-            st.manifest_mut()?.append(&edit)?;
+            self.caused(st.manifest_mut()?.append(&edit))?;
             self.install(&mut st, |cur| {
                 let mut version = (*cur.version).clone();
                 if version.levels.is_empty() {
@@ -6669,7 +6765,7 @@ impl Core {
             let r = job.log_number;
             let old = st.wal_segments.iter().copied().filter(|&s| s < r).collect();
             st.wal_segments.retain(|&s| s >= r);
-            self.roll_manifest_if_due(&mut st)?;
+            self.caused(self.roll_manifest_if_due(&mut st))?;
             old
         };
         // A sealed slot is free and L0 grew: wake stalled writers and the
@@ -7365,8 +7461,9 @@ impl Core {
 
     /// One compaction.
     ///
-    /// 1. Merge and write the outputs, each synced, then sync the directory
-    ///    and open them. No lock: writes, flushes and readers go on.
+    /// 1. Merge and write the outputs under their `build-` names, each
+    ///    synced, then rename them all (slice RPR-1), sync the directory and
+    ///    open them. No lock: writes, flushes and readers go on.
     /// 2. Under the state lock: one manifest edit that removes the inputs
     ///    and adds the outputs, synced, then the install. The inputs are
     ///    still in the version: only compactions remove tables, and one
@@ -7374,9 +7471,9 @@ impl Core {
     ///    every input.
     /// 3. With the edit durable, wait until no reader holds an input (slice
     ///    029: a reader of an older version may still have to reopen its
-    ///    file; see `TableCache::wait_unreferenced`), then delete the inputs
-    ///    and sync the directory. No lock; the compaction claim keeps the
-    ///    next one from starting. A poisoned store or a shutdown ends the
+    ///    file; see `TableCache::wait_unreferenced`), then delete the inputs,
+    ///    the oldest data first ([`Core::delete_tables`]). No lock; the
+    ///    compaction claim keeps the next one from starting. A poisoned store or a shutdown ends the
     ///    wait and leaves the inputs to the next open (slice 030, F9).
     ///    Slice 048a: while a long-lived pin lives (one live when the wait
     ///    starts, or taken during it), the inputs are deferred instead, and
@@ -7436,7 +7533,7 @@ impl Core {
             ),
         };
 
-        // Outputs synced, then their directory entries.
+        // Outputs synced, then named, then their directory entries.
         let (outputs, gc) = match compaction::run(&cjob, &pick, &self.next_file)? {
             compaction::Ran::Outputs(o, gc) => (o, gc),
             compaction::Ran::Refused(refused) => {
@@ -7447,6 +7544,7 @@ impl Core {
         // Slice 049e: the deeper tables served the floor drop only.
         drop(deeper);
         if !outputs.is_empty() {
+            compaction::place_tables(&*self.fs, &self.dir, outputs.iter().map(|m| m.number))?;
             self.fs.sync_dir(&self.dir)?;
         }
         // Each output is registered in the table cache, loaded: verified
@@ -7492,6 +7590,7 @@ impl Core {
             .map(|t| (level_u8, t.meta.clone()))
             .chain(pick.lower.iter().map(|t| (out_level_u8, t.meta.clone())))
             .collect();
+        let groups = deletion_groups(&awaiting);
         let pointer = (pick.level > 0)
             .then(|| {
                 pick.upper
@@ -7537,7 +7636,7 @@ impl Core {
         if early {
             self.install(&mut self.state(), compacted);
             for ((n, size), w) in gone.iter().zip(&sizes).zip(&inputs) {
-                self.deferred.push(vec![*n], *size, vec![w.clone()]);
+                self.deferred.push(vec![vec![*n]], *size, vec![w.clone()]);
             }
             self.purge(false)?;
         }
@@ -7545,7 +7644,7 @@ impl Core {
             let mut st = self.state();
             edit.next_file(self.next_file.load(Ordering::Relaxed));
             let manifest = st.manifest_mut()?;
-            manifest.append(&edit)?;
+            self.caused(manifest.append(&edit))?;
             manifest.awaiting_deletion(awaiting);
             // Slice 049e §3: counted once the edit that drops them is durable.
             self.gc_versions_dropped
@@ -7568,7 +7667,7 @@ impl Core {
                 }
                 st.compact_pointers[pick_level] = Some(last);
             }
-            self.roll_manifest_if_due(&mut st)?;
+            self.caused(self.roll_manifest_if_due(&mut st))?;
         }
         // L0 may have shrunk: wake writers stalled on it now.
         self.progress.notify_all();
@@ -7610,7 +7709,7 @@ impl Core {
             // pin that stopped the wait may already be gone, and deferring
             // is always safe; the purge deletes them once no handle lives,
             // here at once if none does.
-            self.deferred.push(gone, input_bytes, inputs);
+            self.deferred.push(groups, input_bytes, inputs);
             return self.purge(false).map(|()| None);
         }
         // Slice 043: the inputs' cached pages go with them, their charges
@@ -7619,27 +7718,35 @@ impl Core {
         // this, their protected key pages would keep their protection
         // until other key pages displaced them, and at a share of 100 they
         // can fill the cache, so that every run page is bypassed.
-        self.delete_tables(&gone)?;
+        self.delete_tables(&groups)?;
         // Slice 048a: deletions deferred by long-lived pins now gone.
         self.purge(false).map(|()| None)
     }
 
-    /// Deletes the tables `gone`, which a synced manifest edit dropped and
-    /// no reader holds: their cached pages erased (slice 043), each file
-    /// removed, then one directory sync; then the manifest is told, so
-    /// later rolls no longer carry their proof (slice 036). An error is
-    /// returned at once; the caller's step poisons the store, and the next
-    /// open deletes what is left (rule (a)).
-    fn delete_tables(&self, gone: &[u64]) -> Result<()> {
+    /// Deletes the tables of `groups` ([`deletion_groups`]), which a synced
+    /// manifest edit dropped and no reader holds: their cached pages erased
+    /// (slice 043), each group's files removed, then the directory synced
+    /// before the next group; then the manifest is told, so later rolls no
+    /// longer carry their proof (slice 036). An error is returned at once;
+    /// the caller's step poisons the store, and the next open deletes what is
+    /// left (rule (a)).
+    ///
+    /// Accepted (slice RPR-1): inputs an iterator's pin deferred go after
+    /// those of later compactions, so out of order. A crash in between, a
+    /// lost manifest and a repair can then bring an old value back.
+    fn delete_tables(&self, groups: &[Vec<u64>]) -> Result<()> {
+        let gone = groups.concat();
         if let Some(c) = &self.cache {
-            c.erase_files(gone);
+            c.erase_files(&gone);
         }
-        for n in gone {
-            self.fs.remove(&table_path(&self.dir, *n))?;
+        for group in groups {
+            for n in group {
+                self.fs.remove(&table_path(&self.dir, *n))?;
+            }
+            self.fs.sync_dir(&self.dir)?;
         }
-        self.fs.sync_dir(&self.dir)?;
         if let Some(m) = self.state().manifest.as_mut() {
-            m.tables_deleted(gone);
+            m.tables_deleted(&gone);
         }
         Ok(())
     }

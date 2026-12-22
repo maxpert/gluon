@@ -151,7 +151,10 @@ fn the_cause_is_there(first: Fails) {
             Ev::Create(p) if is_table(p) => {
                 let i = created.fetch_add(1, Ordering::SeqCst);
                 if i > 0 {
-                    paths.lock().unwrap()[i - 1] = Some(p.to_path_buf());
+                    // It is created as `build-{n}.gtb`, and read as `{n}.gtb`.
+                    let name = p.file_name().and_then(|n| n.to_str()).expect("a name");
+                    let name = name.strip_prefix("build-").unwrap_or(name);
+                    paths.lock().unwrap()[i - 1] = Some(p.with_file_name(name));
                     [&c, &f][i - 1].pass();
                 }
             }

@@ -7,7 +7,9 @@
 //!   - every file it creates is recorded, so that a failed open can remove
 //!     the partial files it created itself, and only those (ruling 4); a
 //!     created file renamed elsewhere leaves the record (the seal's
-//!     `.seal`, renamed over the tail, is the tail now), and a rename onto
+//!     `.seal`, renamed over the tail, is the tail now), except a table's
+//!     `build-` file, which stays the attempt's under its final name (slice
+//!     RPR-1), and a rename onto
 //!     `CURRENT` commits the open: the new manifest is current, every file
 //!     created before it is referenced, and nothing is removed after it.
 //!     A rename that returns an error commits only if `CURRENT` then names
@@ -321,6 +323,16 @@ impl Fs for OpenFs {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.shared.denied("rename", from)?;
         let commit = self.shared.active() && to == self.shared.current;
+        // Slice RPR-1: recorded before the rename, which can complete and
+        // still fail. The number is new, so `to` is no older file.
+        let build = self.shared.active()
+            && from
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| super::parse_build_name(n).is_some());
+        if build {
+            self.shared.track().created.push(to.to_path_buf());
+        }
         let r = self.inner.rename(from, to);
         // Review round 2, L3: a rename that returned an error committed
         // only if `CURRENT` now names the attempt's manifest (finding 2 of
@@ -333,7 +345,10 @@ impl Fs for OpenFs {
         }
         self.shared.note_write(r)?;
         if self.shared.active() {
-            self.shared.track().created.retain(|p| p != from && p != to);
+            self.shared
+                .track()
+                .created
+                .retain(|p| p != from && (build || p != to));
         }
         Ok(())
     }

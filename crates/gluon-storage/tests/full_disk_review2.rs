@@ -401,12 +401,23 @@ struct Split {
 }
 
 impl Split {
-    /// The files the first attempt created (in creation order).
+    /// The files the first attempt created (in creation order), a table
+    /// (slice RPR-1: created as `build-{n}.gtb`) under its final name.
     fn created(&self) -> Vec<PathBuf> {
         self.first
             .iter()
             .filter_map(|r| match r {
-                Rec::Create(p) => Some(p.clone()),
+                Rec::Create(p) => Some(
+                    self.first
+                        .iter()
+                        .find_map(|r| match r {
+                            Rec::Rename(from, to) if from == p && is_table_path(p) => {
+                                Some(to.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| p.clone()),
+                ),
                 _ => None,
             })
             .collect()

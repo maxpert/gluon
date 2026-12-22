@@ -351,6 +351,8 @@ pub fn table_number(p: &Path) -> u64 {
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_suffix(".gtb"))
         .unwrap_or_else(|| panic!("not a table path: {}", p.display()));
+    // Slice RPR-1: a table is created as `build-{number}.gtb`.
+    let n = n.strip_prefix("build-").unwrap_or(n);
     u64::from_str_radix(n, 16).unwrap_or_else(|_| panic!("table name {n}"))
 }
 

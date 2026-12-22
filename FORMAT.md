@@ -61,13 +61,15 @@ A name with a number has exactly 16 lowercase hexadecimal digits, written `{n}` 
 | `MANIFEST-{n}` | The list of tables and the log floor ([3.2](#32-manifest-header)) |
 | `wal/{n}.log` | A log segment ([section 4](#4-the-write-ahead-log)) |
 | `{n}.gtb` | A table ([section 5](#5-tables)) |
+| `build-{n}.gtb` | A table a flush or a compaction is writing. No manifest names one |
 | `LOCK` | Empty. An open store, also a read-only one, holds an exclusive advisory lock (`flock`) on it. Never deleted |
 | `RESERVE` | Zeros that hold disk space for recovery on a full disk. Its content is never read and its size has no meaning. It may be absent |
 | `lost/` | Files set aside, never read as data and never deleted by the engine |
 
-- **`lost/`** holds tables the manifest does not list (`{n}.gtb`), damaged segments and segments of another store (`{n}.log`), and files that repair replaced (also `MANIFEST-{n}`). If a name is taken, `.1`, `.2` and so on is added. An unlisted table that `lost/` already holds, equal but for its `object_id`, nonce and checksums, is deleted instead. So is another store's segment that `lost/` already holds byte for byte.
+- **`lost/`** holds tables the manifest does not list (`{n}.gtb`), damaged segments, segments of another store and long ones with a bad header ([4.4](#44-reading-the-log)) (`{n}.log`), and files that repair replaced (also `MANIFEST-{n}`). If a name is taken, `.1`, `.2` and so on is added. An unlisted table that `lost/` already holds, equal but for its `object_id`, nonce and checksums, is deleted instead. So is a segment, but for a damaged one of this store, that `lost/` already holds byte for byte.
 - **`lost/{w}.repair-floor`** is an empty marker that repair writes before it commits, when segment `w`, the new log floor, has a link to the old log that a reader could follow. Only a repair that rebuilds the manifest uses it: it must not replay across the link into segment `w`. A marker is ignored while a live manifest has a log floor below `w`.
-- **Leftovers of a crash**: `CURRENT.tmp`, `RESERVE.tmp`, `LOST.tmp`, `wal/{n}.seal`. A reader ignores them; a writer removes them at open.
+- **`build-{n}.gtb`**: a flush, a compaction and an open whose replay writes tables give each table this name, sync it, and once the last one is written rename them all to `{n}.gtb`, sync the directory and then write the manifest edit (an open: its new manifest) that lists them. So a killed process leaves a finished table that no manifest lists, which the next open moves to `lost/`, only if it dies between a step's first rename and that edit. Any other kill adds no table to `lost/`. A repair writes its tables as `{n}.gtb` at once.
+- **Leftovers of a crash**: `build-{n}.gtb`, `CURRENT.tmp`, `RESERVE.tmp`, `LOST.tmp`, `wal/{n}.seal`. A reader ignores them; a writer removes them at open, a `build-{n}.gtb` only after it has switched to its new manifest, so an open that fails on damage leaves it.
 - **No `CURRENT`**: the directory is a new store, unless it holds a table or a segment longer than its 64-byte header. Then the store has lost its `CURRENT`: an open returns `Corruption` and deletes nothing, whether or not a record in the segment verifies. This works because a writer appends no record before its first `CURRENT` is durable. A newer segment or manifest is refused with `UnsupportedVersion` before anything is deleted; with no manifest, a segment's records are judged by the key in its own header.
 - **No `LOCK`**: an open for writing creates it. A read-only open does not, and returns `InvalidArgument`.
 - **A manifest that `CURRENT` does not name**: its content is never used. An open for writing deletes it. With no `CURRENT`, and in repair, it is first read to refuse a newer version with `UnsupportedVersion`; an open with no `CURRENT` leaves one it could not read in place.
@@ -147,7 +149,7 @@ An **edit** is a list of fields that fills the payload exactly. It applies as a 
 | 8 | `rd_max_seq` | `u64` | As in the footer |
 | 8 | `rd_covered` | `u64` | A hint for choosing compactions. Any value |
 
-With tag 7, `largest` is inclusive. With tag 8, the range covers both the entries and the tombstones: `smallest` is the lower of the first key and the first tombstone's start. The upper bound is unbounded if the last tombstone is; the last tombstone's end, exclusive, if that end is above the last key or there are no entries; and the last key, inclusive, otherwise.
+With tag 7, `smallest` and `largest` are the footer's, and `largest` is inclusive. With tag 8, the range covers both the entries and the tombstones: `smallest` is the lower of the first key and the first tombstone's start. The upper bound is unbounded if the last tombstone is; the last tombstone's end, exclusive, if that end is above the last key or there are no entries; and the last key, inclusive, otherwise. A reader compares the record with the footer when it loads the table, and any difference is `Corruption`.
 
 **Rules.**
 
@@ -264,6 +266,7 @@ With `paranoid_checks` (the default), damage fails the open with `Corruption`. W
 **Off the chain.** No other segment is read as data, whether it is unlinked, below `F` or from another store. After an open for writing has switched to its new manifest, it clears them:
 
 - **Another store's segment** (its header verifies with another key, and it holds no such record of this store) is moved to `lost/`, never deleted while it is the only copy.
+- **A segment with a bad header that is longer than 64 bytes**, and holds no such record, is moved to `lost/` the same way. A crash while a segment is created leaves at most a header, so a longer one held something else.
 - **A segment it could not read**, if that did not already fail the open, stays in place, and so does every segment below it that would be deleted.
 - **Every other one** is deleted, a damaged one after its copy in `lost/` is durable.
 
@@ -768,7 +771,7 @@ Reads stop at the first source with an answer, newest first. That is right as lo
 - When a memtable is sealed, the log moves to a new segment `R` first (`Core::seal`). Every operation in the memtable is in a segment below `R`, and every later one is in `R` or above.
 - The flush syncs the table and its directory entry. Then **one** synced edit adds the table, sets `LogNumber` to `R` and raises `LastSeq` (`Core::flush_body`). Memtables are flushed oldest first. Segments below `R` are deleted only after that.
 - So the manifest is always in one of two states: the table is not listed and its segments are above the floor, or the table is listed and they are below it. Every operation in the log from the floor up has a higher sequence number than every operation that went into a listed table.
-- A flush that crashed before its edit leaves a table no manifest lists. Open moves it to `lost/` and replays its segments.
+- A flush that crashed before its edit leaves a `build-` file, which open deletes, or, if it crashed after the rename, a table no manifest lists, which open moves to `lost/`. Either way open replays its segments.
 - Recovery follows the same rule (`Db::recover`). It replays into empty memtables and may write tables, but only the new manifest lists them, together with the new floor. Until `CURRENT` names that manifest, the old manifest and tables are in place, and so is every good record of the log. Recovery may already have cut the tail to its good records and added an empty segment that links to it. The next open reads the same operations.
 - A segment below the floor that a crash left behind is never replayed. Open reads it only to look for a newer version, damage or another store's key, then clears it as [4.4](#44-reading-the-log) says.
 
@@ -806,6 +809,6 @@ The same argument covers a crash around the compaction. One synced edit removes 
 
 ### 9.6 What this does not cover
 
-- **A lost manifest.** `gluon-fsck --repair` can rebuild a manifest from the table footers. A footer does not say that its table has been replaced. If a crash also left some input files of a finished compaction on disk, the rebuilt store may show deleted or overwritten values again. The repair report says so (`leftover_risk`).
+- **A lost manifest.** `gluon-fsck --repair` can rebuild a manifest from the table footers. A footer does not say that its table has been replaced. If a crash also left some input files of a finished compaction on disk, the rebuilt store reads them too. The engine deletes a compaction's inputs oldest data first, the deepest level and then L0's tables one by one, and syncs the directory in between (`Core::delete_tables`), so the ones left still hold what hides their old values. One case remains: inputs that an open iterator held are deleted later, after those of newer compactions, and a crash in between can bring deleted or overwritten values back. The repair report says so (`leftover_risk`).
 - **Unsynced writes.** Writes without `sync_writes` that a power loss removes were never in the log. Their sequence numbers are used again. No table holds them, since a segment is synced before the memtable it covers is flushed.
 - **Replication.** Applying a log to another store needs its own argument.

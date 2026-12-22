@@ -75,7 +75,7 @@
 //! level (E-B4). Outputs of one compaction are therefore sorted and
 //! non-overlapping.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -334,6 +334,29 @@ impl BuildCharge for Background {
     }
 }
 
+/// The name a flush or a compaction writes table `number` under (slice
+/// RPR-1): `build-{number:016x}.gtb`. No manifest ever names such a file, so
+/// an open for writing deletes the ones a crash left.
+pub(crate) fn build_path(dir: &Path, number: u64) -> PathBuf {
+    dir.join(format!("build-{number:016x}.gtb"))
+}
+
+/// Gives the tables `numbers`, each written and synced under
+/// [`build_path`], their final names. A step calls it once, for all of its
+/// tables, as late as it can: right before the `sync_dir` that precedes the
+/// manifest edit. Only a crash between the first rename and that edit leaves
+/// a finished table no manifest lists, which the next open moves to `lost/`.
+pub(crate) fn place_tables(
+    fs: &dyn Fs,
+    dir: &Path,
+    numbers: impl IntoIterator<Item = u64>,
+) -> Result<()> {
+    for n in numbers {
+        fs.rename(&build_path(dir, n), &table_path(dir, n))?;
+    }
+    Ok(())
+}
+
 /// A table v2 being written (slice 040): a flush's or a compaction
 /// output's. Its identity is the file number, the store's uuid and shard,
 /// and the table's own `Fs::nonce` draw, taken when the table is created
@@ -351,7 +374,8 @@ pub(crate) struct Output {
 }
 
 impl Output {
-    /// Creates table `number` in `dir` (the file must not exist).
+    /// Creates table `number` in `dir` under its final name (the file must
+    /// not exist): a repair's, which writes no `build-` file.
     pub(crate) fn create(
         fs: &Arc<dyn Fs>,
         dir: &Path,
@@ -360,15 +384,30 @@ impl Output {
         opts: Table2Options,
         ledger: &Arc<Ledger>,
     ) -> Result<Output> {
-        Output::create_encoded(fs, dir, number, origin, opts, ledger, None)
+        let path = table_path(dir, number);
+        Output::create_at(fs, &path, number, origin, opts, ledger, None)
     }
 
-    /// Slice CE (C9b, C9e): [`Output::create`] of a table whose values are
-    /// encoded as `encode` says (`None`: codec 0, the bytes of
-    /// [`Output::create`]).
+    /// Slice CE (C9b, C9e): a flush's or a compaction's table, whose values
+    /// are encoded as `encode` says (`None`: codec 0, the bytes of
+    /// [`Output::create`]). Slice RPR-1: written under [`build_path`], for
+    /// [`place_tables`] to rename.
     pub(crate) fn create_encoded(
         fs: &Arc<dyn Fs>,
         dir: &Path,
+        number: u64,
+        origin: &Identity,
+        opts: Table2Options,
+        ledger: &Arc<Ledger>,
+        encode: Option<&Encode>,
+    ) -> Result<Output> {
+        let path = build_path(dir, number);
+        Output::create_at(fs, &path, number, origin, opts, ledger, encode)
+    }
+
+    fn create_at(
+        fs: &Arc<dyn Fs>,
+        path: &Path,
         number: u64,
         origin: &Identity,
         opts: Table2Options,
@@ -381,7 +420,7 @@ impl Output {
             object_id: number,
             nonce: fs.nonce(),
         };
-        let sink = FileSink::create(fs, &table_path(dir, number))?;
+        let sink = FileSink::create(fs, path)?;
         let charge = Background(Charge::new(ledger, budget::Kind::Background, 0));
         let builder = Table2Builder::new(sink, opts, id)?.charged(Box::new(charge));
         Ok(Output {
@@ -744,8 +783,9 @@ impl Refused {
 /// first, and every version below a covered one is covered too, so the
 /// rule's state would not change what it keeps.
 ///
-/// On `Err` some outputs may exist on disk; no manifest references them,
-/// so the next open deletes them.
+/// Slice RPR-1: the outputs have their `build-` names ([`build_path`]); the
+/// caller renames them. On `Err` some may exist on disk, and the next open
+/// deletes them.
 ///
 /// Slice 059b (§2.1): a `Corruption` raised while reading one input table
 /// that the job can name ([`input_error`]) ends the job with
@@ -1009,7 +1049,7 @@ impl Writer<'_, '_> {
             return Ok(());
         }
         for n in numbers {
-            self.job.fs.remove(&table_path(self.job.dir, n))?;
+            self.job.fs.remove(&build_path(self.job.dir, n))?;
         }
         self.job.fs.sync_dir(self.job.dir)?;
         Ok(())

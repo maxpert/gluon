@@ -295,6 +295,8 @@ pub fn table_path(n: u64) -> PathBuf {
 /// The number of the table file at `p`, if it is one.
 pub fn number_of(p: &Path) -> Option<u64> {
     let name = p.file_name()?.to_str()?;
+    // Slice RPR-1: a table is created as `build-{number}.gtb`.
+    let name = name.strip_prefix("build-").unwrap_or(name);
     u64::from_str_radix(name.strip_suffix(".gtb")?, 16).ok()
 }
 

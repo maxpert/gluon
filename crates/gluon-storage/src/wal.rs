@@ -220,7 +220,7 @@ const SEGMENT_VERSION: u32 = 2;
 const SEGMENT_VERSION_V1: u32 = 1;
 /// Segment header length; also the offset where an empty segment ends, and
 /// the least `synced_end` a record carries.
-const HEADER_LEN: usize = 64;
+pub(crate) const HEADER_LEN: usize = 64;
 /// Bytes of the header covered by its checksum.
 const HEADER_CHECKED: usize = 0x38;
 /// Record header: `body_len`, version, kind, flags, seq, `synced_end`,
