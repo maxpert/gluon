@@ -224,7 +224,7 @@ fn hex16(x: u64) -> String {
 fn render(c: &Case) -> String {
     let mut out = String::new();
     out.push_str(
-        "# gluon GB2 golden file, ILV key pages (slice IL1, design 06 §I.2.3). Written by the\n\
+        "# gluon GB2 golden file, interleaved key pages. Written by the\n\
          # test's own encoder (tests/ilv_page_util); GLUON_BLESS=1 rewrites it. Only a\n\
          # commit that names the format change may change it.\n",
     );

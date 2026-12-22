@@ -68,7 +68,7 @@ fn hash_list(name: &str, m: &Model, c: &BuilderConfig, t: &RefTable, pages: &[Pa
     let id = GOLDEN_ID;
     writeln!(
         s,
-        "# gluon table v2 golden file, per-page hashes (slice 038). GLUON_BLESS=1"
+        "# gluon table v2 golden file, per-page hashes. GLUON_BLESS=1"
     )
     .unwrap();
     writeln!(

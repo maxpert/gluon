@@ -1,4 +1,4 @@
-# gluon IL2 golden file (design 06 §I.2.4, §I.2.5). GLUON_BLESS=1 rewrites it
+# gluon golden file, interleaved tables. GLUON_BLESS=1 rewrites it
 # from the test's own encoder; only a commit that names the format change may
 # change it.
 case ilv-table-map2 (C, O) = (0, 0) max_back 4 key_pages=12 group_pages=15 map_pages=2 offsets=[8, 518, 1028, 1538, 2048, 2558, 3068, 4104, 4614, 5124, 5634, 5635]

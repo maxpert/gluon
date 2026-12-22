@@ -240,7 +240,7 @@ fn map_cases() -> Vec<(&'static str, Vec<Vec<u8>>)> {
 fn golden_map_pages() {
     let mut text = String::new();
     text.push_str(
-        "# gluon IL2 golden file: get-map pages (design 06 §I.2.4), sealed under the IL1\n\
+        "# gluon golden file: get-map pages of interleaved tables, sealed under the page golden\n\
          # object at logical page 100. GLUON_BLESS=1 rewrites it from the test's own\n\
          # encoder; only a commit that names the format change may change it.\n",
     );

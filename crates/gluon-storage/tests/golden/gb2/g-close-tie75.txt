@@ -1,4 +1,4 @@
-# gluon GB2 golden file, page level (slice 034). GLUON_BLESS=1 rewrites it;
+# gluon GB2 golden file, page level. GLUON_BLESS=1 rewrites it;
 # only a commit that names the format change may change it.
 case g-close-tie75
 writer C=0 O=0 tie_min_fill=75 S=128 R=2

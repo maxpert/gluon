@@ -1,4 +1,4 @@
-# gluon table v2 golden file, per-page hashes (slice 038). GLUON_BLESS=1
+# gluon table v2 golden file, per-page hashes. GLUON_BLESS=1
 # rewrites it; only a commit that names the format change may
 # change it.
 case g-cap

@@ -1,4 +1,4 @@
-# gluon GB2 golden file, ILV key pages (slice IL1, design 06 §I.2.3). Written by the
+# gluon GB2 golden file, interleaved key pages. Written by the
 # test's own encoder (tests/ilv_page_util); GLUON_BLESS=1 rewrites it. Only a
 # commit that names the format change may change it.
 case ilv-head0-range64

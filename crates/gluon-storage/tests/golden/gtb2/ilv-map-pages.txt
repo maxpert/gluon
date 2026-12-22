@@ -1,4 +1,4 @@
-# gluon IL2 golden file: get-map pages (design 06 §I.2.4), sealed under the IL1
+# gluon golden file: get-map pages of interleaved tables, sealed under the page golden
 # object at logical page 100. GLUON_BLESS=1 rewrites it from the test's own
 # encoder; only a commit that names the format change may change it.
 case full records=8 bytes=4064 pages=1 used=[4064]

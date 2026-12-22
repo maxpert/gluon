@@ -352,7 +352,7 @@ fn golden_table_matches_the_frozen_file() {
     let header = format!(
         "case cb-dict (C, O) = ({C}, {O}) key_pages={} group_pages={} dict_first={} dict_pages={} \
          dict_id={:016x} dict_len={} packed_raw_bytes={} codec_mask={:#x} filter_first={} \
-         index_first={} pages={} (slice CB C5, design 06 §3.3; simdlz 59e5575)",
+         index_first={} pages={} (simdlz 59e5575)",
         t.footer.key_pages,
         t.footer.group_pages,
         t.footer.codec.dict_first,

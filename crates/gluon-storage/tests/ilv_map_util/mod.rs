@@ -1422,7 +1422,7 @@ pub fn check_golden(name: &str, want: &[u8]) {
 /// A per-page XXH3-64 (seed 0) list of `pages`, one line per page.
 pub fn hash_list(header: &str, pages: &[PageBuf], section: impl Fn(u32) -> String) -> String {
     let mut s = String::new();
-    s.push_str("# gluon IL2 golden file (design 06 §I.2.4, §I.2.5). GLUON_BLESS=1 rewrites it\n");
+    s.push_str("# gluon golden file, interleaved tables. GLUON_BLESS=1 rewrites it\n");
     s.push_str("# from the test's own encoder; only a commit that names the format change may\n");
     s.push_str("# change it.\n");
     s.push_str(header);

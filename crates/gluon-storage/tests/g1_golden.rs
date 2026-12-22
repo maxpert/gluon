@@ -298,7 +298,7 @@ fn golden_text(name: &str, m: &Model, c: &BuilderConfig, r: &GroupRegion) -> Str
     let id = GOLDEN_ID;
     writeln!(
         s,
-        "# gluon GB2 golden file, page level (slice 034). GLUON_BLESS=1 rewrites it;"
+        "# gluon GB2 golden file, page level. GLUON_BLESS=1 rewrites it;"
     )
     .unwrap();
     writeln!(
