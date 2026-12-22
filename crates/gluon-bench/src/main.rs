@@ -66,7 +66,7 @@ ENGINE (sizes take K/M/G suffixes):
   --l0-trigger --level-base-bytes --level-multiplier --sync-writes
   --gluon-background inline|threads  (threads) where Gluon flushes and compacts; RocksDB
                             always uses background threads
-  --max-imms N (2)  --l0-stop-trigger N (12)   Gluon write-stall limits
+  --max-imms N (2)  --l0-stop-trigger N (20)   Gluon write-stall limits
   --key-page-share P        Gluon: the percent of the block cache key pages with runs may
                             hold protected (default 50; slices 043, 061)
   --meta-page-share P       Gluon: the percent of each block cache shard paged index and
@@ -98,11 +98,12 @@ ENGINE (sizes take K/M/G suffixes):
                             Gluon: compression.bottommost_codec (default unset: the same
                             as --codec)
   --min-value-bytes N       Gluon: compression.min_value_bytes, 64..=65536 (default 512)
-  --compression-threads N   Gluon: compression.threads, 1..=16 (default 2)
+  --compression-threads N   Gluon: compression.threads, 1..=16 (default 4)
   --decoder-contexts N      Gluon: compression.decoder_contexts, 1..=64 (default 8)
                             Every knob above is recorded in the meta line's settings.
                             The defaults before slice FLIP1: --value-layout runs
-                            --inline-value-max 512 --lean-pages off --codec none
+                            --inline-value-max 512 --lean-pages off --codec none; before
+                            slice DEF1: --l0-stop-trigger 12 --compression-threads 2
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
                             reserve + 16M of metadata, at least 256M); the meta line
@@ -247,11 +248,11 @@ fn read_meta(dir: &Path) -> Option<Meta> {
 }
 
 /// `--gluon-background`: `threads` (the default, as RocksDB) or `inline`.
-fn parse_background(v: Option<&str>) -> Result<Background, Failure> {
+fn parse_background(v: &str) -> Result<Background, Failure> {
     match v {
-        None | Some("threads") => Ok(Background::Threads),
-        Some("inline") => Ok(Background::Inline),
-        Some(b) => Err(format!(
+        "threads" => Ok(Background::Threads),
+        "inline" => Ok(Background::Inline),
+        b => Err(format!(
             "--gluon-background: unknown mode {b:?} (inline or threads)"
         )),
     }
@@ -289,7 +290,9 @@ fn engine_options(a: &mut Args) -> Result<Options, Failure> {
         o.level_multiplier = v;
     }
     o.sync_writes = a.take("sync-writes").is_some();
-    o.background = parse_background(a.take("gluon-background").as_deref())?;
+    if let Some(v) = a.take("gluon-background") {
+        o.background = parse_background(&v)?;
+    }
     if let Some(v) = a.num("max-imms")? {
         o.max_imms = to_usize(v, "--max-imms")?;
     }

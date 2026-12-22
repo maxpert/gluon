@@ -97,7 +97,7 @@ Source: `the design notes`.
 
 ### Compressed: 1M records of GitHub JSON (Mac, RAM disk), ops/s
 
-Gluon at `19a825f`, at its default value layout and compression settings, against RocksDB 11.8.1 with LZ4 on the upper levels and ZSTD on the bottommost. Both engines ran in the same session.
+Gluon at `19a825f`, at its default value layout and codec, against RocksDB 11.8.1 with LZ4 on the upper levels and ZSTD on the bottommost. Both engines ran in the same session. Gluon had the write defaults of that commit, `l0_stop_trigger` 12 and `compression.threads` 2; the load with today's 20 and 4 follows the tables.
 
 - **Data:** 1M records of real GitHub JSON (the `gh-all` corpus), 16 B keys, one load per store.
 - **I/O and cache:** direct I/O on both engines, and the same cache size in bytes on both (8 MiB or 256 MiB).
@@ -131,7 +131,17 @@ Gluon is faster in all 24 cells, by 1.18x to 8.5x.
 
 Gluon's tables are 1.037x the size of RocksDB's, so slightly larger. Gluon's load is slower, 6.0 s against 4.0 s. Load plus settle is shorter, 10.7 s against 24.1 s.
 
-Source: `the design notes`, read in `the design notes`.
+**The load at today's write defaults.** Gluon at `153e1e9` with `--l0-stop-trigger 20 --compression-threads 4 --gluon-background threads`, which are now the defaults, against the same RocksDB configuration. Same data, 8 MiB cache, direct I/O, medians of 4 paired loads, 1-minute load average 2.2 to 3.3. Only the load and settle were measured; the read cells above were not rerun.
+
+| load, `153e1e9` | Gluon | RocksDB |
+|---|---:|---:|
+| load, s | 3.78 | 3.51 |
+| settle, s | 4.50 | 18.23 |
+| load plus settle, s | 8.28 | 21.74 |
+
+Gluon's load is still slower, 1.08x RocksDB's time. Load plus settle takes 0.38x. The table bytes are the same as above.
+
+Source: `the design notes`, read in `the design notes`. The later load: `the design notes`, read in the last section of `the design notes`.
 
 ### Baselines
 
@@ -156,16 +166,19 @@ Value compression and table layout are set in `Options`. [COMPRESSION.md](COMPRE
 | `compression.codec` | `Simdlz` | `None`, `Simdlz` |
 | `compression.bottommost_codec` | `None` (same as `codec`) | `None`, `Some(codec)` |
 | `compression.min_value_bytes` | 512 | `64..=65_536` |
-| `compression.threads` | 2 | `1..=16` |
+| `compression.threads` | 4 | `1..=16` |
 | `compression.decoder_contexts` | 8 | `1..=64` |
 
 When to change them:
 
 - Set `compression.codec` to `None` if your data does not compress or decode CPU matters more than space.
 - Raise `compression.decoder_contexts` for more concurrent readers of compressed values.
-- Raise `compression.threads` to load faster with `Background::Threads`.
+- `compression.threads` is already the most that the default `memory_budget` holds with dictionaries. Raise the budget before you raise it.
+- At the default `memory_budget`, `block_cache_bytes` above 9,865,180 (the default is 8 MiB) turns dictionaries off, and above 21,268,568 the open fails.
 - When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, or the store may open without compression dictionaries or not at all.
 - Leave the layout settings alone unless a measurement on your own data and device says otherwise.
+
+Flushes and compactions run on background threads by default (`background`: `Background::Threads`). A write waits only while L0 holds `l0_stop_trigger` tables (default 20) or the memtables are full. If a background step fails, later writes return `Poisoned` and `Db::close` returns the error itself; dropping the `Db` without `close` reports nothing. `Background::Inline` runs the work inside the write that triggers it.
 
 Of the performance tables above, those marked "Uncompressed" were measured with no compression on either engine. The one marked "Compressed" was measured with compression on in both.
 
@@ -180,7 +193,7 @@ Each row states what each engine does, with sources. RocksDB values are the 11.8
 | Table files the manifest does not reference, at open | Open deletes only the tables that a recovered `RemoveTable` edit names, after the new manifest is durable. Every other unreferenced table is moved to `<dir>/lost/`. Nothing in `lost/` is deleted or changed. | Open calls `DeleteObsoleteFiles()` with a full directory scan. A table file that is not in the live version, and is numbered below `min_pending_output`, is deleted (files on its quarantine list are skipped). | Gluon: `src/db.rs` (`Db::open` steps 8 and 9, `Db::lost_files`); `tests/store_safety_lost_found.rs` (`unreferenced_tables_are_moved_to_lost_found_sim`, `compaction_cut_before_its_edit_moves_the_outputs`, `guard_lost_found_content_is_never_touched`); slice 026; DUR-2 in `the design notes`. RocksDB: [`DBImpl::Open`](https://github.com/facebook/rocksdb/blob/v11.8.1/db/db_impl/db_impl_open.cc#L2930-L2932), [`PurgeObsoleteFiles`](https://github.com/facebook/rocksdb/blob/v11.8.1/db/db_impl/db_impl_files.cc#L673-L686) |
 | A table file swapped in from another store, an old backup or another table | Both. The manifest starts with an `Identity` record (the store's uuid), and each table entry carries a per-table nonce. A table's footer must match the manifest's object id, nonce, store uuid and shard, and page checksums are seeded by the object. | Both. The DB id is in the MANIFEST (`write_dbid_to_manifest = true`). Each SST's unique id is checked against the MANIFEST when the file is opened (`verify_sst_unique_id_in_manifest = true`). `format_version = 7`; since version 6, data misplaced within or between files fails its checksum as random corruption would. | Gluon: `src/manifest.rs` (`Identity`, tag 7 `AddTable2`); `src/table2.rs` (`parse_footer_with`); `tests/g3b_hostile.rs`; slice 039; DUR-13. RocksDB: [DB id](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/options.h#L1602-L1613), [unique id](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/options.h#L693-L711), [`format_version`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/table.h#L724-L739) |
 | A failed write or sync | Any I/O error on the write, flush or compaction path poisons the store: every later write, flush, compaction and `sync_wal` returns `Poisoned` until the store is reopened. Reads keep working. After a failed sync the WAL writer refuses every later call. Reopen recovers from what is on disk, and rewrites the recovered WAL tail into a fresh file instead of syncing it again. | A write failure sets a background error and stops writes (`paranoid_checks = true`). Retryable or file-scope I/O errors, other than out of space, are retried in the same process: `max_bgerror_resume_count = INT_MAX`, `bgerror_resume_retry_interval` = 1 s. `DB::Resume()` resumes by hand. | Gluon: `src/db.rs` (module doc, `Core::poison`); `src/wal.rs` ("Durability" doc, `WalWriter`, `seal_recovered`); `tests/manifest_roll_crash.rs` (`failure_at_every_roll_step_poisons`); the guidelines rule 3. RocksDB: [`ErrorHandler::SetBGError`](https://github.com/facebook/rocksdb/blob/v11.8.1/db/error_handler.cc#L413-L532), [`paranoid_checks`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/options.h#L603-L625), [resume options](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/options.h#L1699-L1714), [`DB::Resume`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/db.h#L376) |
-| A full disk | A read-write open keeps `<dir>/RESERVE`, a file of zeros of `2 × wal_segment_bytes + 2 × memtable_bytes` (256 MiB at the defaults). A running store that runs out of space returns `NoSpace` and poisons. An open that runs out of space removes `RESERVE` and runs once more, so it has room to replay the WAL and flush. | Out of space in a flush or a write is a hard background error, in a compaction a soft one. Automatic recovery from it needs an `SstFileManager`, which polls for free space; the default is none (`sst_file_manager = nullptr`). | Gluon: `src/db.rs` (`Options::reserve_bytes`, `reserve_size`); `tests/full_disk_reserve.rs` (`full_disk_with_a_reserve_reopens_after_a_crash`); `tests/full_disk_errors.rs` (`a_write_on_a_full_disk_fails_with_no_space_then_poisons`); slice 032. RocksDB: [severity map](https://github.com/facebook/rocksdb/blob/v11.8.1/db/error_handler.cc#L22-L60), [`OverrideNoSpaceError`](https://github.com/facebook/rocksdb/blob/v11.8.1/db/error_handler.cc#L559-L598), [`sst_file_manager`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/options.h#L745-L750) |
+| A full disk | A read-write open keeps `<dir>/RESERVE`, a file of zeros of `2 × wal_segment_bytes + 2 × memtable_bytes` (256 MiB at the defaults). A running store that runs out of space poisons: the write that hits it returns `NoSpace`, and if it was a background flush or compaction, later writes return `Poisoned` and `close` returns `NoSpace`. An open that runs out of space removes `RESERVE` and runs once more, so it has room to replay the WAL and flush. | Out of space in a flush or a write is a hard background error, in a compaction a soft one. Automatic recovery from it needs an `SstFileManager`, which polls for free space; the default is none (`sst_file_manager = nullptr`). | Gluon: `src/db.rs` (`Options::reserve_bytes`, `reserve_size`); `tests/full_disk_reserve.rs` (`full_disk_with_a_reserve_reopens_after_a_crash`); `tests/full_disk_errors.rs` (`a_write_on_a_full_disk_fails_with_no_space_then_poisons`); slice 032. RocksDB: [severity map](https://github.com/facebook/rocksdb/blob/v11.8.1/db/error_handler.cc#L22-L60), [`OverrideNoSpaceError`](https://github.com/facebook/rocksdb/blob/v11.8.1/db/error_handler.cc#L559-L598), [`sst_file_manager`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/options.h#L745-L750) |
 | Write ordering | Both. A write with `sync_writes` is acknowledged after its WAL bytes are synced. A new file's directory entry is synced. A table is deleted only after the synced manifest edit that drops it. | Both. `WriteOptions::sync` (default false) syncs the WAL before the write completes. A flush fsyncs the output directory after its new files are synced. A table file is deleted only once it is not in the live version. | Gluon: the guidelines rule 3; `src/db.rs` (module doc, `Options::sync_writes`). RocksDB: [`WriteOptions::sync`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/options.h#L2509-L2526), [flush directory fsync](https://github.com/facebook/rocksdb/blob/v11.8.1/db/db_impl/db_impl_compaction_flush.cc#L771-L787), [`PurgeObsoleteFiles`](https://github.com/facebook/rocksdb/blob/v11.8.1/db/db_impl/db_impl_files.cc#L673-L686) |
 | Crash testing | Both. `SimFs` simulates power loss: unsynced writes dropped or torn per sector or page, directory operations reordered, lost regions read as stale bytes, pages evicted after a failed sync. The `tests/*_crash.rs` suites check that no acknowledged write is lost; each merge runs them at 200 seeds. | Both. `db_stress` crash tests, with `FaultInjectionTestFS`, which drops unsynced file data and deletes files created after the last directory sync. | Gluon: `src/fs/sim.rs` (module doc); `tests/crash.rs`; `the design notes` (merge checks). RocksDB: [`FaultInjectionTestFS`](https://github.com/facebook/rocksdb/blob/v11.8.1/utilities/fault_injection_fs.h#L408-L582), [Stress test wiki](https://github.com/facebook/rocksdb/wiki/Stress-test) |
 

@@ -243,14 +243,19 @@ pub struct Options {
     /// (slice 012). Default 8 MiB; 0 disables the cache.
     pub block_cache_bytes: u64,
     /// Where flushes and compactions run (slice 018). Default
-    /// [`Background::Inline`]; `Threads` is opt-in.
+    /// [`Background::Threads`] (slice DEF1; `Inline` before it).
+    ///
+    /// Under `Threads` a flush or compaction that fails poisons the store:
+    /// later writes and `flush` return `Poisoned`, [`Db::close`] the error
+    /// itself. `Drop` reports nothing, so end with `close`.
     pub background: Background,
     /// A write that must seal the memtable while this many sealed
     /// memtables await their flush waits (slice 018; RocksDB's
     /// `max_write_buffer_number`). Default 2; at least 1.
     pub max_imms: usize,
     /// Writes wait while L0 holds this many tables (slice 018; RocksDB's
-    /// `level0_stop_writes_trigger`). Default 12; at least 1. The effective
+    /// `level0_stop_writes_trigger`). Default 20 (slice DEF1; 12 before
+    /// it); at least 1. The effective
     /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
     pub l0_stop_trigger: usize,
     /// The one memory budget every in-memory structure draws from, in
@@ -622,10 +627,12 @@ pub struct TableRangeDels {
 /// Where flushes and compactions run (slice 018).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Background {
-    /// On the writer's thread, under the writer mutex: the pre-018
-    /// behaviour, kept for deterministic tests.
+    /// On the writer's thread, under the writer mutex: a put may run a
+    /// whole flush and compaction. The pre-018 behaviour, kept for
+    /// deterministic tests.
     Inline,
     /// On worker threads the `Db` owns, joined by [`Db::close`] or `Drop`.
+    /// The default.
     Threads,
     /// No worker threads: sealed memtables and triggered compactions wait
     /// until [`Db::run_background_once`] runs them on the caller's thread.
@@ -654,12 +661,16 @@ pub struct LsmShape {
 impl Default for Options {
     fn default() -> Self {
         // Slice FLIP1 (design 06 §I.6): the fields the default flip
-        // changed; every other one is `legacy_runs`'s.
+        // changed, and the write path's (slice DEF1; `compression.threads`
+        // is in `CompressionOptions::default`); every other one is
+        // `legacy_runs`'s.
         Options {
             value_layout: ValueLayout::Interleaved { max_back: 4 },
             inline_value_max: 1_024,
             lean_pages: true,
             compression: crate::compress::CompressionOptions::default(),
+            background: Background::Threads,
+            l0_stop_trigger: 20,
             ..Options::legacy_runs()
         }
     }
@@ -667,9 +678,11 @@ impl Default for Options {
 
 impl Options {
     /// Slice FLIP1: the defaults before the default flip: the runs layout,
-    /// `inline_value_max` 512, `lean_pages` off and no codec. Tests and
-    /// fixtures whose numbers or bytes were taken under those options
-    /// start from it. Every other field is the default's.
+    /// `inline_value_max` 512, `lean_pages` off and no codec; and those
+    /// before slice DEF1: `background` `Inline`, `l0_stop_trigger` 12 and
+    /// `compression.threads` 2. Tests and fixtures whose numbers or bytes
+    /// were taken under those options start from it. Every other field is
+    /// the default's.
     #[doc(hidden)]
     pub fn legacy_runs() -> Options {
         Options {

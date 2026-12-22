@@ -10,7 +10,7 @@
 //!     codec: Codec,                           default Codec::Simdlz (FLIP1)
 //!     bottommost_codec: Option<Codec>,        default None (= codec)
 //!     min_value_bytes: u32,                   default 512; 64..=65_536
-//!     threads: u8,                            default 2; 1..=16
+//!     threads: u8,                            default 4 (DEF1); 1..=16
 //! }
 //! gluon_storage::compress::WriteMode { Off, Dictionaries, NoDictionary }
 //! gluon_storage::compress::encode_worker_threads() -> usize

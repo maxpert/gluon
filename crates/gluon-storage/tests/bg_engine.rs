@@ -14,7 +14,8 @@
 //!   synchronously on the caller's thread, as in `Inline`.
 //! - `Db::shape()` (`#[doc(hidden)]`) reports sealed memtables and tables and
 //!   bytes per level of the current version.
-//! - The default mode is `Inline`; `Threads` is opt-in.
+//! - `Options::legacy_runs()`, which these tests start from, is `Inline`
+//!   (the default until slice DEF1; now `Threads`).
 //! - The effective L0 stop trigger is
 //!   `max(l0_stop_trigger, l0_compaction_trigger)`; only 0 is rejected.
 //! - A write that must seal the memtable while `imms == max_imms` waits.
@@ -67,7 +68,7 @@ fn quiescent(s: &LsmShape, o: &Options) -> bool {
 // ---------------------------------------------------------------------------
 // Options
 
-/// Rulings: the default mode is `Inline` (existing tests stay
+/// Rulings: `legacy_runs()` keeps the mode `Inline` (existing tests stay
 /// deterministic), `max_imms` 2 and `l0_stop_trigger` 12.
 #[test]
 fn options_default_to_inline_two_imms_and_l0_stop_at_twelve() {

@@ -790,8 +790,8 @@ pub struct CompressionOptions {
     /// raw length. Default 512; `64..=65_536`, else `InvalidArgument`.
     pub min_value_bytes: u32,
     /// Slice CE (C9a, C9c, §4.5): the managed encode workers, started
-    /// under `Background::Threads` when a codec is on. Default 2; `1..=16`,
-    /// else `InvalidArgument`. Changes no byte.
+    /// under `Background::Threads` when a codec is on. Default 4
+    /// (slice DEF1; 2 before it); `1..=16`, else `InvalidArgument`. Changes no byte.
     pub threads: u8,
 }
 
@@ -799,6 +799,7 @@ impl Default for CompressionOptions {
     fn default() -> Self {
         CompressionOptions {
             codec: Codec::Simdlz,
+            threads: 4,
             ..CompressionOptions::off()
         }
     }
@@ -813,7 +814,8 @@ pub const MAX_ENCODE_THREADS: u8 = 16;
 impl CompressionOptions {
     /// Slice FLIP1: both codecs [`Codec::None`]: no table writer encodes,
     /// and the background reserve holds no encode term. The default before
-    /// the default flip; every other field is the default's.
+    /// the default flip, with `threads` 2 (the default before slice DEF1);
+    /// every other field is the default's.
     #[doc(hidden)]
     pub fn off() -> CompressionOptions {
         CompressionOptions {

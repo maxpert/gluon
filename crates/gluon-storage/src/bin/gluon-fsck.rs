@@ -107,7 +107,9 @@ fn main() -> ExitCode {
     // A check writes no table, so its budget holds no writer's reserve
     // beyond the plain table's (slice FLIP1); a repair writes the default
     // layout but stores values uncompressed, because `repair::Sink` has no
-    // encoder.
+    // encoder. Neither starts a worker thread: the check opens read-only,
+    // and `repair` opens no `Db`, so the default `Background::Threads` has
+    // no effect on it.
     let mut opts = if do_repair {
         Options::default()
     } else {

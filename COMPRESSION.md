@@ -11,6 +11,7 @@ Numbers carry a source tag:
 | `[CE]`, `[OPT1]` | Measured on the engine |
 | `[i13]` to `[i17]`, `[I6d]` | Measured on a prototype of the layout, not on the engine |
 | `[H1]` | Measured on the engine in the compressed head-to-head against RocksDB |
+| `[DEF1]` | Measured on the engine in the load comparison behind today's write defaults |
 | `[slice 060]`, `[slice 061]` | Measured when that engine change landed |
 | `[model]` | Calculated, not measured |
 | `[not measured]` | No measurement exists |
@@ -71,7 +72,7 @@ All settings are fields of `Options` (the `compression.` ones are fields of `Opt
 | `compression.codec` | `Simdlz` | `None`, `Simdlz` | Yes | Size and speed below [CE] |
 | `compression.bottommost_codec` | `None` | `None`, `Some(codec)` | Yes | Only the same codec at every level was run [not measured] |
 | `compression.min_value_bytes` | 512 | `64..=65_536` | Yes | 512 is the only value run [CE] |
-| `compression.threads` | 2 | `1..=16` | No | Compaction throughput at 1, 2 and 4 threads below [CE] |
+| `compression.threads` | 4 | `1..=16` | No | With `l0_stop_trigger` at `20`, 4 threads loaded in 3.78 s and 2 in 4.77 s [DEF1] |
 | `compression.decoder_contexts` | 8 | `1..=64` | No | One context per reader in the 8-reader test [OPT1] |
 
 ### `value_layout` and `max_back`
@@ -114,7 +115,7 @@ Only values longer than this are considered. Lower it if your values are shorter
 
 ### `compression.threads`
 
-Encode worker threads, shared by flushes and compactions. They exist only with `background: Background::Threads`. With the default `Background::Inline`, and with `Manual`, encoding runs on the thread doing the flush or compaction. The thread count changes no byte on disk, unless it makes the store open without dictionaries (see Memory). More threads load faster and use more memory (see below).
+Encode worker threads, shared by flushes and compactions. They exist only with `background: Background::Threads`, which is the default. With `Background::Inline` and `Manual`, encoding runs on the thread doing the flush or compaction. The thread count changes no byte on disk, unless it makes the store open without dictionaries (see Memory). More threads can load faster and use more memory (see below). At the default `memory_budget`, the default of `4` is the most that keeps dictionaries, so raise `memory_budget` before you raise it.
 
 ### `compression.decoder_contexts`
 
@@ -136,18 +137,28 @@ None of these has a benchmark for the workload named. They follow from what each
 
 ### Against RocksDB
 
-Gluon at its default value layout and compression settings was compared with RocksDB 11.8.1, with LZ4 on the upper levels and ZSTD on the bottom one, on `1M` records of `gh-all` [H1].
+Gluon was compared with RocksDB 11.8.1, with LZ4 on the upper levels and ZSTD on the bottom one, on `1M` records of `gh-all` [H1]. Gluon ran at its default value layout and codec, with the write defaults of the time: `l0_stop_trigger` `12` and `compression.threads` `2`.
 
 - Gluon was faster in 24 of 24 cells, by 1.18 to 8.5 times in the median ratio of ops/s [H1].
 - Its tables were 1.037 times the size of RocksDB's [H1].
 - Its load was slower, 6.0 s against 4.0 s [H1].
 - Load plus settle took 10.7 s for Gluon and 24.1 s for RocksDB [H1].
 
+The load was then measured again with today's defaults, `l0_stop_trigger` `20` and `compression.threads` `4`, on the same data. These are medians of 4 paired loads [DEF1].
+
+| | Gluon | RocksDB |
+|---|---|---|
+| Load, s [DEF1] | 3.78 | 3.51 |
+| Settle, s [DEF1] | 4.50 | 18.23 |
+| Load plus settle, s [DEF1] | 8.28 | 21.74 |
+
+Gluon's load is still slower, by about 8% [DEF1]. The read cells were not run again with these defaults.
+
 The conditions and every cell are in the [README](README.md#performance-vs-rocksdb), under the table marked "Compressed". Its other benchmark tables are for uncompressed stores.
 
 ### Size
 
-The engine stored the `gh-all` corpus at 1M keys, with 16-byte keys, the default settings and after `compact_all`, in 628.87 bytes per key [CE]. That counts table files only, not the WAL, the manifest or the reserve file. The reference RocksDB store, with LZ4 on the upper levels and ZSTD on the bottom one, took 606.69 bytes per key [i15]. So Gluon's tables were 1.037 times its size [CE].
+The engine stored the `gh-all` corpus at 1M keys, with 16-byte keys, the default settings and after `compact_all`, in 628.87 bytes per key [CE]. Today's write defaults gave the same table bytes [DEF1]. That counts table files only, not the WAL, the manifest or the reserve file. The reference RocksDB store, with LZ4 on the upper levels and ZSTD on the bottom one, took 606.69 bytes per key [i15]. So Gluon's tables were 1.037 times its size [CE].
 
 | Part of the table | Bytes per key |
 |---|---|
@@ -196,12 +207,12 @@ Everything below is charged against `Options::memory_budget`.
 |---|---|
 | Decoder pool, charged at every open, also with compression off | `197_087` bytes per context, about 1.50 MiB at 8 contexts [model] |
 | Background reserve, compression off, `Interleaved` | about 14.9 MiB [model] |
-| Background reserve, compression on, `Interleaved`, 2 threads | about 31.9 MiB, for one flush and one compaction together [model] |
+| Background reserve, compression on, `Interleaved`, 4 threads | about 37.1 MiB, for one flush and one compaction together [model] |
 | Each open table that has a dictionary | at most `64 KiB`, once a compressed value in it has been read [model] |
 
 The background reserve with compression on grows with `compression.threads`: each job holds an encoder per thread and one more, and a window of values queued for each thread [model].
 
-**Watch the budget when you enlarge the block cache.** With every other option at its default, the default `memory_budget` of `256 MiB` has about 6.6 MiB to spare [model]. At that budget, changing one setting at a time, dictionaries need a block cache of at most `15_275_996` bytes, at most `4` encode threads and at most `42` decoder contexts. The open fails above a `26_679_384` byte block cache or `8` encode threads. If the shares no longer fit, the store first opens **without dictionaries**: it still compresses, value by value, but the ratio is worse by an amount that is [not measured]. If they do not fit even then, the open fails with an error that names the budget needed. So when you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, and check `Db::compression_mode`: it returns `Dictionaries`, `NoDictionary` or `Off`.
+**Watch the budget when you enlarge the block cache.** With every other option at its default, the default `memory_budget` of `256 MiB` has about 1.4 MiB to spare [model]. At that budget, changing one setting at a time, dictionaries need a block cache of at most `9_865_180` bytes (the default is `8_388_608`), at most `4` encode threads (the default) and at most `15` decoder contexts. The open fails above a `21_268_568` byte block cache or `8` encode threads; every accepted number of decoder contexts opens. If the shares no longer fit, the store first opens **without dictionaries**: it still compresses, value by value, but the ratio is worse by an amount that is [not measured]. If they do not fit even then, the open fails with an error that names the budget needed. So when you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, and check `Db::compression_mode`: it returns `Dictionaries`, `NoDictionary` or `Off`. If you want a larger block cache and cannot raise the budget, lower `compression.threads`: each thread fewer frees about 2.5 MiB [model].
 
 ## Reading `Db::stats`
 

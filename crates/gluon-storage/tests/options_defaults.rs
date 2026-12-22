@@ -3,11 +3,15 @@
 //! - **The table:** `Options::default()` equals §I.6's options table, field
 //!   by field, and every other field is what it was before the flip
 //!   (`Options::legacy_runs()`).
+//! - **The write path** (slice DEF1): `background` is `Threads`,
+//!   `l0_stop_trigger` 20 and `compression.threads` 4; a default store on
+//!   real files starts its encode workers and joins them.
 //! - **The budget:** the defaults open at the default `memory_budget` (the
-//!   minimum, 256 MiB) in `WriteMode::Dictionaries`. What the encoders'
-//!   reserve takes from it: a 16 MiB block cache at the same budget opens
-//!   without dictionaries, and a 32 MiB one, which opened before the flip,
-//!   is refused, naming `memory_budget`.
+//!   minimum, 256 MiB) in `WriteMode::Dictionaries`. The limits
+//!   `COMPRESSION.md` gives for that budget are exact: the largest block
+//!   cache, `compression.threads` and `compression.decoder_contexts` that
+//!   keep dictionaries, and the largest that open. Past those the open is
+//!   refused, naming `memory_budget`; a 32 MiB cache opened before the flip.
 //! - **End to end:** a store opened at `Options::default()` writes
 //!   interleaved, packed tables with `C` = 1,024, and lean ones at the
 //!   bottom (seq 0); every get and a full scan give the model after a
@@ -29,13 +33,13 @@ mod verify_util;
 use std::collections::BTreeMap;
 
 use gluon_storage::budget::{MIN_MEMORY_BUDGET, background_reserve};
-use gluon_storage::compress::{Codec, CompressionOptions, WriteMode};
-use gluon_storage::db::ValueLayout;
-use gluon_storage::fs::{SimFs, SimRng};
+use gluon_storage::compress::{Codec, CompressionOptions, WriteMode, encode_worker_threads};
+use gluon_storage::db::{Background, ValueLayout};
+use gluon_storage::fs::{SimFs, SimRng, StdFs};
 use gluon_storage::repair::{RepairOptions, repair};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
-use ce_util::{describe, entries, is_packed, key, noise, put_all, tables, text};
+use ce_util::{Scratch, describe, entries, is_packed, key, noise, put_all, tables, text};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -59,17 +63,19 @@ fn defaults_equal_the_options_table() {
     assert!(o.lean_pages, "lean_pages");
     assert_eq!(o.key_page_share, 50, "key_page_share");
     assert_eq!(o.old_version_inline_max, 0, "old_version_inline_max");
+    assert_eq!(o.background, Background::Threads, "background");
+    assert_eq!(o.l0_stop_trigger, 20, "l0_stop_trigger");
     let c = o.compression;
     assert_eq!(c.codec, Codec::Simdlz, "compression.codec");
     assert_eq!(c.bottommost_codec, None, "compression.bottommost_codec");
     assert_eq!(c.min_value_bytes, 512, "compression.min_value_bytes");
-    assert_eq!(c.threads, 2, "compression.threads");
+    assert_eq!(c.threads, 4, "compression.threads");
     assert_eq!(c.decoder_contexts, 8, "compression.decoder_contexts");
     assert_eq!(CompressionOptions::default(), c, "the two defaults agree");
 }
 
-/// The flip changed four fields; every other one, those §I.6 does not name
-/// included, is the default from before it (`Debug` prints them all).
+/// The flip changed four fields and slice DEF1 three; every other one,
+/// those §I.6 does not name included, is the default from before them (`Debug` prints them all).
 #[test]
 fn every_other_field_is_unchanged() {
     let mut o = Options::legacy_runs();
@@ -77,6 +83,9 @@ fn every_other_field_is_unchanged() {
     o.inline_value_max = 1_024;
     o.lean_pages = true;
     o.compression.codec = Codec::Simdlz;
+    o.background = Background::Threads;
+    o.l0_stop_trigger = 20;
+    o.compression.threads = 4;
     assert_eq!(format!("{:?}", Options::default()), format!("{o:?}"));
 }
 
@@ -87,35 +96,86 @@ fn the_default_budget_holds_the_dictionary_mode() {
     let o = Options::default();
     assert_eq!(o.memory_budget, MIN_MEMORY_BUDGET, "the minimum budget");
     let reserve = background_reserve(&o);
-    assert_eq!(reserve, 33_478_956, "the reserve `budget.rs` documents");
+    assert_eq!(reserve, 38_889_772, "the reserve `budget.rs` documents");
     let db = open(&SimFs::new(), o, "defaults");
     assert_eq!(db.compression_mode(), WriteMode::Dictionaries, "defaults");
     assert_eq!(db.memory_usage().background.limit, reserve, "the full one");
     db.close().expect("close");
 
-    let with_cache = |mut o: Options, mib: u64| {
-        o.block_cache_bytes = mib << 20;
-        o
-    };
-    let db = open(
-        &SimFs::new(),
-        with_cache(Options::default(), 16),
-        "a 16 MiB cache",
-    );
-    assert_eq!(
-        db.compression_mode(),
-        WriteMode::NoDictionary,
-        "a 16 MiB cache at the minimum budget"
-    );
-    db.close().expect("close");
+    let mut o = Options::legacy_runs();
+    o.block_cache_bytes = 32 << 20;
+    Db::open(verify_util::arc(&SimFs::new()), verify_util::dir(), o)
+        .expect("32 MiB opened before the flip");
+}
 
-    let try_open =
-        |o: Options| Db::open(verify_util::arc(&SimFs::new()), verify_util::dir(), o).map(drop);
-    try_open(with_cache(Options::legacy_runs(), 32)).expect("32 MiB opened before the flip");
-    match try_open(with_cache(Options::default(), 32)) {
-        Err(Error::InvalidArgument(m)) => assert!(m.contains("memory_budget"), "{m}"),
-        other => panic!("a 32 MiB cache: want InvalidArgument, got {other:?}"),
+/// The mode a store of `Options::default()` with `set` applied opens in at
+/// the default budget; `None` if the open is refused, naming
+/// `memory_budget`.
+#[track_caller]
+fn mode_with(what: &str, set: impl FnOnce(&mut Options)) -> Option<WriteMode> {
+    let mut o = Options::default();
+    // Disk only: no share depends on it.
+    o.reserve_bytes = Some(0);
+    set(&mut o);
+    match Db::open(verify_util::arc(&SimFs::new()), verify_util::dir(), o) {
+        Ok(db) => {
+            let mode = db.compression_mode();
+            db.close().expect("close");
+            Some(mode)
+        }
+        Err(Error::InvalidArgument(m)) if m.contains("memory_budget") => None,
+        Err(e) => panic!("{what}: want a mode or a budget refusal, got {e:?}"),
     }
+}
+
+/// The limits in `COMPRESSION.md`, "Memory": one setting changed at a time,
+/// at the default budget. Each is probed at the limit and one past it.
+#[test]
+fn the_documented_limits_at_the_default_budget_are_exact() {
+    let (dict, plain) = (Some(WriteMode::Dictionaries), Some(WriteMode::NoDictionary));
+    for (bytes, want) in [
+        (9_865_180, dict),
+        (9_865_181, plain),
+        (21_268_568, plain),
+        (21_268_569, None),
+    ] {
+        let what = format!("block_cache_bytes {bytes}");
+        let got = mode_with(&what, |o| o.block_cache_bytes = bytes);
+        assert_eq!(got, want, "{what}");
+    }
+    for (threads, want) in [(4, dict), (5, plain), (8, plain), (9, None)] {
+        let what = format!("compression.threads {threads}");
+        let got = mode_with(&what, |o| o.compression.threads = threads);
+        assert_eq!(got, want, "{what}");
+    }
+    // 64 is the most `compression.decoder_contexts` accepts.
+    for (contexts, want) in [(15, dict), (16, plain), (64, plain)] {
+        let what = format!("compression.decoder_contexts {contexts}");
+        let got = mode_with(&what, |o| o.compression.decoder_contexts = contexts);
+        assert_eq!(got, want, "{what}");
+    }
+}
+
+// ───────────────────────────── the workers ─────────────────────────────
+
+/// Real files: a simulated file system never starts encode workers, so no
+/// other test of this file moves the count.
+#[test]
+fn a_default_store_starts_its_encode_workers_and_joins_them() {
+    let scratch = Scratch::new("def1-workers");
+    let open = |name: &str| {
+        let mut o = Options::default();
+        o.reserve_bytes = Some(0);
+        Db::open(std::sync::Arc::new(StdFs), &scratch.0.join(name), o).expect("open")
+    };
+    let db = open("closed");
+    assert_eq!(encode_worker_threads(), 4, "after open");
+    db.close().expect("close");
+    assert_eq!(encode_worker_threads(), 0, "after close");
+    let db = open("dropped");
+    assert_eq!(encode_worker_threads(), 4, "after the second open");
+    drop(db);
+    assert_eq!(encode_worker_threads(), 0, "after drop");
 }
 
 // ───────────────────────────── end to end ─────────────────────────────

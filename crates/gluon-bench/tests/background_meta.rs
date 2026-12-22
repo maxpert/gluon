@@ -87,11 +87,11 @@ fn load_ok(tag: &str, extra: &[&str]) -> (TempDir, Value) {
 }
 
 #[test]
-fn defaults_are_threads_2_12() {
+fn defaults_are_threads_2_20() {
     let (_t, meta) = load_ok("default", &[]);
     assert_eq!(meta["gluon_background"], "threads", "{meta}");
     assert_eq!(meta["max_imms"], 2, "{meta}");
-    assert_eq!(meta["l0_stop_trigger"], 12, "{meta}");
+    assert_eq!(meta["l0_stop_trigger"], 20, "{meta}");
 }
 
 #[test]
