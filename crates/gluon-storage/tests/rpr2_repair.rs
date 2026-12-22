@@ -1,0 +1,524 @@
+//! Slice RPR-2 (`the design notes`), items 1, 2, 3 and 6:
+//! a repair refuses what it cannot decide, and writes compressed tables.
+//!
+//! - **Item 1:** two stores' keys with equal counts and no table: refused,
+//!   nothing changed, both keys named. A footer that fails to read fails a
+//!   repair that takes the tables from their footers. (With a manifest it
+//!   does not: `repair_review1_moves.rs`, ruling H1.)
+//! - **Item 2:** `rebuild_manifest` over another store's manifest: refused,
+//!   nothing changed.
+//! - **Item 3:** the outputs have the codec and the layout of
+//!   `RepairOptions::open`, and the encoder's memory is reserved.
+//! - **Item 6** (the FMT-W review's missing tests): this store's records
+//!   under another key's header, a segment that fails to read in the vote,
+//!   another store's segment synced before the commit. The fourth, about an
+//!   open, is in `rpr2_store.rs`.
+//!
+//! The repairs that must go on working are in `wal_store_key.rs` (a log
+//! alone, a tie that a table decides, a rebuild that keeps the manifest's
+//! UUID) and `unsupported_version.rs` (a majority without a table).
+//!
+//! Every `SimFs` draws the same nonces, so each store here burns a
+//! different number of them first ([`store`]).
+
+mod audit_util;
+mod bg_util;
+mod cc_util;
+mod cd_util;
+mod ce_util;
+mod verify_util;
+
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use audit_util::{WAL_HEADER_LEN, tree, wal_records, wal_rekey, wal_store_key};
+use bg_util::{Ev, HookFs};
+use gluon_storage::budget::{background_reserve, reserve_terms};
+use gluon_storage::compress::Codec;
+use gluon_storage::db::ValueLayout;
+use gluon_storage::fs::{Fs, SimFs, SimOp, SimRng};
+use gluon_storage::repair::{RepairOptions, RepairReport, repair};
+use gluon_storage::{Db, Error, Options, WriteBatch};
+use verify_util::{arc, dir, fill, image, live_segments, rewrite, sim_tables, state};
+
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+// ───────────────────────────── stores ─────────────────────────────
+
+/// A closed store whose UUID starts with the nonce number `burn`: with
+/// `table`, five entries in a table; then four in the only log segment.
+fn store(burn: u64, table: bool) -> (SimFs, Pairs) {
+    let fs = SimFs::new();
+    for _ in 0..burn {
+        fs.nonce();
+    }
+    let db = verify_util::open(&fs, verify_util::opts()).expect("create");
+    let mut all = Pairs::new();
+    let mut put = |n: usize| {
+        for _ in 0..n {
+            let i = all.len();
+            let (k, v) = (format!("s{burn}-{i:02}"), format!("value {i}"));
+            let mut b = WriteBatch::new();
+            b.put(k.as_bytes(), v.as_bytes());
+            db.write(&b, true).expect("write");
+            all.push((k.into_bytes(), v.into_bytes()));
+        }
+    };
+    if table {
+        put(5);
+        db.flush().expect("flush");
+    }
+    put(4);
+    db.close().expect("close");
+    assert_eq!(sim_tables(&fs).len(), usize::from(table), "fixture: tables");
+    assert_eq!(live_segments(&arc(&fs), dir()).len(), 1, "fixture: log");
+    (fs, all)
+}
+
+fn uuid(fs: &SimFs) -> [u8; 16] {
+    state(&arc(fs), dir()).identity.store_uuid
+}
+
+/// The only live segment.
+fn segment(fs: &SimFs) -> (PathBuf, Vec<u8>) {
+    let (name, b) = live_segments(&arc(fs), dir()).swap_remove(0);
+    (dir().join("wal").join(name), b)
+}
+
+/// A segment of the store [`store`]`(3, false)` as it would lie in `fs`'s
+/// `wal/`, numbered above every file there, and that store's key.
+fn others_segment(fs: &SimFs) -> (PathBuf, Vec<u8>, u64) {
+    let (other, _) = store(3, false);
+    let key = wal_store_key(&uuid(&other));
+    assert_ne!(key, wal_store_key(&uuid(fs)), "fixture: one key");
+    let n = state(&arc(fs), dir()).next_file + 10;
+    let path = dir().join("wal").join(format!("{n:016x}.log"));
+    let mut b = segment(&other).1;
+    b[0x10..0x18].copy_from_slice(&n.to_le_bytes());
+    wal_rekey(&path, &mut b, key);
+    (path, b, key)
+}
+
+fn plant(fs: &SimFs, path: &Path, b: &[u8]) {
+    let mut f = fs.create(path).expect("create");
+    f.append(b).expect("append");
+    f.sync().expect("sync");
+    drop(f);
+    fs.sync_dir(path.parent().unwrap()).expect("sync_dir");
+}
+
+/// Removes `CURRENT` and every manifest.
+fn lose_manifest(fs: &SimFs) {
+    for n in fs.list(dir()).expect("list") {
+        if n == "CURRENT" || n.starts_with("MANIFEST-") {
+            fs.remove(&dir().join(n)).expect("remove");
+        }
+    }
+    fs.sync_dir(dir()).expect("sync_dir");
+}
+
+fn repair_opts(rebuild: bool, dry_run: bool) -> RepairOptions {
+    let mut o = RepairOptions::new(verify_util::opts());
+    o.rebuild_manifest = rebuild;
+    o.dry_run = dry_run;
+    o
+}
+
+fn repaired(fs: &SimFs, rebuild: bool, what: &str) -> RepairReport {
+    repair(arc(fs), dir(), &repair_opts(rebuild, false))
+        .unwrap_or_else(|e| panic!("{what}: repair: {e}"))
+}
+
+#[track_caller]
+fn holds(fs: &SimFs, want: &[(Vec<u8>, Vec<u8>)], what: &str) {
+    let db = verify_util::open(fs, verify_util::opts());
+    let db = db.unwrap_or_else(|e| panic!("{what}: open: {e}"));
+    let got = db.scan(b"", None, usize::MAX).expect("scan");
+    assert!(
+        got == want,
+        "{what}: holds {} entries, want {}",
+        got.len(),
+        want.len()
+    );
+}
+
+/// A repair of `fs`, dry or not, is an error that says what is wrong with
+/// the files, and changes nothing. Returns its text.
+#[track_caller]
+fn refused(fs: &SimFs, rebuild: bool, what: &str) -> String {
+    let before = image(fs, dir());
+    let mut text = String::new();
+    for dry_run in [true, false] {
+        let what = format!("{what}, rebuild_manifest {rebuild}, dry_run {dry_run}");
+        match repair(arc(fs), dir(), &repair_opts(rebuild, dry_run)) {
+            Err(e @ (Error::InvalidArgument(_) | Error::Corruption(_))) => text = e.to_string(),
+            Err(e) => panic!("{what}: {e:?}"),
+            Ok(r) => panic!("{what}: not refused: {}", r.to_json()),
+        }
+        assert!(image(fs, dir()) == before, "{what}: the directory changed");
+    }
+    text
+}
+
+// ───────────────────────────── item 1 ─────────────────────────────
+
+/// Whether `text` names the store key `key`: in hex, as a number or as the
+/// bytes on disk (the slice does not say which).
+fn names_key(text: &str, key: u64) -> bool {
+    let text = text.to_lowercase();
+    [key, key.swap_bytes()]
+        .iter()
+        .any(|k| text.contains(&format!("{k:016x}")))
+}
+
+/// One segment of each store: with records, and with headers only naming
+/// the stores (this one's only record is damaged). With the other one moved
+/// away, the repair recovers the log.
+#[test]
+fn a_tie_without_a_table_is_refused() {
+    for records in [true, false] {
+        let what = format!("segments with records: {records}");
+        let (fs, all) = store(1, false);
+        let own = wal_store_key(&uuid(&fs));
+        let (stray, mut theirs, key) = others_segment(&fs);
+        if !records {
+            let (path, mut b) = segment(&fs);
+            b.truncate(wal_records(&b)[0].1);
+            *b.last_mut().unwrap() ^= 1;
+            rewrite(&fs, &path, &b);
+            theirs.truncate(WAL_HEADER_LEN);
+        }
+        plant(&fs, &stray, &theirs);
+        lose_manifest(&fs);
+
+        for rebuild in [false, true] {
+            let text = refused(&fs, rebuild, &what);
+            for k in [own, key] {
+                assert!(names_key(&text, k), "{what}: key {k:016x} not in: {text}");
+            }
+            assert!(text.contains("move"), "{what}: no way out in: {text}");
+        }
+        fs.remove(&stray).expect("remove");
+        repaired(&fs, false, &what);
+        assert_eq!(wal_store_key(&uuid(&fs)), own, "{what}: the key");
+        holds(&fs, if records { &all } else { &[] }, &what);
+    }
+}
+
+/// `path`'s first `op` in a repair fails: so does the repair, and nothing
+/// changes. The next one recovers `all`.
+#[track_caller]
+fn fails_the_repair(fs: &SimFs, op: SimOp, path: &Path, rebuild: bool, all: &Pairs) {
+    let what = format!(
+        "{op:?} of {} fails, rebuild_manifest {rebuild}",
+        path.display()
+    );
+    let before = image(fs, dir());
+    let p = path.to_path_buf();
+    fs.fail_next(op, move |x| x == p, ErrorKind::Other, 1);
+    let r = repair(arc(fs), dir(), &repair_opts(rebuild, false));
+    assert_eq!(fs.faults_fired(), 1, "{what}: fixture: the fault");
+    match r {
+        Err(Error::Io(_)) => {}
+        Err(e) => panic!("{what}: {e:?}"),
+        Ok(r) => panic!("{what}: repaired: {}", r.to_json()),
+    }
+    assert!(image(fs, dir()) == before, "{what}: the directory changed");
+    assert!(!repaired(fs, rebuild, &what).lost(), "{what}: then");
+    holds(fs, all, &what);
+}
+
+/// Both when the vote needs the footer and when the manifest that reads
+/// says whose store it is: either way the table would be left out as one
+/// without an identity.
+#[test]
+fn a_footer_that_fails_to_read_fails_the_repair() {
+    for rebuild in [false, true] {
+        let (fs, all) = store(1, true);
+        let table = sim_tables(&fs).swap_remove(0).path;
+        if !rebuild {
+            lose_manifest(&fs);
+        }
+        fails_the_repair(&fs, SimOp::Read, &table, rebuild, &all);
+    }
+}
+
+/// Item 6: in the vote.
+#[test]
+fn a_segment_that_fails_to_read_fails_the_repair() {
+    for op in [SimOp::Open, SimOp::Read] {
+        let (fs, all) = store(1, true);
+        let path = segment(&fs).0;
+        lose_manifest(&fs);
+        fails_the_repair(&fs, op, &path, false, &all);
+    }
+}
+
+// ───────────────────────────── item 2 ─────────────────────────────
+
+/// Without the other store's manifest, the same repair recovers everything.
+#[test]
+fn a_rebuild_over_another_stores_manifest_is_refused() {
+    let (other, _) = store(3, false);
+    for table in [false, true] {
+        let what = format!("a store with a table: {table}");
+        let (fs, all) = store(1, table);
+        let own = uuid(&fs);
+        lose_manifest(&fs);
+        for n in other.list(dir()).expect("list") {
+            if n == "CURRENT" || n.starts_with("MANIFEST-") {
+                let p = dir().join(n);
+                plant(&fs, &p, &other.read_all(&p).expect("read"));
+            }
+        }
+        assert_eq!(uuid(&fs), uuid(&other), "fixture: the manifest");
+        refused(&fs, true, &what);
+
+        lose_manifest(&fs);
+        repaired(&fs, true, &what);
+        assert_eq!(uuid(&fs)[..8], own[..8], "{what}: the key");
+        holds(&fs, &all, &what);
+    }
+}
+
+// ───────────────────────────── item 6 ─────────────────────────────
+
+/// A segment whose header names another store, over records of this one, is
+/// this store's, damaged: lost, counted and kept in `lost/`, never reported
+/// as another's. So is one with no header, which names no store at all: no
+/// file of another store is there, so no rebuild is refused.
+#[test]
+fn a_destroyed_header_is_not_another_store() {
+    let other = wal_store_key(&uuid(&store(3, false).0));
+    for (header, table) in [
+        ("another key's", false),
+        ("another key's", true),
+        ("zeroed", false),
+        ("zeroed", true),
+    ] {
+        for how in ["manifest", "rebuild", "no manifest"] {
+            if how == "no manifest" && !table {
+                continue; // Nothing says whose store it is.
+            }
+            let what = format!("header {header}, table {table}, {how}");
+            let (fs, all) = store(1, table);
+            let own = uuid(&fs);
+            let (path, clean) = segment(&fs);
+            let mut b = clean.clone();
+            if header == "zeroed" {
+                b[..WAL_HEADER_LEN].fill(0);
+            } else {
+                wal_rekey(&path, &mut b, other);
+                b[WAL_HEADER_LEN..].copy_from_slice(&clean[WAL_HEADER_LEN..]);
+            }
+            rewrite(&fs, &path, &b);
+            if how == "no manifest" {
+                lose_manifest(&fs);
+            }
+            let r = repaired(&fs, how == "rebuild", &what);
+            assert!(r.left_out.is_empty(), "{what}: {}", r.to_json());
+            assert_eq!(r.wal.bytes_lost, b.len() as u64, "{what}: bytes lost");
+            let lost = tree(&fs, &dir().join("lost"));
+            assert!(lost.values().any(|x| *x == b), "{what}: not in lost/");
+            assert_eq!(uuid(&fs), own, "{what}: the UUID");
+            holds(&fs, if table { &all[..5] } else { &[] }, &what);
+        }
+    }
+}
+
+/// A repair moves another store's segment after the commit, when nothing
+/// can fail any more: its bytes are durable before it, also if whoever put
+/// the file there never synced it.
+#[test]
+fn another_stores_segment_is_synced_before_the_commit() {
+    for rebuild in [false, true] {
+        let what = format!("rebuild_manifest {rebuild}");
+        let (fs, all) = store(1, true);
+        let (path, b, _) = others_segment(&fs);
+        let mut f = fs.create(&path).expect("create");
+        f.append(&b).expect("append");
+        f.flush().expect("flush");
+        drop(f);
+        let len = b.len() as u64;
+        assert_ne!(fs.synced_len(&path), Some(len), "fixture: synced");
+
+        let hook = HookFs::over(&fs);
+        let at_commit = Arc::new(Mutex::new(Vec::new()));
+        let (sim, seen) = (fs.clone(), Arc::clone(&at_commit));
+        hook.set_hook(move |e| {
+            if let Ev::Rename(_, to) = e
+                && *to == dir().join("CURRENT")
+            {
+                seen.lock().unwrap().push(sim.synced_len(&path));
+            }
+            Ok(())
+        });
+        let r = repair(hook, dir(), &repair_opts(rebuild, false));
+        let r = r.unwrap_or_else(|e| panic!("{what}: repair: {e}"));
+        assert_eq!(r.left_out.len(), 1, "{what}: {}", r.to_json());
+        let at_commit = at_commit.lock().unwrap();
+        assert_eq!(*at_commit, [Some(len)], "{what}: synced at the commit");
+        holds(&fs, &all, &what);
+    }
+}
+
+// ───────────────────────────── item 3 ─────────────────────────────
+
+fn codecs(layout: ValueLayout, codec: Codec, bottommost: Option<Codec>) -> Options {
+    let mut o = ce_util::opts(layout, codec);
+    o.compression.bottommost_codec = bottommost;
+    o
+}
+
+/// The options decide, not the tables found (design 06 §I.5.3, "under the
+/// current options"), and of the two codecs the bottommost one: nothing is
+/// below a repair's output (§I.6). Values from an old table, a newer one and
+/// the log; under 256 KiB of them, so without a dictionary.
+#[test]
+fn a_repair_writes_with_the_codec_and_layout_of_its_options() {
+    use Codec::{None as Raw, Simdlz};
+    for layout in ce_util::layouts() {
+        for (written, with, packed) in [
+            ((Simdlz, None), (Simdlz, None), true),
+            ((Raw, None), (Simdlz, None), true),
+            ((Raw, None), (Raw, Some(Simdlz)), true),
+            ((Simdlz, None), (Simdlz, Some(Raw)), false),
+        ] {
+            for rebuild in [false, true] {
+                let what = format!(
+                    "{}: written {written:?}, repaired {with:?}, rebuild_manifest {rebuild}",
+                    ce_util::lname(layout)
+                );
+                let o = codecs(layout, with.0, with.1);
+                let (fs, want) = three_places(&codecs(layout, written.0, written.1), &what);
+                let mut ro = RepairOptions::new(o.clone());
+                ro.rebuild_manifest = rebuild;
+                let r = repair(arc(&fs), dir(), &ro);
+                let r = r.unwrap_or_else(|e| panic!("{what}: repair: {e}"));
+                assert!(!r.lost(), "{what}: {}", r.to_json());
+
+                let ts = ce_util::tables(&fs);
+                assert!(!ts.is_empty(), "{what}: no table");
+                for t in &ts {
+                    let f = &t.footer;
+                    let ilv = layout != ValueLayout::Runs;
+                    assert_eq!(f.ilv_map_pages > 0, ilv, "{what}: {}: the layout", t.name);
+                    assert_eq!(u32::from(f.inline_max), ce_util::C, "{what}: {}", t.name);
+                    for e in ce_util::entries(&arc(&fs), t, &what) {
+                        let v = ce_util::value_of(t, &e, &what).expect("a value");
+                        let k = cc_util::show(&e.key);
+                        assert!(want.get(&e.key) == Some(&v), "{what}: {k}: its value");
+                        let pack = packed && v.len() > ce_util::MIN;
+                        assert_eq!(e.packed(), pack, "{what}: {k}: {} B packed", v.len());
+                    }
+                }
+                let db = ce_util::open(&fs, &o, &what);
+                let all: Pairs = want.into_iter().collect();
+                assert!(cd_util::scan_all(&db).unwrap() == all, "{what}: the scan");
+                let v = verify_util::verify(&db);
+                assert!(v.is_clean(), "{what}: {}", verify_util::show(&v));
+            }
+        }
+    }
+}
+
+/// A closed store under `o` with values below L0, newer ones in L0 and the
+/// newest in the log, and what it holds.
+fn three_places(o: &Options, what: &str) -> (SimFs, BTreeMap<Vec<u8>, Vec<u8>>) {
+    let fs = SimFs::new();
+    let db = ce_util::open(&fs, o, what);
+    let mut r = SimRng::new(0x0072_7032);
+    let mut want = BTreeMap::new();
+    for step in 1..=3 {
+        let pairs: Pairs = (0..120)
+            .step_by(step)
+            .map(|i| {
+                let len = if i % 5 == 0 { 40 } else { 600 + i as usize * 8 };
+                (ce_util::key(i), ce_util::text(&mut r, len))
+            })
+            .collect();
+        ce_util::put_all(&db, &pairs, what);
+        want.extend(pairs);
+        match step {
+            1 => db.compact_all().expect("compact_all"),
+            2 => db.flush().expect("flush"),
+            _ => {}
+        }
+    }
+    db.close().expect("close");
+    (fs, want)
+}
+
+/// Design 06 §4.7: repair's merge holds one encode term. Cursors that fit
+/// the background share, but not beside that term, are `OverBudget` before
+/// anything is written. The same store repairs with a larger share.
+#[test]
+fn the_encoder_is_reserved_in_the_repairs_budget() {
+    // At least 64 value pages in a table: a cursor holds a whole group, 65
+    // pages.
+    const WINDOW: u64 = 65 * 4096;
+    let runs = ValueLayout::Runs;
+    let small = |mut o: Options| {
+        o.table_bytes = 1 << 20;
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 4;
+        o.compression.threads = 1;
+        o
+    };
+    let o = small(ce_util::on(runs));
+    let share = background_reserve(&o);
+    let term = reserve_terms(&o).0 - reserve_terms(&small(ce_util::off(runs))).0;
+    assert!(term > 8 * WINDOW, "fixture: an encode term of {term} B");
+    let n = (share - term / 2) / WINDOW;
+
+    let fs = SimFs::new();
+    let mut build = ce_util::off(runs);
+    build.l0_compaction_trigger = 256;
+    build.l0_stop_trigger = 512;
+    let db = ce_util::open(&fs, &build, "fixture");
+    for t in 0..n {
+        let mut b = WriteBatch::new();
+        for j in 0..5 {
+            let i = j * n + t;
+            b.put(&ce_util::key(i), &fill(i, 60_000));
+        }
+        db.write(&b, true).expect("write");
+        db.flush().expect("flush");
+    }
+    db.close().expect("close");
+    let ts = sim_tables(&fs);
+    let whole = |t: &verify_util::TableInfo| {
+        t.level == 0 && t.footer.group_pages - t.footer.key_pages >= 64
+    };
+    assert!(
+        ts.len() as u64 == n && ts.iter().all(whole),
+        "fixture: tables"
+    );
+
+    let what = format!(
+        "{n} cursors, {} B, a share of {share} B, an encode term of {term} B",
+        n * WINDOW
+    );
+    let before = image(&fs, dir());
+    match repair(arc(&fs), dir(), &RepairOptions::new(o.clone())) {
+        Err(Error::OverBudget(_)) => {}
+        Err(e) => panic!("{what}: {e:?}"),
+        Ok(_) => panic!("{what}: repaired"),
+    }
+    assert!(image(&fs, dir()) == before, "{what}: the store changed");
+
+    let mut larger = o;
+    larger.table_bytes = 128 << 20;
+    let share = background_reserve(&larger);
+    assert!(share > n * WINDOW + 2 * term, "fixture: {share} B");
+    let r = repair(arc(&fs), dir(), &RepairOptions::new(larger.clone()));
+    let r = r.unwrap_or_else(|e| panic!("{what}: with {share} B: {e}"));
+    assert!(!r.lost(), "{what}: {}", r.to_json());
+    let db = Db::open(arc(&fs), dir(), larger).expect("open");
+    for i in 0..5 * n {
+        let v = db.get(&ce_util::key(i)).expect("get");
+        assert!(v == Some(fill(i, 60_000)), "{what}: key {i}");
+    }
+}

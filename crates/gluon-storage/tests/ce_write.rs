@@ -1316,11 +1316,10 @@ fn compact_all_converts_every_table_to_the_current_codec() {
             "{what}: on: every table packed: {}",
             describe(&ts)
         );
+        // Slice RPR-2: without a write first, which would hide a call that
+        // converts nothing.
         let db = open(&fs, &off(layout), &what);
-        db.put(&key(99_999), b"one more").unwrap();
         db.compact_all().unwrap();
-        want.push((key(99_999), b"one more".to_vec()));
-        want.sort();
         assert!(
             cd_util::scan_all(&db).unwrap() == want,
             "{what}: off: the scan"
