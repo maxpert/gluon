@@ -1,0 +1,2 @@
+# Stores of a frozen format: bytes, never text (no line-ending conversion, no diff).
+[0-9]*/** binary
