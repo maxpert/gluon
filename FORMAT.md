@@ -28,9 +28,8 @@ This file specifies every byte Gluon writes to disk. A correct reader can be wri
 | Name | ASCII | Used for |
 |---|---|---|
 | `SEED_TABLE` | `GLNTABLE` | Key hashes (filter, tags) |
-| `SEED_WAL` | `GLN-WAL-` | Log segment header and record checksums |
-| `SEED_WAL_HEAD` | `GLN-WALH` | Log record `head_check` |
-| `SEED_WAL_STORE` | TBD-FMT-W | The log's store key ([4.1](#41-segment-header)) |
+| `SEED_WAL` | `GLN-WAL-` | Log segment header checksum; with the segment number and the store key, log record checksums ([4.2](#42-record)) |
+| `SEED_WAL_HEAD` | `GLN-WALH` | With the segment number and the store key, log record `head_check` |
 | `SEED_FILE` | `GLNFILE-` | `CURRENT`, manifest header, object seed, value pages, large values, dictionaries |
 
 **Limits.**
@@ -64,12 +63,12 @@ A name with a number has exactly 16 lowercase hexadecimal digits, written `{n}` 
 | `RESERVE` | Zeros that hold disk space for recovery on a full disk. Its content is never read and its size has no meaning. It may be absent |
 | `lost/` | Files set aside, never read as data and never deleted by the engine |
 
-- **`lost/`** holds tables the manifest does not list (`{n}.gtb`), damaged segments (`{n}.log`) and files that repair replaced (also `MANIFEST-{n}`). If a name is taken, `.1`, `.2` and so on is added. An unlisted table that `lost/` already holds, equal but for its `object_id`, nonce and checksums, is deleted instead.
+- **`lost/`** holds tables the manifest does not list (`{n}.gtb`), damaged segments and segments of another store (`{n}.log`), and files that repair replaced (also `MANIFEST-{n}`). If a name is taken, `.1`, `.2` and so on is added. An unlisted table that `lost/` already holds, equal but for its `object_id`, nonce and checksums, is deleted instead. So is another store's segment that `lost/` already holds byte for byte.
 - **`lost/{w}.repair-floor`** is an empty marker that repair writes before it commits, when segment `w`, the new log floor, has a link to the old log that a reader could follow. Only a repair that rebuilds the manifest uses it: it must not replay across the link into segment `w`. A marker is ignored while a live manifest has a log floor below `w`.
 - **Leftovers of a crash**: `CURRENT.tmp`, `RESERVE.tmp`, `LOST.tmp`, `wal/{n}.seal`. A reader ignores them; a writer removes them at open.
-- **No `CURRENT`**: the directory is a new store, unless it holds a table or a segment with a record. Then it is `Corruption`.
+- **No `CURRENT`**: the directory is a new store, unless it holds a table or a segment longer than its 64-byte header. Then the store has lost its `CURRENT`: an open returns `Corruption` and deletes nothing, whether or not a record in the segment verifies. This works because a writer appends no record before its first `CURRENT` is durable. A newer segment or manifest is refused with `UnsupportedVersion` before anything is deleted; with no manifest, a segment's records are judged by the key in its own header.
 - **No `LOCK`**: an open for writing creates it. A read-only open does not, and returns `InvalidArgument`.
-- **A manifest that `CURRENT` does not name**: its content is never used. With no `CURRENT`, and in repair, it is read only to refuse a newer version with `UnsupportedVersion`.
+- **A manifest that `CURRENT` does not name**: its content is never used. An open for writing deletes it. With no `CURRENT`, and in repair, it is first read to refuse a newer version with `UnsupportedVersion`; an open with no `CURRENT` leaves one it could not read in place.
 - **Any other name** is ignored and left in place.
 
 ## 3. `CURRENT` and the manifest
@@ -123,7 +122,7 @@ An **edit** is a list of fields that fills the payload exactly. It applies as a 
 | 3 | `LastSeq` | `u64`: the last sequence number given to an operation below the log floor, or a later one |
 | 4 | — | An old table format. Never written; `Corruption` |
 | 5 | `RemoveTable` | `u8` level, `u64` number |
-| 6 | `Identity` | `[16]` `store_uuid`, `u32` `origin_shard`, `u32` 0, `u64` writer epoch (written as 0) |
+| 6 | `Identity` | `[16]` `store_uuid` (its first 8 bytes are the log's [store key](#41-segment-header)), `u32` `origin_shard`, `u32` 0, `u64` writer epoch (written as 0) |
 | 7 | `AddTable` | A table without range tombstones, below |
 | 8 | `AddTableRd` | A table with range tombstones: tag 7's fields, then five more |
 
@@ -191,9 +190,9 @@ A writer never appends to a manifest it recovered: each open for writing starts 
 | 0x30 | 8 | `store_key` | The store's key, below |
 | 0x38 | 8 | checksum | `H(bytes 0x00..0x38, SEED_WAL)` |
 
-**Store key.** `store_key = H(store_uuid, SEED_WAL_STORE)`, over the 16 bytes of the `store_uuid` in the manifest's `Identity`. It also seeds the checksums of every record ([4.2](#42-record)). The header's own checksum does not depend on it, so a header can be checked before the key is known. A valid header with another key belongs to another store ([4.4](#44-reading-the-log)).
+**Store key.** `store_key` is the first 8 bytes of the store's `store_uuid`, read as a little-endian `u64`; so 0x30 holds those 8 bytes unchanged. Every segment of a store carries the same key. It also seeds the checksums of every record ([4.2](#42-record)). The header's own checksum does not depend on it, so a header can be checked before the key is known. A header that verifies but has another key is another store's.
 
-Without a manifest, the key comes from the `store_uuid` in the table footers or, if there is no table, from the segment headers. If they name several stores, repair keeps the one named most often, and leaves out and reports the files of the others.
+A reader takes the key from the `store_uuid` in the manifest's `Identity`, never from the segment it is judging. Without a manifest, the key can be learned from the `store_uuid` in a table's footer or, if there is no table, from a segment header. A repair that rebuilds the manifest and finds no table keeps the segments' key as the first 8 bytes of the `store_uuid` it writes, and draws the other 8 anew. How repair chooses when the files name several stores is not part of the format.
 
 In segment `F`, the log floor, `prev`, `prev_end` and `first_seq` need not match any other segment. Repair can write a `prev_end` past the end of `prev` on purpose, so that nothing replays across the link.
 
@@ -201,7 +200,7 @@ A header with version 1 and a right checksum is from before 1.0 and is refused w
 
 ### 4.2 Record
 
-Records follow the header back to back, with no padding. `N` is the segment's number, **taken from the file name**, and `store_key` is the key of the store being read, not the one in the segment's header. So a record can be judged even if that header is bad, and a copy of another store's or another segment's record does not verify. Only a copy of a record of this same segment does, for example inside a value written to it.
+Records follow the header back to back, with no padding. `N` is the segment's number, **taken from the file name**, and `store_key` is the key of the store being read, not the one in the segment's header. So a record can be judged even if that header is bad or names another store, and a copy of another store's or another segment's record does not verify. Only a copy of a record of this same segment does, or one made with this store's key, for example inside a value written to the segment.
 
 | Offset | Size | Field | Rule |
 |---|---|---|---|
@@ -241,23 +240,29 @@ A `u32` operation count (at most 1,048,576), then the operations. They fill the 
 
 ### 4.4 Reading the log
 
-The floor `F` is the manifest's `LogNumber`. A segment is **usable** if its header is valid and holds the key of the manifest's `store_uuid`.
+The floor `F` is the manifest's `LogNumber`. The store key comes from the manifest's `store_uuid`, and every record is judged with it. A segment is **usable** if its header keeps every rule of [4.1](#41-segment-header) and it holds that key. A store with no `CURRENT` has no log to read: see [section 2](#2-the-store-directory).
 
 1. **Find the tail:** the highest-numbered usable segment, at or above `F`.
-2. **Walk back** along `prev` until segment `F`. (If `F` is 0, until `prev` is 0.) Each `prev` must be lower than the segment that names it, at or above `F`, present and usable. Otherwise the store is `Corruption`; if the only fault is the key, the error says so. Do not follow the `prev` of segment `F`. The segments found are the **chain**.
+2. **Walk back** along `prev` until segment `F`. (If `F` is 0, until `prev` is 0.) Each `prev` must be lower than the segment that names it, at or above `F`, present and usable. Otherwise the store is `Corruption`, also when the segment is another store's. Do not follow the `prev` of segment `F`. The segments found are the **chain**.
 3. **Read forward** from the oldest. Every segment but the tail must hold good records from offset 64 to exactly the `prev_end` in the next segment's header, and the next segment's `first_seq` must be the next sequence number. Otherwise the store is `Corruption`.
 4. **In the tail**, read good records up to the first bad one or the end of the file. What follows is not part of the log.
 5. **Compare with the manifest.** The log must reach `LastSeq`: the last sequence number before the end of the log (the tail's `first_seq` − 1 if the tail has no record) is not below it. If `F` is not 0, segment `F` must exist and be usable; otherwise the store is `Corruption`, with or without `paranoid_checks`. If `F` is 0 and there is no usable segment, some listed table must hold `LastSeq`, unless it is 0. Otherwise the store is `Corruption`.
 
-**Newer records.** Where steps 3 and 4 stop at a bad record, first look at that record and through what follows it (in step 3, up to `prev_end`) for an authentic record with an unknown value ([7.2](#72-newer-or-damaged)). If the bad record's header verifies, what follows starts at the end it gives, otherwise at the next byte. If there is such a record, refuse with `UnsupportedVersion`. Do the same in every segment off the chain, also below `F`.
+**Newer versions.** A segment header with a right magic and checksum and an unknown version or flag is `UnsupportedVersion` whatever its key, on the chain or off it. For records: where steps 3 and 4 stop at a bad record, first look at that record and through what follows it (in step 3, up to `prev_end`) for an authentic record with an unknown value ([7.2](#72-newer-or-damaged)). If the bad record's header verifies, what follows starts at the end it gives, otherwise at the next byte. If there is such a record, refuse with `UnsupportedVersion`. Do the same in every segment off the chain, also below `F`. A newer record of another store does not verify with this store's key, so it is not found and refuses nothing.
 
 **Torn or damaged.** A write cut off by a crash also leaves a bad record in the tail. A bad record at offset `D` is proven **damaged** if some record `V` later in the segment verifies on its own (`head_check` and checksum; its link cannot be checked), has the version, kind and flags above, has a `seq` not below the one expected at `D`, and has `D < synced_end ≤` its own offset. The bad record had then been synced. If the header at `D` verifies, `V` lies at or after the end it gives.
 
-A segment off the chain whose header is bad is damaged if it holds a record that verifies on its own. This covers segments above the tail, below it, and below `F`. On the chain a bad header is always `Corruption`.
+A segment off the chain that is not usable is damaged if it holds a record that verifies on its own with the store's key, has the version, kind and flags above, has a `seq` from 1 to `MAX_SEQ`, and has `64 ≤ synced_end ≤` its own offset. That is so even if its header names another store: the records decide whose it is. This covers segments above the tail, below it, and below `F`. Where the chain needs a segment, one that is not usable is always `Corruption`.
 
 With `paranoid_checks` (the default), damage fails the open with `Corruption`. Without it, an open for writing copies the damaged segment to `lost/`, and if the segment is the tail, the log ends at `D`.
 
-**Off the chain.** No other segment is read as data, whether it is unlinked, below `F` or from another store. An open for writing deletes them after it has switched to its new manifest, except one it could not read, which it leaves in place.
+**Off the chain.** No other segment is read as data, whether it is unlinked, below `F` or from another store. After an open for writing has switched to its new manifest, it clears them:
+
+- **Another store's segment** (its header verifies with another key, and it holds no such record of this store) is moved to `lost/`, never deleted while it is the only copy.
+- **A segment it could not read**, if that did not already fail the open, stays in place, and so does every segment below it that would be deleted.
+- **Every other one** is deleted, a damaged one after its copy in `lost/` is durable.
+
+So a reader can find such segments in `wal/` at any time, and must ignore them.
 
 A writer never appends to a segment it recovered. It writes the good part to a new file, syncs that and renames it over the segment, then starts a new segment that links to it.
 
@@ -647,22 +652,24 @@ These never change in any 1.x release, whatever the version field says. An older
 | `CURRENT` | — | The form of the lines before the last | — | The last line is 16 lowercase hexadecimal digits and `\n`: `H(everything before it, SEED_FILE)`. The text before it ends in `\n` |
 | Manifest header | 0x00, 8 bytes | 0x08, `u32` | 0x0C required, 0x20 optional, `u32` each | 0x38: `H(0x00..0x38, SEED_FILE)` |
 | Manifest record | — | Type at 0x04, `u8` | Edit tags | The 32-byte frame of [3.3](#33-manifest-record): `len`, `hcheck` and `pcheck`, seeded by the header's nonce at 0x18 |
-| Segment header | 0x00, 8 bytes | 0x08, `u32` | 0x0C flags | 0x38: `H(0x00..0x38, SEED_WAL)` |
+| Segment header | 0x00, 8 bytes | 0x08, `u32` | 0x0C flags, `u32` | 0x38: `H(0x00..0x38, SEED_WAL)`, without the store key |
 | Log record | — | 0x04, `u8` | 0x05 kind, 0x06 flags; operation and keyspace in the body | The 32-byte frame of [4.2](#42-record), with `body_len` at 0x00, `head_check` at 0x14 and the checksum at 0x18, their seeds with the segment number and the store key, and the link rule |
 | Table footer | 0x00, 8 bytes | 0x08, `u32` | 0x0C flags, 0xF1 `codec_mask`, 0xFF5 codec | The page trailer, and the identity at 0x10 to 0x34 that seeds it |
 | Table page with a trailer | — | 0x00 layout (key and index pages) | 0x02 flags and 0xFF5 codec (key and index pages) | The trailer of [5.1](#51-page-trailer-and-object-seed), its page types, and the object seed |
+
+The fields of the segment header from 0x10 to 0x38, `store_key` among them, are defined by version 2 with flags 0. A later version may change them, so a reader checks the version and flags before it looks at the key.
 
 Also frozen:
 
 - the start of a log record's body: the `u32` operation count, and for each operation its `u8` operation and varint keyspace. `body_len` may be any `u32` in a later version;
 - the 4,096-byte page, and the footer as the last page;
-- the hash seeds of [section 1](#1-conventions), and the rule that makes the store key from `store_uuid`;
+- the hash seeds of [section 1](#1-conventions), and the store key: the first 8 bytes of `store_uuid`;
 - the file names `CURRENT`, `MANIFEST-{n}`, `{n}.gtb`, `wal/{n}.log`, `LOCK` and `lost/`;
 - the meaning of every value defined in this file. A value is never reused for something else.
 
 ### 7.2 Newer or damaged
 
-A reader first checks that the bytes are **authentic**: the magic and every checksum over the field verify. For the log record where reading stops, that is `head_check`, checksum and link. For a record found after it, or in a segment whose header is bad, the link cannot be checked and is not needed. Bytes inside a verified record's body are never judged as a record.
+A reader first checks that the bytes are **authentic**: the magic and every checksum over the field verify. For the log record where reading stops, that is `head_check`, checksum and link. For a record found after it, or in a segment that is not usable, the link cannot be checked and is not needed. Bytes inside a verified record's body are never judged as a record.
 
 - **Not authentic:** `Corruption`, or a torn tail where sections 3.4 and 4.4 allow one.
 - **Authentic, with an unknown value in a field listed in the table below:** `UnsupportedVersion`, with the path, what was found and what the build supports. It is never a torn tail and never garbage.
@@ -674,8 +681,8 @@ A reader first checks that the bytes are **authentic**: the magic and every chec
 |---|---|
 | `CURRENT` | The form of the lines before the last |
 | Manifest | Version, a required feature bit, record type, edit tag. An unknown **optional** feature bit is not an error: the reader goes on ([7.4](#74-adding-a-feature)) |
-| Log segment | Version, flags. Also in a segment below the log floor |
-| Log record | Version, kind, flags, operation, a keyspace other than 0 |
+| Log segment | Version, flags. Whatever the store key, and also in a segment below the log floor. Version 1 is the exception ([4.1](#41-segment-header)) |
+| Log record | Version, kind, flags, operation, a keyspace other than 0. Only in a record that verifies with this store's key |
 | Table | Footer version, flags and `codec_mask` bits; key and index page layout and flags; a trailer codec above 1 on a footer, key or index page |
 
 - **Open** fails and changes nothing on disk. It does not read key pages, so a newer key page is found by the get, scan, compaction, verify or repair that reads it.
@@ -758,7 +765,7 @@ Reads stop at the first source with an answer, newest first. That is right as lo
 - So the manifest is always in one of two states: the table is not listed and its segments are above the floor, or the table is listed and they are below it. Every operation in the log from the floor up has a higher sequence number than every operation that went into a listed table.
 - A flush that crashed before its edit leaves a table no manifest lists. Open moves it to `lost/` and replays its segments.
 - Recovery follows the same rule (`Db::recover`). It replays into empty memtables and may write tables, but only the new manifest lists them, together with the new floor. Until `CURRENT` names that manifest, the old manifest and tables are in place, and so is every good record of the log. Recovery may already have cut the tail to its good records and added an empty segment that links to it. The next open reads the same operations.
-- A segment below the floor that a crash left behind is never replayed. Open reads it only to look for a newer version or damage, then deletes it.
+- A segment below the floor that a crash left behind is never replayed. Open reads it only to look for a newer version, damage or another store's key, then clears it as [4.4](#44-reading-the-log) says.
 
 Replay thus always starts from the floor and always runs over the whole rest of the log. It never adds an old operation without the newer ones that hide it.
 
