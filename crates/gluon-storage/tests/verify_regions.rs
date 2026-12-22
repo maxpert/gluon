@@ -7,15 +7,16 @@
 //!   tables, every one reported; `problems_total` past the 1,000 cap.
 //! - **Test 4:** semantic edits with valid checksums: a key page resealed
 //!   after a structural edit (`Structure`), two key pages swapped and
-//!   resealed (`Structure` or `Order`), a forged manifest whose bounds or
-//!   entry count are not the table's (`Bounds`), and a forged manifest that
-//!   puts an L0 table in L1 between two tables whose keys it overlaps
-//!   (`LevelOverlap`).
+//!   resealed (`Structure` or `Order`), and a footer that is not its
+//!   manifest record's (`Bounds`).
+//! - **Slice RPR-1:** a forged manifest whose bounds or entry count are not
+//!   the table's, or that puts an L0 table in L1 between two tables whose
+//!   keys it overlaps, is refused at open. No forged record can reach
+//!   verify's `LevelOverlap` any more.
 //!
 //! Open refuses a manifest whose L1+ bounds overlap (`check_version`), and
 //! refuses a missing or short table (it reads every table's tail), so the
-//! `LevelOverlap` test overlaps the tables' real key ranges under disjoint
-//! manifest bounds, and the missing and truncated tables go after open.
+//! missing and truncated tables go after open, as does the footer.
 
 mod audit_util;
 mod verify_util;
@@ -313,26 +314,55 @@ fn plain_deep(st: &gluon_storage::manifest::VersionState) -> (usize, usize) {
         .expect("test bug: no L1+ table without range tombstones")
 }
 
-/// Test 4: the manifest records one more entry than the table holds:
-/// `Bounds`, for that table only.
+/// Slice RPR-1: the load compares a table's record with its footer, so a
+/// store with a forged one does not open.
+#[track_caller]
+fn assert_refused(fs: &gluon_storage::fs::SimFs, what: &str) {
+    let r = verify_util::open(fs, opts());
+    assert!(
+        matches!(r, Err(gluon_storage::Error::Corruption(_))),
+        "{what}: {:?}",
+        r.map(drop)
+    );
+}
+
+/// Test 4: a table's footer, rewritten under the open store, has a higher
+/// `max_seq` than the manifest records: `Bounds`, for that table only.
+/// Before slice RPR-1 the manifest was forged, with one more entry.
 #[test]
-fn manifest_entry_count_is_bounds() {
+fn footer_max_seq_past_the_record_is_bounds() {
+    let fs = fresh();
+    let ts = sim_tables(&fs);
+    let t = table_where(&ts, "L1+, no range deletes", |t| {
+        t.level > 0 && t.footer.rd.is_none()
+    });
+    let db = open_rw(&fs);
+    let mut b = t.bytes.clone();
+    let at = b.len() - PAGE_SIZE;
+    let footer = &mut b[at..];
+    footer[0x90..0x98].copy_from_slice(&(t.footer.max_seq + 1).to_le_bytes());
+    reseal(footer, t.identity().seed());
+    rewrite(&fs, &t.path, &b);
+    let r = verify(&db);
+    assert_semantic(&r, &t.name, &[ProblemKind::Bounds], "footer max_seq + 1");
+}
+
+/// The manifest records one more entry than the table holds.
+#[test]
+fn manifest_entry_count_is_refused_at_open() {
     let fs = fresh();
     let a = arc(&fs);
     let mut st = state(&a, dir());
     let (l, i) = plain_deep(&st);
     st.levels[l][i].entries += 1;
-    let name = verify_util::table_name(st.levels[l][i].number);
     install_manifest(&a, dir(), st);
-    let db = open_rw(&fs);
-    let r = verify(&db);
-    assert_semantic(&r, &name, &[ProblemKind::Bounds], "manifest entries + 1");
+    assert_refused(&fs, "manifest entries + 1");
 }
 
-/// Test 4: the manifest's smallest key is below the table's first key
-/// (still clear of the table before it): `Bounds`, for that table only.
+/// The manifest's smallest key is below the table's first key (still clear
+/// of the table before it).
 #[test]
-fn manifest_smallest_is_bounds() {
+fn manifest_smallest_is_refused_at_open() {
     let fs = fresh();
     let a = arc(&fs);
     let mut st = state(&a, dir());
@@ -347,24 +377,16 @@ fn manifest_smallest_is_bounds() {
     };
     assert!(lower < st.levels[l][i].smallest, "test bug: not lower");
     st.levels[l][i].smallest = lower;
-    let name = verify_util::table_name(st.levels[l][i].number);
     install_manifest(&a, dir(), st);
-    let db = open_rw(&fs);
-    let r = verify(&db);
-    assert_semantic(
-        &r,
-        &name,
-        &[ProblemKind::Bounds],
-        "manifest smallest lowered",
-    );
+    assert_refused(&fs, "manifest smallest lowered");
 }
 
 /// Test 4: a forged manifest moves the L0 table without range tombstones
 /// (keys 4,000..4,400) into the deepest level, between two tables, under
 /// manifest bounds that fit the gap; its real keys overlap a neighbour's.
-/// `LevelOverlap` (on the tables' real bounds), and `Bounds` for it.
+/// Before slice RPR-1 it opened, and verify reported `LevelOverlap`.
 #[test]
-fn forged_level_overlap_is_level_overlap() {
+fn forged_level_overlap_is_refused_at_open() {
     let fs = fresh();
     let a = arc(&fs);
     let mut st = state(&a, dir());
@@ -390,26 +412,7 @@ fn forged_level_overlap_is_level_overlap() {
     }
     m.smallest = lo;
     m.largest = hi;
-    let name = verify_util::table_name(m.number);
     level.insert(k + 1, m);
     install_manifest(&a, dir(), st);
-    let db = open_rw(&fs);
-    let r = verify(&db);
-    assert!(
-        r.problems
-            .iter()
-            .any(|p| p.kind == ProblemKind::LevelOverlap),
-        "no LevelOverlap for {name} moved into L{deep}; {}",
-        show(&r)
-    );
-    assert!(
-        of(&r, &name).iter().any(|p| p.kind == ProblemKind::Bounds),
-        "no Bounds for {name}; {}",
-        show(&r)
-    );
-    assert!(
-        r.problems.iter().all(|p| p.kind != ProblemKind::Checksum),
-        "no checksum is wrong; {}",
-        show(&r)
-    );
+    assert_refused(&fs, &format!("an L0 table moved into L{deep}"));
 }

@@ -130,8 +130,9 @@ read /db/0000000000000007.gtb 8192 8192
 read /db/0000000000000007.gtb 4096 8192
 append /db/MANIFEST-0000000000000002 143
 sync /db/MANIFEST-0000000000000002
-remove /db/0000000000000006.gtb
 remove /db/0000000000000004.gtb
+sync_dir /db
+remove /db/0000000000000006.gtb
 sync_dir /db
 append /db/wal/0000000000000005.log 79
 append /db/wal/0000000000000005.log 79
@@ -266,7 +267,9 @@ read /db/000000000000000c.gtb 8192 8192
 read /db/000000000000000c.gtb 4096 8192
 append /db/MANIFEST-0000000000000002 153
 sync /db/MANIFEST-0000000000000002
-remove /db/000000000000000b.gtb
-remove /db/0000000000000009.gtb
 remove /db/0000000000000007.gtb
+sync_dir /db
+remove /db/0000000000000009.gtb
+sync_dir /db
+remove /db/000000000000000b.gtb
 sync_dir /db

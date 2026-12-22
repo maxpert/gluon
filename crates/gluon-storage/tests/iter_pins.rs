@@ -9,11 +9,13 @@
 //!   returns, its inputs stay; `Db::compact` returns while it lives; the
 //!   drop and one background step, or `close`, delete them.
 //! - **Order** ([`purge_order`]): each deferred input's `remove` after the
-//!   synced manifest edit that drops it; one `sync_dir` right after the
-//!   purge's removes.
+//!   synced manifest edit that drops it; oldest data first, one `sync_dir`
+//!   right after each of the purge's removes (slice RPR-1; before, one after
+//!   them all).
 //! - **No pin, no change** ([`no_pin_trace_is_unchanged`]): the `Fs` op
 //!   sequence of a fixed flush-and-compaction script equals the trace
-//!   recorded on `main` (`iter_util/nopin_trace_*.txt`; re-record with
+//!   recorded on `main`, its input deletes in slice RPR-1's order
+//!   (`iter_util/nopin_trace_*.txt`; re-record with
 //!   `GLUON_ITER_RECORD_TRACE=1`, only on `main`).
 //! - **Recovery**: deferred inputs at `Drop` without `close`, on a store
 //!   poisoned while they are deferred, and across a manifest roll; the next
@@ -346,23 +348,27 @@ fn purge_order(mode: Background, kind: PinKind) {
             );
             removes.push(rm);
         }
-        removes.sort_unstable();
-        let (first, last) = (removes[0], *removes.last().unwrap());
-        for op in &ops[first..=last] {
+        // Slice RPR-1: oldest data first (round 0's table, then round 1's), a
+        // `sync_dir` after each, and nothing else in between.
+        assert!(
+            removes.windows(2).all(|w| w[0] < w[1]),
+            "{ctx}: inputs {inputs:x?} removed at {removes:?}, not oldest first"
+        );
+        let dir = Path::new(DIR);
+        let last = *removes.last().unwrap();
+        for (i, op) in ops.iter().enumerate().take(last + 2).skip(removes[0]) {
             assert!(
-                matches!(op, Op::Remove(p) if number_of(p).is_some_and(|n| set.contains(&n))),
+                removes.contains(&i) != matches!(op, Op::SyncDir(p) if p == dir),
                 "{ctx}: the purge's removes are interleaved with {op:?}"
             );
+            assert!(
+                !removes.contains(&i) || matches!(ops.get(i + 1), Some(Op::SyncDir(p)) if p == dir),
+                "{ctx}: no sync_dir after {op:?}"
+            );
         }
-        let dir = Path::new(DIR);
-        assert!(
-            matches!(ops.get(last + 1), Some(Op::SyncDir(p)) if p == dir),
-            "{ctx}: the purge's removes are not followed by one sync_dir: next {:?}",
-            ops.get(last + 1)
-        );
         assert!(
             !matches!(ops.get(last + 2), Some(Op::SyncDir(p)) if p == dir),
-            "{ctx}: more than one sync_dir after the purge's removes"
+            "{ctx}: more than one sync_dir after the purge's last remove"
         );
     })
 }
