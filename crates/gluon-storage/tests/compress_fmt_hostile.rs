@@ -175,6 +175,8 @@ fn fs_with(
 /// F1 (green guard): on a page that is not a key page (a filter page, an
 /// index page, the footer) codec and `dict` stay 0: a table with either
 /// byte set on one of them, resealed, fails to open with `Corruption`.
+/// Slice FMT-A: codec 2, which no page has, is `UnsupportedVersion` on an
+/// index page or the footer.
 #[test]
 fn f1_non_key_pages_have_codec_and_dict_0() {
     use gluon_storage::table2::{MemSink, Table2, Table2Builder, Table2Options, parse_footer};
@@ -209,10 +211,12 @@ fn f1_non_key_pages_have_codec_and_dict_0() {
             let (fs, path) = fs_with(&t);
             let r = no_panic(|| Table2::open(&fs, &path, n, ID).map(|_| ()))
                 .unwrap_or_else(|p| panic!("{what}: open panicked: {p}"));
-            assert!(
-                matches!(r, Err(Error::Corruption(_))),
-                "{what} page {p}: byte {at:#x} = {v}: {r:?}"
-            );
+            let newer = (at, v) == (T_CODEC, 2) && what != "filter";
+            let what = format!("{what} page {p}: byte {at:#x} = {v}");
+            match r {
+                Err(e) => compress_page_util::fmta_util::check_refusal(&e, newer, &what),
+                Ok(()) => panic!("{what}: accepted"),
+            }
         }
     }
     drop(meta);

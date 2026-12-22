@@ -808,6 +808,24 @@ fn is_corruption(r: &gluon_storage::Result<VersionState>) -> bool {
 }
 
 /// Recovery fails with `Corruption` and leaves every file as it was.
+/// Slice FMT-A: `fs` is refused as another build's, naming its manifest, and
+/// recovery changes nothing.
+fn expect_unsupported_untouched(fs: &SimFs, ctx: &str) {
+    let before = dir_image(fs);
+    match recover_fs(fs) {
+        Err(Error::UnsupportedVersion { path, .. }) => assert!(
+            path.ends_with("MANIFEST-0000000000000009"),
+            "{ctx}: names {}",
+            path.display()
+        ),
+        r => panic!("{ctx}: expected UnsupportedVersion, got {r:?}"),
+    }
+    assert!(
+        dir_image(fs) == before,
+        "{ctx}: recovery changed the directory"
+    );
+}
+
 fn expect_corruption_untouched(fs: &SimFs, ctx: &str) {
     let before = dir_image(fs);
     let r = recover_fs(fs);
@@ -2067,8 +2085,10 @@ fn current_naming_a_missing_manifest_is_corruption() {
     expect_corruption_untouched(&fs, "CURRENT names a missing manifest");
 }
 
+/// A wrong magic is corruption; an unknown version is another build's (slice
+/// FMT-A).
 #[test]
-fn header_with_valid_checksum_but_bad_fields_is_corruption() {
+fn header_with_valid_checksum_but_bad_magic_or_version_is_refused() {
     let payloads = vec![
         (1, payload(&golden_snapshot().snapshot_tags())),
         (1, payload(&[LogNumber(10)])),
@@ -2082,8 +2102,13 @@ fn header_with_valid_checksum_but_bad_fields_is_corruption() {
         // Records hashed with this header's own nonce, so only the header
         // field is wrong.
         let m = manifest_with_header(h.clone(), &payloads);
-        expect_corruption_untouched(&build_store(9, &m.bytes), &format!("header {what}"));
-        expect_corruption_untouched(&build_store(9, &h), &format!("header-only {what}"));
+        let refused = if what == "magic" {
+            expect_corruption_untouched
+        } else {
+            expect_unsupported_untouched
+        };
+        refused(&build_store(9, &m.bytes), &format!("header {what}"));
+        refused(&build_store(9, &h), &format!("header-only {what}"));
     }
 }
 
@@ -2117,9 +2142,11 @@ fn with_bad_record(bad: Vec<u8>, last: bool) -> SimFs {
     build_store(9, &m.bytes)
 }
 
+/// Slice FMT-A: an unknown tag in an authentic record is another build's.
 #[test]
-fn unknown_edit_tag_is_corruption() {
-    // Slice 039: tags 6 and 7 are now known (`Identity`, `AddTable2`).
+fn unknown_edit_tag_is_unsupported() {
+    // Slice 039: tags 6 and 7 are now known (`Identity`, `AddTable2`), and
+    // 8 (`AddTable3`): a malformed one is corruption.
     for tag in [0u8, 8, 0x80, 0xFF] {
         let mut alone = vec![tag];
         alone.extend_from_slice(&[0; 8]);
@@ -2129,10 +2156,12 @@ fn unknown_edit_tag_is_corruption() {
         for (what, p) in [("alone", alone), ("after valid tags", after_valid)] {
             for last in [false, true] {
                 let fs = with_bad_record(p.clone(), last);
-                expect_corruption_untouched(
-                    &fs,
-                    &format!("tag {tag} {what}, final record: {last}"),
-                );
+                let refused = if tag == 8 {
+                    expect_corruption_untouched
+                } else {
+                    expect_unsupported_untouched
+                };
+                refused(&fs, &format!("tag {tag} {what}, final record: {last}"));
             }
         }
     }

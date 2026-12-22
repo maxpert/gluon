@@ -1570,11 +1570,12 @@ fn any_nonce_value_is_accepted() {
     }
 }
 
-/// Header bytes 0x20..0x38 stay zero (decision 7 with decision 2).
+/// Header bytes 0x24..0x38 stay zero (decision 7 with decision 2). Slice
+/// FMT-A: 0x20..0x24 are bits a reader may ignore.
 #[test]
 fn header_bytes_after_the_nonce_must_be_zero() {
     let p = vec![payload(&base_snapshot())];
-    for at in 0x20..0x38 {
+    for at in 0x24..0x38 {
         for v in [0x01u8, 0x80, 0xFF] {
             let mut body = header_body(9, NONCE);
             body[at] = v;

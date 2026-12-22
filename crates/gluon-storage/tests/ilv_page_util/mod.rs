@@ -25,6 +25,10 @@
 
 #![allow(dead_code, unused_imports)]
 
+/// Slice FMT-A: which of the two refusals a sealed page gets.
+#[path = "../fmta_util/mod.rs"]
+pub mod fmta_util;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub use gluon_simd::{Kernels, SimdLevel};
@@ -729,7 +733,8 @@ pub fn no_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 
 /// Every parser's verdict on `page` at `page_no`: `parse_key_page`, and at
 /// every level `validate_key_page` and `KeyPageView::parse_with_kernels`.
-/// They must agree, a rejection must be `Corruption`, and none may panic.
+/// They must agree, a rejection must be `Corruption` (for a
+/// newer build's page `UnsupportedVersion`, slice FMT-A), and none may panic.
 /// Returns whether the page is accepted and the first rejection.
 pub fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> (bool, String) {
     let mut verdicts: Vec<(String, Result<(), Error>)> = Vec::new();
@@ -745,12 +750,10 @@ pub fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> (b
             .unwrap_or_else(|p| panic!("{what}: KeyPageView at {lv} panicked: {p}"));
         verdicts.push((format!("KeyPageView at {lv}"), r));
     }
+    let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, 1);
     for (who, r) in &verdicts {
         if let Err(e) = r {
-            assert!(
-                matches!(e, Error::Corruption(_)),
-                "{what}: {who}: a rejection that is not Corruption: {e:?}"
-            );
+            fmta_util::check_refusal(e, newer, &format!("{what}: {who}"));
         }
     }
     let ok0 = verdicts[0].1.is_ok();
@@ -776,7 +779,7 @@ pub fn accept(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) {
     assert!(ok, "{what}: a valid page is rejected: {why}");
 }
 
-/// `page` is rejected, with `Corruption`, by every parser at every level.
+/// `page` is rejected, with the error [`judge`] wants, by every parser at every level.
 #[track_caller]
 pub fn reject(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) {
     let (ok, _) = judge(page, page_no, ctx, what);
@@ -798,10 +801,8 @@ pub fn judge_index(
         let r = no_panic(|| testing::test_check(page, page_no, ctx, Some(level), k, false))
             .unwrap_or_else(|p| panic!("{what}: index check at {lv} panicked: {p}"));
         if let Err(e) = &r {
-            assert!(
-                matches!(e, Error::Corruption(_)),
-                "{what}: index check at {lv}: not Corruption: {e:?}"
-            );
+            let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, 2);
+            fmta_util::check_refusal(e, newer, &format!("{what}: index check at {lv}"));
         }
         match first {
             None => first = Some(r.is_ok()),

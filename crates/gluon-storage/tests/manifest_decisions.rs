@@ -292,6 +292,24 @@ fn recover_fs(fs: &SimFs) -> gluon_storage::Result<VersionState> {
     recover(&dynfs(fs), dir())
 }
 
+/// Slice FMT-A: `fs` is refused as another build's, naming its manifest, and
+/// recovery changes nothing.
+fn expect_unsupported_untouched(fs: &SimFs, ctx: &str) {
+    let before = dir_image(fs);
+    match recover_fs(fs) {
+        Err(Error::UnsupportedVersion { path, .. }) => assert!(
+            path.ends_with("MANIFEST-0000000000000009"),
+            "{ctx}: names {}",
+            path.display()
+        ),
+        r => panic!("{ctx}: expected UnsupportedVersion, got {r:?}"),
+    }
+    assert!(
+        dir_image(fs) == before,
+        "{ctx}: recovery changed the directory"
+    );
+}
+
 fn expect_corruption_untouched(fs: &SimFs, ctx: &str) {
     let before = dir_image(fs);
     let r = recover_fs(fs);
@@ -348,20 +366,22 @@ fn base_snapshot() -> Vec<Tag> {
 // Decision 2: strict header.
 // ---------------------------------------------------------------------------
 
+/// Slice FMT-A: the flags are feature bits a reader must understand.
 #[test]
-fn header_nonzero_flags_is_corruption() {
+fn header_nonzero_flags_is_unsupported() {
     for flags in [1u32, 0x8000_0000, u32::MAX] {
         let mut body = header_body(9, NONCE);
         body[12..16].copy_from_slice(&flags.to_le_bytes());
         let (m, _) = manifest_with_header(header_from(body), &[base_snapshot()]);
-        expect_corruption_untouched(&build_store(9, &m), &format!("flags {flags:#x}"));
+        expect_unsupported_untouched(&build_store(9, &m), &format!("flags {flags:#x}"));
     }
 }
 
-/// Bytes 0x20..0x38 (after the nonce at 0x18) must be zero.
+/// Bytes 0x24..0x38 must be zero. Slice FMT-A: 0x20..0x24 are bits a reader
+/// may ignore (`unsupported_version.rs`).
 #[test]
 fn header_nonzero_reserved_byte_is_corruption() {
-    for at in 0x20..0x38 {
+    for at in 0x24..0x38 {
         for v in [0x01u8, 0x80, 0xFF] {
             let mut body = header_body(9, NONCE);
             body[at] = v;

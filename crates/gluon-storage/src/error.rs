@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 
 /// Result type used throughout the engine.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -31,6 +32,20 @@ pub enum Error {
     /// budget allows (e.g. `Db::iter` once reader-held bytes reach the
     /// memtables share).
     OverBudget(String),
+    /// Slice FMT-A: a file holds a format version, feature bit, kind or op
+    /// this build does not know, in bytes whose magic and checksums verify:
+    /// a newer build wrote it. The store is not damaged, and nothing on
+    /// disk was changed: open it with a newer build.
+    UnsupportedVersion {
+        /// The file.
+        path: PathBuf,
+        /// The field, for example `WAL record version`.
+        what: &'static str,
+        /// The value read.
+        found: u64,
+        /// The newest value this build knows (for flags, the known bits).
+        supported: u64,
+    },
 }
 
 impl Error {
@@ -50,6 +65,17 @@ impl fmt::Display for Error {
             Error::Busy(m) => write!(f, "store busy: {m}"),
             Error::NoSpace(e) => write!(f, "no space left on the device: {e}"),
             Error::ReadOnly => write!(f, "the store was opened read-only"),
+            Error::UnsupportedVersion {
+                path,
+                what,
+                found,
+                supported,
+            } => write!(
+                f,
+                "{}: unsupported {what} {found:#x} (this build knows {supported:#x}): written by \
+                 a newer build; the store is unchanged",
+                path.display()
+            ),
         }
     }
 }

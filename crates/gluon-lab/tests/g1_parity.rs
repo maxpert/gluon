@@ -37,6 +37,9 @@ mod groups_util;
 #[path = "../../gluon-storage/tests/g1_util/walk.rs"]
 mod g1_walk;
 
+#[path = "../../gluon-storage/tests/fmta_util/mod.rs"]
+mod fmta_util;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use gluon_lab::groups::TieMinFill;
@@ -225,7 +228,9 @@ fn verdicts(c: &Case, full: bool) -> (Result<(), Error>, Result<(), Error>) {
 }
 
 /// The lab's and G1's verdicts on `c` agree: both accept (and read the same
-/// entries) or both reject with `Corruption`.
+/// entries) or both reject with `Corruption`. Slice FMT-A: G1 may say
+/// `UnsupportedVersion` if a page is a newer build's; the lab has no such
+/// error.
 #[track_caller]
 fn same_verdict(c: &Case, full: bool, what: &str) -> bool {
     let (lab, g) = verdicts(c, full);
@@ -255,6 +260,16 @@ fn same_verdict(c: &Case, full: bool, what: &str) -> bool {
             true
         }
         (Err(Error::Corruption(_)), Err(Error::Corruption(_))) => false,
+        (Err(Error::Corruption(_)), Err(e)) if fmta_util::is_unsupported(e) => {
+            let (id, seed) = (c.meta.object_id, seed_of(c.meta.object_id, c.meta.nonce));
+            assert!(
+                (0..)
+                    .zip(&g1_pages(&c.pages))
+                    .any(|(p, b)| fmta_util::newer_page(b, p, id, seed, 1)),
+                "{what}: G1 says {e:?}, but no page is a newer build's"
+            );
+            false
+        }
         _ => panic!("{what}: verdicts differ: lab {lab:?}, G1 {g:?}"),
     }
 }

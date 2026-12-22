@@ -27,6 +27,7 @@
 //! `GLUON_G1_FUZZ` sets the fuzz cases per seed (default 300); seeds as in
 //! `g1_util::seeds` (default 2).
 
+mod fmta_util;
 mod g1_util;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -174,10 +175,17 @@ impl Case {
                 "fixed case \"{what}\": the walk panicked: {}",
                 panic_text(e.as_ref())
             ),
-            Ok(got) => assert!(
-                is_corruption(&got),
-                "fixed case \"{what}\": want Corruption, got {got:?}"
-            ),
+            Ok(Ok(())) => panic!("fixed case \"{what}\": accepted"),
+            // Slice FMT-A: a case that sets an unknown layout, codec or flag
+            // is a newer build's page, not a corrupt one. Only the group
+            // region holds key pages.
+            Ok(Err(e)) => {
+                let (id, seed) = (self.meta.identity.object_id, self.seed());
+                let newer = (0..)
+                    .zip(self.pages.iter().take(self.meta.group_pages as usize))
+                    .any(|(p, b)| fmta_util::newer_page(b, p, id, seed, PAGE_TYPE_DATA));
+                fmta_util::check_refusal(&e, newer, &format!("fixed case \"{what}\""));
+            }
         }
     }
 }
@@ -640,7 +648,7 @@ fn one_page_case(b: &PageBuf, spec: &Spec) -> Case {
 }
 
 /// The natural encoding equals G1's page and reads back; the broken one is
-/// `Corruption`.
+/// refused as [`Case::expect_corrupt`] wants.
 #[track_caller]
 fn expect_rule(base: &Spec, broken: &PageBuf, rule: &str) {
     let natural = encode(base);

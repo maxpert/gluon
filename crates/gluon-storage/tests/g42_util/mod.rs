@@ -41,6 +41,10 @@
 
 pub mod reference;
 
+/// Slice FMT-A: which of the two refusals a sealed page gets.
+#[path = "../fmta_util/mod.rs"]
+pub mod fmta_util;
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
@@ -154,12 +158,15 @@ fn ref_run_page_ok(page: &PageBuf, l: &RefLayout, j: u32, run_page: &PageBuf) ->
 
 #[track_caller]
 fn want_corruption<T>(got: &Result<T, Error>, what: &dyn Fn() -> String) {
+    want_refusal(got, false, what);
+}
+
+/// Slice FMT-A: a refusal of a `newer` build's page is `UnsupportedVersion`,
+/// any other `Corruption`.
+#[track_caller]
+fn want_refusal<T>(got: &Result<T, Error>, newer: bool, what: &dyn Fn() -> String) {
     if let Err(e) = got {
-        assert!(
-            matches!(e, Error::Corruption(_)),
-            "{}: rejected, but not with Corruption: {e:?}",
-            what()
-        );
+        fmta_util::check_refusal(e, newer, &what());
     }
 }
 
@@ -188,6 +195,7 @@ pub fn judge_key(
         want.as_ref().map(|_| ()),
         g1.as_ref().map(|_| ())
     );
+    let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, 1);
     for k in levels() {
         let lv = k.level();
         let at = || format!("{}: level {lv}", what());
@@ -200,7 +208,7 @@ pub fn judge_key(
             at(),
             want.as_ref().map(|_| ())
         );
-        want_corruption(&v, &at);
+        want_refusal(&v, newer, &at);
         let w = no_panic(|| KeyPageView::parse_with_kernels(page, page_no, ctx, k))
             .unwrap_or_else(|p| panic!("{}: parse_with_kernels panicked: {p}", at()));
         match (&w, &want) {
@@ -208,7 +216,7 @@ pub fn judge_key(
                 let es = g1.as_ref().map(|d| d.entries()).unwrap_or(&[]);
                 compare_view(view, page, r, es, run, &at);
             }
-            (Err(_), Err(_)) => want_corruption(&w, &at),
+            (Err(_), Err(_)) => want_refusal(&w, newer, &at),
             _ => panic!(
                 "{}: parse_with_kernels says {:?}, the reference says {:?}",
                 at(),
@@ -434,10 +442,12 @@ pub fn judge_index(
             let r = match &want {
                 Err(e) => {
                     assert!(
-                        matches!(got, Err(Error::Corruption(_))),
+                        got.is_err(),
                         "{}: the reference rejects ({e}), descend says {got:?}",
                         at()
                     );
+                    let newer = fmta_util::newer_page(page, page_no, ictx.object_id, ictx.seed, 2);
+                    want_refusal(&got, newer, &at);
                     continue;
                 }
                 Ok(r) => r,

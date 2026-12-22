@@ -47,6 +47,7 @@ mod ilv_map_util;
 mod ilv_page_util;
 
 use ilv_map_util::*;
+use ilv_page_util::{fmta_util, seed_of};
 
 /// A footer payload and the page count of its object.
 #[derive(Clone)]
@@ -214,6 +215,7 @@ fn p4_bounds_at_their_limits_parse_on_an_ilv_footer() {
 
 // ───────────────────────────── P1 ─────────────────────────────
 
+/// Slice FMT-A: a flag above bit 1 is a newer build's.
 #[test]
 fn p1_no_flag_bit_above_bit_1() {
     for bit in [2u32, 3, 8, 31] {
@@ -228,11 +230,10 @@ fn p1_no_flag_bit_above_bit_1() {
                 "P1: bit {bit} on a{} footer",
                 if runs { " runs" } else { "n ILV" }
             );
-            let m = reject(&f, &what);
-            assert!(
-                m.contains("above bit 1"),
-                "{what}: the error does not say \"above bit 1\": {m}"
-            );
+            match f.parse() {
+                Err(e) => fmta_util::check_refusal(&e, true, &what),
+                Ok(_) => panic!("{what}: accepted"),
+            }
         }
     }
 }
@@ -466,8 +467,11 @@ fn p5_range_tombstone_fields_stay_zero_without_the_flag() {
 fn never_panics(page: &PageBuf, pages: u32, what: &str) -> bool {
     match no_panic(|| parse_footer(page, pages, &ID)) {
         Ok(Ok(_)) => true,
-        Ok(Err(Error::Corruption(_))) => false,
-        Ok(Err(e)) => panic!("{what}: not Corruption: {e}"),
+        Ok(Err(e)) => {
+            let newer = fmta_util::newer_footer(page, pages, ID.object_id, seed_of(&ID));
+            fmta_util::check_refusal(&e, newer, what);
+            false
+        }
         Err(p) => panic!("{what}: parse_footer panicked: {p}"),
     }
 }

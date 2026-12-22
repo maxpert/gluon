@@ -27,6 +27,7 @@
 //!   model's, then the scan.
 //! - The named tests of two canaries (`named::*`).
 
+mod fmta_util;
 mod g1_util;
 mod g2_util;
 mod g3a_util;
@@ -95,7 +96,8 @@ fn no_raw(_: &mut PageBuf, _: &Footer) {}
 
 /// Encodes the base footer with `edit` (struct fields, page count) and
 /// `raw` (bytes, before the seal), seals it at the last page, and requires
-/// `parse_footer` to say `Corruption`.
+/// `parse_footer` to say `Corruption`, or for a newer build's footer
+/// `UnsupportedVersion` (slice FMT-A).
 fn footer_rejects(base: &RefTable, name: &str, edit: Edit, raw: Raw) {
     let mut f = base.footer.clone();
     let mut pages = base.n_pages();
@@ -105,7 +107,11 @@ fn footer_rejects(base: &RefTable, name: &str, edit: Edit, raw: Raw) {
     seal_page(&mut b, &ID, pages.wrapping_sub(1), PAGE_TYPE_FOOTER);
     let r = no_panic(|| parse_footer(&b, pages, &ID))
         .unwrap_or_else(|p| panic!("footer {name}: parse_footer panicked: {p}"));
-    assert!(is_corruption(&r), "footer {name}: not Corruption: {r:?}");
+    let newer = fmta_util::newer_footer(&b, pages, ID.object_id, seed_of(&ID));
+    match r {
+        Ok(f) => panic!("footer {name}: accepted: {f:?}"),
+        Err(e) => fmta_util::check_refusal(&e, newer, &format!("footer {name}")),
+    }
 }
 
 #[test]

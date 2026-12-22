@@ -401,6 +401,21 @@ fn recover_ok(fs: &SimFs, floor: u64, ctx: &str) -> Recovered {
     recover_fs(fs, floor).unwrap_or_else(|e| panic!("{ctx}: recover failed: {e}"))
 }
 
+/// Slice FMT-A: authentic bytes of a newer build are refused as such.
+fn expect_unsupported(r: gluon_storage::Result<Recovered>, n: u64, ctx: &str) {
+    match r {
+        Err(Error::UnsupportedVersion { path, .. }) => {
+            let name = format!("{n:016x}.log");
+            assert!(path.ends_with(&name), "{ctx}: names {}", path.display());
+        }
+        Err(e) => panic!("{ctx}: expected Error::UnsupportedVersion, got {e}"),
+        Ok(r) => panic!(
+            "{ctx}: expected Error::UnsupportedVersion, got Ok, tail {:?}",
+            r.tail
+        ),
+    }
+}
+
 fn expect_corruption(r: gluon_storage::Result<Recovered>, ctx: &str) {
     match r {
         Err(Error::Corruption(_)) => {}
@@ -1194,9 +1209,9 @@ fn tail_byte_flip_stops_before_the_damaged_record() {
 }
 
 /// A record with a valid checksum and link but a version other than 2 or a
-/// kind other than 1 ends the tail.
+/// kind other than 1 is another build's, not a tear (slice FMT-A).
 #[test]
-fn tail_record_with_bad_version_or_kind_ends_the_tail() {
+fn tail_record_with_bad_version_or_kind_is_unsupported() {
     let groups = three_groups();
     let firsts = first_seqs(&groups);
     for (what, vk) in [
@@ -1214,20 +1229,7 @@ fn tail_record_with_bad_version_or_kind_ends_the_tail() {
             });
             segs.insert(3, seg3);
             let ctx = format!("tail record {bad} with {what}");
-            let r = recover_ok(&build(&segs), 1, &ctx);
-            let want: Vec<Rec> = groups[0]
-                .iter()
-                .chain(&groups[1])
-                .chain(&groups[2][..bad])
-                .cloned()
-                .collect();
-            assert!(r.records == want, "{ctx}: got seqs {:?}", seqs(&r.records));
-            let end = if bad == 0 {
-                HDR
-            } else {
-                rec_ends(&groups[2])[bad - 1]
-            };
-            assert_eq!(r.tail, Some((3, end)), "{ctx}");
+            expect_unsupported(recover_fs(&build(&segs), 1), 3, &ctx);
         }
     }
 }
@@ -1278,15 +1280,16 @@ fn missing_segment_on_the_chain_is_corruption() {
 }
 
 /// Header and record checks other than the checksum also apply on the chain:
-/// a version, magic or kind that is wrong under a valid checksum is corruption.
+/// a magic that is wrong under a valid checksum is corruption; a version or
+/// kind is another build's (slice FMT-A).
 #[test]
-fn non_tail_bad_version_magic_or_kind_is_corruption() {
+fn non_tail_bad_magic_is_corruption_and_version_or_kind_unsupported() {
     let groups = three_groups();
     let firsts = first_seqs(&groups);
     let segs = encode_chain(1, &groups);
     let len1 = segs[&1].len() as u64;
 
-    let bad_header = |h: Vec<u8>, what: &str| {
+    let bad_header = |h: Vec<u8>| {
         let mut m = segs.clone();
         // Records chain from the header checksum, so re-encode them too.
         let mut link = header_checksum(&h);
@@ -1298,16 +1301,14 @@ fn non_tail_bad_version_magic_or_kind_is_corruption() {
             link = l;
         }
         m.insert(2, seg2);
-        expect_corruption(recover_fs(&build(&m), 1), what);
+        recover_fs(&build(&m), 1)
     };
-    bad_header(
-        header_raw(b"GLUONWAL", 3, 2, 1, len1, firsts[1]),
-        "segment 2 header version 3",
-    );
-    bad_header(
-        header_raw(b"GLUONWAX", 2, 2, 1, len1, firsts[1]),
-        "segment 2 header magic",
-    );
+    let what = "segment 2 header version 3";
+    let h = header_raw(b"GLUONWAL", 3, 2, 1, len1, firsts[1]);
+    expect_unsupported(bad_header(h), 2, what);
+    let what = "segment 2 header magic";
+    let h = header_raw(b"GLUONWAX", 2, 2, 1, len1, firsts[1]);
+    expect_corruption(bad_header(h), what);
 
     for (what, vk) in [("version 1", (1u8, 1u8)), ("kind 2", (VERSION, 2))] {
         for bad in 0..groups[1].len() {
@@ -1320,8 +1321,9 @@ fn non_tail_bad_version_magic_or_kind_is_corruption() {
             );
             // Segment 3's prev_end still covers every record of segment 2.
             assert_eq!(m[&2].len(), segs[&2].len());
-            expect_corruption(
+            expect_unsupported(
                 recover_fs(&build(&m), 1),
+                2,
                 &format!("segment 2 record {bad} with {what}"),
             );
         }

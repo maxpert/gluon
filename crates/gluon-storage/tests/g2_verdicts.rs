@@ -45,6 +45,7 @@
 //! (default 8) base pages swept byte by byte; `GLUON_G2_FUZZ` (default 60)
 //! random mutations per base page per seed.
 
+mod fmta_util;
 mod g1_util;
 mod g2_util;
 
@@ -130,12 +131,10 @@ fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &dyn Fn() -> St
             what(),
             g1.as_ref().map(|_| ())
         );
-        if v.is_err() {
-            assert!(
-                is_corruption(&v),
-                "{}: level {lv}: validate_key_page: {v:?}",
-                what()
-            );
+        let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, 1);
+        if let Err(e) = &v {
+            let at = format!("{}: level {lv}: validate_key_page", what());
+            fmta_util::check_refusal(e, newer, &at);
         }
         let before = allocated();
         let w = no_panic(|| KeyPageView::parse_with_kernels(page, page_no, ctx, k))

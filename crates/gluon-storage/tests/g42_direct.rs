@@ -90,11 +90,11 @@ fn judge(
                     );
                 }
             }
-            (Err(e), Err(_)) => assert!(
-                matches!(e, Error::Corruption(_)),
-                "{}: level {lv}: rejected, but not with Corruption: {e:?}",
-                what()
-            ),
+            (Err(e), Err(_)) => {
+                let ty = if index_level.is_some() { 2 } else { 1 };
+                let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, ty);
+                fmta_util::check_refusal(e, newer, &format!("{}: level {lv}", what()));
+            }
             _ => panic!(
                 "{}: level {lv}: test_check says {:?}, the reference says {:?}",
                 what(),

@@ -5,6 +5,10 @@
 
 #![allow(dead_code)]
 
+/// Slice FMT-A: which of the two refusals a sealed page gets.
+#[path = "../fmta_util/mod.rs"]
+pub mod fmta_util;
+
 use crate::g2_util::{probes, validate_key_page};
 use crate::g3a_util::*;
 
@@ -78,7 +82,8 @@ fn oracle_page(m: &Model, c: &BuilderConfig) -> (PageBuf, TableContext) {
 
 /// Every parser's verdict on `page`: `parse_key_page`, and at every level
 /// `validate_key_page` and `KeyPageView::parse_with_kernels`. They must
-/// agree; a rejection must be `Corruption`; a panic fails. Returns whether
+/// agree; a rejection must be `Corruption` (for a newer build's page
+/// `UnsupportedVersion`, slice FMT-A); a panic fails. Returns whether
 /// the page is accepted.
 fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> bool {
     let mut verdicts: Vec<(String, Result<(), Error>)> = Vec::new();
@@ -94,12 +99,10 @@ fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> bool {
             .unwrap_or_else(|p| panic!("{what}: KeyPageView at {lv} panicked: {p}"));
         verdicts.push((format!("KeyPageView at {lv}"), r));
     }
+    let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, 1);
     for (who, r) in &verdicts {
         if let Err(e) = r {
-            assert!(
-                matches!(e, Error::Corruption(_)),
-                "{what}: {who}: a rejection that is not Corruption: {e:?}"
-            );
+            fmta_util::check_refusal(e, newer, &format!("{what}: {who}"));
         }
     }
     let ok0 = verdicts[0].1.is_ok();
@@ -459,10 +462,8 @@ fn judge_index(page: &PageBuf, page_no: u32, level: u8, ctx: &IndexContext, what
     let r = no_panic(|| parse_index_page(page, page_no, level, ctx).map(|_| ()))
         .unwrap_or_else(|p| panic!("{what}: parse_index_page panicked: {p}"));
     if let Err(e) = &r {
-        assert!(
-            matches!(e, Error::Corruption(_)),
-            "{what}: a rejection that is not Corruption: {e:?}"
-        );
+        let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, 2);
+        fmta_util::check_refusal(e, newer, what);
     }
     r.is_ok()
 }

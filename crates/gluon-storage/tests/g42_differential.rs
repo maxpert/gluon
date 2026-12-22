@@ -434,8 +434,18 @@ fn judge_level0(pages: &[PageBuf], l0: &[u32], must_open: bool, what: &dyn Fn() 
                 "{}: level {lv}: the reference rejects level 0 page {p}, open accepts",
                 what()
             ),
+            // Slice FMT-A: `UnsupportedVersion` only if an index page is a
+            // newer build's (open may meet another fault first).
             (_, Err(e)) => assert!(
-                matches!(e, Error::Corruption(_)),
+                matches!(e, Error::Corruption(_))
+                    || fmta_util::is_unsupported(e)
+                        && (0..).zip(pages).any(|(p, b)| fmta_util::newer_page(
+                            b,
+                            p,
+                            ID.object_id,
+                            seed_of(&ID),
+                            2
+                        )),
                 "{}: level {lv}: open: not Corruption: {e:?}",
                 what()
             ),

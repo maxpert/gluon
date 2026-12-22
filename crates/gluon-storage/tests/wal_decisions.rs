@@ -241,6 +241,29 @@ fn ok(r: gluon_storage::Result<Recovered>, ctx: &str) -> Recovered {
     r.unwrap_or_else(|e| panic!("{ctx}: recover failed: {e}"))
 }
 
+/// Slice FMT-A: authentic bytes of a newer build are refused as such.
+fn expect_unsupported(r: gluon_storage::Result<Recovered>, n: u64, ctx: &str) {
+    match r {
+        Err(Error::UnsupportedVersion { path, .. }) => {
+            let name = format!("{n:016x}.log");
+            assert!(path.ends_with(&name), "{ctx}: names {}", path.display());
+        }
+        Err(e) => panic!("{ctx}: expected Error::UnsupportedVersion, got {e}"),
+        Ok(r) => panic!(
+            "{ctx}: expected Error::UnsupportedVersion, got Ok, tail {:?}",
+            r.tail
+        ),
+    }
+}
+
+/// Slice FMT-A: the variants of [`bad_headers`] and [`bad_records`] that are
+/// another build's: an unknown version, kind, flag or op.
+fn unsupported(what: &str) -> bool {
+    ["flags", "record flags", "version", "unknown op"]
+        .iter()
+        .any(|p| what.starts_with(p))
+}
+
 fn expect_corruption(r: gluon_storage::Result<Recovered>, ctx: &str) {
     match r {
         Err(Error::Corruption(_)) => {}
@@ -454,7 +477,8 @@ fn bad_headers(h: Hdr) -> Vec<(&'static str, Hdr)> {
     ]
 }
 
-/// An invalid header on the newest segment makes it garbage.
+/// An invalid header on the newest segment makes it garbage; another
+/// build's is refused (slice FMT-A).
 #[test]
 fn strict_header_on_the_tail_is_garbage() {
     let a = vec![rec(1, 1), rec(2, 2)];
@@ -464,6 +488,10 @@ fn strict_header_on_the_tail_is_garbage() {
             (1, segment(&hdr(1, 0, 0, 1), &a)),
             (2, segment_in(2, &h, &b)),
         ];
+        if unsupported(what) {
+            expect_unsupported(recover_segs(&segs, 1), 2, what);
+            continue;
+        }
         let r = ok(recover_segs(&segs, 1), what);
         assert_eq!(r.records, bodies(&a), "{what}");
         assert_eq!(r.tail, Some((1, len_of(&a))), "{what}");
@@ -472,7 +500,8 @@ fn strict_header_on_the_tail_is_garbage() {
     }
 }
 
-/// An invalid header on the chain is corruption.
+/// An invalid header on the chain is corruption; another build's is
+/// unsupported (slice FMT-A).
 #[test]
 fn strict_header_on_the_chain_is_corruption() {
     let a = vec![rec(1, 1), rec(2, 2)];
@@ -481,6 +510,11 @@ fn strict_header_on_the_chain_is_corruption() {
             (1, segment_in(1, &h, &a)),
             (2, segment(&hdr(2, 1, len_of(&a), 4), &[])),
         ];
+        if unsupported(what) {
+            expect_unsupported(recover_segs(&segs, 1), 1, what);
+            expect_unsupported(recover_segs(&segs, 0), 1, what);
+            continue;
+        }
         expect_corruption(recover_segs(&segs, 1), what);
         // With floor 0 the chain is followed to segment 1 as well.
         expect_corruption(recover_segs(&segs, 0), what);
@@ -586,12 +620,17 @@ fn bad_records(seq: Seq) -> Vec<(&'static str, Rec)> {
     ]
 }
 
-/// A bad record ends the tail before it.
+/// A bad record ends the tail before it; another build's is refused (slice
+/// FMT-A).
 #[test]
 fn strict_record_in_the_tail_ends_it() {
     let a = vec![rec(1, 1)];
     for (what, bad) in bad_records(3) {
         let b = vec![rec(2, 1), bad, rec(4, 1)];
+        if unsupported(what) {
+            expect_unsupported(recover_segs(&two_segments(&a, &b), 1), 2, what);
+            continue;
+        }
         let r = ok(recover_segs(&two_segments(&a, &b), 1), what);
         assert_eq!(seqs(&r), vec![1, 2], "{what}");
         assert_eq!(r.tail, Some((2, ends(&b)[0])), "{what}");
@@ -599,7 +638,8 @@ fn strict_record_in_the_tail_ends_it() {
     }
 }
 
-/// A bad record before the successor's prev_end is corruption.
+/// A bad record before the successor's prev_end is corruption; another
+/// build's is unsupported (slice FMT-A).
 #[test]
 fn strict_record_on_the_chain_is_corruption() {
     for (what, bad) in bad_records(2) {
@@ -608,7 +648,11 @@ fn strict_record_on_the_chain_is_corruption() {
             (1, segment(&hdr(1, 0, 0, 1), &a)),
             (2, segment(&hdr(2, 1, len_of(&a), 4), &[])),
         ];
-        expect_corruption(recover_segs(&segs, 1), what);
+        if unsupported(what) {
+            expect_unsupported(recover_segs(&segs, 1), 1, what);
+        } else {
+            expect_corruption(recover_segs(&segs, 1), what);
+        }
     }
 }
 

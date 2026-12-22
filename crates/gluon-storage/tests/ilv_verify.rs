@@ -428,16 +428,21 @@ fn footer_plant(rule: Rule, f: impl FnOnce(&mut PageBuf), what: &str) {
     only(&r, &t, &[want(rule).page(fp)], what);
 }
 
+/// Slice FMT-A: an unknown footer flag is a newer build's table, one finding
+/// that is not `Structure` (nor any other damage: `unsupported_version.rs`).
 #[test]
 fn p1_flag_bit_2() {
-    footer_plant(
-        Rule::P1,
-        |b| {
+    let (r, t) = verify_planted(|pages, seed| {
+        edit_footer(pages, seed, |b| {
             let f = rd32(b, FT_FLAGS);
             wr32(b, FT_FLAGS, f | 4);
-        },
-        "P1: footer flag bit 2",
-    );
+        })
+    });
+    let what = "P1: footer flag bit 2";
+    assert_eq!(r.problems.len(), 1, "{what}; {}", show(&r));
+    let p = &r.problems[0];
+    assert!(p.file.ends_with(&t.name), "{what}; {}", show(&r));
+    assert_ne!(p.kind, ProblemKind::Structure, "{what}; {}", show(&r));
 }
 
 #[test]

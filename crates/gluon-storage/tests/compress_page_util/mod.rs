@@ -47,6 +47,7 @@
 
 #![allow(dead_code, unused_imports)]
 
+pub use crate::ilv_page_util::fmta_util;
 pub use crate::ilv_page_util::{
     BACK_MAX, ID, Mix, PAD_HEAD, PAGE, PAYLOAD_END, SEED_FILE, SEED_TABLE, align8, common_prefix,
     le16, le32, levels, no_panic, put16, put32, put64, reseal, seed_of, seq_width, stored_head,
@@ -745,7 +746,8 @@ pub fn ctx(ilv: bool, group_pages: u32, c: usize, o: usize, codec: CodecContext)
 
 /// Every parser's verdict on `page`: `parse_key_page`, and at every level
 /// `validate_key_page` and `KeyPageView::parse_with_kernels`. They must
-/// agree, a rejection must be `Corruption`, and none may panic. Returns
+/// agree, a rejection must be `Corruption` (for a newer build's page
+/// `UnsupportedVersion`, slice FMT-A), and none may panic. Returns
 /// whether the page is accepted and the first rejection.
 pub fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> (bool, String) {
     let mut verdicts: Vec<(String, Result<(), Error>)> = Vec::new();
@@ -761,12 +763,10 @@ pub fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> (b
             .unwrap_or_else(|p| panic!("{what}: KeyPageView at {lv} panicked: {p}"));
         verdicts.push((format!("KeyPageView at {lv}"), r));
     }
+    let newer = fmta_util::newer_page(page, page_no, ctx.object_id, ctx.seed, 1);
     for (who, r) in &verdicts {
         if let Err(e) = r {
-            assert!(
-                matches!(e, Error::Corruption(_)),
-                "{what}: {who}: a rejection that is not Corruption: {e:?}"
-            );
+            fmta_util::check_refusal(e, newer, &format!("{what}: {who}"));
         }
     }
     let ok0 = verdicts[0].1.is_ok();
@@ -792,7 +792,7 @@ pub fn accept(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) {
     assert!(ok, "{what}: a valid page is rejected: {why}");
 }
 
-/// `page` is rejected, with `Corruption`, by every parser at every level.
+/// `page` is rejected, with the error [`judge`] wants, by every parser at every level.
 #[track_caller]
 pub fn reject(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) {
     let (ok, _) = judge(page, page_no, ctx, what);

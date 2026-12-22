@@ -773,6 +773,13 @@ impl Ft {
         parse(&seal_footer(&self.raw, self.pages - 1), self.pages)
     }
 
+    /// Slice FMT-A: whether this footer is a newer build's, which is
+    /// `UnsupportedVersion`; every other refusal is `Corruption`.
+    fn newer(&self) -> bool {
+        let b = seal_footer(&self.raw, self.pages - 1);
+        fmta_util::newer_footer(&b, self.pages, ID.object_id, seed_of(&ID))
+    }
+
     #[track_caller]
     fn accept(&self, what: &str) -> Footer {
         self.parse()
@@ -782,8 +789,7 @@ impl Ft {
     #[track_caller]
     fn reject(&self, what: &str) {
         match self.parse() {
-            Err(Error::Corruption(_)) => {}
-            Err(e) => panic!("{what}: not Corruption: {e}"),
+            Err(e) => fmta_util::check_refusal(&e, self.newer(), what),
             Ok(_) => panic!("{what}: the hostile footer is accepted"),
         }
     }
@@ -797,7 +803,7 @@ fn the_golden_footer_parses() {
 }
 
 /// F10: `codec_mask` 0 implies every new field is 0; the mask has no bit
-/// but bit 1.
+/// but bit 1 (another bit is a newer build's: `UnsupportedVersion`).
 #[test]
 fn f10_codec_mask_0_means_no_codec_fields() {
     Ft::golden().accept("control: the golden footer");
@@ -1098,7 +1104,7 @@ fn ilv_footer_with_a_dictionary_region() {
 
 /// Every byte of the codec fields and the directory of the golden footer,
 /// flipped and resealed: `parse_footer` never panics and an error is
-/// `Corruption`.
+/// `Corruption`, or `UnsupportedVersion` for an unknown mask bit.
 #[test]
 fn flipped_codec_bytes_never_panic() {
     let f = Ft::golden();
@@ -1109,8 +1115,10 @@ fn flipped_codec_bytes_never_panic() {
             let mut g = f.clone();
             g.raw[at] ^= bit;
             match g.parse() {
-                Ok(_) | Err(Error::Corruption(_)) => {}
-                Err(e) => panic!("byte {at:#x} ^ {bit:#x}: not Corruption: {e}"),
+                Ok(_) => {}
+                Err(e) => {
+                    fmta_util::check_refusal(&e, g.newer(), &format!("byte {at:#x} ^ {bit:#x}"));
+                }
             }
         }
     }
