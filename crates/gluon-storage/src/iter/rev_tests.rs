@@ -1,8 +1,7 @@
-//! Slice 048b, acceptance §4.6: the merge in reverse (R1, R2),
-//! `the design notes`. Written before the
-//! code; the implementer must not edit them.
+//! Slice 048b, acceptance §4.6: the merge in reverse (R1, R2). Written
+//! before the code.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test (as the tests need it)
 //!
 //! ```text
 //! MergingIter::seek_rev(Option<&[u8]>)  // reverse; each source on its last entry <= key

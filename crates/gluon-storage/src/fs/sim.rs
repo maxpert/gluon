@@ -228,12 +228,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::{FileLock, Fs, ReadableFile, WritableFile};
 
 const SECTOR: u64 = 512;
-/// Slice 031 (G14): the atomic unit of [`SimFs::set_page_tears`].
+/// The atomic unit of [`SimFs::set_page_tears`].
 const PAGE: u64 = 4096;
-/// Slice 031 (G4): the most bytes of one dropped region that
+/// The most bytes of one dropped region that
 /// [`SimFs::set_stale_reads`] fills with stale bytes.
 pub const STALE_MAX: u64 = 1 << 20;
-/// Slice 031 (G4): how many deleted files a file system remembers as
+/// How many deleted files a file system remembers as
 /// sources of stale bytes.
 const GRAVEYARD: usize = 4;
 
@@ -273,7 +273,7 @@ pub enum CrashKind {
     PowerLoss,
 }
 
-/// An operation kind that [`SimFs::fail_next`] can fail (slice 030).
+/// An operation kind that [`SimFs::fail_next`] can fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimOp {
     /// [`WritableFile::append`].
@@ -343,39 +343,39 @@ struct Knobs {
     zero_extend: bool,
     partial_process_writes: bool,
     count_create_dir: bool,
-    /// Slice 032: the most bytes all files may hold; `None` = unbounded.
+    /// The most bytes all files may hold; `None` = unbounded.
     capacity: Option<u64>,
-    /// Slice 031 (G3): pending directory operations survive independently.
+    /// Pending directory operations survive independently.
     reorder: bool,
-    /// Slice 031 (G4): dropped regions read as stale bytes.
+    /// Dropped regions read as stale bytes.
     stale: bool,
-    /// Slice 031 (G7): a Process image evicts what a failed sync lost.
+    /// A Process image evicts what a failed sync lost.
     evict: bool,
-    /// Slice 031 (G14): a torn sector may keep a prefix of itself.
+    /// A torn sector may keep a prefix of itself.
     torn_sectors: bool,
-    /// Slice 031 (G14): 4 KiB pages are the unit a tear keeps or drops.
+    /// 4 KiB pages are the unit a tear keeps or drops.
     page_tears: bool,
 }
 
 #[derive(Debug, Default, Clone)]
 struct Node {
-    /// Slice 032: runs of bytes and of zeros (see [`Data`]).
+    /// Runs of bytes and of zeros (see [`Data`]).
     data: Data,
     durable_len: usize,
     /// Unsynced appends: (offset, len).
     pending: Vec<(u64, u64)>,
     /// Appends a failed sync dropped: (offset, len). Zeros after a power loss.
     lost: Vec<(u64, u64)>,
-    /// Slice 031 (ruling 1): in a crash image, what the file held before
+    /// In a crash image, what the file held before
     /// the first crash of the chain that made this image, and its synced
     /// length then (see [`SimFs::crash_tail_only`]). `None` outside crash
     /// images, and in forks.
     origin: Option<Arc<Origin>>,
-    /// Slice 031: [`SimFs::rot`] flipped a bit of this file.
+    /// [`SimFs::rot`] flipped a bit of this file.
     rotted: bool,
 }
 
-/// Slice 031 (review L5): images each new model knob changed, in this
+/// Images each new model knob changed, in this
 /// process (one test binary): `reorder`, `stale`, `evict`, `torn-sector`.
 /// Diagnostics only: nothing reads them to decide anything.
 static FIRINGS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -402,7 +402,7 @@ impl Fired {
     }
 }
 
-/// Slice 031 (ruling 1): a file's bytes as written before a crash, and the
+/// A file's bytes as written before a crash, and the
 /// length of them a sync had made durable.
 #[derive(Debug)]
 struct Origin {
@@ -456,13 +456,13 @@ enum DirOp {
     /// The file created. Slice 031 (G3): whether a successful sync of the
     /// file may have persisted this create with it.
     Create(PathBuf, NodeRef, bool),
-    /// Slice 031 (G3): with the file it moved.
+    /// With the file it moved.
     Rename(PathBuf, PathBuf, NodeRef),
-    /// Slice 031 (G3): with the file it removed.
+    /// With the file it removed.
     Remove(PathBuf, NodeRef),
     Mkdir(PathBuf),
     Rmdir(PathBuf),
-    /// Slice OPS-4: from, to, and the file both name.
+    /// From, to, and the file both name.
     Link(PathBuf, PathBuf, NodeRef),
 }
 
@@ -492,7 +492,7 @@ impl DirOp {
     }
 }
 
-/// A pending directory operation and (slice 031) its place in the order
+/// A pending directory operation and its place in the order
 /// all of them were issued in.
 #[derive(Debug)]
 struct Logged {
@@ -500,7 +500,7 @@ struct Logged {
     op: DirOp,
 }
 
-/// Slice 031 (G3): which pending directory operations a power loss keeps.
+/// Which pending directory operations a power loss keeps.
 #[derive(Clone, Copy)]
 enum DirKeep<'a> {
     /// A random prefix of each directory's (the model without the knob).
@@ -519,14 +519,14 @@ struct State {
     dirs: BTreeSet<PathBuf>,
     durable_dirs: BTreeSet<PathBuf>,
     dir_log: BTreeMap<PathBuf, Vec<Logged>>,
-    /// Slice 031: directory operations logged so far (orders them).
+    /// Directory operations logged so far (orders them).
     dir_seq: u64,
-    /// Slice 031 (G4): the bytes of recently deleted files, newest last,
+    /// The bytes of recently deleted files, newest last,
     /// kept only with stale reads on; carried over to crash images.
     graveyard: Vec<Data>,
-    /// Slice 031: what the capacity failed, by operation and path.
+    /// What the capacity failed, by operation and path.
     full_log: Vec<(SimOp, PathBuf)>,
-    /// Slice 031 (review L2): the files whose lost pages eviction dropped:
+    /// The files whose lost pages eviction dropped:
     /// by the process crash that made this image, or by
     /// [`SimFs::evict_lost`] on this file system.
     evicted: BTreeSet<PathBuf>,
@@ -539,25 +539,25 @@ struct State {
     /// Paths locked by [`Fs::lock`] and not yet released. A crash image
     /// starts with none: a dead process holds no lock.
     locks: BTreeSet<PathBuf>,
-    /// Slice 030: faults armed by [`SimFs::fail_next`], checked in order.
+    /// Faults armed by [`SimFs::fail_next`], checked in order.
     faults: Vec<Fault>,
-    /// Slice 030: operations failed by an armed fault so far.
+    /// Operations failed by an armed fault so far.
     faults_fired: u64,
-    /// Slice 030: draws the length of a short write; `None` = off.
+    /// Draws the length of a short write; `None` = off.
     short_writes: Option<SimRng>,
-    /// Slice 030: the model knobs, carried over to crash images.
+    /// The model knobs, carried over to crash images.
     knobs: Knobs,
-    /// Slice 030: the hand-over a power cut struck (node, offset, length):
+    /// The hand-over a power cut struck (node, offset, length):
     /// the `write(2)` in flight when the machine stopped.
     in_flight: Option<(NodeRef, u64, u64)>,
-    /// Slice 032: operations the capacity failed so far.
+    /// Operations the capacity failed so far.
     full_rejections: u64,
-    /// Slice 046: the simulated device and the virtual clock it drives
+    /// The simulated device and the virtual clock it drives
     /// ([`SimFs::set_device`]); a crash image starts with none.
     device: Option<SimDev>,
 }
 
-/// Slice 046 (§5): a [`SimDevice`](super::SimDevice) in use: its jitter's
+/// A [`SimDevice`](super::SimDevice) in use: its jitter's
 /// generator and the virtual clock each read advances.
 #[derive(Debug)]
 struct SimDev {
@@ -585,7 +585,7 @@ impl SimDev {
     }
 }
 
-/// Slice 046: a [`SimFs`]'s virtual clock: single-threaded, each read
+/// A [`SimFs`]'s virtual clock: single-threaded, each read
 /// advances it by exactly its service time on the device; with threads, by
 /// every read's, in whatever order they run. Monotonic either way.
 #[derive(Debug, Default)]
@@ -650,7 +650,7 @@ impl SimFs {
         lock(&self.state).ops_left = Some(n);
     }
 
-    /// Slice 032: removes a cut scheduled by [`SimFs::cut_power_after`] and
+    /// Removes a cut scheduled by [`SimFs::cut_power_after`] and
     /// returns the mutating operations it had left, so that a harness can
     /// do work of its own (such as filling the disk) that the cut must not
     /// strike, then schedule it again with `cut_power_after`.
@@ -700,7 +700,7 @@ impl SimFs {
         }
     }
 
-    /// Slice 031 (G3): the directory operations pending now, in the order
+    /// The directory operations pending now, in the order
     /// they were issued, as `"create /db/x"`, `"rename /db/a -> /db/b"`,
     /// `"remove /db/x"`, `"mkdir /db/d"`, `"rmdir /db/d"` or
     /// `"link /db/a -> /db/b"`. The indices of
@@ -712,7 +712,7 @@ impl SimFs {
         ops.iter().map(|l| l.op.describe()).collect()
     }
 
-    /// Slice 031 (G3): the image of a power loss that keeps exactly the
+    /// The image of a power loss that keeps exactly the
     /// pending directory operations whose index in
     /// [`SimFs::pending_dir_ops`] `keep` accepts, applied in issue order
     /// under the name dependencies of [`SimFs::set_reorder_dir_ops`]
@@ -728,27 +728,28 @@ impl SimFs {
         }
     }
 
-    /// Slice 031 (G3): whether a power loss keeps each pending directory
+    /// Whether a power loss keeps each pending directory
     /// operation independently, under name dependencies, and whether a
-    /// file's sync may persist its own create (module docs).
+    /// file's sync may persist its own create.
     pub fn set_reorder_dir_ops(&self, on: bool) {
         lock(&self.state).knobs.reorder = on;
     }
 
-    /// Slice 031 (G4): whether a power loss fills the dropped regions inside
+    /// Whether a power loss fills the dropped regions inside
     /// a file's new size with stale bytes (a deleted file's, or random)
     /// instead of zeros.
     pub fn set_stale_reads(&self, on: bool) {
         lock(&self.state).knobs.stale = on;
     }
 
-    /// Slice 031 (G7): whether a [`CrashKind::Process`] image evicts the
-    /// pages a failed sync lost (module docs).
+    /// Whether a [`CrashKind::Process`] image evicts the
+    /// pages a failed sync lost: each lost write stays readable, reads as
+    /// zeros, or is cut off if it was at the end of its file.
     pub fn set_evict(&self, on: bool) {
         lock(&self.state).knobs.evict = on;
     }
 
-    /// Slice 031 (G7): evicts the pages a failed sync lost from this running
+    /// Evicts the pages a failed sync lost from this running
     /// file system now, as a [`CrashKind::Process`] image with
     /// [`SimFs::set_evict`] does, whether or not that knob is on: each lost
     /// write stays cached, reads as zeros, or (at the end of its file)
@@ -780,14 +781,14 @@ impl SimFs {
         evicted
     }
 
-    /// Slice 031 (review L2): the files whose lost pages eviction dropped,
+    /// The files whose lost pages eviction dropped,
     /// by the process crash that made this image or by
     /// [`SimFs::evict_lost`] here. Ascending.
     pub fn evicted_paths(&self) -> Vec<PathBuf> {
         lock(&self.state).evicted.iter().cloned().collect()
     }
 
-    /// Slice 031 (review L5): how many images each new model knob changed
+    /// How many images each of four model knobs changed
     /// in this process (one test binary), in order `reorder`, `stale`,
     /// `evict`, `torn-sector`. An image counts for a knob if the knob made
     /// a difference to it: a directory operation kept out of its
@@ -804,20 +805,20 @@ impl SimFs {
         ]
     }
 
-    /// Slice 031 (G14): whether a torn sector may keep a non-empty strict
+    /// Whether a torn sector may keep a non-empty strict
     /// prefix of a write's bytes in it.
     pub fn set_torn_sectors(&self, on: bool) {
         lock(&self.state).knobs.torn_sectors = on;
     }
 
-    /// Slice 031 (G14): whether a tear keeps or drops whole 4 KiB pages
+    /// Whether a tear keeps or drops whole 4 KiB pages
     /// instead of 512-byte sectors (with torn sectors on too, each torn
     /// write draws which).
     pub fn set_page_tears(&self, on: bool) {
         lock(&self.state).knobs.page_tears = on;
     }
 
-    /// Slice 031: how many operations of kind `op` on `path` the capacity
+    /// How many operations of kind `op` on `path` the capacity
     /// has failed on this file system. A hand-over is counted as the
     /// `Flush` or `Sync` it was part of; a rename by its target.
     pub fn full_rejections_on(&self, op: SimOp, path: &Path) -> u64 {
@@ -828,7 +829,7 @@ impl SimFs {
             .count() as u64
     }
 
-    /// Slice 031 (ruling 1): the length of the file at `path` a successful
+    /// The length of the file at `path` a successful
     /// sync has made durable (its durable length, less anything a failed
     /// sync lost below it); `None` if there is no such file.
     pub fn synced_len(&self, path: &Path) -> Option<u64> {
@@ -836,7 +837,7 @@ impl SimFs {
         st.names.get(path).map(|n| lock(n).synced_len())
     }
 
-    /// Slice 031 (ruling 1): whether the file at `path` is in a crash image
+    /// Whether the file at `path` is in a crash image
     /// (through any chain of crashes) and every byte the crashes changed,
     /// compared with what was written before the chain's first crash, lies
     /// at or past the synced length it had then. Bytes written since are
@@ -873,10 +874,9 @@ impl SimFs {
         true
     }
 
-    /// Slice 030: a copy of the file system as it is now, as a new file
-    /// system, leaving `self` running: the image a process crash would leave
-    /// at this instant, with no write in flight. Model knobs (and, slice
-    /// 032, the capacity) carry over;
+    /// A copy of the file system as it is now, as a new file system, leaving
+    /// `self` running: the image a process crash would leave at this instant,
+    /// with no write in flight. Model knobs and the capacity carry over;
     /// faults, locks and a scheduled cut do not. For dry runs, such as
     /// measuring how many mutating operations an open takes.
     pub fn fork(&self) -> SimFs {
@@ -886,11 +886,11 @@ impl SimFs {
         }
     }
 
-    /// Slice 030 (G2, G10): fails the next `count` operations of kind `op`
-    /// on a path `path` accepts with `kind`, and lets every other operation
-    /// through. See the module docs for what each failed operation leaves
-    /// behind. Faults armed earlier are checked first; each operation fires
-    /// at most one fault.
+    /// Fails the next `count` operations of kind `op` on a path `path` accepts
+    /// with `kind`, and lets every other operation through. The comment at the
+    /// top of `src/fs/sim.rs` says what each failed operation leaves behind.
+    /// Faults armed earlier are checked first; each operation fires at most
+    /// one fault.
     pub fn fail_next(
         &self,
         op: SimOp,
@@ -909,16 +909,16 @@ impl SimFs {
         });
     }
 
-    /// Slice 046 (§5): with `Some(dev)`, [`Fs::io_clock`] returns this file
+    /// With `Some(dev)`, [`Fs::io_clock`] returns this file
     /// system's virtual clock, which each op advances by its service time
     /// on `dev` (exact single-threaded); `None` removes the device and the
     /// clock.
     ///
     /// The clock advances on each `read_exact_at` (and so `read_block`) by
-    /// `a + b·p` with jitter; channels and the IOPS cap are not modelled
-    /// here (decision: single-threaded they never bind at depth 1, and the
-    /// controller's own tests use the discrete-event model). A device set
+    /// `a + b·p` with jitter; channels and the IOPS cap are not modelled:
+    /// single-threaded they never bind. A device set
     /// again keeps the clock, so it never goes back.
+    #[doc(hidden)]
     pub fn set_device(&self, dev: Option<super::SimDevice>) {
         let mut st = lock(&self.state);
         let clock = st
@@ -932,7 +932,7 @@ impl SimFs {
         });
     }
 
-    /// Slice 046: advances the virtual clock by a read of `len` bytes.
+    /// Advances the virtual clock by a read of `len` bytes.
     fn read_service(&self, len: usize) {
         let mut st = lock(&self.state);
         if let Some(d) = st.device.as_mut() {
@@ -953,67 +953,68 @@ impl SimFs {
         lock(&self.state).faults_fired
     }
 
-    /// Slice 030 (G2): with `Some(seed)`, a failed `Append` or `Flush` hands
+    /// With `Some(seed)`, a failed `Append` or `Flush` hands
     /// a random strict prefix of its bytes to the OS (a short `write(2)`),
     /// lengths drawn from `SimRng::new(seed)`. `None`, the default, hands
-    /// nothing over. Slice 032: a write the capacity fails hands over
+    /// nothing over. A write the capacity fails hands over
     /// exactly what fits (no draw), and a short write never goes past it.
     pub fn set_short_writes(&self, seed: Option<u64>) {
         lock(&self.state).short_writes = seed.map(SimRng::new);
     }
 
-    /// Slice 030 (G5): whether a power loss may extend a file to the end of
+    /// Whether a power loss may extend a file to the end of
     /// one of its pending writes, filled with zeros where no data survived.
     pub fn set_zero_extend(&self, on: bool) {
         lock(&self.state).knobs.zero_extend = on;
     }
 
-    /// Slice 030 (G6): whether a [`CrashKind::Process`] image keeps only a
+    /// Whether a [`CrashKind::Process`] image keeps only a
     /// random prefix of the hand-over a power cut struck.
     pub fn set_partial_process_writes(&self, on: bool) {
         lock(&self.state).knobs.partial_process_writes = on;
     }
 
-    /// Slice 030 (G9): whether each directory [`Fs::create_dir_all`] creates
+    /// Whether each directory [`Fs::create_dir_all`] creates
     /// counts as a mutating operation (and can be cut).
     pub fn set_count_create_dir(&self, on: bool) {
         lock(&self.state).knobs.count_create_dir = on;
     }
 
-    /// Slice 032: bounds the bytes all files may hold
+    /// Bounds the bytes all files may hold
     /// ([`SimFs::used_bytes`]) to `cap`; `None`, the default, removes the
-    /// bound. See the module docs ("Capacity") for what fails. Setting it
+    /// bound. An append, a hand-over to the OS, a create or a rename that
+    /// would pass it fails with [`io::ErrorKind::StorageFull`]. Setting it
     /// below what is held already is allowed: every write then fails until
     /// space is freed. It carries over to crash images and forks.
     pub fn set_capacity(&self, cap: Option<u64>) {
         lock(&self.state).knobs.capacity = cap;
     }
 
-    /// Slice 032: the capacity [`SimFs::set_capacity`] set.
+    /// The capacity [`SimFs::set_capacity`] set.
     pub fn capacity(&self) -> Option<u64> {
         lock(&self.state).knobs.capacity
     }
 
-    /// Slice 032: the bytes held by all files of the running image: every
+    /// The bytes held by all files of the running image: every
     /// byte handed to the OS, durable or pending, of every file that has a
     /// name. Bytes still in a writer are not counted.
     pub fn used_bytes(&self) -> u64 {
         used(&lock(&self.state))
     }
 
-    /// Slice 032: how many operations the capacity has failed on this file
+    /// How many operations the capacity has failed on this file
     /// system (not carried over by a crash or a fork).
     pub fn full_rejections(&self) -> u64 {
         lock(&self.state).full_rejections
     }
 
-    /// Slice 032: the bytes that still fit under the capacity, or `None`
+    /// The bytes that still fit under the capacity, or `None`
     /// with no capacity set.
     fn room(st: &State) -> Option<u64> {
         st.knobs.capacity.map(|c| c.saturating_sub(used(st)))
     }
 
-    /// Slice 032: counts a rejection and returns its error.
+    /// Counts a rejection and returns its error.
     fn no_space(st: &mut State, op: SimOp, what: &str, p: &Path) -> io::Error {
         st.full_rejections += 1;
         st.full_log.push((op, p.to_path_buf()));
@@ -1027,7 +1028,7 @@ impl SimFs {
         )
     }
 
-    /// Slice 032: a `create` or `rename` fails if the bytes held after it,
+    /// A `create` or `rename` fails if the bytes held after it,
     /// `used(st) - freed`, would be past the capacity.
     fn check_held(st: &mut State, freed: u64, op: SimOp, what: &str, p: &Path) -> io::Result<()> {
         match st.knobs.capacity {
@@ -1036,7 +1037,7 @@ impl SimFs {
         }
     }
 
-    /// Slice 030 (G8): flips one random bit of one random byte inside the
+    /// Flips one random bit of one random byte inside the
     /// synced range of a random file that `path` accepts, and returns what
     /// it flipped; `None` if no such file has a synced byte. Rot is not an
     /// operation: it is not counted and works with the power off.
@@ -1126,7 +1127,7 @@ impl SimFs {
     }
 
     /// For an operation that is not counted: fails with the power off, or
-    /// with an armed fault (slice 030).
+    /// with an armed fault.
     fn check_op(&self, op: SimOp, paths: &[&Path]) -> io::Result<()> {
         let mut st = lock(&self.state);
         if st.powered_off {
@@ -1138,7 +1139,7 @@ impl SimFs {
         }
     }
 
-    /// [`SimFs::tick`], then an armed fault (slice 030).
+    /// [`SimFs::tick`], then an armed fault.
     fn tick_op(st: &mut State, op: SimOp, paths: &[&Path]) -> io::Result<()> {
         SimFs::tick(st)?;
         match SimFs::take_fault(st, op, paths) {
@@ -1153,7 +1154,7 @@ impl SimFs {
         st.dir_log.entry(dir).or_default().push(Logged { seq, op });
     }
 
-    /// Slice 031 (G3): after a successful sync of `node`, with reordering
+    /// After a successful sync of `node`, with reordering
     /// on, its pending create may have been persisted with it.
     fn note_file_sync(st: &mut State, node: &NodeRef) {
         if !st.knobs.reorder {
@@ -1168,7 +1169,7 @@ impl SimFs {
         }
     }
 
-    /// Slice 031 (G4): with stale reads on, remembers the bytes of a file
+    /// With stale reads on, remembers the bytes of a file
     /// that loses its last name, as a source of stale blocks.
     fn bury(st: &mut State, node: &NodeRef) {
         if !st.knobs.stale || st.names.values().any(|n| Arc::ptr_eq(n, node)) {
@@ -1201,7 +1202,7 @@ impl SimFs {
     }
 }
 
-/// Slice 032: the bytes held by every file that has a name, each node once.
+/// The bytes held by every file that has a name, each node once.
 fn used(st: &State) -> u64 {
     let mut seen: BTreeSet<*const Mutex<Node>> = BTreeSet::new();
     let mut total = 0u64;
@@ -1238,7 +1239,7 @@ fn apply_dir_op(names: &mut BTreeMap<PathBuf, NodeRef>, dirs: &mut BTreeSet<Path
     }
 }
 
-/// Slice 031 (G3): applies `op` out of order, under name dependencies: a
+/// Applies `op` out of order, under name dependencies: a
 /// rename or remove acts only if its name still holds the file it acted on
 /// when it was issued.
 fn apply_dir_op_checked(
@@ -1300,7 +1301,7 @@ fn image_state(img: Image, knobs: Knobs) -> State {
 }
 
 /// Keeps a random prefix of the write `(off, len)` of `n`, the last one
-/// handed over (slice 030, G6).
+/// handed over.
 fn cut_in_flight(n: &mut Node, off: u64, len: u64, rng: &mut SimRng) {
     let keep = rng.below(len + 1);
     let end = (off + keep) as usize;
@@ -1318,7 +1319,7 @@ fn cut_in_flight(n: &mut Node, off: u64, len: u64, rng: &mut SimRng) {
     }
 }
 
-/// Slice 031 (G7): evicts the writes a failed sync lost from `n` (module
+/// Evicts the writes a failed sync lost from `n` (module
 /// docs): each stays cached, reads as zeros, or reads as its old contents,
 /// which for a write at the end of the file means it is cut off. Returns
 /// how many it evicted.
@@ -1356,7 +1357,7 @@ fn evict_node(n: &mut Node, rng: &mut SimRng) -> u64 {
 /// (appends, lost ranges, directory operations) stays pending. Nodes are
 /// copied so that the image is independent of the crashed file system.
 ///
-/// With partial process writes on (slice 030) and an `rng`, the write a
+/// With partial process writes on and an `rng`, the write a
 /// power cut struck keeps only a random prefix. With eviction on (slice
 /// 031) and an `rng`, the writes a failed sync lost may be evicted.
 fn process_image(st: &State, mut rng: Option<&mut SimRng>) -> State {
@@ -1545,13 +1546,13 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
     )
 }
 
-/// The bytes of `n` after a power loss. With `zero_extend` (slice 030, G5)
+/// The bytes of `n` after a power loss. With `zero_extend`
 /// the size may also reach the end of one pending or lost write, the bytes
 /// that did not survive reading as zeros. Slice 031: torn sectors and page
 /// tears (G14) change how a torn write persists, and stale reads (G4) fill
 /// what did not survive with stale bytes.
 ///
-/// Slice 031 (review M1): the device writes a unit (a 512-byte sector, or
+/// The device writes a unit (a 512-byte sector, or
 /// with page tears a 4 KiB page) from the page cache whole, so what
 /// survives of each unit is a prefix of its write history: once one
 /// write's part of the unit is dropped, every later write's part of it is
@@ -1648,13 +1649,13 @@ fn power_loss_data(
     out
 }
 
-/// Slice 031 (G4): fills each region of `out` that holds no surviving data,
+/// Fills each region of `out` that holds no surviving data,
 /// what a failed sync lost and the unsynced bytes past `n`'s durable length
 /// that `kept` does not cover, with stale bytes: those at the same offsets
 /// of one file of `graveyard` that reaches them, or random bytes; each
 /// region draws its source. At most [`STALE_MAX`] bytes of each.
 ///
-/// Slice 031 (review L1): only blocks allocated after the last sync can
+/// Only blocks allocated after the last sync can
 /// hold stale bytes, so filling starts at the durable length rounded up to
 /// 4 KiB; bytes in `[durable_len, block end)` read as written or zeros.
 /// Returns whether it filled any byte.
@@ -1727,7 +1728,7 @@ fn write_at(out: &mut Data, src: &Data, lo: u64, hi: u64) {
 struct SimWritable {
     fs: SimFs,
     node: NodeRef,
-    /// Slice 032: runs, as the node's bytes are (see [`Data`]), so that a
+    /// Runs, as the node's bytes are (see [`Data`]), so that a
     /// large append of zeros is never copied.
     buf: Data,
     /// The name it was created under (for [`SimFs::fail_next`]).
@@ -1751,7 +1752,7 @@ fn hand_over(node: &NodeRef, buf: &mut Data) -> Option<(u64, u64)> {
 
 impl SimWritable {
     /// The hand-over of a `flush` or `sync`, with its tick; a cut that
-    /// strikes it leaves it in flight (slice 030, G6).
+    /// strikes it leaves it in flight.
     fn hand_over_ticked(&mut self, st: &mut State) -> io::Result<()> {
         let (handed, r) = SimFs::tick_hand_over(st);
         if handed {
@@ -1775,7 +1776,7 @@ impl SimWritable {
         Err(e)
     }
 
-    /// Slice 032: the error of a hand-over of `self.buf` that would go past
+    /// The error of a hand-over of `self.buf` that would go past
     /// the capacity, counted; `None` if it fits.
     fn over_capacity(&self, st: &mut State, op: SimOp) -> Option<io::Error> {
         let room = SimFs::room(st)?;
@@ -1785,7 +1786,7 @@ impl SimWritable {
         Some(SimFs::no_space(st, op, "write to", &self.path))
     }
 
-    /// Slice 032: a hand-over the capacity failed: with short writes on,
+    /// A hand-over the capacity failed: with short writes on,
     /// what fits is handed over; the rest of the process buffer is dropped.
     fn fail_full(&mut self, st: &mut State, e: io::Error) -> io::Result<()> {
         let keep = if st.short_writes.is_some() {
@@ -2193,7 +2194,7 @@ impl Fs for SimFs {
         SimRng::new(i).next_u64()
     }
 
-    /// Slice 026: a registry of held paths, shared by clones; a crash image
+    /// A registry of held paths, shared by clones; a crash image
     /// starts with an empty one ([`SimFs::crash`]). No file is created and
     /// nothing is counted as a mutating operation, so locking changes no
     /// crash image. A held path is a [`io::ErrorKind::WouldBlock`] error, as
@@ -2218,13 +2219,13 @@ impl Fs for SimFs {
         }))
     }
 
-    /// Slice 032 (ruling 5): as [`Fs::lock`]; `SimFs` creates no lock
+    /// As [`Fs::lock`]; `SimFs` creates no lock
     /// file, so there is none to require.
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         Fs::lock(self, path)
     }
 
-    /// Slice 046: the virtual clock, while a device is set.
+    /// The virtual clock, while a device is set.
     fn io_clock(&self) -> Option<Arc<dyn super::IoClock>> {
         let st = lock(&self.state);
         st.device
@@ -2232,13 +2233,13 @@ impl Fs for SimFs {
             .map(|d| Arc::clone(&d.clock) as Arc<dyn super::IoClock>)
     }
 
-    /// Slice CE (C9c): no encode workers on the simulator.
+    /// No encode workers on the simulator.
     fn simulated(&self) -> bool {
         true
     }
 }
 
-/// Slice 032 (maintainer ruling 1): a file's bytes, kept as runs of
+/// A file's bytes, kept as runs of
 /// literal bytes and runs of zeros, so that the engine's `RESERVE` file (and
 /// a test's filler) holds no memory: a hand-over of at least [`ZERO_RUN`]
 /// bytes that are all zero becomes a run of zeros. Every operation sees the
@@ -2808,7 +2809,7 @@ mod tests {
         }
     }
 
-    /// Slice 030 review round 3: `create_dir` makes one directory, whose
+    /// `create_dir` makes one directory, whose
     /// parent exists, pending in it like `create_dir_all`'s, and reports a
     /// directory already there as `AlreadyExists`.
     #[test]
@@ -2838,7 +2839,7 @@ mod tests {
         assert!(imgs.iter().all(|i| i.exists(Path::new("/a/b"))));
     }
 
-    /// Slice 030 review round 4: `remove_dir` removes only an empty
+    /// `remove_dir` removes only an empty
     /// directory, and the removal is pending in its parent until synced.
     #[test]
     fn remove_dir_removes_an_empty_directory_pending_in_its_parent() {
@@ -2879,7 +2880,7 @@ mod tests {
     }
 
     /// 13b: a new directory is durable only after its parent is synced.
-    /// Slice OPS-4: a link is a second name of the same file, in the running
+    /// A link is a second name of the same file, in the running
     /// file system and in every crash image, and pending in its directory.
     #[test]
     fn a_hard_link_is_a_second_name_of_the_same_file() {
@@ -2918,7 +2919,7 @@ mod tests {
         }
     }
 
-    /// Slice OPS-4: a link that fails changes nothing.
+    /// A link that fails changes nothing.
     #[test]
     fn a_hard_link_that_fails_changes_nothing() {
         let (fs, a) = (durable_db(), Path::new("/db/a"));
@@ -3047,7 +3048,7 @@ mod tests {
         assert!(fs.sync_file(p).is_err());
     }
 
-    /// Slice 014: a flush with nothing in the process does nothing: it is
+    /// A flush with nothing in the process does nothing: it is
     /// not a mutating operation, and it succeeds even with the power off
     /// (there is no OS write to fail). A non-empty one fails then.
     #[test]
@@ -3405,7 +3406,7 @@ mod tests {
         );
     }
 
-    /// Slice 032: `take_cut` removes a scheduled cut and returns what it
+    /// `take_cut` removes a scheduled cut and returns what it
     /// had left; scheduling it again resumes the count.
     #[test]
     fn take_cut_pauses_a_scheduled_cut() {
@@ -3645,7 +3646,7 @@ mod tests {
 
     // -- Slice 031: more device behaviours ----------------------------------
 
-    /// Slice 031: a fingerprint of crash images of a fixed history that
+    /// A fingerprint of crash images of a fixed history that
     /// exercises every slice 030 and 032 model path with the slice 031
     /// knobs off: every image's names and bytes, and the next draw of the
     /// generator after them (so an extra draw shows).
@@ -4219,7 +4220,7 @@ mod tests {
         assert_eq!(fs.full_rejections(), 2);
     }
 
-    /// Slice 031 (review M1): two writes in one sector. The device writes
+    /// Two writes in one sector. The device writes
     /// the sector whole, so no power-loss image holds the second write's
     /// bytes while the first's are lost, with any tear mode; and every
     /// outcome the prefix rule allows occurs.
@@ -4276,7 +4277,7 @@ mod tests {
         }
     }
 
-    /// Slice 031 (review L1): stale bytes fill only blocks allocated after
+    /// Stale bytes fill only blocks allocated after
     /// the last sync: `[durable_len, block end)` reads as written or zeros.
     #[test]
     fn stale_reads_start_at_the_next_block_after_the_durable_length() {
@@ -4297,7 +4298,7 @@ mod tests {
         assert!(stale > 0, "no image filled the next block with stale bytes");
     }
 
-    /// Slice 031 (review L2, L5): a process image records which files
+    /// A process image records which files
     /// eviction dropped pages of, and the firing counters count it.
     #[test]
     fn evicted_paths_name_the_files_eviction_dropped_pages_of() {
@@ -4327,7 +4328,7 @@ mod tests {
         assert!(SimFs::knob_firings()[2].1 >= before + named as u64);
     }
 
-    /// Slice 031 (ruling 1): `synced_len`, and `crash_tail_only` over crash
+    /// `synced_len`, and `crash_tail_only` over crash
     /// chains with every tear mode: a crash changes a file only at or past
     /// its synced length; a fork, a file no crash made, and a rotted file
     /// are not "crash tail only".

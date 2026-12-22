@@ -1,4 +1,4 @@
-//! `GB1` data blocks: design §6.3, as amended by m0-plan §P3.
+//! `GB1` data blocks: design §6.3, as amended by the M0 plan, §P3.
 //!
 //! Byte layout (all integers little-endian):
 //!
@@ -7,7 +7,7 @@
 //! then, each at the next multiple of 8: seq column, value-end column, key heap, value heap.
 //! ```
 //!
-//! M0 rules settled by the maintainer (slice 002, "maintainer decisions"):
+//! Rules the design left open (slice 002):
 //! - unused `kinds` lanes are byte 0;
 //! - the builder ends a block at the end of its value heap (no trailing
 //!   padding); the reader also accepts zero bytes after the value heap
@@ -129,9 +129,13 @@ fn offsets(n: u64, seq_w: u64, wide: bool, kheap_len: u64, vheap_len: u64) -> Of
 /// One decoded entry, owned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    /// The user key.
     pub key: Vec<u8>,
+    /// Its sequence number.
     pub seq: Seq,
+    /// What the entry does to its key.
     pub kind: Kind,
+    /// The value; empty for a tombstone.
     pub value: Vec<u8>,
 }
 

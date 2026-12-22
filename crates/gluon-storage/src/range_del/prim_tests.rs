@@ -1,4 +1,4 @@
-//! Implementer's tests for §5 bench round 2 rulings (C1 to C4): the
+//! Tests for the §5 bench round 2 rulings (C1 to C4): the
 //! loop-free key primitives and the two-half rank of 17 to 32 heads.
 //!
 //! - `head_of_matches_a_byte_loop`, `compares_match_slice_order`: every
@@ -11,7 +11,7 @@
 //! - `end_heads_against_brute_force`: step 3 through the end heads (above
 //!   32 fragments), head ties included.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --lib range_del::`.
+//! Run: `cargo test -p gluon-storage --release --lib range_del::`.
 
 use gluon_simd::SimdLevel;
 

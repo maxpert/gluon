@@ -1,109 +1,142 @@
-//! Slice 059: `Db::verify` and `gluon-fsck` (OPS-1, read-only part).
-//! See `the design notes`.
+//! What [`Db::verify`](crate::Db::verify) checks, and the types it reports in.
+//! The `gluon-fsck` tool prints the same report.
 //!
-//! [`crate::Db::verify`] pins the current version and the live WAL chain,
-//! then `run` checks, without writing a byte or touching the block
-//! cache, and with every read through the store's `Fs` as
-//! [`IoClass::Background`]:
+//! A verify reads a snapshot of the store's live files. It changes nothing, and
+//! reads and writes go on meanwhile. It checks:
 //!
-//! 1. **Each table of the version, by name:** that the file exists
-//!    (`Missing`) and is the manifest's length (`Mismatch`); then every
-//!    byte of it, re-read (`crate::table2::verify_table`): the footer
-//!    (bound to the manifest's identity: a footer that verifies only under
-//!    its own identity is `Mismatch`), the filter, the range-tombstone
-//!    section and the index tree (the checks `Table2::open` runs), every
-//!    key page against index level 0 and its neighbour (the read path's
-//!    checks), every run page against its `rhash`, and every large extent
-//!    the key pages name (`crate::page::check_large`). A page whose
-//!    checksum fails is `Checksum`; any other rule `Structure`, or `Order`
-//!    for keys out of order across key pages.
-//! 2. **Against the manifest:** the table's entry count, sequence range,
-//!    extended bounds and range-tombstone fields, as flush and compaction
-//!    record them (`Bounds`).
-//! 3. **Levels:** L1 and deeper sorted and disjoint on the tables' real
-//!    (extended) bounds (`LevelOverlap`).
-//! 4. **WAL:** every live segment up to the synced end at the start
-//!    (`crate::wal::verify_chain`), record by record as recovery reads it
-//!    (`Wal`).
-//! 5. **Files:** the names in `lost/`, and the table and WAL names in the
-//!    store that neither the pinned version nor the live chain names
-//!    (orphans: listed, not problems).
+//! 1. **Each table:** the file exists and has the recorded length, every page
+//!    matches its checksum, the structure is sound and the keys are in order.
+//! 2. **Each table against the manifest:** entry count, sequence numbers, first
+//!    and last key, range deletes.
+//! 3. **The levels:** from L1 down, the tables of a level do not overlap.
+//! 4. **The write-ahead log:** every live segment, up to the point that was
+//!    synced when the verify started.
+//! 5. **The directory:** it lists the files in `lost/`, and the table and log
+//!    files that the store does not use (orphans). Neither is a problem.
+//!
+//! A file that cannot be read is a [`Problem`] of that file, and the verify goes
+//! on. A problem in a table's format names the [`Rule`] that failed, where one
+//! applies.
+//!
+//! # Limits
+//!
+//! - [`VerifyReport::problems`] keeps the first [`MAX_PROBLEMS`], in the order
+//!   found. [`VerifyReport::problems_total`] counts all of them.
+//! - A file that a flush or a compaction is writing during the whole verify, or
+//!   a replaced table that a reader still holds, can be listed as an orphan.
 //!
 //! # Memory
 //!
-//! The group and large regions and the filter stream through one scratch
-//! of at most [`SCRATCH_BYTES`] (1 MiB), charged to the background share
-//! for the whole verify, as a compaction charges its buffers. A table's
-//! range-tombstone section and index are read whole, as `Table2::open`
-//! reads them (the index is checked as one tree), and charged beside the
-//! scratch while that table is checked (review 1, M2): before the read,
-//! their pages plus what the footer implies the decoded index level 0 and
-//! range-tombstone list hold (`Table2::implied_bytes`, as the open charges
-//! before its second read); once built, before any later read, the pages
-//! plus the exact bytes of both (`Level0::memory_bytes`,
-//! `FragList::memory_bytes`); then, the pages let go, those bytes alone.
-//!
-//! The WAL (review 1, M1) is read record by record through the same
-//! scratch charge, only up to each segment's limit (its successor's
-//! `prev_end`, or the synced end for the tail): a record longer than the
-//! scratch is read alone and charged at its length beside it. So the WAL
-//! check holds at most the scratch plus the longest record.
-//!
-//! # Decisions the spec left open
-//!
-//! - An I/O error reading a file is a problem of that file (`Missing` for
-//!   `NotFound`, `Mismatch` for a short read, else `Structure`), not an
-//!   `Err`: the verify goes on.
-//! - A WAL segment of the live chain that is gone when the verify reads it
-//!   is skipped if the chain no longer holds it (a flush deleted it under
-//!   the verify), else `Wal`.
-//! - The store's directories are listed when the verify starts, so a
-//!   flush or compaction output created under the verify is not an
-//!   orphan, nor is a table of the version current at the end; an output
-//!   in flight across the whole verify, or a compaction input whose
-//!   deletion another long-lived reader defers, may still be listed.
-//! - `problems` keeps the first [`MAX_PROBLEMS`] in the order found:
-//!   tables by level (L0 newest first), then levels, then the WAL, then
-//!   the store's directories.
-//! - A directory listing that fails with anything but `NotFound` (the top
-//!   directory, `wal/` or `lost/`) is one `Structure` problem, its `file`
-//!   the directory's name in the store (`.` for the top) and its `detail`
-//!   the path and the error (review 1, L3). `NotFound` lists nothing.
-//! - `bytes_read` counts the WAL bytes read too.
-//!
-//! # ILV tables (slices IL9+IL10, design 06 §I.5.1)
-//!
-//! An ILV table (footer `ILV_TABLE`) is checked as one, never as a runs
-//! table: the footer (P1-P5), the get map (M1-M6 when read, M7 against
-//! the key pages), every key page with `FLAG_ILV` (I1-I4, by the page
-//! parser), every value page hashed exactly once and compared with every
-//! covering `rhash` entry (I5, I8), and the stream walk (I6, I7). Each such
-//! problem carries its [`RuleFault`]; each table whose footer verified
-//! gets a [`TableReport`]. Decisions the spec left open:
-//!
-//! - The footer and page parsers return their first failure; its rule is
-//!   read from that failure. A footer gets a P-rule only when it claims to
-//!   be an ILV table's (`ILV_TABLE` or a non-zero `ilv_map_pages`); a bound
-//!   that is not P1, P2, P3 or P5 is P4. A key page's parser failure gets
-//!   I1-I4 when it is one of those, else no rule (the rules every key page
-//!   has).
-//! - A value page's I5 and I8 are reported when the walk is done with it
-//!   (a range that does not continue it starts, or the table ends), so
-//!   they may follow the problems of key pages placed after it. Otherwise
-//!   problems are in walk order.
-//! - After a key page that does not verify, the walk does not know where
-//!   the range before ended: the next range's I6, and the pad (I7) of the
-//!   page that key page may have continued, are not checked. A carried page
-//!   whose writer did not verify is hashed when the first verified key page
-//!   that carries it passes.
-//! - I7 is not reported on a page that failed I5.
-//! - M1-M4 stop the map's checks at the first failure; M5 and M6 are
-//!   checked per record against a verified index level 0. M7 (each record
-//!   recomputed, and the greedy packing) runs only when M1-M6 all held and
-//!   level 0 verified; the map pages it needs are kept and charged with the
-//!   table's section and index.
-//! - A runs table's report has `value_pages`, `shared_pages` and
-//!   `padded_bytes` 0.
+//! A verify streams the data pages through one buffer of [`SCRATCH_BYTES`]. It
+//! holds the index and the range deletes of one table at a time, and a log
+//! record longer than the buffer whole. All of it is charged to the background
+//! share of the memory budget.
+
+// Implementation notes.
+//
+// [`crate::Db::verify`] pins the current version and the live WAL chain,
+// then `run` checks, without writing a byte or touching the block
+// cache, and with every read through the store's `Fs` as
+// [`IoClass::Background`]:
+//
+// 1. **Each table of the version, by name:** that the file exists
+//    (`Missing`) and is the manifest's length (`Mismatch`); then every
+//    byte of it, re-read (`crate::table2::verify_table`): the footer
+//    (bound to the manifest's identity: a footer that verifies only under
+//    its own identity is `Mismatch`), the filter, the range-tombstone
+//    section and the index tree (the checks `Table2::open` runs), every
+//    key page against index level 0 and its neighbour (the read path's
+//    checks), every run page against its `rhash`, and every large extent
+//    the key pages name (`crate::page::check_large`). A page whose
+//    checksum fails is `Checksum`; any other rule `Structure`, or `Order`
+//    for keys out of order across key pages.
+// 2. **Against the manifest:** the table's entry count, sequence range,
+//    extended bounds and range-tombstone fields, as flush and compaction
+//    record them (`Bounds`).
+// 3. **Levels:** L1 and deeper sorted and disjoint on the tables' real
+//    (extended) bounds (`LevelOverlap`).
+// 4. **WAL:** every live segment up to the synced end at the start
+//    (`crate::wal::verify_chain`), record by record as recovery reads it
+//    (`Wal`).
+// 5. **Files:** the names in `lost/`, and the table and WAL names in the
+//    store that neither the pinned version nor the live chain names
+//    (orphans: listed, not problems).
+//
+// # Memory
+//
+// The group and large regions and the filter stream through one scratch
+// of at most [`SCRATCH_BYTES`] (1 MiB), charged to the background share
+// for the whole verify, as a compaction charges its buffers. A table's
+// range-tombstone section and index are read whole, as `Table2::open`
+// reads them (the index is checked as one tree), and charged beside the
+// scratch while that table is checked (review 1, M2): before the read,
+// their pages plus what the footer implies the decoded index level 0 and
+// range-tombstone list hold (`Table2::implied_bytes`, as the open charges
+// before its second read); once built, before any later read, the pages
+// plus the exact bytes of both (`Level0::memory_bytes`,
+// `FragList::memory_bytes`); then, the pages let go, those bytes alone.
+//
+// The WAL (review 1, M1) is read record by record through the same
+// scratch charge, only up to each segment's limit (its successor's
+// `prev_end`, or the synced end for the tail): a record longer than the
+// scratch is read alone and charged at its length beside it. So the WAL
+// check holds at most the scratch plus the longest record.
+//
+// # Decisions the spec left open
+//
+// - An I/O error reading a file is a problem of that file (`Missing` for
+//   `NotFound`, `Mismatch` for a short read, else `Structure`), not an
+//   `Err`: the verify goes on.
+// - A WAL segment of the live chain that is gone when the verify reads it
+//   is skipped if the chain no longer holds it (a flush deleted it under
+//   the verify), else `Wal`.
+// - The store's directories are listed when the verify starts, so a
+//   flush or compaction output created under the verify is not an
+//   orphan, nor is a table of the version current at the end; an output
+//   in flight across the whole verify, or a compaction input whose
+//   deletion another long-lived reader defers, may still be listed.
+// - `problems` keeps the first [`MAX_PROBLEMS`] in the order found:
+//   tables by level (L0 newest first), then levels, then the WAL, then
+//   the store's directories.
+// - A directory listing that fails with anything but `NotFound` (the top
+//   directory, `wal/` or `lost/`) is one `Structure` problem, its `file`
+//   the directory's name in the store (`.` for the top) and its `detail`
+//   the path and the error (review 1, L3). `NotFound` lists nothing.
+// - `bytes_read` counts the WAL bytes read too.
+//
+// # ILV tables (slices IL9+IL10, design 06 §I.5.1)
+//
+// An ILV table (footer `ILV_TABLE`) is checked as one, never as a runs
+// table: the footer (P1-P5), the get map (M1-M6 when read, M7 against
+// the key pages), every key page with `FLAG_ILV` (I1-I4, by the page
+// parser), every value page hashed exactly once and compared with every
+// covering `rhash` entry (I5, I8), and the stream walk (I6, I7). Each such
+// problem carries its [`RuleFault`]; each table whose footer verified
+// gets a [`TableReport`]. Decisions the spec left open:
+//
+// - The footer and page parsers return their first failure; its rule is
+//   read from that failure. A footer gets a P-rule only when it claims to
+//   be an ILV table's (`ILV_TABLE` or a non-zero `ilv_map_pages`); a bound
+//   that is not P1, P2, P3 or P5 is P4. A key page's parser failure gets
+//   I1-I4 when it is one of those, else no rule (the rules every key page
+//   has).
+// - A value page's I5 and I8 are reported when the walk is done with it
+//   (a range that does not continue it starts, or the table ends), so
+//   they may follow the problems of key pages placed after it. Otherwise
+//   problems are in walk order.
+// - After a key page that does not verify, the walk does not know where
+//   the range before ended: the next range's I6, and the pad (I7) of the
+//   page that key page may have continued, are not checked. A carried page
+//   whose writer did not verify is hashed when the first verified key page
+//   that carries it passes.
+// - I7 is not reported on a page that failed I5.
+// - M1-M4 stop the map's checks at the first failure; M5 and M6 are
+//   checked per record against a verified index level 0. M7 (each record
+//   recomputed, and the greedy packing) runs only when M1-M6 all held and
+//   level 0 verified; the map pages it needs are kept and charged with the
+//   table's section and index.
+// - A runs table's report has `value_pages`, `shared_pages` and
+//   `padded_bytes` 0.
 
 /// The most problems a [`VerifyReport`] lists; [`VerifyReport::problems_total`]
 /// counts every one.
@@ -115,14 +148,13 @@ pub const MAX_PROBLEMS: usize = 1_000;
 pub enum ProblemKind {
     /// A table the version names does not exist.
     Missing,
-    /// A table's size, nonce or identity is not its `AddTable2` record's.
+    /// A table's size or identity is not what the manifest records for it.
     Mismatch,
-    /// A page's checksum (or a run page's `rhash`, a large segment's check)
-    /// does not verify.
+    /// A page or a segment of a large value does not match its checksum.
     Checksum,
     /// A page fails a structure check of the parse.
     Structure,
-    /// Keys not strictly ascending across pages, or the seq-order rules.
+    /// Keys, or the versions of a key, are out of order.
     Order,
     /// A table's smallest or largest key, entry count or range-delete
     /// bounds are not the manifest's.
@@ -150,8 +182,8 @@ pub struct Problem {
     pub offset: Option<u64>,
     /// What is wrong, in words.
     pub detail: String,
-    /// On an ILV table, the first failing format rule and where it failed;
-    /// `None` for every other problem.
+    /// The format rule that failed first, and where, if the problem is one
+    /// that a [`Rule`] covers.
     pub rule: Option<RuleFault>,
 }
 
@@ -252,7 +284,7 @@ pub enum Rule {
     F17,
 }
 
-/// Which rule failed on an ILV table, and where. Page numbers are
+/// Which rule of the table format failed, and where. Page numbers are
 /// the table's logical pages (page `p` is bytes `[p × 4,096, (p + 1) ×
 /// 4,096)` of the file).
 ///
@@ -292,33 +324,29 @@ pub struct RuleFault {
 pub struct TableReport {
     /// The file, by its name in the store.
     pub file: String,
-    /// Whether the footer has `ILV_TABLE`.
+    /// Whether the table has the interleaved layout.
     pub ilv: bool,
     /// Key pages walked.
     pub key_pages: u64,
-    /// Value pages of the stream (`group_pages − key_pages`).
+    /// Value pages.
     pub value_pages: u64,
     /// Value pages covered by two key pages or more.
     pub shared_pages: u64,
-    /// Zero bytes after the last range's end in every value page no later
-    /// range continues (the table-end pad and every `max_back` close).
+    /// Unused bytes at the end of value pages.
     pub padded_bytes: u64,
-    /// Pages of the get map (`ilv_map_pages`).
+    /// Pages of the get map.
     pub map_pages: u64,
-    /// Packed entries (kinds 2 and 5) whose value the verify decoded; 0 on a
-    /// codec-0 table.
+    /// Compressed values, each of which the verify decoded.
     pub packed_values: u64,
-    /// Entries whose value is in their key page (kinds 0 and 2), on a runs
-    /// or an ILV table.
+    /// Entries whose value is in their key page, in either layout.
     pub inline_values: u64,
-    /// Entries whose value is out of line (kinds 3, 4 and 5),
-    /// on a runs or an ILV table.
+    /// Entries whose value is outside their key page, in either layout.
     pub out_of_line_values: u64,
-    /// Raw `Value` entries (kinds 0 and 4) of a table with codec 1, above
-    /// the open options' `compression.min_value_bytes` and at most 65,536 B:
-    /// candidates the writer stored raw.
+    /// Values of a compressed table that were candidates for compression but
+    /// are stored raw: longer than the open options'
+    /// `compression.min_value_bytes` and at most 65,536 bytes.
     pub raw_fallback_values: u64,
-    /// The stored bytes of the packed values (kinds 2 and 5).
+    /// The stored bytes of the compressed values.
     pub packed_stored_bytes: u64,
 }
 
@@ -507,7 +535,7 @@ pub const SCRATCH_BYTES: u64 = table2::VERIFY_CHUNK_PAGES as u64 * PAGE_SIZE as 
 
 /// What [`run`] needs of the store: the pinned version and live chain, and
 /// two views of the store as it is now (for the races with background
-/// work; see the module docs).
+/// work; see the notes at the top).
 pub(crate) struct Inputs<'a> {
     /// The store's file system (the I/O gate over it).
     pub fs: &'a Arc<dyn Fs>,
@@ -730,7 +758,7 @@ fn check_record(
     }
 }
 
-/// The checks of the module docs, in order; see [`crate::Db::verify`].
+/// The checks of the notes at the top, in order; see [`crate::Db::verify`].
 pub(crate) fn run(inp: Inputs<'_>) -> Result<VerifyReport> {
     let mut out = Collector {
         r: VerifyReport::default(),

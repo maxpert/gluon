@@ -13014,7 +13014,7 @@ mod tests {
         }
     }
 
-    /// Slice 049a (implementer's test): every byte of a flagged table's
+    /// Slice 049a (added test): every byte of a flagged table's
     /// range-tombstone section, changed and resealed under the object's
     /// seed, is never a panic, through the Full open and through the
     /// shell's section read; an accepted section is canonical and matches

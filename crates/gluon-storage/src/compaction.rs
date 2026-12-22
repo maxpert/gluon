@@ -2799,8 +2799,7 @@ fn clip_bound(list: &FragList, from: usize, lo: Option<&[u8]>, hi: Option<&[u8]>
 
 #[cfg(test)]
 mod carry_charge_tests {
-    //! Fix 4: the carry's charge borrows the metadata share's unused bytes
-    //! (added by the implementer).
+    //! Fix 4: the carry's charge borrows the metadata share's unused bytes.
     use super::*;
     use crate::budget::Limits;
 
@@ -2910,7 +2909,7 @@ mod carry_charge_tests {
         assert_eq!(flush_rd_part(MB, k), part);
     }
 
-    /// Narrow re-review, M1 (added by the implementer): the room a carry
+    /// Narrow re-review, M1: the room a carry
     /// has is exactly the most `try_grow` reaches, its own charge
     /// included, and a refused growth's need is above it; the same
     /// measure with no carry charged ([`carry_room`]) sees what others
@@ -2956,7 +2955,7 @@ mod carry_charge_tests {
 #[cfg(test)]
 mod bound_tests {
     //! Re-review (M-A, L-D, the flush term): the heap bounds and the
-    //! section pieces (added by the implementer).
+    //! section pieces.
     use super::*;
     use crate::budget::Limits;
     use crate::fs::SimRng;
@@ -3148,7 +3147,7 @@ mod bound_tests {
         assert_eq!(l.live(), (0, 0, 0));
     }
 
-    /// Narrow re-review, gap 5 (added by the test-author): [`Sections::take`]
+    /// Narrow re-review, gap 5: [`Sections::take`]
     /// with its piece room below the piece's need grows the carry's charge
     /// only through the checked growth. With no room in the budget (no
     /// borrow, no fallback) it returns an error before building the piece
@@ -3375,7 +3374,7 @@ mod bound_tests {
         }
     }
 
-    /// Slice 049e, limit 4 (added by the implementer): every piece
+    /// Slice 049e, limit 4: every piece
     /// [`Sections`] takes, at random cuts (user keys, list starts, keys of
     /// `MAX_KEY_LEN`) and caps (tiny, and past the whole list), writes a
     /// section whose pages are within [`section_pages_bound`]: the page
@@ -3467,7 +3466,7 @@ mod bound_tests {
         }
     }
 
-    /// Slice 049e, limit 4 (added by the implementer): a growth that
+    /// Slice 049e, limit 4: a growth that
     /// leaves `free` bytes is refused when the background part would not
     /// leave them, and changes nothing then; on success the lowered limit
     /// stays for later growths.

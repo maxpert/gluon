@@ -1,8 +1,7 @@
-//! Slice 048b, acceptance §4.5: the memtable cursor in reverse (R3),
-//! `the design notes`. Written before the code;
-//! the implementer must not edit them.
+//! Slice 048b, acceptance §4.5: the memtable cursor in reverse (R3).
+//! Written before the code.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test (as the tests need it)
 //!
 //! ```text
 //! MemRange::{seek_rev(key), seek_rev_before(key), seek_to_last(),

@@ -50,19 +50,22 @@ pub const CONTEXT_RESERVE: usize = 65_536;
 const _: () = assert!(MAX_RAW_LEN == simdlz::MAX_BLOCK_SIZE);
 const _: () = assert!(MAX_DICT_LEN == simdlz::MAX_DICT_SIZE);
 
-/// The codec of a key page's trailer (design 06 §3.1, F1).
+/// How values are compressed ([`CompressionOptions::codec`]). The discriminant
+/// is the codec byte of a key page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Codec {
     /// Values stored raw.
     None = 0,
-    /// simdlz block v1 (simdlz `FORMAT.md` v1).
+    /// Compressed with simdlz, an LZ4-class block codec (its block format 1).
     Simdlz = 1,
 }
 
 impl Codec {
-    /// Parses a trailer codec byte: 0 and 1; 2 and 3 are reserved and,
-    /// like every other byte, `Corruption`.
+    /// Parses the codec byte of a key page: 0 and 1; every other byte is
+    /// `Corruption`.
+    // 2 and 3 are reserved.
+    #[doc(hidden)]
     pub fn from_byte(b: u8) -> Result<Codec> {
         match b {
             0 => Ok(Codec::None),
@@ -310,7 +313,7 @@ impl KeepScore {
 /// `min_value_bytes`, at most [`MAX_RAW_LEN`]: slice CE ruling 3) is packed
 /// with and without it.
 ///
-/// Slice CE (CA review note, §4.3 "up to 256 KiB"): the cap is applied
+/// The cap is applied
 /// here. The candidates are taken whole, in order, while their raw bytes
 /// stay within [`HELD_OUT_BYTES`]; the first that would pass it ends the
 /// held-out set.
@@ -557,7 +560,7 @@ impl ValueDecoder {
         })
     }
 
-    /// Slice CC (C6, C7): a pool (or repair) context at `level`: bound to a 65,535-byte
+    /// A pool (or repair) context at `level`: bound to a 65,535-byte
     /// (zero) dictionary after `reserve(CONTEXT_RESERVE)`, so its buffer
     /// holds the largest dictionary and the largest block from the start
     /// and no rebind or decode grows it ([`DECODER_CONTEXT_BYTES`]).
@@ -572,7 +575,7 @@ impl ValueDecoder {
         Ok(ValueDecoder { d, no_dict: false })
     }
 
-    /// Slice CC (C6): [`ValueDecoder::unpack_ref`] with the rule a failure
+    /// [`ValueDecoder::unpack_ref`] with the rule a failure
     /// breaks: F6 on the varint, F9 for simdlz's `BadHeader`, F7 for any
     /// other decoder error.
     pub(crate) fn unpack_ruled(
@@ -671,7 +674,7 @@ impl ValueDecoder {
     }
 }
 
-/// Slice CD fix round (review finding 2, design 06 §5.2 "Slot 0"): a
+/// A
 /// slot-0 (no dictionary) decoder, a `simdlz::Decompressor` after
 /// `reserve(CONTEXT_RESERVE)`, which appends a block straight into the
 /// result (`decompress_block_append`: no zero-fill of the result, no copy
@@ -718,7 +721,7 @@ impl std::fmt::Debug for ZeroDecoder {
     }
 }
 
-/// Slice CD fix round: the room a packed value of `raw_len` bytes is
+/// The room a packed value of `raw_len` bytes is
 /// decoded into (`raw_len` plus the slot-0 decoder's working room).
 #[inline]
 pub fn decoded_room(raw_len: usize) -> usize {
@@ -751,7 +754,7 @@ impl std::fmt::Debug for ValueDecoder {
 
 // ───────────────────────────── the decoder pool (C7) ─────────────────────────────
 
-/// Slice CC (C7, design 06 §5.3, §6.2 "Memory"): the bytes one pool
+/// The bytes one pool
 /// context is charged at, fixed from its creation: a `DictDecompressor`
 /// after `reserve(CONTEXT_RESERVE)` with room for a 65,535 B dictionary
 /// (the `simdlz_smoke` figure for simdlz 890ba40). A rebind never grows a
@@ -759,39 +762,42 @@ impl std::fmt::Debug for ValueDecoder {
 /// for its whole life.
 pub const DECODER_CONTEXT_BYTES: usize = 197_087;
 
-/// Slice CC (C7): the largest `compression.decoder_contexts` (§11.1).
+/// The largest `compression.decoder_contexts` (§11.1).
 pub const MAX_DECODER_CONTEXTS: u8 = 64;
 
-/// Slice CC (C7): the default `compression.decoder_contexts`. Slice OPT1
-/// (maintainer's scope addition, speed item 3): 8, one context per
+/// The default `compression.decoder_contexts`: 8, one context per
 /// reader at the 8-reader bench cell, charged as every N is (`8 ×
 /// DECODER_CONTEXT_BYTES`).
 pub const DEFAULT_DECODER_CONTEXTS: u8 = 8;
 
-/// Slice CC (C7, design 06 §11.1, §I.6): the compression options. Slice
-/// CE (C9a) adds the writer fields.
+/// How a store compresses values
+/// ([`Options::compression`](crate::Options::compression)). Only values are
+/// compressed, one at a time; keys, indexes and filters are not.
+///
+/// The struct is `#[non_exhaustive]`: assign the fields of
+/// `Options::default().compression`. A field out of its range is
+/// `InvalidArgument` at open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CompressionOptions {
-    /// The decoder pool's size N (§5.3), `1..=64`; anything else is
-    /// `InvalidArgument` at open. The pool is created and charged at every
-    /// open, whatever the writer options.
+    /// How many decoders the store's pool holds, `1..=64`. Default 8. Each
+    /// read of a compressed value borrows one, and waits if none is free. The
+    /// pool is created and charged at every open, whatever the codec.
     pub decoder_contexts: u8,
-    /// Slice CE (C9a, §I.6, §11.1): the codec of every table writer except
-    /// a compaction with nothing below its output (a flush always uses
-    /// it). Default [`Codec::Simdlz`] ([`Codec::None`] before slice
-    /// FLIP1).
+    /// The codec of flushes, and of compactions with data below their output.
+    /// Default [`Codec::Simdlz`].
     pub codec: Codec,
-    /// Slice CE (C9a): the codec of a compaction whose output level has no
-    /// table below it when the job is picked (`Job::bottom`); `None` = the
-    /// same as `codec`. Default `None`, so simdlz at the defaults.
+    /// The codec of a compaction with no table below its output; `None`, the
+    /// default, is the same as `codec`.
     pub bottommost_codec: Option<Codec>,
-    /// Slice CE (C9a, §4.4 step 2): a value is a candidate only above this
-    /// raw length. Default 512; `64..=65_536`, else `InvalidArgument`.
+    /// Only values longer than this are compressed. Default 512;
+    /// `64..=65_536`.
     pub min_value_bytes: u32,
-    /// Slice CE (C9a, C9c, §4.5): the managed encode workers, started
-    /// under `Background::Threads` when a codec is on. Default 4
-    /// (slice DEF1; 2 before it); `1..=16`, else `InvalidArgument`. Changes no byte.
+    /// The encoder threads that flushes and compactions share, `1..=16`.
+    /// Default 4. They run only under
+    /// [`Background::Threads`](crate::db::Background::Threads) with a codec
+    /// on. The number changes no byte on disk, unless it makes the open fall
+    /// back to [`WriteMode::NoDictionary`].
     pub threads: u8,
 }
 
@@ -805,14 +811,14 @@ impl Default for CompressionOptions {
     }
 }
 
-/// Slice CE (C9a): the smallest and largest `compression.min_value_bytes`.
+/// The smallest and largest `compression.min_value_bytes`.
 pub const MIN_VALUE_BYTES_RANGE: std::ops::RangeInclusive<u32> = 64..=65_536;
 
-/// Slice CE (C9a): the most `compression.threads`.
+/// The most `compression.threads`.
 pub const MAX_ENCODE_THREADS: u8 = 16;
 
 impl CompressionOptions {
-    /// Slice FLIP1: both codecs [`Codec::None`]: no table writer encodes,
+    /// Both codecs [`Codec::None`]: no table writer encodes,
     /// and the background reserve holds no encode term. The default before
     /// the default flip, with `threads` 2 (the default before slice DEF1);
     /// every other field is the default's.
@@ -827,15 +833,14 @@ impl CompressionOptions {
         }
     }
 
-    /// §4.7, §11.1: "compression on" is `codec ≠ None` or
-    /// `bottommost_codec = Some(Simdlz)`: some table writer of the store may
-    /// encode.
+    /// Whether some table of the store may be written compressed: `codec` or
+    /// `bottommost_codec` is not [`Codec::None`].
     pub fn is_on(&self) -> bool {
         self.codec != Codec::None || self.bottommost_codec == Some(Codec::Simdlz)
     }
 
-    /// §11.1 "Bottommost": the codec of a table writer. `bottom` holds for
-    /// a compaction with nothing below its output (a flush never is).
+    /// The codec of a table: `bottom` says that it is written by a compaction
+    /// with nothing below its output (never by a flush).
     pub fn codec_for(&self, bottom: bool) -> Codec {
         if bottom {
             self.bottommost_codec.unwrap_or(self.codec)
@@ -865,21 +870,22 @@ impl CompressionOptions {
     }
 }
 
-/// Slice CE (C9a, §4.7 "The minimum-budget fallback"): how an open store's
-/// table writers compress, fixed at open from the options alone.
+/// How the tables that an open store writes are compressed, fixed at open from
+/// the options alone ([`Db::compression_mode`](crate::Db::compression_mode)).
+// Slice CE (C9a, §4.7 "The minimum-budget fallback").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
-    /// Both codecs `None`: no table writer encodes.
+    /// Not at all: both codecs are [`Codec::None`].
     Off,
-    /// The budget holds the full reserve: per-table dictionaries (§4.3).
+    /// With a dictionary per table, where one helps.
     Dictionaries,
-    /// The budget holds the reserve without the dictionary terms: no
-    /// prefix, no training, every table written with `dict_count` 0;
-    /// candidates still gated and encoded with no dictionary.
+    /// Without dictionaries, because the memory budget has no room for
+    /// training and holding them. Values are still compressed, one by one.
+    // No prefix, no training, every table written with `dict_count` 0.
     NoDictionary,
 }
 
-/// Slice CE (C9c, §4.5): the managed encode worker threads running in this
+/// The managed encode worker threads running in this
 /// process now, over every open store (started with a store, joined when
 /// it closes).
 pub fn encode_worker_threads() -> usize {
@@ -890,7 +896,7 @@ pub fn encode_worker_threads() -> usize {
 /// counted up before a worker is spawned and down once it is joined.
 static ENCODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Slice CE (C9a, design 06 §4.7): the dictionary-mode rows of an encode
+/// The dictionary-mode rows of an encode
 /// term. The prefix buffer: the output's first [`PREFIX_BYTES`] of whole
 /// entries plus [`HELD_OUT_BYTES`] more for the keep rule (§4.3).
 pub const PREFIX_BYTES: usize = 4 << 20;
@@ -936,7 +942,7 @@ pub const ENCODE_WINDOW_TERM: u64 = 3 * ENCODE_WINDOW_BYTES as u64 + 2 * (72 << 
 /// bytes and the encoder's room), and its decision's scratch.
 pub const ENCODE_SCRATCH_BYTES: u64 = 160 << 10;
 
-/// Slice CE (C9c, design 06 §4.5): one value for an encode worker. The
+/// One value for an encode worker. The
 /// value travels to the worker and back ([`EncodeDone::value`]), so a job
 /// holds one copy of it.
 pub(crate) struct EncodeTask {
@@ -995,7 +1001,7 @@ impl EncodeShared {
     }
 }
 
-/// Slice CE (C9c, design 06 §4.5): the store's managed encode workers,
+/// The store's managed encode workers,
 /// shared by its flush and compaction jobs. Started with the store (only
 /// under `Background::Threads`, never on a simulated file system), joined
 /// by [`EncodePool::shutdown`] when it closes or drops. Each worker makes
@@ -1139,28 +1145,27 @@ fn encode_worker(shared: &EncodeShared) {
     }
 }
 
-/// Slice CC (C7): what a [`DecoderPool`] did since it was made.
+/// What the pool of decoders did since the store opened
+/// ([`Db::decoder_pool_stats`](crate::Db::decoder_pool_stats)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolStats {
-    /// Checkouts handed out.
+    /// Decoders borrowed.
     pub checkouts: u64,
-    /// Checkouts that bound a context to a `(table, slot)` it was not
-    /// bound to (one dictionary copy each). A context's first binding
-    /// counts.
+    /// Times a borrowed decoder had last served another table and had to copy
+    /// the dictionary in. A decoder's first use counts.
     pub rebinds: u64,
-    /// Checkouts that found every context checked out and waited.
+    /// Times every decoder was in use and a read waited.
     pub waits: u64,
-    /// Slice CD (C8, C10): values decoded through checked-out contexts
-    /// (each `unpack_into`, `unpack_ref` or `unpack_ruled` call on a
-    /// [`PooledDecoder`], whatever it returns): the decode counter of the
-    /// read-path tests. Counted by the checkout and added to its context's
-    /// counters as it gives the context back: no shared write per decode.
-    /// Slice CD fix round: plus the slot-0 decodes of readers'
-    /// [`ZeroDecoder`]s (one relaxed add each).
+    /// Values decoded, those that need no dictionary included.
+    // Slice CD (C8, C10): each `unpack_into`, `unpack_ref` or `unpack_ruled`
+    // call on a [`PooledDecoder`], whatever it returns. Counted by the
+    // checkout and added to its context's counters as it gives the context
+    // back: no shared write per decode. Plus the slot-0 decodes of readers'
+    // [`ZeroDecoder`]s (one relaxed add each).
     pub decodes: u64,
 }
 
-/// Slice CC (C7, design 06 §5.3, §6.2): the fixed pool of N decoder
+/// The fixed pool of N decoder
 /// contexts. N never changes; a checkout takes a free context bound to its
 /// `(table, slot)` if there is one, else rebinds the least recently used
 /// free one, else waits. Keyed by `(table, slot)`, never by `dict_id`.
@@ -1171,7 +1176,7 @@ pub struct PoolStats {
 /// place and never allocates, and the charge stays `N ×
 /// DECODER_CONTEXT_BYTES`.
 ///
-/// Slice OPT1 (CD review speed item 3): no lock is shared by the
+/// No lock is shared by the
 /// checkouts. Each context has a mutex of its own, on cache lines of its
 /// own, and a checkout claims one with `try_lock`: first a context whose
 /// binding tag (one read-mostly array, written only by a rebind) is the
@@ -1201,7 +1206,7 @@ pub struct DecoderPool {
     /// a give-back that signals: no wake-up is lost.
     wait_lock: std::sync::Mutex<()>,
     freed: std::sync::Condvar,
-    /// Slice CD fix round: slot-0 decodes, which take no context (a
+    /// Slot-0 decodes, which take no context (a
     /// reader's [`ZeroDecoder`] decodes them), counted into
     /// [`PoolStats::decodes`].
     zero_decodes: std::sync::atomic::AtomicU64,
@@ -1306,7 +1311,7 @@ impl DecoderPool {
         })
     }
 
-    /// Slice CD fix round: counts one slot-0 decode (a [`ZeroDecoder`]'s,
+    /// Counts one slot-0 decode (a [`ZeroDecoder`]'s,
     /// outside the pool) in [`PoolStats::decodes`].
     #[inline]
     pub fn count_zero_decode(&self) {
@@ -1530,7 +1535,7 @@ impl std::fmt::Debug for DecoderPool {
     }
 }
 
-/// Slice CC (C7): a context checked out of a [`DecoderPool`]; back in the
+/// A context checked out of a [`DecoderPool`]; back in the
 /// pool when dropped. Not `Send` (it holds its context's mutex guard): it
 /// is counted by the thread that holds it ([`held_by_this_thread`]).
 pub struct PooledDecoder<'p> {
@@ -1539,11 +1544,11 @@ pub struct PooledDecoder<'p> {
     idx: usize,
     /// `Some` until the drop.
     guard: Option<std::sync::MutexGuard<'p, CtxState>>,
-    /// Slice CD: values decoded through this checkout.
+    /// Values decoded through this checkout.
     decodes: u64,
 }
 
-/// Slice CC (C6, design 06 §3.2): why a packed value did not decode, by
+/// Why a packed value did not decode, by
 /// the rule it breaks: F6 (`raw_len`, checked before any simdlz call), F9
 /// (simdlz `BadHeader`: the block is not `8 + comp_len` bytes, or its
 /// header is bad), F7 (any other decoder error).
@@ -1574,7 +1579,7 @@ impl PooledDecoder<'_> {
         self.ctx()?.unpack_ref(stored)
     }
 
-    /// Slice CC (C6): [`PooledDecoder::unpack_ref`] with the rule a failure
+    /// [`PooledDecoder::unpack_ref`] with the rule a failure
     /// breaks ([`DecodeFault`]), for verify.
     pub(crate) fn unpack_ruled(
         &mut self,
@@ -1617,7 +1622,7 @@ impl std::fmt::Debug for PooledDecoder<'_> {
     }
 }
 
-/// Slice CC (C7, "a context is never held across a read"): the pool
+/// The pool
 /// contexts the calling thread holds checked out now, from any pool.
 pub fn held_by_this_thread() -> usize {
     HELD.with(|h| h.get())
@@ -1644,15 +1649,15 @@ pub mod canary {
         /// flipped, so every verify misses. `pack` must then answer `Raw`,
         /// leave `out` as it was and count one verify error.
         VerifyMismatch,
-        /// Slice CC (C7): a checkout that finds no free context makes a new
+        /// A checkout that finds no free context makes a new
         /// one instead of waiting (the pool grows). Must fail
         /// `cc_pool`'s `pool_checkout_waits_when_every_context_is_out`.
         PoolGrows,
-        /// Slice CC (C7): a context is matched by its dictionary's
+        /// A context is matched by its dictionary's
         /// `dict_id`, not by `(table, slot)`. Must fail `cc_pool`'s
         /// `pool_is_keyed_by_table_and_slot_not_dict_id`.
         PoolKeyedByDictId,
-        /// Fault injection, not a bug (slice CD, CC review minor 3):
+        /// Fault injection, not a bug:
         /// `ValueDecoder::rebind` panics. A panic in the rebind inside
         /// `DecoderPool::checkout` must not leak the context: with N = 1
         /// the next checkout must still get it (`cc_pool`'s
@@ -1771,7 +1776,7 @@ mod tests {
         }
     }
 
-    /// Slice CE (C9a, §4.7): an encode context at its largest (64 KiB
+    /// An encode context at its largest (64 KiB
     /// values, bound to a 65,535 B dictionary, then back to none) stays
     /// within the reserve's per-context term.
     #[test]
@@ -1810,7 +1815,7 @@ mod tests {
         );
     }
 
-    /// Slice CE (C9c, §4.5): the pool's workers are counted from start to
+    /// The pool's workers are counted from start to
     /// join, encode what `encode_one` encodes, and a shut-down pool gives
     /// a task back.
     #[test]
@@ -1868,7 +1873,7 @@ mod tests {
         drop(pool);
     }
 
-    /// Slice CE (a fixture fact the report cites): what `pack` does with a
+    /// What `pack` does with a
     /// 4-byte unit repeated to 65 B and to 2,049 B at `min_value_bytes`
     /// 64 and 2,048 (`ce_write::min_value_bytes_is_the_candidate_floor`'s
     /// "packs at any length" values). Recorded, and the gate holds.

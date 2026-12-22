@@ -1,5 +1,5 @@
 //! Implementation tests of slice 049b beyond the acceptance tests in
-//! `tests.rs` (added by the implementer): the leaf split and neighbour
+//! `tests.rs`: the leaf split and neighbour
 //! rules of `MemFrags::insert`, `merge` of repeated sequences, the
 //! internal searches `count_start_le`, `count_start_lt` and `count_end_le`
 //! against brute force on both search paths (rank and fence), and

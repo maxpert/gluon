@@ -18,7 +18,7 @@
 //! Each bound is tested in both dimensions (key bytes and sequences), at
 //! the bound and one under it.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --lib range_del::guard_tests`.
+//! Run: `cargo test -p gluon-storage --release --lib range_del::guard_tests`.
 
 use super::*;
 

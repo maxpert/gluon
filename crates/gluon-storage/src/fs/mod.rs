@@ -20,8 +20,6 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gluon_sys::AlignedBuf;
-
 mod clock;
 #[doc(hidden)]
 pub mod control;
@@ -30,13 +28,18 @@ pub mod gate;
 mod sim;
 mod std_fs;
 
+/// The buffer and alignment types of [`BlockBuf`] and
+/// [`StdFs::uncached_with_alignment`], from the `gluon-sys` crate.
+#[doc(no_inline)]
+pub use gluon_sys::{AlignedBuf, Alignment};
+
 pub use clock::IoClock;
 #[doc(hidden)]
 pub use device::SimDevice;
 pub use sim::{CrashKind, Rot, SimFs, SimOp, SimRng};
 pub use std_fs::StdFs;
 
-/// Slice 046 (§4): whether `path` names a table file (`.gtb`), whose reads
+/// Whether `path` names a table file (`.gtb`), whose reads
 /// and write hand-overs the I/O gate ([`gate::GatedFs`]) gates.
 pub(crate) fn is_table_path(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "gtb")
@@ -44,7 +47,7 @@ pub(crate) fn is_table_path(path: &Path) -> bool {
 
 /// A file being written sequentially.
 ///
-/// A byte appended to it is in one of three states (slice 014):
+/// A byte appended to it is in one of three states:
 ///
 /// 1. **In the process**: [`WritableFile::append`] may keep it in a
 ///    user-space buffer. A process crash loses it.
@@ -65,7 +68,7 @@ pub trait WritableFile: Send + Debug {
     /// A process crash then keeps those bytes; a power loss may still lose
     /// them. With nothing in the process it does nothing.
     ///
-    /// Required, with no default (slice 014 review, L4), so that a wrapper
+    /// Required, with no default, so that a wrapper
     /// around another `WritableFile` that forgets to forward it fails to
     /// compile instead of keeping the inner file's bytes in the process. A
     /// file whose `append` already reaches the OS implements it as a no-op.
@@ -82,8 +85,8 @@ pub trait WritableFile: Send + Debug {
 }
 
 /// Bytes read from a file by [`ReadableFile::read_block`]: a range of a
-/// buffer the read owns, which may be larger than the range and aligned
-/// (slice 015). Derefs to the range.
+/// buffer the read owns, which may be larger than the range and aligned.
+/// Derefs to the range.
 #[derive(Debug)]
 pub struct BlockBuf {
     buf: AlignedBuf,
@@ -130,9 +133,8 @@ impl Deref for BlockBuf {
     }
 }
 
-/// IL4 review round 1: a compaction input's ILV iterator moves a carried
-/// page next to its user's own pages in the buffer it read (`table2.rs`,
-/// `Table2Iter::load_ilv_span`).
+// A compaction input's iterator moves a carried page next to its user's own
+// pages in the buffer it read (`table2.rs`, `Table2Iter::load_ilv_span`).
 impl DerefMut for BlockBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
         // In range, as `deref`.
@@ -146,9 +148,9 @@ pub trait ReadableFile: Send + Sync + Debug {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     /// Reads exactly `len` bytes at `offset` (a short file is an
     /// `UnexpectedEof` error) into a buffer this call owns and returns
-    /// them, possibly as a range of a larger, aligned buffer (slice 015:
-    /// the uncached [`StdFs`] returns the aligned buffer it read into, so
-    /// the block is not copied out of it). `spare` is a buffer from an
+    /// them, possibly as a range of a larger, aligned buffer (the
+    /// uncached [`StdFs`] returns the aligned buffer it read into, so the
+    /// block is not copied out of it). `spare` is a buffer from an
     /// earlier call that the read may reuse.
     ///
     /// The default reads with [`ReadableFile::read_exact_at`] into `spare`
@@ -165,7 +167,7 @@ pub trait ReadableFile: Send + Sync + Debug {
     }
     /// File length in bytes.
     fn len(&self) -> u64;
-    /// The file's path, if the handle knows it (slice FMT-A): only names
+    /// The file's path, if the handle knows it: only names
     /// the file in an error.
     fn path(&self) -> Option<PathBuf> {
         None
@@ -176,7 +178,7 @@ pub trait ReadableFile: Send + Sync + Debug {
     }
 }
 
-/// A held lock from [`Fs::lock`] (slice 026). Dropping it releases the
+/// A held lock from [`Fs::lock`]. Dropping it releases the
 /// lock. It carries no operations: holding it is the point.
 pub trait FileLock: Send + Sync + Debug {}
 
@@ -185,9 +187,8 @@ pub trait Fs: Send + Sync + Debug {
     /// Creates a directory and its parents.
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     /// Creates one directory, whose parent exists: `Ok` if this call created
-    /// it, `Err` of kind `AlreadyExists` if a directory is already there
-    /// (slice 030 review round 3: open tells which entries it made, without
-    /// reading the store before its lock).
+    /// it, `Err` of kind `AlreadyExists` if a directory is already there.
+    /// `Db::open` uses it to know which directories it made.
     ///
     /// The default calls [`Fs::create_dir_all`] and so reports every
     /// directory as created: a caller that is strict about the entries it
@@ -195,9 +196,9 @@ pub trait Fs: Send + Sync + Debug {
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         self.create_dir_all(path)
     }
-    /// Removes an empty directory; durable after `sync_dir` of its parent
-    /// (slice 030 review round 4: a failed open of a new store removes the
-    /// directories [`Fs::create_dir`] reported it created).
+    /// Removes an empty directory; durable after `sync_dir` of its parent.
+    /// A failed open of a new store removes the directories that
+    /// [`Fs::create_dir`] reported as created.
     ///
     /// The default fails with `Unsupported`, as the default `create_dir`
     /// reports directories that already existed as created: override both
@@ -215,7 +216,7 @@ pub trait Fs: Send + Sync + Debug {
     fn open(&self, path: &Path) -> io::Result<Arc<dyn ReadableFile>>;
     /// Atomically replaces `to` with `from`. Durable after `sync_dir`.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
-    /// Slice OPS-4: gives the file at `from` the second name `to`, which must
+    /// Gives the file at `from` the second name `to`, which must
     /// not exist (`AlreadyExists`). Both names are then the same file, until
     /// each is removed. Durable after `sync_dir` of `to`'s directory; the
     /// file's bytes are as durable as they were.
@@ -260,11 +261,10 @@ pub trait Fs: Send + Sync + Debug {
     /// [`StdFs`] draws it from OS-seeded randomness, and [`SimFs`] derives it
     /// deterministically from a per-instance counter, so crash seeds replay.
     fn nonce(&self) -> u64;
-    /// Takes an exclusive lock on the file at `path` without blocking
-    /// (slice 026, DUR-1), creating the file if it is missing; the file is
-    /// never deleted. The lock is held until the returned guard drops. A lock
-    /// already held, by this process or another, is an error, and nothing
-    /// else changes.
+    /// Takes an exclusive lock on the file at `path` without blocking,
+    /// creating the file if it is missing; the file is never deleted. The lock
+    /// is held until the returned guard drops. A lock already held, by this
+    /// process or another, is an error, and nothing else changes.
     ///
     /// Required, with no default, so that a wrapper `Fs` that forgets to
     /// forward it fails to compile instead of opening a store unlocked.
@@ -273,15 +273,14 @@ pub trait Fs: Send + Sync + Debug {
     /// process holds no lock). `Db::open` locks `<dir>/LOCK`.
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>>;
 
-    /// Slice 032 (ruling 5): [`Fs::lock`] for a read-only open, which
+    /// [`Fs::lock`] for a read-only open, which
     /// writes nothing: the file at `path` must exist already, and a missing
     /// one is an error of kind `NotFound`; nothing is created.
     ///
     /// The default fails with `io::ErrorKind::Unsupported` and never calls
-    /// [`Fs::lock`], which may create the file (review round 1, finding 6,
-    /// ruling 5): a wrapper `Fs` must forward it explicitly. [`StdFs`] opens
-    /// the file without creating it; [`SimFs`] keeps a registry and makes
-    /// no file, so its version is its `lock`.
+    /// [`Fs::lock`], which may create the file: a wrapper `Fs` must forward it
+    /// explicitly. [`StdFs`] opens the file without creating it; [`SimFs`]
+    /// keeps a registry and makes no file, so its version is its `lock`.
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -293,16 +292,17 @@ pub trait Fs: Send + Sync + Debug {
         ))
     }
 
-    /// Slice 046 (§5): the clock the I/O gate times ops with, if this file
-    /// system has one. `StdFs` returns a monotonic `Instant`-based clock,
-    /// `SimFs` a virtual one once a device is set
-    /// (`SimFs::set_device`). The default, `None`, runs the gate in static
-    /// mode; a wrapper `Fs` forwards its inner file system's.
+    /// The clock the engine times I/O and background work with, if this
+    /// file system has one. `StdFs` returns a monotonic clock; `SimFs` a
+    /// virtual one, once a device is set (`SimFs::set_device`). With `None`,
+    /// the default, I/O is not adapted to the device
+    /// ([`Options::adaptive_io`](crate::Options::adaptive_io) has no effect)
+    /// and times read 0. A wrapper `Fs` forwards its inner file system's.
     fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
         None
     }
 
-    /// Slice CE (C9c, design 06 §4.5): whether this is the power-loss
+    /// Whether this is the power-loss
     /// simulator (`SimFs`). The engine then starts no encode workers and
     /// encodes on each job's own thread. The default is `false`; a wrapper
     /// `Fs` forwards its inner file system's.

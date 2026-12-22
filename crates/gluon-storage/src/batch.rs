@@ -1,26 +1,32 @@
 //! Write batches.
 //!
-//! A batch is kept in its WAL body encoding from the start, so committing it
-//! copies no keys or values:
-//!
-//! ```text
-//! u32 op_count
-//! op_count × { u8 op, varint keyspace, varint key_len, [varint value_len], key, [value] }
-//!     op: 1 put (has value), 2 delete (no value)
-//!   | { u8 op = 3, varint keyspace, varint start_len, varint end_len, start, end }
-//!     op: 3 range delete `[start, end)` (slice 049a, design 05 §2.1);
-//!     `end_len = 0` is no upper bound
-//! ```
-//!
-//! Op 3's limits (`start < end` when bounded, both bounds at most
-//! `MAX_KEY_LEN`) are `InvalidArgument`, as the key and value limits are.
-//! `end = Some(b"")` has no encoding of its own (`end_len = 0` is no upper
-//! bound): [`WriteBatch::delete_range`] records it, and
-//! `WriteBatch::validate` refuses the batch.
-//!
-//! Operation `i` of a batch committed at sequence number `s` gets `s + i`, so
-//! two operations on the same key in one batch have a defined order: the
-//! later one wins. The batch is atomic: recovery applies all of it or none.
+//! A [`WriteBatch`] is committed whole or not at all, and recovery applies all
+//! of it or none. Its operations take effect in the order they were added, so of
+//! two operations on one key the later one wins.
+
+// Implementation notes.
+//
+// A batch is kept in its WAL body encoding from the start, so committing it
+// copies no keys or values:
+//
+// ```text
+// u32 op_count
+// op_count × { u8 op, varint keyspace, varint key_len, [varint value_len], key, [value] }
+//     op: 1 put (has value), 2 delete (no value)
+//   | { u8 op = 3, varint keyspace, varint start_len, varint end_len, start, end }
+//     op: 3 range delete `[start, end)` (slice 049a, design 05 §2.1);
+//     `end_len = 0` is no upper bound
+// ```
+//
+// Op 3's limits (`start < end` when bounded, both bounds at most
+// `MAX_KEY_LEN`) are `InvalidArgument`, as the key and value limits are.
+// `end = Some(b"")` has no encoding of its own (`end_len = 0` is no upper
+// bound): [`WriteBatch::delete_range`] records it, and
+// `WriteBatch::validate` refuses the batch.
+//
+// Operation `i` of a batch committed at sequence number `s` gets `s + i`, so
+// two operations on the same key in one batch have a defined order: the
+// later one wins. The batch is atomic: recovery applies all of it or none.
 
 use crate::coding::{Reader, put_varint};
 use crate::error::{Error, Result, Unknown};

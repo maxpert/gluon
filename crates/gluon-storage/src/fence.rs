@@ -11,8 +11,8 @@
 //!
 //! # Design
 //!
-//! Slice 017, requirement 1, after P1's `FenceIndex`
-//! (`gluon-lab/src/page/fence.rs`), with two heads (maintainer ruling 1):
+//! Slice 017, requirement 1, after the prototype's `FenceIndex`, with two
+//! heads:
 //!
 //! - **Common prefix.** `cp` is the common prefix length of every index key
 //!   (that of the first and the last, as keys are sorted). A needle that

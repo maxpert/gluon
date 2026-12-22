@@ -1,6 +1,5 @@
 //! Slice 049c, acceptance §4: table bounds with inclusive, exclusive and
-//! unbounded ends (`the design notes`, design 05
-//! §3.4). Written before the code; the implementer must not edit them.
+//! unbounded ends (design 05 §3.4). Written before the code.
 //!
 //! - §4.1 `fixed_*`: the helper on fixed cases, `smallest = b`,
 //!   `largest = m` (empty for `Unbounded`), for each end kind.

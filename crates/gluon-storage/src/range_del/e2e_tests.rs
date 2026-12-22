@@ -9,7 +9,7 @@
 //! the bound, so every write is accepted, while the flat list the flush
 //! builds (`MemFrags::to_list`) passes it.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --lib range_del::e2e_tests`.
+//! Run: `cargo test -p gluon-storage --release --lib range_del::e2e_tests`.
 
 use std::path::Path;
 use std::sync::Arc;

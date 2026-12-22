@@ -33,7 +33,7 @@
 //!   exceeds the capacity, except transiently by one entry per shard on
 //!   insert. Capacity 0 caches nothing.
 //! - **Shards.** [`shard_count`] of the core count and the capacity unless
-//!   given (maintainer ruling: RocksDB's rule, so small caches still
+//!   given (RocksDB's rule, so small caches still
 //!   cache); a lookup on one shard does not block lookups on other shards.
 //!
 //! # Algorithm: sharded S3-FIFO (slice 055)
@@ -2252,7 +2252,7 @@ mod tests {
     }
 
     /// [`ENTRY_OVERHEAD`] is derived: twice the ring slot, and the map
-    /// bucket at its lowest load. Slice 055 (ruling 5 on its red tests):
+    /// bucket at its lowest load. Slice 055 (ruling 5 on its tests):
     /// the slot's size is whatever the S3-FIFO slot is (CLOCK's was 32
     /// bytes, so 158 in all); the bucket's derivation and its 64-bit
     /// figures are unchanged.
@@ -2352,7 +2352,7 @@ mod tests {
         }
     }
 
-    /// Slice 055 (ruling 5 on its red tests): `check_lists` walked CLOCK's
+    /// Slice 055 (ruling 5 on its tests): `check_lists` walked CLOCK's
     /// lists; this checks the contract they kept through diagnostics only,
     /// whatever S3-FIFO's internals are. Every shard ([`check_shard`],
     /// `quiet`), then the totals: the shards' entries, charges and

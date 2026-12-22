@@ -1,5 +1,4 @@
-//! Manifest and versions (`the design notes` §P4, with the frame of
-//! slice 004 decision 7): a durable, replayable record of which tables exist
+//! Manifest and versions: a durable, replayable record of which tables exist
 //! at which level, plus `log_number`, `next_file` and `last_seq`.
 //!
 //! The items are `pub` (in a `#[doc(hidden)]` module) only so that the
@@ -245,8 +244,7 @@ impl Identity {
 
 /// What the manifest records about one table file.
 ///
-/// Placeholder until slice 002's `table::TableMeta` merges; the maintainer
-/// unifies the two. `smallest` and `largest` are user keys.
+/// `smallest` and `largest` are user keys.
 ///
 /// Slice 039 (tag 7 `AddTable2`): `size` is recorded as whole 4 KiB pages
 /// (`u32`); the engine's `size` is always the file's length rounded up to

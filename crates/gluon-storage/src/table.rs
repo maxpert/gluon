@@ -17,7 +17,7 @@
 //! ```
 //!
 //! `filter_len` and `index_len` count the payload only; the trailer follows
-//! at `off + len` (maintainer decision 4). Blocks are contiguous and `open`
+//! at `off + len`. Blocks are contiguous and `open`
 //! checks that they tile the file exactly.
 
 use std::cmp::Ordering;
@@ -81,12 +81,19 @@ impl Default for TableOptions {
 /// What the manifest records about a finished table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableMeta {
+    /// The file number.
     pub number: u64,
+    /// The length of the file.
     pub size: u64,
+    /// The first user key.
     pub smallest: Vec<u8>,
+    /// The last user key.
     pub largest: Vec<u8>,
+    /// The lowest sequence number.
     pub min_seq: Seq,
+    /// The highest sequence number.
     pub max_seq: Seq,
+    /// The number of entries.
     pub entries: u64,
 }
 
@@ -127,7 +134,7 @@ fn check_trailer(framed: &[u8], block_type: u8) -> Result<usize> {
 
 /// Writes one table file from entries added in internal order.
 ///
-/// Block cut (maintainer decision 3): an entry joins the current block if
+/// Block cut: an entry joins the current block if
 /// the block is empty, or if the block's exact encoded length with the entry
 /// is at most `block_bytes` and the block holds fewer than 256 entries.
 #[derive(Debug)]
@@ -270,7 +277,7 @@ impl TableBuilder {
     /// Writes the filter, index and footer and syncs the file. Does not sync
     /// the directory.
     ///
-    /// A table with no entries is `InvalidArgument` (maintainer decision 5).
+    /// A table with no entries is `InvalidArgument`.
     pub fn finish(mut self) -> Result<TableMeta> {
         if self.failed {
             return Err(Error::Poisoned);
@@ -465,8 +472,8 @@ pub(crate) fn prefetch_span(data: &[u8], from: usize, to: usize) {
 ///   is copied once into a fresh allocation of the payload plus the count
 ///   (slice 021's copy, now with the count in it), and the read buffer is
 ///   dropped. The charge is the copy's whole allocation: the payload, its
-///   padding to the count's alignment and the count (maintainer ruling,
-///   rule 8: an honest charge).
+///   padding to the count's alignment and the count, so that the
+///   charge is honest.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedBlock(SharedBuf);
 

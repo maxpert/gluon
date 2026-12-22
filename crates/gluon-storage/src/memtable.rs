@@ -1450,7 +1450,7 @@ mod tests;
 #[cfg(test)]
 mod rev_tests;
 
-/// Implementer tests for maintainer rulings not covered by `tests.rs`.
+/// Tests for rules that `tests.rs` does not cover.
 #[cfg(test)]
 mod ruling_tests {
     use super::Memtable;
@@ -1694,7 +1694,7 @@ mod ruling_tests {
         }
     }
 
-    /// maintainer ruling (slice 016): the charge is derived from the
+    /// Slice 016: the charge is derived from the
     /// current types (the key with its inline prefix, the value, and the
     /// skiplist node's count word and average two-pointer tower), so it
     /// does not undercount them.

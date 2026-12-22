@@ -1,6 +1,6 @@
 //! Slice 049b, acceptance §4.1: the column invariants of `FragList` (the
 //! ones the public API does not show) and the SIMD differential tests of
-//! `cover` (`rdel_diff_*`, the linux-gate filter of §7).
+//! `cover` (`rdel_diff_*`).
 //!
 //! - `heads[i]` is the first 8 bytes of `start(i)[c..]`, big-endian,
 //!   zero-padded, and the fence (exactly when `len() > 16`) is over the
@@ -33,7 +33,7 @@
 //!   `MemFrags` values whose top-level prefix stays, shrinks and covers a
 //!   single leaf.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --lib range_del::`.
+//! Run: `cargo test -p gluon-storage --release --lib range_del::`.
 
 use super::*;
 

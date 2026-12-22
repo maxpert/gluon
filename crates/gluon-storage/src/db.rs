@@ -1,137 +1,179 @@
-//! The engine: open, write, read, flush and compact one store
-//! (`the design notes` §P5, slice 005).
+//! The store: [`Db`], its [`Options`], snapshots, iterators and statistics.
 //!
-//! # Store layout
+//! # The files of a store
 //!
 //! ```text
-//! <dir>/CURRENT             names the manifest (manifest.rs)
-//! <dir>/MANIFEST-{n:016x}   the manifest (manifest.rs)
-//! <dir>/{n:016x}.gtb        tables (table2.rs)
-//! <dir>/build-{n:016x}.gtb  a table a flush or a compaction is writing
-//!                           (slice RPR-1), renamed right before the
-//!                           manifest edit that lists it; a leftover one is
-//!                           removed by open
-//! <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
-//! <dir>/LOCK                the store lock (slice 026); empty, never deleted
-//! <dir>/RESERVE             zeros kept free for a full disk (slice 032);
-//!                           not part of any format
-//! <dir>/LOST.tmp            a copy on its way into lost/ (slice 032
-//!                           follow-up); a leftover one is removed by open
-//! <dir>/lost/              lost files: unreferenced tables open could not
-//!                           prove dead (slice 026; since RPR-1 a process
-//!                           kill leaves one only between a step's first
-//!                           rename and its edit), kept as LevelDB's and
-//!                           RocksDB's `RepairDB` keep `<db>/lost/`, and WAL
-//!                           segments open found damaged (slice 030); never
-//!                           deleted or changed by the engine, only read to
-//!                           keep one copy of each table (slice 030, F6). A
-//!                           plain `lost+found` (fsck's, on a mount root) is
-//!                           never touched.
+//! CURRENT             names the manifest in use
+//! MANIFEST-{n:016x}   the manifest: which tables make up the store
+//! {n:016x}.gtb        tables
+//! build-{n:016x}.gtb  a table that a flush or compaction is writing
+//! wal/{n:016x}.log    the segments of the write-ahead log
+//! LOCK                the store lock: empty, never deleted
+//! RESERVE             zeros that keep disk space free
+//! LOST.tmp            a copy on its way into lost/
+//! lost/               files that an open or a repair set aside
 //! ```
 //!
-//! Every number comes from one `next_file` counter.
+//! An open for writing removes a leftover `build-` file or `LOST.tmp`. The engine never
+//! deletes or changes a file in `lost/`. [`Options::reserve_bytes`] sets the
+//! size of `RESERVE`.
 //!
 //! # Concurrency
 //!
-//! Readers take no lock (fix F2, `the design notes`):
-//! they load the current `SuperVersion` (memtable, sealed memtables,
-//! version) from an [`ArcSwap`], then the visible seq from an atomic, and
-//! read through the pinned `Arc`s. A table a compaction removed stays
-//! readable through its handle until the last reader drops it. Only
-//! `snapshot()` and a snapshot's drop take a lock: the snapshot list's.
+//! Share one [`Db`] between threads. A read does not wait for a write, a flush
+//! or a compaction. Writes are applied one at a time, and a write waits when
+//! flushes or compactions fall behind ([`Options::max_imms`],
+//! [`Options::l0_stop_trigger`]). [`Background`] says which threads run them.
 //!
-//! Writers and background work (slice 018) use two locks:
+//! # Durability
 //!
-//! - **The writer mutex** covers only the write: seq assignment, the WAL
-//!   append (and its sync if asked), the memtable insert, the `visible`
-//!   publish, and the memtable switch (seal into the sealed list, roll the
-//!   WAL to a new segment, signal the flush worker). A write that must
-//!   stall (`max_imms` sealed memtables, or L0 at its stop trigger) waits
-//!   on a condition variable with the writer mutex held, so writes stay in
-//!   seq order and later writers queue behind it.
-//! - **The state lock** (`Core::state`, the manifest/version lock) covers
-//!   the manifest edit and its sync (and a manifest roll, slice 036),
-//!   every install of a new super version, and the bookkeeping of
-//!   background work (sealed memtables awaiting flush, live WAL segments,
-//!   compaction pointers, which step runs). Table builds, compaction
-//!   merges, table and directory syncs and file deletions run outside it.
+//! A write goes to the log before it becomes visible, and the log record is
+//! handed to the operating system before the call returns. So a crash of the
+//! process loses no acknowledged write. A power loss can lose the writes that
+//! were not synced. A log segment or a table is deleted only after the manifest
+//! that no longer needs it is synced.
 //!
-//! **Lock order:** `Core::manual` (held only by `Db::compact_all`, across
-//! the whole call), then the writer mutex, then the state lock, then the
-//! snapshot list's lock (a leaf; nothing is taken under it). The lock of the
-//! rare counters (slice OPS-2, `db/stats.rs`) is a leaf too. Background
-//! work never takes `Core::manual` or the writer mutex. In `Threads` and
-//! `Manual` modes no thread holds both the writer mutex and the state lock
-//! across I/O: the writer takes the state lock only to install the
-//! switched memtable or to record a WAL segment, after the WAL I/O.
-//! `Inline` mode is the exception by design: it runs flushes and
-//! compactions on the writer's thread with the writer mutex held (the
-//! pre-018 behaviour), so its manifest edits are written with both held.
+//! # Errors
 //!
-//! **Background modes** ([`Background`]): `Inline` runs every flush and
-//! compaction a write triggers before the write; `Threads` runs them on two
-//! threads the `Db` owns, one for flushes and one for compactions, joined
-//! by [`Db::close`] or `Drop`; `Manual` runs none until
-//! [`Db::run_background_once`]. One flush and one compaction run at a time
-//! at most; flushes go oldest sealed memtable first.
-//!
-//! The ordering arguments are on `Core::pin`, `Core::install`,
-//! `Core::write`, `Core::compaction_oldest` and [`Db::snapshot`].
-//!
-//! Data blocks are read through one block cache shared by every table
-//! (slice 012, `cache.rs`), which takes per-shard locks only, never a
-//! global one. Point reads and user scans fill it; flush and compaction
-//! only probe it, and a probe allocates nothing under a shard lock.
-//!
-//! # Durability orderings
-//!
-//! - Write: the WAL append, and its sync if asked, come before the memtable
-//!   insert and the publish. The append hands the record to the OS in one
-//!   write (slice 014), so a process crash never loses an acknowledged
-//!   write, synced or not. A failed append, flush or sync poisons the store
-//!   and the write is never published.
-//! - Memtable switch: roll the WAL to segment R (syncing the old one), then
-//!   seal the memtable, recording R and the last seq it holds.
-//! - Flush, oldest sealed memtable first: build and sync the table (only
-//!   the versions some reader can still see, slice 022), sync
-//!   the directory, append and sync the manifest edit (log number R and the
-//!   sealed memtable's last seq, not the current ones), and only then
-//!   delete the WAL segments below R.
-//! - Compaction: outputs synced, directory synced, one manifest edit that
-//!   adds the outputs and removes the inputs synced, and only then the
-//!   inputs deleted.
-//! - Manifest roll (slice 036): after a flush's or compaction's edit and
-//!   its install, still under the state lock, a manifest past
-//!   `max_manifest_bytes` (and past twice its length at creation, carry
-//!   record included) is replaced:
-//!   the new manifest (a snapshot of the installed version, plus the proof
-//!   of compaction inputs not yet durably deleted) synced, directory
-//!   synced, `CURRENT` switched and the directory synced, and only then
-//!   the old manifest removed (`ManifestWriter::roll`). A failure poisons.
-//! - Checkpoint (slice OPS-4, `db/checkpoint.rs`): the tables, then the log
-//!   segment and the manifest, then `CURRENT`, then the parent directory,
-//!   each synced before the next. A failure never poisons.
-//! - Open: see [`Db::open`]. The store lock is held from before open reads
-//!   anything until the `Db` and its workers are gone.
-//! - Close: the workers are joined, then the WAL is synced if it holds
-//!   unsynced records, so `close` returning `Ok` means every acknowledged
-//!   write is durable. `Drop` does not sync. A store a background step
-//!   poisoned still has its healthy WAL synced (slice 030, F5).
-//!
-//! Any I/O error on the write, flush or compaction path, in the foreground
-//! or on a worker thread, poisons the store: every later write, flush,
-//! compaction, background step or `sync_wal` returns [`Error::Poisoned`]
-//! ([`Db::background_error`] has the cause),
-//! writers stalled on background work wake with it, and [`Db::close`]
-//! returns it. Reads keep working. Slice 032: an error of kind
-//! `StorageFull` is [`Error::NoSpace`] for the call that hit it, and
-//! `close` returns `NoSpace` too (rather than `Poisoned`) when the disk
-//! filled; the store does not release `RESERVE` while it runs, that is for
-//! the next open.
-//!
-//! A store opened with [`Options::read_only`] (slice 032) has no WAL or
-//! manifest writer and no worker: every call that would write returns
-//! [`Error::ReadOnly`].
+//! A failed write, sync, flush or compaction poisons the store: every later
+//! write returns [`Error::Poisoned`], and [`Db::background_error`] has the
+//! cause. Reads keep working. The call that finds the disk full returns
+//! [`Error::NoSpace`]. On a store opened with [`Options::read_only`], every call
+//! that would write returns [`Error::ReadOnly`].
+
+// Implementation notes.
+//
+// # Store layout
+//
+// ```text
+// <dir>/CURRENT             names the manifest (manifest.rs)
+// <dir>/MANIFEST-{n:016x}   the manifest (manifest.rs)
+// <dir>/{n:016x}.gtb        tables (table2.rs)
+// <dir>/build-{n:016x}.gtb  a table a flush or a compaction is writing
+//                           (slice RPR-1), renamed right before the
+//                           manifest edit that lists it; a leftover one is
+//                           removed by open
+// <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
+// <dir>/LOCK                the store lock (slice 026); empty, never deleted
+// <dir>/RESERVE             zeros kept free for a full disk (slice 032);
+//                           not part of any format
+// <dir>/LOST.tmp            a copy on its way into lost/ (slice 032
+//                           follow-up); a leftover one is removed by open
+// <dir>/lost/              lost files: unreferenced tables open could not
+//                           prove dead (slice 026; since RPR-1 a process
+//                           kill leaves one only between a step's first
+//                           rename and its edit), kept as LevelDB's and
+//                           RocksDB's `RepairDB` keep `<db>/lost/`, and WAL
+//                           segments open found damaged (slice 030); never
+//                           deleted or changed by the engine, only read to
+//                           keep one copy of each table (slice 030, F6). A
+//                           plain `lost+found` (fsck's, on a mount root) is
+//                           never touched.
+// ```
+//
+// Every number comes from one `next_file` counter.
+//
+// # Concurrency
+//
+// Readers take no lock:
+// they load the current `SuperVersion` (memtable, sealed memtables,
+// version) from an [`ArcSwap`], then the visible seq from an atomic, and
+// read through the pinned `Arc`s. A table a compaction removed stays
+// readable through its handle until the last reader drops it. Only
+// `snapshot()` and a snapshot's drop take a lock: the snapshot list's.
+//
+// Writers and background work (slice 018) use two locks:
+//
+// - **The writer mutex** covers only the write: seq assignment, the WAL
+//   append (and its sync if asked), the memtable insert, the `visible`
+//   publish, and the memtable switch (seal into the sealed list, roll the
+//   WAL to a new segment, signal the flush worker). A write that must
+//   stall (`max_imms` sealed memtables, or L0 at its stop trigger) waits
+//   on a condition variable with the writer mutex held, so writes stay in
+//   seq order and later writers queue behind it.
+// - **The state lock** (`Core::state`, the manifest/version lock) covers
+//   the manifest edit and its sync (and a manifest roll, slice 036),
+//   every install of a new super version, and the bookkeeping of
+//   background work (sealed memtables awaiting flush, live WAL segments,
+//   compaction pointers, which step runs). Table builds, compaction
+//   merges, table and directory syncs and file deletions run outside it.
+//
+// **Lock order:** `Core::manual` (held only by `Db::compact_all`, across
+// the whole call), then the writer mutex, then the state lock, then the
+// snapshot list's lock (a leaf; nothing is taken under it). The lock of the
+// rare counters (slice OPS-2, `db/stats.rs`) is a leaf too. Background
+// work never takes `Core::manual` or the writer mutex. In `Threads` and
+// `Manual` modes no thread holds both the writer mutex and the state lock
+// across I/O: the writer takes the state lock only to install the
+// switched memtable or to record a WAL segment, after the WAL I/O.
+// `Inline` mode is the exception by design: it runs flushes and
+// compactions on the writer's thread with the writer mutex held (the
+// pre-018 behaviour), so its manifest edits are written with both held.
+//
+// **Background modes** ([`Background`]): `Inline` runs every flush and
+// compaction a write triggers before the write; `Threads` runs them on two
+// threads the `Db` owns, one for flushes and one for compactions, joined
+// by [`Db::close`] or `Drop`; `Manual` runs none until
+// [`Db::run_background_once`]. One flush and one compaction run at a time
+// at most; flushes go oldest sealed memtable first.
+//
+// The ordering arguments are on `Core::pin`, `Core::install`,
+// `Core::write`, `Core::compaction_oldest` and [`Db::snapshot`].
+//
+// Data blocks are read through one block cache shared by every table
+// (slice 012, `cache.rs`), which takes per-shard locks only, never a
+// global one. Point reads and user scans fill it; flush and compaction
+// only probe it, and a probe allocates nothing under a shard lock.
+//
+// # Durability orderings
+//
+// - Write: the WAL append, and its sync if asked, come before the memtable
+//   insert and the publish. The append hands the record to the OS in one
+//   write (slice 014), so a process crash never loses an acknowledged
+//   write, synced or not. A failed append, flush or sync poisons the store
+//   and the write is never published.
+// - Memtable switch: roll the WAL to segment R (syncing the old one), then
+//   seal the memtable, recording R and the last seq it holds.
+// - Flush, oldest sealed memtable first: build and sync the table (only
+//   the versions some reader can still see, slice 022), sync
+//   the directory, append and sync the manifest edit (log number R and the
+//   sealed memtable's last seq, not the current ones), and only then
+//   delete the WAL segments below R.
+// - Compaction: outputs synced, directory synced, one manifest edit that
+//   adds the outputs and removes the inputs synced, and only then the
+//   inputs deleted.
+// - Manifest roll (slice 036): after a flush's or compaction's edit and
+//   its install, still under the state lock, a manifest past
+//   `max_manifest_bytes` (and past twice its length at creation, carry
+//   record included) is replaced:
+//   the new manifest (a snapshot of the installed version, plus the proof
+//   of compaction inputs not yet durably deleted) synced, directory
+//   synced, `CURRENT` switched and the directory synced, and only then
+//   the old manifest removed (`ManifestWriter::roll`). A failure poisons.
+// - Checkpoint (slice OPS-4, `db/checkpoint.rs`): the tables, then the log
+//   segment and the manifest, then `CURRENT`, then the parent directory,
+//   each synced before the next. A failure never poisons.
+// - Open: see [`Db::open`]. The store lock is held from before open reads
+//   anything until the `Db` and its workers are gone.
+// - Close: the workers are joined, then the WAL is synced if it holds
+//   unsynced records, so `close` returning `Ok` means every acknowledged
+//   write is durable. `Drop` does not sync. A store a background step
+//   poisoned still has its healthy WAL synced (slice 030, F5).
+//
+// Any I/O error on the write, flush or compaction path, in the foreground
+// or on a worker thread, poisons the store: every later write, flush,
+// compaction, background step or `sync_wal` returns [`Error::Poisoned`]
+// ([`Db::background_error`] has the cause),
+// writers stalled on background work wake with it, and [`Db::close`]
+// returns it. Reads keep working. Slice 032: an error of kind
+// `StorageFull` is [`Error::NoSpace`] for the call that hit it, and
+// `close` returns `NoSpace` too (rather than `Poisoned`) when the disk
+// filled; the store does not release `RESERVE` while it runs, that is for
+// the next open.
+//
+// A store opened with [`Options::read_only`] (slice 032) has no WAL or
+// manifest writer and no worker: every call that would write returns
+// [`Error::ReadOnly`].
 
 pub use crate::page::ValueLayout;
 use std::cell::OnceCell;
@@ -180,6 +222,7 @@ mod seam;
 #[cfg(test)]
 mod seam_tests;
 
+pub use crate::compress::{Codec, CompressionOptions, PoolStats, WriteMode};
 pub use db_iter::DbIter;
 pub use db_stats::{BackgroundStats, OpStats, RetentionStats, StallCount, StallStats, WorkStats};
 use db_stats::{Counters, StallCause, WriteCount};
@@ -266,7 +309,9 @@ pub struct Options {
     pub level_base_bytes: u64,
     /// Each level below L1 is this many times larger than the one above.
     pub level_multiplier: u64,
-    /// Whether [`Db::put`] and [`Db::delete`] sync the WAL.
+    /// Whether [`Db::put`], [`Db::delete`] and [`Db::delete_range`] sync the
+    /// log before they return. Default false: a power loss can then lose
+    /// them. [`Db::write`] takes its own `sync` argument.
     pub sync_writes: bool,
     /// Largest encoded batch body ([`WriteBatch::encoded_len`]) a write
     /// accepts; a larger batch is `InvalidArgument`. At most 256 MiB: one
@@ -316,17 +361,16 @@ pub struct Options {
     /// derives it from the process's `RLIMIT_NOFILE` soft limit: half of it,
     /// at least 64 and at most 65,536. `Some(n)` overrides it.
     pub max_open_files: Option<usize>,
-    /// When the WAL proves damage to records that were synced, open fails
-    /// with `Corruption` (true, the default) rather than recover what
-    /// precedes the damage and keep the original segment in `lost/` (see
-    /// [`Db::recovery_report`]). The proof is a later record of the same
-    /// segment whose `synced_end` (how far a completed sync had made the
-    /// segment durable when it was written) lies past the bad record, or,
-    /// for a segment whose header is bad, any record of that segment. A bad
-    /// record that no later record proves synced (the last record of the
-    /// log, or anything after the last proven sync) reads as a torn tail and
-    /// ends recovery either way: a crash may have cut it, and no record says
-    /// otherwise.
+    /// When the WAL proves damage to records that were synced, open fails with
+    /// `Corruption` (true, the default) rather than recover what precedes the
+    /// damage and keep the original segment in `lost/`. The proof is a later
+    /// record of the same segment whose `synced_end` (how far a completed sync
+    /// had made the segment durable when it was written) lies past the bad
+    /// record, or, for a segment whose header is bad, any record of that
+    /// segment. A bad record that no later record proves synced (the last
+    /// record of the log, or anything after the last proven sync) reads as a
+    /// torn tail and ends recovery either way: a crash may have cut it, and no
+    /// record says otherwise.
     pub paranoid_checks: bool,
     /// The size of `<dir>/RESERVE`, a file of zeros that keeps that much of
     /// the disk for the next open. `None`, the default, is `2 ×
@@ -343,13 +387,11 @@ pub struct Options {
     /// its bytes stay held until the larger one is in place; a leftover
     /// `RESERVE.tmp` is removed by every read-write open. If writing the
     /// reserve runs out of space (its fsync included) the open still
-    /// succeeds, without it or with the old, shorter one, and reports
-    /// [`RecoveryReport::reserve_missing`]. When any earlier step of a
+    /// succeeds, without it or with the old, shorter one. When any earlier step of a
     /// read-write open runs out of space (`StorageFull` from a create, a
     /// write, a hand-over to the OS, a rename or a directory creation after
     /// the store lock) and `RESERVE` exists, the open removes it, syncs the
-    /// directory, and runs once more from the start
-    /// ([`RecoveryReport::reserve_released`]); a `StorageFull` from an
+    /// directory, and runs once more from the start; a `StorageFull` from an
     /// fsync, a read or a directory creation before the lock is not
     /// retried, and the open fails with [`Error::NoSpace`]. A running store that runs out of space does not
     /// release it: it poisons, and the reserve is for the next open.
@@ -375,16 +417,18 @@ pub struct Options {
     /// both the manifest's size on disk and the work an open does to replay
     /// it. At least 64 KiB; default 64 MiB.
     pub max_manifest_bytes: u64,
-    /// `C`, the largest value a table v2 key page stores inline; larger
+    /// The largest value a key page stores inline; larger
     /// values go to value pages (run pages under [`ValueLayout::Runs`]) or
     /// the large region. A packed value counts its stored length.
     /// `0..=2,048`, default 1,024. Recorded per table, so any table reads
     /// under any setting.
     pub inline_value_max: u32,
-    /// `O`, the inline cutoff for versions older than a key's
-    /// newest. `0..=inline_value_max`, default 0.
+    /// The same limit for versions older than a key's newest.
+    /// `0..=inline_value_max`, default 0.
     pub old_version_inline_max: u32,
-    /// The tie rule's minimum fill in percent, `0..=100`, default 75.
+    /// How full, in percent, a key page must be before the writer may close it
+    /// early, at a key that shares a much shorter prefix with the page's keys
+    /// than they share with each other. `0..=100`, default 75.
     pub tie_min_fill: u8,
     /// The most of the block cache, in percent, that key pages with run
     /// pages may hold protected from eviction by other pages. A cap, not a
@@ -429,7 +473,7 @@ pub struct Options {
     /// unallocated. `None`, the default, leaves the share as it is.
     #[doc(hidden)]
     pub metadata_limit: Option<u64>,
-    /// The cap on one memtable's range tombstone list, `MemFrags::bytes()`.
+    /// The cap on the bytes of one memtable's range deletes.
     /// The memtable is sealed once its list reaches it. 0, the default,
     /// means derived: `memtable_bytes / 256`, clamped to 64 KiB..=256 KiB.
     /// Otherwise 4 KiB..=`min(memtable_bytes / 8, 16 MiB)`; a value outside is `InvalidArgument` at open.
@@ -438,16 +482,15 @@ pub struct Options {
     /// output is cut once its pending fragments pass it. Default 256 KiB; 4
     /// KiB..=16 MiB, else `InvalidArgument` at open.
     pub table_range_del_bytes: u64,
-    /// The block cache's page frames come from a wired frame arena
-    /// (`gluon_sys::WiredFrames`), sized to the cache's capacity plus the
-    /// readers' spare frames and a small headroom, and wired with `mlock`
-    /// slab by slab as the cache fills (macOS only; elsewhere the arena is
-    /// allocated but not wired). True, the default: wired. False: no arena;
-    /// every frame is a boxed frame of its own. An `mlock` failure or an
-    /// exhausted arena falls back to a plain boxed frame, counted in
-    /// [`Db::frame_stats`]; it never fails a read or the open. The arena is
-    /// heap (charged as the cache's pages are: `PAGE_CHARGE` each),
-    /// allocated one 1 MiB slab at a time as frames are first handed out.
+    /// The block cache's page frames come from a wired frame arena, sized to
+    /// the cache's capacity plus the readers' spare frames and a small
+    /// headroom, and wired with `mlock` slab by slab as the cache fills (macOS
+    /// only; elsewhere the arena is allocated but not wired). True, the
+    /// default: wired. False: no arena; every frame is a boxed frame of its
+    /// own. An `mlock` failure or an exhausted arena falls back to a plain
+    /// boxed frame; it never fails a read or the open. The arena is heap,
+    /// charged as the cache's pages are and allocated one 1 MiB slab at a time
+    /// as frames are first handed out.
     pub wire_frames: bool,
     /// Lean pages, a writer option. When set, a compaction whose output has
     /// nothing below it writes seq 0 for each kept version no reader can
@@ -462,19 +505,18 @@ pub struct Options {
     /// `Interleaved { max_back: 4 }`. Changes bytes on disk; recorded per
     /// table, so readers need no setting.
     pub value_layout: ValueLayout,
-    /// The most pages a cold point get on an ILV table reads in its one read
+    /// The most pages a cold point get on an interleaved table reads in its one read
     /// through the get map (the key page, its carried page and the value's
     /// own pages); a longer range reads the key page alone, then the value's
     /// pages. `1..=64`, default 8; 1 always reads the key page first. Out of
     /// range is `InvalidArgument` at open. Changes no byte on disk.
     pub interleave_get_pages: u8,
-    /// Value compression, one field each in
-    /// [`CompressionOptions`](crate::compress::CompressionOptions). Default:
-    /// simdlz at every level. The decoder pool (`decoder_contexts`) is
+    /// Value compression: the fields of [`CompressionOptions`]. Default:
+    /// [`Codec::Simdlz`] at every level. The decoder pool (`decoder_contexts`) is
     /// created and charged at every open, whatever the codec, as a fixed
     /// term taken from the metadata share's remainder
-    /// ([`MemoryUsage::decoder_pool`](crate::budget::MemoryUsage)).
-    pub compression: crate::compress::CompressionOptions,
+    /// ([`MemoryUsage::decoder_pool`]).
+    pub compression: CompressionOptions,
     /// Count the reads ([`OpStats::gets`], [`OpStats::gets_found`] and
     /// [`OpStats::iterators`], which are `None` without it). Off by default:
     /// with one reader and every get served from the cache, counting made a
@@ -552,21 +594,20 @@ pub struct DbStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LevelStats {
-    /// Tables whose footer has `ILV_TABLE`.
+    /// Tables in the interleaved layout.
     pub ilv_tables: u64,
     /// The other tables (the runs layout).
     pub runs_tables: u64,
-    /// `Σ key_pages` of the footers.
+    /// The tables' key pages.
     pub key_pages: u64,
-    /// `Σ (group_pages − key_pages)`: run pages (runs) and value pages
-    /// (ILV) of the group regions.
+    /// The tables' value pages: those of the interleaved layout, and the run
+    /// pages of the runs layout. Pages of values over 64 KiB are not counted.
     pub value_pages: u64,
-    /// `Σ ilv_map_pages`.
+    /// The pages of the interleaved tables' get maps.
     pub map_pages: u64,
     /// The map pages' bytes, `map_pages × 4,096`.
     pub map_bytes: u64,
-    /// `Σ` raw bytes of the packed values (the footers'
-    /// `packed_raw_bytes`).
+    /// The raw length of all the compressed values.
     pub packed_raw_bytes: u64,
     /// The level's tables not loaded when [`Db::stats`] ran: left out of
     /// every count above (stats loads no table).
@@ -577,36 +618,40 @@ pub struct LevelStats {
     pub bytes: u64,
 }
 
-/// The store's read counters since the open, summed over its reader threads
-/// (per-thread counters, never a shared atomic on the get path).
+/// The store's read counters since the open, summed over its reader threads.
+///
+/// A get is **cold** when its key page is not in the block cache. In an
+/// interleaved table a **get map** says which pages a cold get needs, so that
+/// it can read the key page and the value in one read. A **carried** page is a
+/// value page that the ranges of several key pages share.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadStats {
-    /// Cold point gets on an ILV table (its key page not cached) that read
-    /// the key page alone first (record `0x00`, no pair with the key's tag,
-    /// or a range past `interleave_get_pages`).
+    /// Cold gets on an interleaved table that read the key page alone first:
+    /// the map names no value page for the key, or the range is longer than
+    /// [`Options::interleave_get_pages`].
     pub cold_gets_key_page: u64,
-    /// Cold gets on an ILV table that read their range in one read by the
-    /// map record.
+    /// Cold gets on an interleaved table that read all their pages in one
+    /// read, as the map says.
     pub cold_gets_map: u64,
-    /// Cold gets on an ILV table that took the fallback (record `0xFF`, or
-    /// no map: a shell).
+    /// Cold gets on an interleaved table for which the map had no answer, or
+    /// whose table is loaded without its map.
     pub cold_gets_fallback: u64,
-    /// Group-region pages the cold gets above read.
+    /// Pages the cold gets above read.
     pub get_pages_read: u64,
-    /// Pages a cold get read through the map for a tag that collided
-    /// (a pair with the key's tag that was not the key's value).
+    /// Pages that a cold get read for nothing: the map keeps one byte of each
+    /// key's hash, and another key had the same.
     pub tag_collision_pages: u64,
-    /// Carried pages read apart by scans
-    /// (`table2::ilv_carried_reads_apart`).
+    /// Carried pages that scans read on their own.
     pub carried_reads_apart: u64,
-    /// Covered pages a scan lent under the memo without hashing them again.
+    /// Value pages that a scan used again without checking their hash again.
     pub memo_reuses: u64,
-    /// `fill_ck` loads (a forward scan that found its key page cached).
+    /// Times a forward scan found a key page cached but not all of its value
+    /// pages.
     pub fill_ck_loads: u64,
-    /// The `fill_ck` loads that read nothing.
+    /// Those of them where the scan needed none of the missing pages.
     pub fill_ck_empty: u64,
-    /// Holes filled (one page each).
+    /// Missing value pages that a scan read on their own, one at a time.
     pub holes_filled: u64,
 }
 
@@ -676,7 +721,7 @@ pub struct TableRangeDels {
 /// Where flushes and compactions run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Background {
-    /// On the writer's thread, under the writer mutex: a put may run a
+    /// On the writer's thread, while other writers wait: a put may run a
     /// whole flush and compaction. For deterministic tests.
     Inline,
     /// On worker threads the `Db` owns, joined by [`Db::close`] or `Drop`.
@@ -716,7 +761,7 @@ impl Default for Options {
             value_layout: ValueLayout::Interleaved { max_back: 4 },
             inline_value_max: 1_024,
             lean_pages: true,
-            compression: crate::compress::CompressionOptions::default(),
+            compression: CompressionOptions::default(),
             background: Background::Threads,
             l0_stop_trigger: 20,
             ..Options::legacy_runs()
@@ -1319,7 +1364,7 @@ struct Sealed {
 }
 
 /// The manifest and the bookkeeping of background work, under the state
-/// lock (the manifest/version lock; see the module docs for the lock
+/// lock (the manifest/version lock; see the notes at the top for the lock
 /// order).
 #[derive(Debug)]
 struct BgState {
@@ -1704,7 +1749,7 @@ struct Core {
     /// numbered at or above it was written by this open, under its options
     /// (see `Core::layout_candidates`).
     first_own_table: u64,
-    /// The state lock: see [`BgState`] and the module docs.
+    /// The state lock: see [`BgState`] and the notes at the top.
     state: Mutex<BgState>,
     /// Signals the workers: a memtable was sealed, a flush or compaction
     /// finished (more may be due), or shutdown.
@@ -3487,7 +3532,7 @@ impl Db {
     /// 4. Recovers the WAL from the manifest's `log_number` and replays it,
     ///    one segment at a time, into a new memtable at the records' seqs.
     ///    When, at a segment end, the memtable passes the memtables share
-    ///    plus the metadata share's unused bytes (`Ledger::replay_over`), it
+    ///    plus the metadata share's unused bytes it
     ///    is flushed to an L0 table (synced, under its `build-` name) and
     ///    the floor raised to the next segment; the snapshot of step 8
     ///    records both.
@@ -3505,14 +3550,14 @@ impl Db {
     ///      seeds), its `synced_end` lies past D and its seq is at least the
     ///      one D should have had; links are not checked. Without it,
     ///      recovery stops at the damage and step 6 keeps the damaged
-    ///      segments in `lost/` (see [`Db::recovery_report`]).
+    ///      segments in `lost/`.
     /// 5. `last_seq = max(manifest last_seq, WAL max seq)`.
     /// 6. Copies each damaged segment (`paranoid_checks` off)
     ///    into `lost/`, reusing a copy already there, each written
     ///    through `<dir>/LOST.tmp`, synced, its entry synced, renamed into
     ///    `lost/` and `lost/` synced: before step 7, whose new segment would
     ///    put them below the tail. Then seals the WAL tail as recovery read
-    ///    it. A damaged tail (F3, `paranoid_checks` off) is first copied
+    ///    it. A damaged tail (`paranoid_checks` off) is first copied
     ///    whole into `lost/` the same way.
     /// 7. Creates WAL segment N continuing the tail.
     /// 8. Renames the replay's tables to their final names and syncs `dir`.
@@ -3522,46 +3567,43 @@ impl Db {
     ///    above `u64::MAX / 2` excepted), so a table restored from `lost/`
     ///    later never collides with a newer one. M also carries the proof of
     ///    the provably dead tables still present (see step 9).
-    /// 9. Garbage, now that M is durable and current. First the provably
-    ///    dead tables are deleted: the unreferenced ones a `RemoveTable`
-    ///    edit of the recovered manifest (the one `CURRENT` named, up to its
-    ///    torn tail) names. Not before step 8: until then the edit that
-    ///    names them may be readable but not durable (a process crash
-    ///    between its `write(2)` and its sync, or a failed sync), and the
-    ///    durable manifest would still reference them. M carries their proof
-    ///    (see `ManifestWriter::create_carrying`), so an open that dies
-    ///    before the deletes leaves it for the next one. Every other
+    /// 9. Garbage, now that M is durable and current. First the provably dead
+    ///    tables are deleted: the unreferenced ones a `RemoveTable` edit of
+    ///    the recovered manifest (the one `CURRENT` named, up to its torn
+    ///    tail) names. Not before step 8: until then the edit that names them
+    ///    may be readable but not durable (a process crash between its
+    ///    `write(2)` and its sync, or a failed sync), and the durable manifest
+    ///    would still reference them. M carries their proof, so an open that
+    ///    dies before the deletes leaves it for the next one. Every other
     ///    unreferenced table is moved to the lost-files directory
-    ///    `<dir>/lost/` (see [`Db::lost_files`]), never overwriting a file
-    ///    there, unless a file there holds the same table, when it is
-    ///    deleted instead. WAL segments off the chain, stray seals, old
-    ///    manifests, `CURRENT.tmp`, a leftover `LOST.tmp` and the `build-`
-    ///    files of interrupted flushes and compactions are deleted; the
-    ///    damaged segments among them only now, after M is current, as their
-    ///    copies are in `lost/` since step 6. Then the directories are
-    ///    synced: `lost/` before the source. A segment off the chain that is
-    ///    another store's (its header names another store's key, and no
-    ///    record in it is this store's) is moved to `lost/` as a stray table
-    ///    is, as is one with a bad header that is longer than a header and
-    ///    holds no record of this store, and one that could not be read is
-    ///    left where it is, with every one below it.
+    ///    `<dir>/lost/`, never overwriting a file there, unless a file there
+    ///    holds the same table, when it is deleted instead. WAL segments off
+    ///    the chain, stray seals, old manifests, `CURRENT.tmp`, a leftover
+    ///    `LOST.tmp` and the `build-` files of interrupted flushes and
+    ///    compactions are deleted; the damaged segments among them only now,
+    ///    after M is current, as their copies are in `lost/` since step 6.
+    ///    Then the directories are synced: `lost/` before the source. A
+    ///    segment off the chain that is another store's (its header names
+    ///    another store's key, and no record in it is this store's) is moved
+    ///    to `lost/` as a stray table is, as is one with a bad header that is
+    ///    longer than a header and holds no record of this store, and one that
+    ///    could not be read is left where it is, with every one below it.
     ///
     ///    So no WAL segment that holds a record is deleted without a durable
     ///    copy in `lost/`, unless it is garbage the WAL chain decides: below
     ///    the floor with a valid header, or off the chain with a valid
-    ///    header of this store (`wal::find_chain_keyed`). The dead tables go
-    ///    in the order of `deletion_groups`, `dir` synced between groups.
+    ///    header of this store. The dead tables go in order, the oldest data
+    ///    first, with `dir` synced between groups.
     ///
     /// 10. `<dir>/RESERVE` (see [`Options::reserve_bytes`]), the last write
     ///     of the open: created if missing or of another size (zeros, at
     ///     most 1 MiB an append from a buffer charged to the background
     ///     share, synced, then `dir` synced; a shorter one is grown through
     ///     `RESERVE.tmp`, renamed over it), removed if `reserve_bytes` is
-    ///     `Some(0)`, else left alone (`keep_reserve`). Its length is read
+    ///     `Some(0)`, else left alone. Its length is read
     ///     right after the lock, before the open writes anything; then a
     ///     leftover `RESERVE.tmp`, and a leftover `LOST.tmp`, is removed and
-    ///     `dir` synced. Out of space here, the open succeeds without it
-    ///     ([`RecoveryReport::reserve_missing`]).
+    ///     `dir` synced. Out of space here, the open succeeds without it.
     ///
     /// Any failure before step 6 writes nothing of the old store but the
     /// replay's tables, and deletes and moves nothing. Nothing in `lost/`
@@ -3569,7 +3611,7 @@ impl Db {
     /// read or touched.
     ///
     /// A full disk:
-    /// - Every write of steps 2 to 10 goes through `OpenFs`: a file is
+    /// - Every write of steps 2 to 10 is made in two parts: a file is
     ///   handed to the OS (`flush`) before each `sync`, so that a
     ///   `StorageFull` is out of space when a create, an append or a
     ///   hand-over returns it, and an fsync failure when the sync does.
@@ -3582,10 +3624,9 @@ impl Db {
     ///   (a rename can complete and still fail), and a failed read counts as
     ///   installed. Never a file in `lost/`.
     /// - If the attempt ran out of space and `RESERVE` exists, the open
-    ///   removes it, syncs `dir`, and runs steps 2 to 10 once more under
-    ///   the same lock ([`RecoveryReport::reserve_released`]). Every other
-    ///   failure, a second one included, fails the open; out of space, with
-    ///   [`Error::NoSpace`].
+    ///   removes it, syncs `dir`, and runs steps 2 to 10 once more under the
+    ///   same lock. Every other failure, a second one included, fails the
+    ///   open; out of space, with [`Error::NoSpace`].
     ///
     /// With [`Options::read_only`] the open writes nothing at all: see
     /// [`Options::read_only`].
@@ -4797,11 +4838,10 @@ impl Db {
     }
 
     /// Deletes every key in `[start, end)`; `None` is no upper bound. One
-    /// batch of one op 3, syncing iff `Options::sync_writes`; returns its
-    /// sequence. `InvalidArgument` as
-    /// [`WriteBatch::validate`](crate::WriteBatch) says: `end = Some(e)`
-    /// with `start >= e` (`Some(b"")` included), or a bound longer than
-    /// 1,024 bytes. Nothing is written then, and the store is not poisoned.
+    /// operation, syncing iff `Options::sync_writes`; returns its sequence
+    /// number. `InvalidArgument` if `end = Some(e)` with `start >= e`
+    /// (`Some(b"")` included), or a bound longer than 1,024 bytes. Nothing is
+    /// written then, and the store is not poisoned.
     ///
     /// **How many a store holds.** There is no limit on the total: when a
     /// compaction cannot take in the range deletes of its inputs at once,
@@ -4810,7 +4850,7 @@ impl Db {
     /// compaction is the range deletes of L0, or of one deeper table. With
     /// the default options and short bounds, deletes that do not overlap fit
     /// (500,000 measured with a [`Snapshot`] held). With a small
-    /// `memory_budget` or `metadata_limit`, very long bounds, or many
+    /// `memory_budget`, very long bounds, or many
     /// deletes that overlap while a snapshot is held, they may not: in
     /// `Threads` and `Manual` modes every write then returns `OverBudget`
     /// once L0 is at `l0_stop_trigger`, nothing is lost, and reads go on.
@@ -4940,13 +4980,13 @@ impl Db {
     /// `OverBudget`: two tables, or L0's, hold range deletes that no
     /// compaction has the memory to merge. It takes deletes of the same keys
     /// repeated many times over many other range deletes while a snapshot is
-    /// held, a small `memory_budget` or `metadata_limit`, or very long
-    /// bounds. The call then ends with the data in more than one level.
-    /// Nothing is lost, the store is not poisoned, and calling again changes
-    /// nothing by itself. To get out, drop old snapshots, then call again: a
-    /// compaction then keeps one delete of each range. With no snapshot held,
-    /// open the store with a larger `memory_budget` (it helps up to a point:
-    /// the other options limit what one compaction may use).
+    /// held, a small `memory_budget`, or very long bounds. The call then ends
+    /// with the data in more than one level. Nothing is lost, the store is not
+    /// poisoned, and calling again changes nothing by itself. To get out, drop
+    /// old snapshots, then call again: a compaction then keeps one delete of
+    /// each range. With no snapshot held, open the store with a larger
+    /// `memory_budget` (it helps up to a point: the other options limit what
+    /// one compaction may use).
     pub fn compact_all(&self) -> Result<()> {
         self.core.writable()?;
         self.core.compact_all()
@@ -5053,10 +5093,9 @@ impl Db {
     /// reports what it finds (the checks are in [`crate::verify`]).
     ///
     /// It pins the current version as a long-lived reader does (its tables
-    /// stay until it returns; compactions defer their deletion), and takes
-    /// the live WAL chain and the synced end of its last segment under the
-    /// writer mutex and the state lock (in the lock order), held only for
-    /// that copy. Reads, writes, flushes and compactions go on meanwhile.
+    /// stay until it returns; compactions defer their deletion), and stops
+    /// writes only for the moment it takes to note the live log segments and
+    /// how far they are synced. Reads, writes, flushes and compactions go on meanwhile.
     /// Every read goes through the store's `Fs` as background I/O and
     /// bypasses the block cache.
     ///
@@ -5203,8 +5242,7 @@ impl Db {
         self.core.pin()
     }
 
-    /// The block cache's total charge in bytes: what the memory
-    /// budget will charge for it. 0 when `block_cache_bytes` is 0.
+    /// The block cache's total charge in bytes. 0 when `block_cache_bytes` is 0.
     pub fn cache_usage(&self) -> u64 {
         self.core.cache.as_ref().map_or(0, |c| c.usage())
     }
@@ -5242,19 +5280,19 @@ impl Db {
     }
 
     /// Live memory per share of the memory budget, and each share's limit.
-    /// Reads atomics only; takes no lock but the block cache's (none: its
-    /// usage is an atomic per shard).
+    /// Reads atomic counters and takes no lock.
     ///
     /// - memtables: every memtable's charge, from its first insert until
-    ///   it is dropped (a flushed one a reader still holds included);
-    /// - block cache: [`Db::cache_usage`];
+    ///   its flush is installed;
+    /// - block cache: [`Db::cache_usage`], and the entry cache if it is on;
     /// - background: the buffers of the table builders running now
     ///   (all a builder buffers: its open group, the large region, the
     ///   filter hashes and the index entries), and `lost/`'s compare buffers
     ///   at open;
     /// - metadata: every open table's metadata (what a table keeps resident,
     ///   its footer keys and a fixed handle overhead), until the table is
-    ///   dropped (a removed one a reader still holds included). The table
+    ///   dropped (a removed one a reader still holds included), and what
+    ///   iterators hold: their buffers, and flushed memtables. The table
     ///   cache keeps it within its share by evicting loaded tables; `over`
     ///   is set only while the tables it cannot evict (L0's, and those a
     ///   read or compaction holds) pass the share.
@@ -5294,8 +5332,7 @@ impl Db {
                 .flatten()
                 .filter_map(|t| t.wanted())
                 .fold(0, u64::saturating_add),
-            // Slice 049d (decision 3): the implementer counts the carry's
-            // refusals.
+            // Slice 049d (decision 3): the carry's refusals.
             carry_refusals: self.core.carry_refusals.load(Ordering::Relaxed),
             corrupt_refusals: self.core.corrupt_refusals.load(Ordering::Relaxed),
         }
@@ -5438,9 +5475,7 @@ impl Db {
     }
 
     /// The table cache's counters: open files and evictions, and how the
-    /// tables' metadata is held: tables Full and as shells now, region
-    /// reads, shell loads, promotions, demotions, shell evictions, and the
-    /// index and filter pages shells read and found cached. See
+    /// tables' metadata is held. See
     /// [`TableCacheStats`](crate::table_cache::TableCacheStats).
     pub fn table_cache_stats(&self) -> crate::table_cache::TableCacheStats {
         self.core.tables.stats()
@@ -5776,18 +5811,20 @@ impl Db {
     }
 
     /// The store's decoder pool counters: checkouts, rebinds, waits and
-    /// decodes ([`crate::compress::PoolStats`]) since the store opened.
-    pub fn decoder_pool_stats(&self) -> crate::compress::PoolStats {
+    /// decodes ([`PoolStats`]) since the store opened.
+    pub fn decoder_pool_stats(&self) -> PoolStats {
         self.core.decoder_pool.stats()
     }
 
-    /// The store's compression write mode, fixed at open from the options
-    /// alone (the minimum-budget fallback).
-    pub fn compression_mode(&self) -> crate::compress::WriteMode {
+    /// How the store's tables are compressed, fixed at open from the options
+    /// alone. [`WriteMode::NoDictionary`] means that the memory budget is too
+    /// small for dictionaries.
+    pub fn compression_mode(&self) -> WriteMode {
         self.core.write_mode
     }
 
-    /// The I/O gate's and the controller's stats.
+    /// The I/O counters and latencies, per class, and the state of the I/O
+    /// controller ([`Options::adaptive_io`]).
     pub fn io_stats(&self) -> crate::fs::gate::IoStats {
         self.core.gate.stats()
     }
@@ -8836,9 +8873,8 @@ impl Batch<'_> {
     }
 }
 
-/// Implementer tests for choices the slice left open (see the slice
-/// report); the protocols themselves are covered by `tests/engine.rs` and
-/// `tests/crash.rs`.
+/// Tests for choices the design left open; the protocols themselves are
+/// covered by `tests/engine.rs` and `tests/crash.rs`.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9809,7 +9845,7 @@ mod tests {
         let live = ledger.live().2;
         let fill =
             budget::Charge::new(&ledger, budget::Kind::Metadata, metadata - live - (1 << 20));
-        // Slice 033 (maintainer ruling): a batch holds at most 2^20 ops
+        // Slice 033: a batch holds at most 2^20 ops
         // (`wal::MAX_OPS`), so the deletes are of the shortest key, at most
         // 1 KiB, that keeps their count within it; the body stays under
         // `max_batch_bytes`, and the write still reaches the budget check.
@@ -9853,7 +9889,7 @@ mod tests {
         drop(fill);
     }
 
-    /// Slice 031 (the 032 lows, added by the implementer): the `CURRENT`
+    /// Slice 031 (the 032 lows): the `CURRENT`
     /// read-back after a failed rename onto `CURRENT` reads at most the new
     /// manifest's name and a newline, charged to the background share of
     /// the attempt's ledger, and releases it; a `CURRENT` that names

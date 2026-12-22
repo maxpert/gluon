@@ -1,186 +1,208 @@
-//! The table cache (slice 029, `the design notes`,
-//! MEM-2): bounded open table files and paged table metadata.
+//! Counters of the table cache, which bounds the open table files and the
+//! memory for table metadata.
 //!
-//! # Identity and contents
+//! A store keeps at most
+//! [`Options::max_open_files`](crate::Options::max_open_files) table files open.
+//! It holds the filters and indexes of its tables within the metadata share of
+//! the memory budget ([`crate::budget`]), and a loaded table is in one of two
+//! forms:
 //!
-//! A version holds one `TableHandle` per table: what the manifest
-//! records (number, key range, size, seqs, entries, nonce and origin) and
-//! a slot for the table's contents, a `LoadedTable` (an open
-//! table v2, `Table2`: its filter and index pages, index level 0 and the
-//! fence), loaded on first use through [`Fs`] (the footer page, then the
-//! filter and index pages: 2 reads) and dropped when the cache evicts it.
-//! A table has one handle for the life of the store session: versions
-//! share it by `Arc`.
+//! - **Full:** its filter and index are in memory.
+//! - **Shell:** only its footer and the top page of its index are. A read
+//!   fetches the other index and filter pages one at a time, through the block
+//!   cache.
 //!
-//! A loaded table reads its pages through the block cache (4 KiB pages
-//! keyed by table, logical page and class; `cache.rs`), and only on a
-//! block-cache miss through its file, which sits in a slot of its own
-//! (`FileSlot`): opened on demand, closed when the cache evicts it.
+//! A table that fits the share is loaded Full. When room runs out, the least
+//! recently used tables become shells, and then shells are dropped. Some tables
+//! are **pinned**: they stay Full. Those are the tables of L0, and tables loaded
+//! while the share still had plenty of room.
 //!
-//! # Two bounds
-//!
-//! - **Descriptors (hard).** At most `max_open_files` table files are open
-//!   at any instant: the count `TableCache::files` covers every open
-//!   table file and every open in progress, and an open first reserves its
-//!   place. If the bound is reached, the least recently used idle,
-//!   unpinned file is closed *before* the new one opens; if every unpinned
-//!   open file is in use by a read, the opener waits until a read ends
-//!   (`TableCache::read_done` wakes it). A file is in use only while a
-//!   block read (or a table load) runs through it, never while the reader
-//!   waits for anything, and at most half the places are pinned, so a
-//!   waiter always gets a place: no read ever fails or exceeds the bound
-//!   for want of a descriptor.
-//! - **Metadata bytes (soft).** Every loaded table is charged to slice
-//!   028's metadata share (`LoadedTable::metadata_bytes`). (Slice 040: a
-//!   table v2 builder charges everything it buffers, the index entries
-//!   and filter hashes included, to the background share.) Every charge
-//!   that grows goes
-//!   through `MetaCharge::set`, which first evicts the least recently
-//!   used unpinned table until the growth fits the share, under the cache
-//!   lock, so `metadata.live` never passes the limit while something could
-//!   be evicted. Pinned tables (below) are never evicted. A table a read
-//!   or compaction holds by `Arc` is evicted only when no idle one is
-//!   left: it leaves its slot, and its bytes stay live (and `over` set)
-//!   until its last holder drops it, which frees them with no further
-//!   eviction (review fix 1). If pinned and held tables alone pass the
-//!   share, `memory_usage().over` says so and nothing fails.
-//!
-//! # Two forms (slice 050)
-//!
-//! A loaded table is **Full** (its filter and index pages, index level 0
-//! decoded and the fence) or a **shell** (its footer and its root index
-//! page; its index and filter pages are read one at a time through the
-//! block cache, at the `Meta` priority). Every load first reads the
-//! table's last two pages (one 8 KiB read), then:
-//!
-//! - **F1:** an L0 table loads Full (and pinned). Any other loads Full only
-//!   if `full_estimate` fits the share's free room now with no eviction,
-//!   leaving room for every table the cache has a handle for but has never
-//!   loaded to load as a shell (decision of this slice: so that an open,
-//!   which makes every handle first, never demotes a table it just loaded
-//!   Full); else it loads as a shell, with no further read. Once the
-//!   region is read, the table stays Full only if its exact charge fits
-//!   the same way; else it becomes a shell at once (review F3). A table
-//!   just written (`TableCache::register`) has its whole region read and
-//!   verified whatever its form (review F1).
-//! - **F2:** a get on a shell promotes it afterwards (one region read, on
-//!   the reading thread) when its Full charge fits the free room (its own
-//!   shell charge counted as free) with `limit / 16` left over and no
-//!   other promotion is in flight; the Full form is installed only if its
-//!   exact charge fits so too (review F3). A promotion never evicts; a
-//!   failed one is counted (`promote_failures`) and not retried. A scan
-//!   never promotes.
-//! - **F3:** room is made by demoting the least recently used unpinned
-//!   Full table to a shell (built from it, no I/O), idle ones first; only
-//!   when none is left is a shell evicted, idle ones first.
-//! - **F4:** a pinned table is Full and is never demoted.
-//!
-//! # Pinned tables
-//!
-//! A table is pinned when it loads if it is in L0 (its metadata is loaded
-//! at flush or open and kept until a compaction removes it), or if the
-//! metadata share's live bytes, the new table's included, are at most
-//! either
-//! - a quarter of the limit (`PIN_FRACTION`), or
-//! - the limit less a reserve: the metadata that L0, flushes and an L0
-//!   compaction may still load, estimated as the new table's metadata per
-//!   file byte times `pin_reserve` file bytes (review fix 2).
-//!
-//! A pinned table stays loaded until its handle drops (a compaction
-//! removed it) and is read through a `OnceLock` with no reference count
-//! and no reference bit. Pinned bytes are part of `live` at every pin, so
-//! non-L0 pinned tables never take the reserve or, when the reserve is
-//! larger, more than a quarter of the share: the rest stays for L0,
-//! builders and evictable tables. A store whose metadata fits the share
-//! less the reserve pins every table; a larger one pins what loaded first
-//! and pages the rest. Pins are never undone. (Slice 029: a get through an
-//! unpinned table's `ArcSwap` guard costs about 85 instructions more, and
-//! about 2% of a cached get's time, `tests/table_cache_pin_bench.rs`. A
-//! reserve without the compaction's outputs let `live` pass the share in
-//! `table_cache_metadata`'s `Threads` run.)
-//!
-//! Eviction is CLOCK (second chance): an access sets the table's (or the
-//! file's) reference bit with a relaxed store, only if clear; the hand
-//! clears a set bit and passes, and evicts the first entry whose bit is
-//! clear and that nobody holds. L0 files are evictable (their metadata is
-//! not).
-//!
-//! # Pinned files
-//!
-//! Likewise a table file is pinned open when it opens while fewer than
-//! half of `max_open_files` are pinned: it is never evicted, closes only
-//! when its table's metadata is evicted or the table removed, and a block
-//! read goes through it with no guard and no wake check. The other half of
-//! the places always rotates, so an opener waits only for reads in
-//! progress (`max_open_files` is at least 4). With the derived bound
-//! (64 to 65,536) a store of fewer than half that many tables keeps every
-//! file open, as RocksDB does with `max_open_files = -1`.
-//!
-//! # The hot path
-//!
-//! A point read pins the super version (one `ArcSwap` load, as before),
-//! then per probed table reads the handle's pin (one load). An unpinned
-//! table is read through the handle's slot instead (one `ArcSwap` load, no
-//! lock, no shared reference count while a per-thread debt slot is free),
-//! setting its reference bit if clear. A block-cache hit never touches
-//! the file; a miss reads through the file slot's `ArcSwap` guard, with no
-//! reference count either. Only a table or a file not open takes the
-//! cache lock.
-//!
-//! # Deleting tables
-//!
-//! A compaction deletes its inputs only after the manifest edit that drops
-//! them is synced (unchanged), and only once no reader holds them: no
-//! version and no read holds a handle of theirs. A reader of an older
-//! version (a scan, a get that pinned the version before the install)
-//! holds the handles through that version, so the files it may still have
-//! to reopen stay on disk until it is done; the descriptor bound can close
-//! their files meanwhile. A table is closed when its handle and the last
-//! read holding it are gone, and only then deleted.
-//!
-//! Slice 048a (long-lived read pins): a reader may hold a version across
-//! calls (a `DbIter`, or the `VersionPin` test seam), so compaction must
-//! not wait for readers while one lives.
-//!
-//! - **No long-lived pin live** (the store counts them): the compaction
-//!   waits for its inputs' handles to drop
-//!   (`TableCache::wait_unreferenced`), then deletes
-//!   them. Transient readers never wait for a compaction, so the wait ends.
-//!   It also ends when the store is poisoned or shuts down (slice 030, F9):
-//!   the compaction then leaves its inputs on disk, and the next open
-//!   deletes them, since the synced edit names them in a `RemoveTable`
-//!   (slice 026, rule (a)).
-//! - **A long-lived pin live when the wait starts, or taken during it**:
-//!   the compaction stops waiting and hands its inputs (their numbers and
-//!   `Weak` handles) to the store's `DeferredTables`, then returns. The
-//!   wait's stop condition reads the pin count under the cache lock, and
-//!   a new pin wakes the cache's waiters while a compaction waits, so no
-//!   wakeup is lost.
-//! - **The purge** (`Core::purge`) takes out every deferred compaction's
-//!   inputs once none of their handles is alive
-//!   (`DeferredTables::take_unreferenced`) and deletes them exactly as a
-//!   compaction does: their cached pages erased, the files removed oldest
-//!   data first with a directory sync after each group (slice RPR-1,
-//!   `Core::delete_tables`), then the manifest told they are gone
-//!   (`ManifestWriter::tables_deleted`; until then every roll carries
-//!   their proof). It runs at the end of every flush and compaction, in
-//!   `run_background_once`, on the compaction worker when a long-lived pin
-//!   drops (`Threads`), and in `close`. Dropping a pin does no I/O. A
-//!   poisoned store purges nothing, and a crash or a `Drop` without
-//!   `close` leaves the deferred inputs to the next open (rule (a)).
-//!
-//! With no long-lived pin ever live, the deferred list stays empty and a
-//! compaction's waits, deletions and order of `Fs` calls are those of
-//! slice 029.
-//!
-//! # Locks
-//!
-//! The cache lock is a leaf of the engine's lock order: it is taken under
-//! the writer mutex or the state lock (a dropped version drops handles),
-//! and no engine lock is taken under it. No I/O runs under it. Drops that
-//! may run under it (an evicted table, file or handle) never take it again:
-//! a thread-local mark says which cache's lock the thread holds
-//! (`TableCache::wake`).
+//! [`TableCacheStats`] says how many tables have each form. A large number of
+//! shells means that the metadata does not fit, and that a larger
+//! [`Options::memory_budget`](crate::Options::memory_budget) would save reads.
+
+// Implementation notes: bounded open table files and paged table metadata.
+//
+// # Identity and contents
+//
+// A version holds one `TableHandle` per table: what the manifest
+// records (number, key range, size, seqs, entries, nonce and origin) and
+// a slot for the table's contents, a `LoadedTable` (an open
+// table v2, `Table2`: its filter and index pages, index level 0 and the
+// fence), loaded on first use through [`Fs`] (the footer page, then the
+// filter and index pages: 2 reads) and dropped when the cache evicts it.
+// A table has one handle for the life of the store session: versions
+// share it by `Arc`.
+//
+// A loaded table reads its pages through the block cache (4 KiB pages
+// keyed by table, logical page and class; `cache.rs`), and only on a
+// block-cache miss through its file, which sits in a slot of its own
+// (`FileSlot`): opened on demand, closed when the cache evicts it.
+//
+// # Two bounds
+//
+// - **Descriptors (hard).** At most `max_open_files` table files are open
+//   at any instant: the count `TableCache::files` covers every open
+//   table file and every open in progress, and an open first reserves its
+//   place. If the bound is reached, the least recently used idle,
+//   unpinned file is closed *before* the new one opens; if every unpinned
+//   open file is in use by a read, the opener waits until a read ends
+//   (`TableCache::read_done` wakes it). A file is in use only while a
+//   block read (or a table load) runs through it, never while the reader
+//   waits for anything, and at most half the places are pinned, so a
+//   waiter always gets a place: no read ever fails or exceeds the bound
+//   for want of a descriptor.
+// - **Metadata bytes (soft).** Every loaded table is charged to slice
+//   028's metadata share (`LoadedTable::metadata_bytes`). (Slice 040: a
+//   table v2 builder charges everything it buffers, the index entries
+//   and filter hashes included, to the background share.) Every charge
+//   that grows goes
+//   through `MetaCharge::set`, which first evicts the least recently
+//   used unpinned table until the growth fits the share, under the cache
+//   lock, so `metadata.live` never passes the limit while something could
+//   be evicted. Pinned tables (below) are never evicted. A table a read
+//   or compaction holds by `Arc` is evicted only when no idle one is
+//   left: it leaves its slot, and its bytes stay live (and `over` set)
+//   until its last holder drops it, which frees them with no further
+//   eviction (review fix 1). If pinned and held tables alone pass the
+//   share, `memory_usage().over` says so and nothing fails.
+//
+// # Two forms (slice 050)
+//
+// A loaded table is **Full** (its filter and index pages, index level 0
+// decoded and the fence) or a **shell** (its footer and its root index
+// page; its index and filter pages are read one at a time through the
+// block cache, at the `Meta` priority). Every load first reads the
+// table's last two pages (one 8 KiB read), then:
+//
+// - **F1:** an L0 table loads Full (and pinned). Any other loads Full only
+//   if `full_estimate` fits the share's free room now with no eviction,
+//   leaving room for every table the cache has a handle for but has never
+//   loaded to load as a shell (decision of this slice: so that an open,
+//   which makes every handle first, never demotes a table it just loaded
+//   Full); else it loads as a shell, with no further read. Once the
+//   region is read, the table stays Full only if its exact charge fits
+//   the same way; else it becomes a shell at once (review F3). A table
+//   just written (`TableCache::register`) has its whole region read and
+//   verified whatever its form (review F1).
+// - **F2:** a get on a shell promotes it afterwards (one region read, on
+//   the reading thread) when its Full charge fits the free room (its own
+//   shell charge counted as free) with `limit / 16` left over and no
+//   other promotion is in flight; the Full form is installed only if its
+//   exact charge fits so too (review F3). A promotion never evicts; a
+//   failed one is counted (`promote_failures`) and not retried. A scan
+//   never promotes.
+// - **F3:** room is made by demoting the least recently used unpinned
+//   Full table to a shell (built from it, no I/O), idle ones first; only
+//   when none is left is a shell evicted, idle ones first.
+// - **F4:** a pinned table is Full and is never demoted.
+//
+// # Pinned tables
+//
+// A table is pinned when it loads if it is in L0 (its metadata is loaded
+// at flush or open and kept until a compaction removes it), or if the
+// metadata share's live bytes, the new table's included, are at most
+// either
+// - a quarter of the limit (`PIN_FRACTION`), or
+// - the limit less a reserve: the metadata that L0, flushes and an L0
+//   compaction may still load, estimated as the new table's metadata per
+//   file byte times `pin_reserve` file bytes (review fix 2).
+//
+// A pinned table stays loaded until its handle drops (a compaction
+// removed it) and is read through a `OnceLock` with no reference count
+// and no reference bit. Pinned bytes are part of `live` at every pin, so
+// non-L0 pinned tables never take the reserve or, when the reserve is
+// larger, more than a quarter of the share: the rest stays for L0,
+// builders and evictable tables. A store whose metadata fits the share
+// less the reserve pins every table; a larger one pins what loaded first
+// and pages the rest. Pins are never undone. (Slice 029: a get through an
+// unpinned table's `ArcSwap` guard costs about 85 instructions more, and
+// about 2% of a cached get's time, `tests/table_cache_pin_bench.rs`. A
+// reserve without the compaction's outputs let `live` pass the share in
+// `table_cache_metadata`'s `Threads` run.)
+//
+// Eviction is CLOCK (second chance): an access sets the table's (or the
+// file's) reference bit with a relaxed store, only if clear; the hand
+// clears a set bit and passes, and evicts the first entry whose bit is
+// clear and that nobody holds. L0 files are evictable (their metadata is
+// not).
+//
+// # Pinned files
+//
+// Likewise a table file is pinned open when it opens while fewer than
+// half of `max_open_files` are pinned: it is never evicted, closes only
+// when its table's metadata is evicted or the table removed, and a block
+// read goes through it with no guard and no wake check. The other half of
+// the places always rotates, so an opener waits only for reads in
+// progress (`max_open_files` is at least 4). With the derived bound
+// (64 to 65,536) a store of fewer than half that many tables keeps every
+// file open, as RocksDB does with `max_open_files = -1`.
+//
+// # The hot path
+//
+// A point read pins the super version (one `ArcSwap` load, as before),
+// then per probed table reads the handle's pin (one load). An unpinned
+// table is read through the handle's slot instead (one `ArcSwap` load, no
+// lock, no shared reference count while a per-thread debt slot is free),
+// setting its reference bit if clear. A block-cache hit never touches
+// the file; a miss reads through the file slot's `ArcSwap` guard, with no
+// reference count either. Only a table or a file not open takes the
+// cache lock.
+//
+// # Deleting tables
+//
+// A compaction deletes its inputs only after the manifest edit that drops
+// them is synced (unchanged), and only once no reader holds them: no
+// version and no read holds a handle of theirs. A reader of an older
+// version (a scan, a get that pinned the version before the install)
+// holds the handles through that version, so the files it may still have
+// to reopen stay on disk until it is done; the descriptor bound can close
+// their files meanwhile. A table is closed when its handle and the last
+// read holding it are gone, and only then deleted.
+//
+// Slice 048a (long-lived read pins): a reader may hold a version across
+// calls (a `DbIter`, or the `VersionPin` test seam), so compaction must
+// not wait for readers while one lives.
+//
+// - **No long-lived pin live** (the store counts them): the compaction
+//   waits for its inputs' handles to drop
+//   (`TableCache::wait_unreferenced`), then deletes
+//   them. Transient readers never wait for a compaction, so the wait ends.
+//   It also ends when the store is poisoned or shuts down (slice 030, F9):
+//   the compaction then leaves its inputs on disk, and the next open
+//   deletes them, since the synced edit names them in a `RemoveTable`
+//   (slice 026, rule (a)).
+// - **A long-lived pin live when the wait starts, or taken during it**:
+//   the compaction stops waiting and hands its inputs (their numbers and
+//   `Weak` handles) to the store's `DeferredTables`, then returns. The
+//   wait's stop condition reads the pin count under the cache lock, and
+//   a new pin wakes the cache's waiters while a compaction waits, so no
+//   wakeup is lost.
+// - **The purge** (`Core::purge`) takes out every deferred compaction's
+//   inputs once none of their handles is alive
+//   (`DeferredTables::take_unreferenced`) and deletes them exactly as a
+//   compaction does: their cached pages erased, the files removed oldest
+//   data first with a directory sync after each group (slice RPR-1,
+//   `Core::delete_tables`), then the manifest told they are gone
+//   (`ManifestWriter::tables_deleted`; until then every roll carries
+//   their proof). It runs at the end of every flush and compaction, in
+//   `run_background_once`, on the compaction worker when a long-lived pin
+//   drops (`Threads`), and in `close`. Dropping a pin does no I/O. A
+//   poisoned store purges nothing, and a crash or a `Drop` without
+//   `close` leaves the deferred inputs to the next open (rule (a)).
+//
+// With no long-lived pin ever live, the deferred list stays empty and a
+// compaction's waits, deletions and order of `Fs` calls are those of
+// slice 029.
+//
+// # Locks
+//
+// The cache lock is a leaf of the engine's lock order: it is taken under
+// the writer mutex or the state lock (a dropped version drops handles),
+// and no engine lock is taken under it. No I/O runs under it. Drops that
+// may run under it (an evicted table, file or handle) never take it again:
+// a thread-local mark says which cache's lock the thread holds
+// (`TableCache::wake`).
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
@@ -204,8 +226,8 @@ use crate::table::table_path;
 use crate::table2::{MetaPageStats, ObjectIdentity, PAGE_SIZE, Table2, Table2Cache, ValueKind};
 
 /// Tables loaded while the metadata share's live bytes are at most
-/// `limit / PIN_FRACTION` are pinned (see "Pinned tables" in the module
-/// docs).
+/// `limit / PIN_FRACTION` are pinned (see "Pinned tables" in the notes
+/// at the top).
 const PIN_FRACTION: u64 = 4;
 
 /// F2 (slice 050, ruling 10): a shell is promoted only when its Full charge
@@ -258,7 +280,7 @@ impl Drop for Promoting<'_> {
 }
 
 /// The file bytes whose metadata a store's table cache keeps out of its
-/// pins (see "Pinned tables" in the module docs): L0 at its stop trigger;
+/// pins (see "Pinned tables" in the notes at the top): L0 at its stop trigger;
 /// an L0 compaction's inputs from the next level, as many bytes again; its
 /// outputs, held until they are installed, as many as all its inputs; the
 /// sealed memtables' flushes and one more; and two tables a compaction
@@ -284,10 +306,10 @@ pub(crate) fn pin_reserve(
 
 /// Counters of a store's table cache ([`Db::table_cache_stats`](
 /// crate::Db::table_cache_stats)): its open files, and how its tables'
-/// metadata is held (slice 050). Counters count since the store opened;
-/// `open`, `pinned`, `full` and `shells` are gauges. Relaxed atomics: each
-/// field is exact, a snapshot of several may be torn under concurrent
-/// reads.
+/// metadata is held (see the [module docs](self)). Counters count since the
+/// store opened; `open`, `pinned`, `full` and `shells` are gauges. Relaxed
+/// atomics: each field is exact, a snapshot of several may be torn under
+/// concurrent reads.
 ///
 /// A store whose tables' Full metadata does not fit its metadata share
 /// pages it: `shells > 0`, and `meta_page_reads` counts the index and
@@ -301,24 +323,22 @@ pub struct TableCacheStats {
     pub max_open_files: u64,
     /// Tables the cache holds open now.
     pub open: u64,
-    /// Tables loaded since the store opened, in either form (slice 050,
-    /// ruling 14): each load reads the table's last two pages. A promotion
-    /// is not a load.
+    /// Tables loaded since the store opened, in either form: each load reads
+    /// the table's last two pages. A promotion is not a load.
     pub opened: u64,
     /// Tables the cache closed to stay within a bound since the store
     /// opened.
     pub evicted: u64,
-    /// Tables pinned now, L0's included (see "Pinned tables" in the
-    /// module docs).
+    /// Tables pinned now, L0's included (see the [module docs](self)).
     pub pinned: u64,
     /// Tables loaded in the Full form now.
     pub full: u64,
     /// Tables loaded as shells now.
     pub shells: u64,
-    /// Region reads (`[filter_first, footer)`), at a first Full load and
+    /// Reads of a table's whole filter and index, at a first Full load and
     /// at a promotion.
     pub full_loads: u64,
-    /// The bytes of those region reads.
+    /// The bytes of those reads.
     pub region_bytes: u64,
     /// Tables loaded as shells (one 8 KiB tail read each).
     pub shell_loads: u64,
@@ -332,8 +352,8 @@ pub struct TableCacheStats {
     pub meta_page_reads: u64,
     /// Index and filter pages found in the block cache.
     pub meta_page_hits: u64,
-    /// Slice 050 review F2: promotions whose region read or verification
-    /// failed (the table stays a shell, marked not to retry).
+    /// Promotions whose read or verification failed (the table stays a shell,
+    /// marked not to retry).
     pub promote_failures: u64,
 }
 
@@ -475,7 +495,7 @@ fn push_ring<T>(ring: &mut VecDeque<Weak<T>>, swept: &mut usize, w: Weak<T>) {
 // The cache
 
 /// One store's table cache: its descriptor bound, its metadata evictions,
-/// and the files and loads in flight. See the module docs.
+/// and the files and loads in flight. See the notes at the top.
 pub(crate) struct TableCache {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
@@ -518,7 +538,7 @@ pub(crate) struct TableCache {
     /// ([`TableCache::register_build`]). A leaf lock, taken only to open a
     /// file.
     building: Mutex<BTreeSet<u64>>,
-    /// Table files pinned open (see "Pinned files" in the module docs);
+    /// Table files pinned open (see "Pinned files" in the notes at the top);
     /// changed under the lock, or when a pinned file closes.
     pinned_files: AtomicU64,
     /// Openers waiting for a file to go idle (see [`TableCache::read_done`]).
@@ -685,7 +705,7 @@ impl TableCache {
     }
 
     /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
-    /// "Pinned tables" in the module docs).
+    /// "Pinned tables" in the notes at the top).
     fn pins(&self, h: &TableHandle, t: &LoadedTable) -> bool {
         if h.l0 {
             return true;
@@ -865,7 +885,7 @@ impl TableCache {
                 .entry(h.meta.number)
                 .or_insert(0) += 1;
             // Pinned: L0's, and any that leaves the metadata share roomy
-            // (see "Pinned tables" in the module docs). The charge for `t`
+            // (see "Pinned tables" in the notes at the top). The charge for `t`
             // is already in `live`.
             if self.pins(h, &t) {
                 // Set once: a handle loads once while pinned.
@@ -887,7 +907,7 @@ impl TableCache {
 
     /// The open file of `slot`, opening it if it is closed: within
     /// `max_open_files`, closing an idle file first or waiting for one to
-    /// be released if the bound is reached (see the module docs).
+    /// be released if the bound is reached (see the notes at the top).
     pub(crate) fn open_file(self: &Arc<Self>, slot: &Arc<FileSlot>) -> Result<Arc<OpenFile>> {
         let mut held = self.lock();
         let token = loop {
@@ -931,7 +951,7 @@ impl TableCache {
         let r = match r {
             Ok(file) => {
                 // Pinned while fewer than half the places are (see
-                // "Pinned files" in the module docs).
+                // "Pinned files" in the notes at the top).
                 let pin = 2 * self.pinned_files.load(Ordering::Relaxed) + 2 <= self.max_open;
                 if pin {
                     self.pinned_files.fetch_add(1, Ordering::Relaxed);
@@ -1185,8 +1205,8 @@ impl TableCache {
     /// fit once room was made; else as many as fit once nothing idle is
     /// left to evict (0 included).
     ///
-    /// Lock order: the cache lock alone, a leaf (see "Locks" in the module
-    /// docs); under it only the ledger's atomic counters and the drops of
+    /// Lock order: the cache lock alone, a leaf (see "Locks" in the notes
+    /// at the top); under it only the ledger's atomic counters and the drops of
     /// evicted tables, which never take it again.
     pub(crate) fn borrow_evicting(
         self: &Arc<Self>,
@@ -1470,8 +1490,8 @@ impl TableCache {
     }
 
     /// Waits until every handle of `handles` is gone: no version and no
-    /// read holds the table any more (see "Deleting tables" in the module
-    /// docs), or until `stop` holds (slice 030, F9: the store was poisoned
+    /// read holds the table any more (see "Deleting tables" in the notes
+    /// at the top), or until `stop` holds (slice 030, F9: the store was poisoned
     /// or is shutting down). Returns whether every handle is gone. The
     /// caller holds none of them.
     ///
@@ -1480,7 +1500,7 @@ impl TableCache {
     /// which takes the cache lock before it notifies, so no wakeup is lost.
     /// Slice 048a: the store's `stop` also holds once a long-lived pin is
     /// live; a new pin wakes the waiters while a compaction waits (see
-    /// "Deleting tables" in the module docs).
+    /// "Deleting tables" in the notes at the top).
     pub(crate) fn wait_unreferenced(
         &self,
         handles: &[Weak<TableHandle>],
@@ -2797,7 +2817,7 @@ impl ReadableFile for SlotFile {
 // Handles
 
 /// A table of a version: what the manifest records, and the slot its
-/// contents load into (see the module docs).
+/// contents load into (see the notes at the top).
 pub(crate) struct TableHandle {
     pub meta: TableMeta,
     /// An L0 table: pinned when it loads.
@@ -3270,7 +3290,7 @@ mod tests {
     /// plus the shell's, over the limit, with the table itself (a shell)
     /// still evictable.
     ///
-    /// The reviewer's reproduction: one table of 5,000 keys loaded Full;
+    /// The reproduction: one table of 5,000 keys loaded Full;
     /// the limit its estimate plus half a shell; a growth of one shell's
     /// charge makes room by demoting it. Every addition to the share on
     /// this thread is sampled (`budget::take_metadata_peak`).
@@ -3453,7 +3473,7 @@ mod tests {
         assert_eq!(ledger.live().2, 2 * shell, "the shell and the growth");
         drop(grow);
     }
-    /// Slice 049d, M-B conflict ruling (c) (added by the implementer): a
+    /// Slice 049d, M-B conflict ruling (c): a
     /// carry's borrow makes room by demoting an idle unpinned table, the
     /// share never over its limit at any addition; a table a reader holds
     /// and a pinned (L0) table are left alone, and the borrow then takes
@@ -3530,7 +3550,7 @@ mod tests {
         assert!(ledger.live().2 <= limit);
     }
 
-    /// Slice 049e §5.6, limit 2 (added by the implementer): `idle_bytes`
+    /// Slice 049e §5.6, limit 2: `idle_bytes`
     /// counts an unpinned resident only while nobody holds it: 0 while a
     /// reader holds it, its whole charge once the reader lets go (no
     /// demotion or eviction needed), and never a pinned table; the walk
@@ -3578,7 +3598,7 @@ mod tests {
         assert_eq!(cache.idle_bytes(u64::MAX), 0, "a pinned table");
     }
 
-    /// Narrow re-review, gap 4 (added by the test-author): with pending
+    /// Narrow re-review, gap 4: with pending
     /// bytes in the share (a held Full table demoted, its bytes freed only
     /// when its holder drops it), `borrow_evicting` never counts them as
     /// freed. The share has `x` unused bytes and nothing idle to evict (the

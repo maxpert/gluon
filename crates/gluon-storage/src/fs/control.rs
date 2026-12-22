@@ -57,17 +57,22 @@ pub enum IoKind {
     Write,
 }
 
-/// The controller's phase (§3, §6).
+/// What the gate's controller is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IoMode {
-    /// No adaptation: `T` = 32, `B` = `T`, `g` = the option, `P_c` = 64.
+    /// It does not adapt: [`Options::adaptive_io`](crate::Options::adaptive_io)
+    /// is off, or the file system has no clock. Nothing waits at the gate.
+    // `T` = 32, `B` = `T`, `g` = the option, `P_c` = 64.
     #[default]
     Static,
-    /// From a cold start: `T` doubles each round while `Xmax` grows.
+    /// It looks for the device's limit: the target depth doubles while the
+    /// read rate grows.
     Startup,
-    /// Vegas/AIMD on `T`, AIMD on `B`, the gap fit, ProbeBW.
+    /// It follows the device in small steps.
+    // Vegas/AIMD on `T`, AIMD on `B`, the gap fit, ProbeBW.
     Steady,
-    /// One round with the foreground limit at 1, to refresh `lmin`.
+    /// One round at a low depth, to measure the device's latency again.
+    // The foreground limit is 1, to refresh `lmin`.
     ProbeMin,
 }
 
@@ -130,8 +135,8 @@ impl Default for ControlConfig {
     }
 }
 
-/// Per-class counters of the gate (§6). The controller's own
-/// [`Controller::stats`] leaves them zero.
+/// The counters of one class of I/O.
+// `Controller::stats` leaves them zero: the gate fills them.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ClassStats {
     /// Ops completed.
@@ -152,66 +157,82 @@ pub struct ClassStats {
     pub in_flight_peak: u64,
     /// Time-averaged ops in flight.
     pub in_flight_avg: f64,
-    /// Ops waiting for a permit now (§8.4, quiescence).
+    /// Ops waiting for a permit now.
     pub waiting: u64,
-    /// Slice 047 (G): the sampled ops among `ops`, those whose clock was
-    /// read, whose latency is in `latency_mean_ns` and `latency_p99_ns`, and
-    /// that fed the controller. Every op before G; with G a foreground read
-    /// is sampled 1 in `FG_SAMPLE` in Steady with no background op in
-    /// flight, and always otherwise.
+    /// The ops whose latency was measured, on which `latency_mean_ns` and
+    /// `latency_p99_ns` are based. Every background op is measured; in
+    /// [`IoMode::Steady`] with no background op in flight, one foreground
+    /// read in 8 is.
     pub samples: u64,
-    /// Slice 047 review 1 (R1-R3): the sum of the samples' weights, the ops
-    /// the samples stand for. For the foreground, over any run, it equals
-    /// the foreground reads completed (ruling R1/R2's invariant), counting
-    /// a read once its countdown's sample has carried it. Every sample
-    /// weighs 1 before G, so this is `samples` there.
+    /// The ops that the samples stand for. For the foreground, over any
+    /// run, it equals the reads completed, counting a read once a sample has
+    /// carried it.
     pub weight: u64,
 }
 
-/// `Db::io_stats` (§6).
+/// What [`Db::io_stats`](crate::Db::io_stats) returns: the controller's state
+/// and the counters of each class.
+///
+/// "Depth" is the number of I/O operations in flight at once.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IoStats {
     /// The controller's phase.
     pub mode: IoMode,
-    /// `T`.
+    /// The target depth of the device.
+    // `T`.
     pub target: u32,
-    /// `B`.
+    /// The most background ops in flight.
+    // `B`.
     pub bg_cap: u32,
-    /// `T_bdp`.
+    /// The depth at which the device just reaches its best rate, estimated
+    /// from that rate and its lowest latency.
+    // `T_bdp`.
     pub t_bdp: f64,
-    /// `q`.
+    /// What `target` allows above `t_bdp`.
+    // `q`.
     pub queue_allowance: u32,
-    /// The live `g`.
+    /// The reader gap in force, in pages: how many pages a point read moves
+    /// without needing them, rather than split the read.
+    // The held `g`.
     pub gap: u8,
-    /// `Options::read_gap_pages`.
+    /// The gap the store started with,
+    /// [`Options::read_gap_pages`](crate::Options::read_gap_pages).
     pub gap_prior: u8,
-    /// How many times `g` changed.
+    /// How many times `gap` changed.
     pub gap_changes: u64,
-    /// The occupancy fit's `a`, ns.
+    /// The measured cost of one read, whatever its length, ns.
+    // The occupancy fit's `a`.
     pub fit_a_ns: f64,
-    /// The occupancy fit's `b`, ns per page.
+    /// The measured cost of each page of a read, ns.
+    // The occupancy fit's `b`.
     pub fit_b_ns_per_page: f64,
-    /// `P_c`.
+    /// The pages a compaction reads at once.
+    // `P_c`.
     pub compaction_read_pages: u32,
-    /// `lmin[k]`, ns (0: no sample).
+    /// The lowest recent latency of reads of up to 1, 2, 4, ... 128 pages,
+    /// and of longer ones, ns (0: not measured).
+    // `lmin[k]`.
     pub lmin_ns: [u64; 9],
-    /// `Xmax`, 1-page reads per second.
+    /// The best recent rate, in one-page reads per second.
+    // `Xmax`.
     pub xmax_per_s: f64,
-    /// `H`, ns.
+    /// The time from the end of one op to the start of the op that waited
+    /// for it, ns.
+    // `H`.
     pub handoff_ns: u64,
-    /// Rounds completed.
+    /// Measuring rounds completed.
     pub rounds: u64,
-    /// Background ops run at foreground rank.
+    /// Background ops that ran at foreground rank, because a write was
+    /// waiting for them.
     pub promotions: u64,
-    /// Slice 047 review 1 (R3): the foreground user ops handed to the
-    /// controller so far (`GatedFs::op_done`, after any batching; counted
-    /// outside Static mode, as `Controller::on_ops` counts them).
+    /// Foreground operations (such as gets) reported to the controller so
+    /// far; it is told in batches, and not in [`IoMode::Static`].
     pub user_ops: u64,
-    /// Foreground ops.
+    /// Foreground ops: table reads of gets, scans and iterators.
     pub fg: ClassStats,
-    /// Background ops.
+    /// Background ops: table reads and writes of flushes and compactions.
     pub bg: ClassStats,
-    /// Ungated ops (the WAL and the manifest): counted only.
+    /// The ops of every other file (the log, the manifest): counted only.
     pub ungated: ClassStats,
 }
 
@@ -246,7 +267,7 @@ pub const CONTROL_TRACE_ROUNDS: usize = 64;
 /// rounded up to 1 KiB.
 pub const CONTROL_FIXED_BYTES: usize = 1024;
 
-/// Ruling 9 (rule 8): the bytes a store charges to the metadata share at
+/// The bytes a store charges to the metadata share at
 /// open for its controller when `Options::adaptive_io` is on, and not when
 /// off: `CONTROL_FIXED_BYTES + CONTROL_TRACE_ROUNDS ×
 /// size_of::<IoRound>()` = 1,024 + 64 × 48 = 4,096 B on 64-bit targets.
@@ -983,7 +1004,7 @@ impl Controller {
         }
     }
 
-    /// Slice 047 (G): [`Controller::on_complete`] for a sample that stands
+    /// [`Controller::on_complete`] for a sample that stands
     /// for `weight` ops of its class (a foreground read sampled 1 in
     /// `FG_SAMPLE` stands for that many reads): it counts `weight` times in
     /// the round's work and in the fit's sums, so `W`, `Xmax` and `T_bdp`
@@ -1288,10 +1309,10 @@ pub mod canary {
         RFollowsGap,
         /// The `g` hill climb moves on any win: no 2% margin (§15).
         GNoMargin,
-        /// Slice 047 (G): the gate never takes a sample, so the controller
+        /// The gate never takes a sample, so the controller
         /// is never fed (the engine never leaves Startup).
         GNeverSamples,
-        /// Slice 047 (G): the gate counts an op in `ops` and `bytes` only
+        /// The gate counts an op in `ops` and `bytes` only
         /// when it samples it.
         GCountsSampledOnly,
     }

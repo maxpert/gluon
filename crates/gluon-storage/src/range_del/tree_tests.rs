@@ -1,4 +1,4 @@
-//! Implementer's tests for §5 bench rulings B1 and B3 (the heads tree past
+//! Tests for the §5 bench rulings B1 and B3 (the heads tree past
 //! the common prefix, and `MemFrags`'s spliced top level): the internals
 //! the public API does not show.
 //!
@@ -21,7 +21,7 @@
 //!   stays) equal a rebuild from the leaves, through inserts that keep,
 //!   shrink and grow `cp`.
 //!
-//! Run: `scripts/heavy cargo test -p gluon-storage --release --lib range_del::`.
+//! Run: `cargo test -p gluon-storage --release --lib range_del::`.
 
 use gluon_simd::SimdLevel;
 

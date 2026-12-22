@@ -1,61 +1,72 @@
-//! Slice 046 (§4): `GatedFs`, a two-class semaphore in front of table reads
-//! and writes, driven by the controller (`fs::control`).
+//! The store's I/O statistics ([`IoStats`]).
 //!
-//! - **Gated:** a table file's (`.gtb`) `read_exact_at` and `read_block`,
-//!   one permit of the thread's class each ([`with_class`]); and its write
-//!   hand-overs, one background permit each whatever the thread's class:
-//!   `flush`, `sync`, and an `append` that takes the bytes since the last
-//!   hand-over past 1 MiB (`StdFs`'s write buffer). Every other file (the
-//!   WAL, the manifest, `CURRENT`) is only counted, as "ungated".
-//! - **Fast path:** one atomic word packs the in-flight and waiting counts
-//!   of both classes; a second holds the controller's limits. Under its
-//!   limit with no waiter of its class, an op takes its permit with one
-//!   compare-and-swap and gives it back with one `fetch_sub`, no lock.
-//! - **Slow path:** a waiter registers on the word under the mutex, in the
-//!   same compare-and-swap that finds it may not go, then waits on its
-//!   class's condvar. A release that sees waiters takes the mutex and
-//!   grants permits (the word's counts move at the grant, so a granted
-//!   waiter holds its permit before it runs); no wake-up is lost.
-//! - **The controller** is fed one sample per sampled read under the
-//!   mutex in adaptive mode (decision: the round accumulators stay a plain
-//!   struct, so the pure state machine of the discrete-event tests is the
-//!   one the gate runs). Static mode never takes the mutex but to wake a
-//!   waiter, and never makes one (it admits everything).
-//! - **Sampling (slice 047, G).** Only a sampled op reads the clock,
-//!   records its latency and feeds the controller. An op is sampled when
-//!   it is a background op, waited for its permit, acquired a word that
-//!   shows a background op in flight, runs while the mode is not Steady,
-//!   or is the [`FG_SAMPLE`]-th foreground read its countdown counted
-//!   since its last sample. The countdown is the gate's, one per stripe
-//!   (an atomic count, swapped to 0 at each foreground sample; review 1,
-//!   R1 and R2): a foreground sample weighs the reads that swap takes,
-//!   itself and those counted before it, so over any run the foreground
-//!   sample weights sum to the foreground reads (a read a concurrent
-//!   sample carried is not sampled again). Background samples weigh 1. `ops` and
-//!   `bytes` count every op, exactly, in cache-line-padded stripes (one per
-//!   thread slot) summed by [`GatedFs::stats`]; the latency mean and p99
-//!   are over the samples, and the time-averaged occupancy over the
-//!   samples' weighted latencies.
-//! - **The foreground fast path (slice 047, G).** While the foreground is
-//!   counted, not limited (adaptive with no forced limits, or static), a
-//!   foreground op takes its permit with one `fetch_add` on the word, and
-//!   gives it back with one `fetch_sub`; the peak is written only when the
-//!   new count passes a relaxed load of it. A word that shows a foreground
-//!   waiter (or a promoted background waiter while stalled) makes it give
-//!   the permit back and take the slow path, as admission did before.
-//! - **Foreground is counted, not limited** (§12 ruling 4, applied after
-//!   the §9 bench: limiting it to `T` cost 6 to 25% at 4 and 8 readers on
-//!   the RAM disk). In adaptive mode a foreground op always takes its
-//!   permit at once and is measured as before; `T` and `B` bound
-//!   background only (background still yields to the foreground in
-//!   flight, and keeps its floor of one). Forced limits
-//!   ([`GatedFs::force_limits`]) still limit the foreground, as the gate
-//!   tests need. A promoted (stalled) background op then goes at once
-//!   too.
-//! - **Permits are RAII guards,** released on `Err` and on unwind. A permit
-//!   is held only across one call into the inner file, which takes no
-//!   engine lock, and a thread waits only while holding none: the wait
-//!   graph cannot cycle.
+//! Every table read and table write of a store passes a gate that counts it and
+//! measures its latency. Reads of `get`, scans and iterators are the foreground;
+//! flushes and compactions are the background. With
+//! [`Options::adaptive_io`](crate::Options::adaptive_io) on, the gate limits the
+//! background operations in flight, so that they do not slow the foreground
+//! down. The log and the manifest are only counted.
+//!
+//! [`Db::io_stats`](crate::Db::io_stats) returns the numbers.
+
+// Implementation notes (slice 046, §4): `GatedFs`, a two-class semaphore in front of table reads
+// and writes, driven by the controller (`fs::control`).
+//
+// - **Gated:** a table file's (`.gtb`) `read_exact_at` and `read_block`,
+//   one permit of the thread's class each ([`with_class`]); and its write
+//   hand-overs, one background permit each whatever the thread's class:
+//   `flush`, `sync`, and an `append` that takes the bytes since the last
+//   hand-over past 1 MiB (`StdFs`'s write buffer). Every other file (the
+//   WAL, the manifest, `CURRENT`) is only counted, as "ungated".
+// - **Fast path:** one atomic word packs the in-flight and waiting counts
+//   of both classes; a second holds the controller's limits. Under its
+//   limit with no waiter of its class, an op takes its permit with one
+//   compare-and-swap and gives it back with one `fetch_sub`, no lock.
+// - **Slow path:** a waiter registers on the word under the mutex, in the
+//   same compare-and-swap that finds it may not go, then waits on its
+//   class's condvar. A release that sees waiters takes the mutex and
+//   grants permits (the word's counts move at the grant, so a granted
+//   waiter holds its permit before it runs); no wake-up is lost.
+// - **The controller** is fed one sample per sampled read under the
+//   mutex in adaptive mode (decision: the round accumulators stay a plain
+//   struct, so the pure state machine of the discrete-event tests is the
+//   one the gate runs). Static mode never takes the mutex but to wake a
+//   waiter, and never makes one (it admits everything).
+// - **Sampling (slice 047, G).** Only a sampled op reads the clock,
+//   records its latency and feeds the controller. An op is sampled when
+//   it is a background op, waited for its permit, acquired a word that
+//   shows a background op in flight, runs while the mode is not Steady,
+//   or is the [`FG_SAMPLE`]-th foreground read its countdown counted
+//   since its last sample. The countdown is the gate's, one per stripe
+//   (an atomic count, swapped to 0 at each foreground sample; review 1,
+//   R1 and R2): a foreground sample weighs the reads that swap takes,
+//   itself and those counted before it, so over any run the foreground
+//   sample weights sum to the foreground reads (a read a concurrent
+//   sample carried is not sampled again). Background samples weigh 1. `ops` and
+//   `bytes` count every op, exactly, in cache-line-padded stripes (one per
+//   thread slot) summed by [`GatedFs::stats`]; the latency mean and p99
+//   are over the samples, and the time-averaged occupancy over the
+//   samples' weighted latencies.
+// - **The foreground fast path (slice 047, G).** While the foreground is
+//   counted, not limited (adaptive with no forced limits, or static), a
+//   foreground op takes its permit with one `fetch_add` on the word, and
+//   gives it back with one `fetch_sub`; the peak is written only when the
+//   new count passes a relaxed load of it. A word that shows a foreground
+//   waiter (or a promoted background waiter while stalled) makes it give
+//   the permit back and take the slow path, as admission did before.
+// - **Foreground is counted, not limited** (§12 ruling 4, applied after
+//   the §9 bench: limiting it to `T` cost 6 to 25% at 4 and 8 readers on
+//   the RAM disk). In adaptive mode a foreground op always takes its
+//   permit at once and is measured as before; `T` and `B` bound
+//   background only (background still yields to the foreground in
+//   flight, and keeps its floor of one). Forced limits
+//   ([`GatedFs::force_limits`]) still limit the foreground, as the gate
+//   tests need. A promoted (stalled) background op then goes at once
+//   too.
+// - **Permits are RAII guards,** released on `Err` and on unwind. A permit
+//   is held only across one call into the inner file, which takes no
+//   engine lock, and a thread waits only while holding none: the wait
+//   graph cannot cycle.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -64,9 +75,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
-pub use super::control::{
-    ClassStats, ControlConfig, IoClass, IoKind, IoMode, IoRound, IoStats, Occupancy, Sample,
-};
+pub use super::control::{ClassStats, IoMode, IoStats};
+#[doc(hidden)]
+pub use super::control::{ControlConfig, IoClass, IoKind, IoRound, Occupancy, Sample};
 use super::control::{Controller, Limits, wake_class};
 use super::{BlockBuf, FileLock, Fs, IoClock, ReadableFile, WritableFile, is_table_path};
 
@@ -76,6 +87,7 @@ thread_local! {
 
 /// Runs `f` with this thread's I/O class set to `class`, and restores the
 /// previous class after it, on unwind too.
+#[doc(hidden)]
 pub fn with_class<R>(class: IoClass, f: impl FnOnce() -> R) -> R {
     struct Restore(IoClass);
     impl Drop for Restore {
@@ -88,6 +100,7 @@ pub fn with_class<R>(class: IoClass, f: impl FnOnce() -> R) -> R {
 }
 
 /// This thread's I/O class.
+#[doc(hidden)]
 pub fn current_class() -> IoClass {
     CLASS.with(Cell::get)
 }
@@ -112,10 +125,11 @@ fn gate_limits(adaptive: bool, ctrl: &Controller) -> Limits {
 /// No forced gap.
 const NO_GAP: u16 = u16::MAX;
 
-/// Slice 047 (G): in Steady, with no background op in flight, a thread
+/// In Steady, with no background op in flight, a thread
 /// samples every `FG_SAMPLE`-th foreground read (a thread-local countdown
 /// since its last sample), and the controller weighs that sample by
 /// `FG_SAMPLE`.
+#[doc(hidden)]
 pub const FG_SAMPLE: u32 = 8;
 
 /// User ops a thread batches before handing them to the controller
@@ -476,7 +490,7 @@ impl Shared {
         }
     }
 
-    /// Slice 047 (G): a foreground permit by one `fetch_add`, while the
+    /// A foreground permit by one `fetch_add`, while the
     /// limits count the foreground rather than limit it (adaptive with no
     /// forced limits, or static). `None` when they limit it, or when the
     /// word shows what admission would wait for (a foreground waiter, a
@@ -705,7 +719,7 @@ impl Shared {
         });
     }
 
-    /// Whether this op is sampled (module docs, "Sampling"), and the weight
+    /// Whether this op is sampled (notes at the top, "Sampling"), and the weight
     /// its sample carries: 1 for a background op; for a foreground read,
     /// the reads its stripe's countdown held when the sample swapped it to
     /// 0 (this read included). A read whose count a concurrent sample took
@@ -794,6 +808,7 @@ impl Shared {
 
 /// An `Fs` that gates every table read and table write hand-over of
 /// `inner` (§4) and forwards every method.
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct GatedFs {
     inner: Arc<dyn Fs>,

@@ -70,29 +70,27 @@ const WRITE_BUFFER: usize = 1 << 20;
 const OVERRIDE_RANGE: std::ops::RangeInclusive<usize> = 512..=65536;
 
 impl StdFs {
-    /// Real files whose table reads and writes bypass the OS page cache
-    /// (slice 012): `F_NOCACHE` on macOS, `O_DIRECT` reads (or
+    /// Real files whose table reads and writes bypass the OS page
+    /// cache: `F_NOCACHE` on macOS, `O_DIRECT` reads (or
     /// `posix_fadvise(DONTNEED)` after each read, where `O_DIRECT` cannot
     /// be opened) on Linux. Every byte read or written is the same as
     /// through [`StdFs`].
     ///
-    /// Table files are the ones named `*.gtb`; their reads are aligned to
-    /// the alignment detected for each file when it is opened (slice 015;
-    /// see the module notes). The WAL and the manifest are opened as by
-    /// [`StdFs`].
+    /// Table files are the ones named `*.gtb`; their reads are aligned to the
+    /// alignment detected for each file when it is opened. The WAL and the
+    /// manifest are opened as by [`StdFs`].
     pub fn uncached() -> Arc<dyn Fs> {
         Arc::new(UncachedStdFs { alignment: None })
     }
 
     /// As [`StdFs::uncached`], with the alignment of uncached reads set
-    /// explicitly instead of detected (slice 015, requirement 1: for tests
-    /// and odd devices). Each uncached read of `[off, off + len)` reads
-    /// `[floor(off, a.offset), ceil(off + len, a.offset))` into a buffer
-    /// aligned to `a.memory`.
+    /// explicitly instead of detected, for tests and unusual devices. Each
+    /// uncached read of `[off, off + len)` reads `[floor(off, a.offset),
+    /// ceil(off + len, a.offset))` into a buffer aligned to `a.memory`.
     ///
     /// Either field not a power of two (0 included), or outside
     /// 512..=65,536 (the range `gluon_sys::io_alignment` reports), is an
-    /// `InvalidInput` error (review 1, L2).
+    /// `InvalidInput` error.
     pub fn uncached_with_alignment(alignment: Alignment) -> io::Result<Arc<dyn Fs>> {
         let valid = |v: usize| v.is_power_of_two() && OVERRIDE_RANGE.contains(&v);
         if !valid(alignment.offset) || !valid(alignment.memory) {
@@ -382,7 +380,7 @@ impl AlignedReadable {
     }
 
     /// Whether a read of `buf.len()` bytes at `offset` into `buf` is
-    /// already aligned (slice 044a): the offset and the length multiples of
+    /// already aligned: the offset and the length multiples of
     /// the offset alignment, the address a multiple of the memory
     /// alignment. Such a read needs no buffer of its own.
     fn is_aligned(&self, offset: u64, buf: &[u8]) -> bool {
@@ -394,7 +392,7 @@ impl AlignedReadable {
 
     /// [`ReadableFile::read_exact_at`] of an aligned read (see
     /// [`AlignedReadable::is_aligned`]): one OS read straight into `buf`,
-    /// with no buffer of its own and no copy (slice 044a). The read is the
+    /// with no buffer of its own and no copy. The read is the
     /// one [`AlignedReadable::read_aligned`] would issue, `[offset, offset +
     /// len)`; a range past the end of the file is `UnexpectedEof` before any
     /// read, and a short count is `UnexpectedEof` after it.
@@ -570,7 +568,7 @@ impl Fs for StdFs {
         }
     }
 
-    /// Slice 026: an exclusive `File::try_lock` (`flock(LOCK_EX | LOCK_NB)`
+    /// An exclusive `File::try_lock` (`flock(LOCK_EX | LOCK_NB)`
     /// on unix) on `path`, created if missing and never truncated or
     /// deleted. The lock belongs to the open file description, so a second
     /// lock from this process conflicts as one from another process does. A
@@ -586,14 +584,14 @@ impl Fs for StdFs {
         Ok(Box::new(StdLock::acquire(path, false)?))
     }
 
-    /// Slice 046 (§5): a monotonic clock (`Instant`), the only clock the
+    /// A monotonic clock (`Instant`), the only clock the
     /// store reads.
     fn io_clock(&self) -> Option<Arc<dyn super::IoClock>> {
         Some(Arc::new(InstantClock::new()))
     }
 }
 
-/// Slice 046 (§5): [`StdFs`]'s I/O clock, nanoseconds since it was made.
+/// [`StdFs`]'s I/O clock, nanoseconds since it was made.
 #[derive(Debug)]
 struct InstantClock {
     origin: std::time::Instant,
@@ -638,7 +636,7 @@ impl Drop for StdLock {
 
 impl StdLock {
     /// Locks the file at `path`, creating it if `create`; without
-    /// `create` (slice 032, a read-only open) it is opened for reading
+    /// `create` it is opened for reading
     /// only, and a missing file is `NotFound`.
     fn acquire(path: &Path, create: bool) -> io::Result<StdLock> {
         let file = OpenOptions::new()

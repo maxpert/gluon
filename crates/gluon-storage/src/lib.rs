@@ -21,6 +21,7 @@
 //!     // Opens the store in `my-store`, or creates it.
 //!     let db = Db::open(Arc::new(StdFs), Path::new("my-store"), Options::default())?;
 //!
+//!     // By default this does not sync the log: a power loss can lose the write.
 //!     db.put(b"apple", b"1")?;
 //!     assert_eq!(db.get(b"apple")?, Some(b"1".to_vec()));
 //!
@@ -105,6 +106,18 @@
 //! share is still accepted, and can take the total past the budget until it is
 //! flushed.
 //!
+//! # Compression
+//!
+//! Values of more than 512 bytes are compressed by default.
+//! [`Options::compression`] holds the settings; this turns it off:
+//!
+//! ```
+//! use gluon_storage::{Codec, Options};
+//!
+//! let mut options = Options::default();
+//! options.compression.codec = Codec::None;
+//! ```
+//!
 //! # Background work and errors
 //!
 //! Flushes and compactions run on threads that the [`Db`] owns
@@ -132,13 +145,14 @@
 //! Unix only: the file system layer uses Unix APIs. Not everything has been
 //! tested:
 //!
-//! - AVX2 and AVX-512 code has never been run. It is selected on CPUs that
-//!   support it.
+//! - AVX2 code has run only under emulation, and AVX-512 code has never run.
+//!   Each is selected on CPUs that support it.
 //! - Power loss has been tested in a simulator ([`fs::SimFs`]), not on real
 //!   hardware.
 //! - `O_DIRECT` on Linux ([`fs::StdFs::uncached`]) has run only in Docker.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod batch;
 mod block;
@@ -172,6 +186,7 @@ pub mod pipeline;
 pub mod range_del;
 pub mod repair;
 mod table;
+#[doc(hidden)]
 pub mod table2;
 pub mod table_cache;
 pub mod verify;
@@ -179,7 +194,9 @@ pub mod verify;
 pub mod wal;
 
 pub use batch::WriteBatch;
-pub use db::{Db, DbIter, IterOptions, Options, Snapshot};
+pub use db::{
+    Background, Codec, CompressionOptions, Db, DbIter, IterOptions, Options, Snapshot, ValueLayout,
+};
 pub use error::{Error, Result};
 #[doc(hidden)]
 pub use table::testing;

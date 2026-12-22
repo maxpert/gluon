@@ -11,10 +11,10 @@ pub type Seq = u64;
 /// Largest sequence number a write may use. Reads at `MAX_SEQ` see everything.
 pub const MAX_SEQ: Seq = (1 << 56) - 1;
 
-/// Largest key, in bytes: 1 KiB, engine-wide (decision Q1, API-12; slice
-/// 033). `Db` writes, write batches, WAL records, the table builder and
-/// the table reader all enforce it: a longer key is `InvalidArgument` at a
-/// write and `Corruption` (or a bad WAL record) when read.
+/// Largest key, in bytes: 1 KiB. `Db` writes, write batches, WAL records, the
+/// table builder and the table reader all enforce it: a longer key is
+/// `InvalidArgument` at a write and `Corruption` (or a bad WAL record) when
+/// read.
 pub const MAX_KEY_LEN: usize = 1 << 10;
 /// Largest value, in bytes.
 pub const MAX_VALUE_LEN: usize = 64 << 20;
@@ -47,7 +47,7 @@ pub fn cmp_internal(ak: &[u8], aseq: Seq, bk: &[u8], bseq: Seq) -> Ordering {
     ak.cmp(bk).then(bseq.cmp(&aseq))
 }
 
-/// Order-preserving 4-byte head of `rest` (design section 6.1): the first
+/// Order-preserving 4-byte head of `rest`: the first
 /// four bytes, zero padded, read big-endian, top bit flipped so a signed
 /// compare gives unsigned byte order. Returned as the `i32` lane value; its
 /// little-endian bytes are what blocks store.

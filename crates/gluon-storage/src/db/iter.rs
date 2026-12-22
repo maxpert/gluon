@@ -1,6 +1,4 @@
-//! Slice 048a (`the design notes`, Part 2):
-//! [`DbIter`], the public iterator; slice 048b
-//! (`the design notes`) adds reverse.
+//! [`DbIter`], the public iterator (slice 048a; slice 048b adds reverse).
 //!
 //! # What it holds
 //!
@@ -109,7 +107,10 @@ const CHECK_EVERY: u32 = 64;
 
 /// A bounded, snapshot-consistent iterator, forward and backward, over a
 /// [`Db`]. `Send`, not `Sync`. Borrows the `Db`, so `close` cannot run while
-/// it lives. See the module docs.
+/// it lives.
+///
+/// It starts unpositioned: call one of the `seek` methods first. A call that
+/// returns an error leaves it invalid, and a later seek starts afresh.
 ///
 /// [`Db`]: super::Db
 pub struct DbIter<'db> {

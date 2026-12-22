@@ -423,8 +423,8 @@ mod tests {
         best
     }
 
-    /// Slice 049e §6, cell `gc_cursor` (lib-level, B only; ignored: runs
-    /// with the maintainer's approval token). Rows
+    /// Slice 049e §6, cell `gc_cursor` (lib-level, B only; ignored by
+    /// default: it is a benchmark). Rows
     /// `gc_bench row: label=.. pass=.. level=.. cell=.. ..`:
     ///
     /// - `gc_cursor`: ns per user key for `GcCursor::gc` as the merge key
@@ -450,7 +450,7 @@ mod tests {
     ///   range_del::gc::tests::gc_cursor_bench
     /// ```
     #[test]
-    #[ignore = "benchmark: run with the maintainer's approval token"]
+    #[ignore = "benchmark: run by name with --ignored"]
     fn gc_cursor_bench() {
         use crate::budget::{Ledger, Limits};
         use crate::fs::{Fs, SimFs, SimRng};

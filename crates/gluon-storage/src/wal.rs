@@ -1,5 +1,5 @@
-//! Write-ahead log: segmented, checksummed and chained (`the design notes`
-//! §P1), in the version 2 format of slice 033 (`the design notes`).
+//! Write-ahead log: segmented, checksummed and chained, in the version 2
+//! format of slice 033.
 //!
 //! The items are `pub` (in a `#[doc(hidden)]` module) only so that the
 //! integration tests can reach them; they are not part of the public API.
@@ -3055,11 +3055,11 @@ mod tests {
     // scan only through the public entry points (`find_chain` and
     // `Chain::tail_damaged`, `holds_record`, `recover`), so that they do not
     // depend on the scan's internal functions. The segments are built by a
-    // reference encoder written from the slice file's layout, not by
+    // reference encoder written from the specified layout, not by
     // `WalWriter`.
     // -----------------------------------------------------------------------
 
-    /// `SEED_WAL` and the `head_check` seed, as the slice file and the
+    /// `SEED_WAL` and the `head_check` seed, as the specification and the
     /// golden vectors fix them (literals, so that a changed constant in
     /// `coding.rs` fails here). Review round 1 amendment: a record of
     /// segment N (the number of its file) is seeded with `T_SEED_HEAD ^ N`
@@ -3182,7 +3182,7 @@ mod tests {
 
     /// The crafted segments' size: the size a segment reaches at the
     /// default options (`wal_segment_bytes`, 64 MiB) in release, 4 MiB in
-    /// debug (maintainer ruling 10 on slice 033). The 2x bound is the
+    /// debug (slice 033). The 2x bound is the
     /// same property at either size; the smaller one keeps debug fast.
     fn default_segment_len() -> usize {
         let full = usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap();
@@ -3467,7 +3467,7 @@ mod tests {
         }
     }
 
-    /// Review round 1, M2 (added by the implementer): the framed walk's
+    /// Review round 1, M2: the framed walk's
     /// checksums count toward the 2x bound. D (at 64) has an intact header
     /// and a wrong checksum; from its end, valid records of this segment
     /// fill half of it, each with a `synced_end` of 64 (not past D: no

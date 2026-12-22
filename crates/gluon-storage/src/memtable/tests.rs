@@ -1,7 +1,5 @@
-//! Slice 003 tests for the memtable (`the design notes`,
-//! interface in `the design notes` §P2).
-//!
-//! These are written before the code and the implementer must not edit them.
+//! Slice 003 tests for the memtable (interface in the M0 plan, §P2). Written
+//! before the code.
 //!
 //! Seeds: `GLUON_MEMTABLE_SEEDS` sets the count of the differential test
 //! (default 64), and `GLUON_MEMTABLE_SEED=n` replays one seed. A seeded
@@ -122,8 +120,7 @@ fn new_memtable_is_empty() {
 
 /// Ambiguity: §P2 doesn't say what `max_seq` returns before any insert.
 /// Seq 0 is reserved as "before every write" (`key.rs`), so 0 is the only
-/// value that cannot be confused with an inserted seq. Strike this test if
-/// the maintainer rules otherwise.
+/// value that cannot be confused with an inserted seq.
 #[test]
 fn max_seq_of_empty_memtable_is_zero() {
     let m = Memtable::new();
@@ -953,9 +950,7 @@ fn one_writer_and_concurrent_readers_see_no_torn_entries() {
 
 /// §P2 calls `iter` an owned *snapshot* iterator. With one writer inserting
 /// in seq order, a snapshot holds exactly seqs `1..=n` for some `n`. This
-/// reading of "snapshot" is the tests' interpretation; strike this test if
-/// the maintainer rules that `iter` need not be a consistent snapshot
-/// while inserts run.
+/// reading of "snapshot" is the tests' interpretation.
 #[test]
 fn iter_is_a_consistent_snapshot_under_concurrent_inserts() {
     let m = Memtable::new();

@@ -1,47 +1,68 @@
-//! The one memory budget, phase 1 (slice 028; `the design notes
-//! 028-memory-budget.md`, MEM-1).
+//! How [`Options::memory_budget`](crate::Options::memory_budget) is divided.
 //!
-//! `Options::memory_budget` is split at open into fixed shares: the
-//! memtables, the block cache, a background reserve for flush and
-//! compaction working buffers, and table metadata (the rest, at least
-//! 16 MiB). [`Db::memory_usage`](crate::Db::memory_usage) reports each
-//! share's limit and live bytes.
+//! At open the budget is split into fixed shares. Options whose shares do not
+//! fit are refused. [`Db::memory_usage`](crate::Db::memory_usage) reports the
+//! limit and the live bytes of each.
 //!
-//! # The shares
+//! | Share | Limit | What is charged to it |
+//! |---|---|---|
+//! | memtables | `memtable_bytes × (max_imms + 1)` | the active memtable and those waiting for their flush |
+//! | block cache | `block_cache_bytes` | the block cache, and the entry cache if it is on |
+//! | background | [`background_reserve`] | the buffers of flushes and compactions |
+//! | decoder pool | [`decoder_pool_bytes`] | the decoders for compressed values, all created at open |
+//! | metadata | the rest, at least [`MIN_METADATA_BYTES`] | table filters and indexes, and what iterators hold |
 //!
-//! | Share | Limit | Live bytes | Bounded by |
-//! |---|---|---|---|
-//! | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until its flush installs (slice 048a: the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; slice MEM-2: the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
-//! | block cache | `block_cache_bytes` | the cache's own charge | the cache |
-//! | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
-//! | decoder pool (slice CC, C7) | `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), taken from the metadata share's remainder (review round 3, m5) | the same, from the open: the pool is created whole at every open, codec or not | the pool never grows |
-//! | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; slice 048a: reader-held bytes | not yet (slice 029): `over` reports an overrun |
+//! A write waits while the memtables' share is full. The metadata share is kept
+//! by dropping the metadata of tables that are not in use;
+//! [`MemoryUsage::over`] is set while those in use need more than the share.
 //!
-//! # The ledger
-//!
-//! `Ledger` holds the limits and the live counters. Each structure
-//! charges itself: a memtable on every insert and releases its total when
-//! dropped; a table on open and on drop (`Charge`); a table builder as
-//! its buffers grow. The counters are atomics, so `memory_usage` takes no
-//! engine lock.
-//!
-//! # Reader-held bytes (slice 048a)
-//!
-//! What a reader holds across calls is charged to the metadata share
-//! (ruling 2: through the table cache's make-room path, as `MetaCharge`
-//! grows, so the cache evicts rather than let the share pass its limit):
-//!
-//! - **retired memtables:** a flushed memtable leaves the memtables share
-//!   when the flush installs the version that drops it
-//!   (`Memtable::retire`), and is charged as reader-held (`ReaderCharge`)
-//!   until its last holder drops it. So writers never wait on a memtable
-//!   that a reader holds. These bytes are also counted apart
-//!   (`Ledger::reader_memtables`);
-//! - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
-//!   buffers, a `MetaCharge` updated when their capacity changes.
-//!
-//! `Db::iter` refuses (`OverBudget`) once the retired memtables readers
-//! hold reach the memtables share's limit (`Ledger::readers_at_cap`).
+//! An iterator keeps the memtables it reads, also after their flush. Once such
+//! flushed memtables take as much as the memtables' share,
+//! [`Db::iter`](crate::Db::iter) returns `OverBudget`.
+
+// Implementation notes.
+//
+// `Options::memory_budget` is split at open into fixed shares: the
+// memtables, the block cache, a background reserve for flush and
+// compaction working buffers, and table metadata (the rest, at least
+// 16 MiB). [`Db::memory_usage`](crate::Db::memory_usage) reports each
+// share's limit and live bytes.
+//
+// # The shares
+//
+// | Share | Limit | Live bytes | Bounded by |
+// |---|---|---|---|
+// | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until its flush installs (slice 048a: the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; slice MEM-2: the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
+// | block cache | `block_cache_bytes` | the cache's own charge | the cache |
+// | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
+// | decoder pool (slice CC, C7) | `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), taken from the metadata share's remainder (review round 3, m5) | the same, from the open: the pool is created whole at every open, codec or not | the pool never grows |
+// | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; slice 048a: reader-held bytes | not yet (slice 029): `over` reports an overrun |
+//
+// # The ledger
+//
+// `Ledger` holds the limits and the live counters. Each structure
+// charges itself: a memtable on every insert and releases its total when
+// dropped; a table on open and on drop (`Charge`); a table builder as
+// its buffers grow. The counters are atomics, so `memory_usage` takes no
+// engine lock.
+//
+// # Reader-held bytes (slice 048a)
+//
+// What a reader holds across calls is charged to the metadata share
+// (ruling 2: through the table cache's make-room path, as `MetaCharge`
+// grows, so the cache evicts rather than let the share pass its limit):
+//
+// - **retired memtables:** a flushed memtable leaves the memtables share
+//   when the flush installs the version that drops it
+//   (`Memtable::retire`), and is charged as reader-held (`ReaderCharge`)
+//   until its last holder drops it. So writers never wait on a memtable
+//   that a reader holds. These bytes are also counted apart
+//   (`Ledger::reader_memtables`);
+// - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
+//   buffers, a `MetaCharge` updated when their capacity changes.
+//
+// `Db::iter` refuses (`OverBudget`) once the retired memtables readers
+// hold reach the memtables share's limit (`Ledger::readers_at_cap`).
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,11 +74,10 @@ use crate::table_cache::{MetaCharge, TableCache};
 
 const MIB: u64 = 1 << 20;
 
-/// The smallest budget a store opens with (decision "Minimum memory
-/// budget").
+/// The smallest [`Options::memory_budget`] a store opens with: 256 MiB.
 pub const MIN_MEMORY_BUDGET: u64 = 256 * MIB;
 
-/// The metadata share's floor.
+/// The smallest metadata share: 16 MiB.
 pub const MIN_METADATA_BYTES: u64 = 16 * MIB;
 
 /// One share of the memory budget: its limit, fixed at open, and the bytes
@@ -83,10 +103,10 @@ pub struct MemoryUsage {
     pub block_cache: Share,
     /// The reserve for flush and compaction working buffers.
     pub background: Share,
-    /// The decoder pool, a fixed term of `compression.decoder_contexts ×
-    /// compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), charged at
+    /// The decoder pool, a fixed amount per `compression.decoder_contexts`
+    /// ([`decoder_pool_bytes`]), charged at
     /// every open (also with no codec): its limit and live bytes are both
-    /// that term. **It is taken from the metadata share**: metadata is the
+    /// that amount. **It is taken from the metadata share**: metadata is the
     /// budget less memtables, block cache, background and this term, at
     /// least 16 MiB.
     pub decoder_pool: Share,
@@ -121,7 +141,7 @@ pub struct MemoryUsage {
 // The background reserve
 
 /// The measured worst-case entry: a 16-byte key and a 16-byte value
-/// (maintainer ruling on slice 028). Smaller entries put more keys into
+/// (slice 028). Smaller entries put more keys into
 /// a table of the same size; see [`background_reserve`].
 const TINY_KEY: u64 = 16;
 const TINY_VALUE: u64 = 16;
@@ -340,8 +360,9 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// reserve    = flush + compaction       every mode
 /// ```
 ///
-/// Under `ValueLayout::Interleaved { max_back }` each term also holds
-/// `ilv_held = (130 + max_back) × 4,096 B`.
+/// Under `ValueLayout::Interleaved { max_back }` each of the two also holds
+/// `(130 + max_back) × 4,096` bytes, and with compression on, the encoders
+/// and the window of values queued for them.
 ///
 /// One flush and one compaction can run at once in every mode: `Threads`
 /// has a worker for each, and in `Inline` and `Manual` modes two threads
@@ -355,10 +376,10 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// `max(table_bytes / 48 + 1, 8192)` keys: what fits it of the measured
 /// worst case (16-byte key and value), and at least one hash chunk.
 /// Defaults: 37.1 MiB (38,889,772 B): 14,657,712 B of the formula above,
-/// `2 × ilv_held` at `max_back` 4 and `2 ×` the encode term. The list cap is
+/// and the last two terms, for each of the two jobs. The list cap is
 /// `memtable_range_del_bytes` in effect: a cap above the largest derived
 /// one (256 KiB) adds its range tombstone flush work's bound
-/// ([`range_del_flush_bytes`]) beyond that at 256 KiB.
+/// beyond that at 256 KiB.
 ///
 /// What a job builds that outlives it, the new table's index and filter,
 /// is charged to the metadata share as it is built. The formula depends
@@ -366,11 +387,10 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// (a flush keeps no per-key buffer).
 ///
 /// Entries smaller than 16 + 16 bytes are covered by the key cut
-/// (`output_key_limit`). `tests/memory_budget_reserve.rs` measures a
-/// flush and a compaction of tiny entries at the defaults against the
-/// terms, and `tests/memory_budget_review.rs` a compaction of 3-byte keys.
+/// (`output_key_limit`). Tests measure flushes and compactions of tiny
+/// entries against the terms.
 ///
-/// Large values (over 64 KiB; slice MEM-2). Neither job holds any: they
+/// Large values (over 64 KiB). Neither job holds any: they
 /// stay in a compaction's inputs or a flush's memtable until the table is
 /// finished, which copies them through one 1 MiB buffer inside the job's
 /// term.
@@ -434,8 +454,8 @@ pub(crate) fn write_mode(o: &Options) -> crate::compress::WriteMode {
     }
 }
 
-/// The decoder pool's fixed term, `compression.decoder_contexts ×
-/// compress::DECODER_CONTEXT_BYTES`. A function of the options alone; taken
+/// The decoder pool's size: `compression.decoder_contexts` × 197,087
+/// bytes. A function of the options alone; taken
 /// from the metadata share's remainder ([`MemoryUsage::decoder_pool`]).
 pub fn decoder_pool_bytes(o: &Options) -> u64 {
     u64::from(o.compression.decoder_contexts)
