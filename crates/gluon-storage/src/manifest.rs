@@ -142,6 +142,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::coding::{Reader, SEED_FILE, get_u32, get_u64, put_bytes, put_u32, put_u64, xxh3};
+use crate::db::check_number;
 use crate::error::{Error, Result, Unknown};
 use crate::fs::{Fs, WritableFile};
 use crate::key::{MAX_SEQ, Seq};
@@ -636,8 +637,10 @@ fn current_authentic(b: &[u8]) -> bool {
 
 /// Parses `CURRENT`; anything but the exact bytes `current_bytes` writes is
 /// corruption, or, when its hash verifies, a newer build's (slice FMT-A).
+/// Slice FMT-D: so is a number at the limit. The manifest's header must hold
+/// this same number ([`check_header`]), so it needs no check of its own.
 fn parse_current(b: &[u8]) -> Result<u64> {
-    parse_current_v1(b).map_err(|e| {
+    let number = parse_current_v1(b).map_err(|e| {
         if !current_authentic(b) {
             return e;
         }
@@ -647,7 +650,9 @@ fn parse_current(b: &[u8]) -> Result<u64> {
             supported: CURRENT_LEN as u64,
         }
         .error()
-    })
+    })?;
+    check_number("the manifest number in CURRENT,", number).map_err(Error::corruption)?;
+    Ok(number)
 }
 
 fn parse_current_v1(b: &[u8]) -> Result<u64> {
@@ -696,6 +701,12 @@ fn parse_current_v1(b: &[u8]) -> Result<u64> {
 ///   within an edit (equal is valid);
 /// - each table's size fits `u32` pages.
 ///
+/// Slice FMT-D: every file number is below `NUMBER_LIMIT`, and a table's is
+/// not 0. Here rather than in [`decode_tag`], so that a newer build's tag
+/// later in the edit is still found first, and so that the writer is held to
+/// it. `LogNumber` 0 is "none", and so is `NextFile` 0, which a snapshot
+/// without the field also gives.
+///
 /// Not checked (ruling on decision 5; the engine protects itself at open):
 /// `log_number` going backwards, and a table number at or above
 /// `next_file`.
@@ -718,6 +729,17 @@ fn validate(
     let mut touched: BTreeMap<u64, Option<u8>> = BTreeMap::new();
     let mut net_last_seq = last_seq;
     for t in tags {
+        match t {
+            Tag::LogNumber(n) => check_number("LogNumber", *n)?,
+            Tag::NextFile(n) => check_number("NextFile", *n)?,
+            Tag::AddTable(_, TableMeta { number: n, .. }) | Tag::RemoveTable(_, n) => {
+                check_number("table number", *n)?;
+                if *n == 0 {
+                    return Err("table number 0".to_owned());
+                }
+            }
+            Tag::LastSeq(_) | Tag::Identity(_) | Tag::AddTableM0(..) => {}
+        }
         match t {
             Tag::LogNumber(_) => {}
             Tag::NextFile(v) => {

@@ -192,10 +192,29 @@ const RESERVE_TMP: &str = "RESERVE.tmp";
 /// The largest append of the reserve's zeros, and the buffer it is
 /// written from (slice 032).
 const RESERVE_CHUNK: u64 = 1 << 20;
-/// Table numbers in `lost/` at or above this do not count toward
-/// `next_file`: allocation never reaches them, so they stay inert instead
-/// of overflowing the counter (review 1, F5).
-pub(crate) const LOST_NUMBER_LIMIT: u64 = u64::MAX / 2;
+/// Slice FMT-D: every file number is below this (FORMAT.md §2). A larger one
+/// is `Corruption` in a manifest or a segment header, and a name that holds
+/// one is not Gluon's.
+pub(crate) const NUMBER_LIMIT: u64 = (1 << 63) - 1;
+
+/// The one check of [`NUMBER_LIMIT`]: the error names the field, `what`.
+/// Whether 0 is allowed is the field's own rule.
+pub(crate) fn check_number(what: &str, n: u64) -> std::result::Result<(), String> {
+    if n < NUMBER_LIMIT {
+        Ok(())
+    } else {
+        Err(format!("{what} {n:#x} is not below {NUMBER_LIMIT:#x}"))
+    }
+}
+
+/// The number after `n`, once `n` is handed out. The manifest records it as
+/// `NextFile`, so it must be below the limit too: the last number handed out
+/// is `NUMBER_LIMIT - 2`.
+fn number_after(n: u64) -> Result<u64> {
+    let after = n.saturating_add(1);
+    check_number("no file number left: the next one,", after).map_err(Error::corruption)?;
+    Ok(after)
+}
 
 /// Bound on the compactions one call runs back to back. Triggered
 /// compaction ends on its own (levels are bounded and each step moves data
@@ -1468,9 +1487,7 @@ fn deeper_tables(version: &Version, pick: &Pick) -> Vec<Vec<Arc<TableHandle>>> {
 /// Takes the next number from a file-number counter held by one thread.
 pub(crate) fn alloc_number(next_file: &mut u64) -> Result<u64> {
     let n = *next_file;
-    *next_file = n
-        .checked_add(1)
-        .ok_or_else(|| Error::corruption("file number counter overflow"))?;
+    *next_file = number_after(n)?;
     Ok(n)
 }
 
@@ -1488,9 +1505,7 @@ pub(crate) fn alloc_shared(next_file: &AtomicU64) -> Result<u64> {
     // toolchain deprecates and whose replacement is newer than the MSRV.
     let mut n = next_file.load(Ordering::Relaxed);
     loop {
-        let after = n
-            .checked_add(1)
-            .ok_or_else(|| Error::corruption("file number counter overflow"))?;
+        let after = number_after(n)?;
         match next_file.compare_exchange_weak(n, after, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return Ok(n),
             Err(cur) => n = cur,
@@ -1800,15 +1815,17 @@ impl fmt::Debug for Db {
 // ---------------------------------------------------------------------------
 // File names
 
-/// Exactly 16 lowercase hex digits.
+/// Exactly 16 lowercase hex digits, of a number below [`NUMBER_LIMIT`]. Every
+/// parser of a file name goes through it, the log's and repair's too.
 fn parse_hex16(s: &str) -> Option<u64> {
     if s.len() != 16 || !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    u64::from_str_radix(s, 16).ok()
+    let n = u64::from_str_radix(s, 16).ok()?;
+    check_number("", n).ok().map(|()| n)
 }
 
-fn parse_suffixed(name: &str, suffix: &str) -> Option<u64> {
+pub(crate) fn parse_suffixed(name: &str, suffix: &str) -> Option<u64> {
     parse_hex16(name.strip_suffix(suffix)?)
 }
 
@@ -1854,7 +1871,7 @@ fn lost_table_number(name: &str) -> Option<u64> {
 
 /// The largest number of any store file present: tables and manifests in
 /// the store directory (`top`), segments and seals in `wal/`, and tables in
-/// `lost/` unless their number is at or above `LOST_NUMBER_LIMIT`. Open
+/// `lost/`. Open
 /// sets `next_file` above it; slice 059c's repair numbers its files above
 /// it too.
 pub(crate) fn present_max(
@@ -1865,12 +1882,7 @@ pub(crate) fn present_max(
     top.iter()
         .filter_map(|n| top_number(n))
         .chain(wal_names.iter().filter_map(|n| wal_number(n)))
-        .chain(
-            lost_names
-                .iter()
-                .filter_map(|n| lost_table_number(n))
-                .filter(|&n| n < LOST_NUMBER_LIMIT),
-        )
+        .chain(lost_names.iter().filter_map(|n| lost_table_number(n)))
         .max()
 }
 
@@ -3916,6 +3928,10 @@ impl Db {
                 if chain.chain.contains(&s) {
                     continue;
                 }
+                // Slice FMT-D: also where `below_damaged` skips the reads.
+                if let Err(e @ Error::Corruption(_)) = wal::header_valid_keyed(fs, &dir, s, key) {
+                    return Err(e.into());
+                }
                 let path = wal::segment_path(&dir, s);
                 match wal::is_another_stores(fs, &path, s, key, &mut |b| held.set(b)) {
                     Ok(true) => {
@@ -4124,6 +4140,12 @@ impl Db {
             });
         }
 
+        //    Slice FMT-D: the numbers of the segment and manifest below are
+        //    taken before the seal, so that an open that finds none left
+        //    has not changed the log.
+        let n = alloc_number(&mut next_file)?;
+        let m = alloc_number(&mut next_file)?;
+
         // 6. Seal the tail exactly as recovery read it (decision 16). A
         //    damaged tail (F3, `paranoid_checks` off) is kept whole in
         //    lost/ first: the seal replaces it with the records before the
@@ -4168,7 +4190,6 @@ impl Db {
         };
 
         // 7. A new segment continuing the tail.
-        let n = alloc_number(&mut next_file)?;
         let wal = WalWriter::create_keyed(wfs, &dir, n, key, prev, prev_end, last_seq + 1)?;
         if tail_flushed {
             floor = n;
@@ -4192,7 +4213,6 @@ impl Db {
             .filter(|t| !live_tables.contains(t))
             .filter_map(|t| dead.get(&t).cloned())
             .collect();
-        let m = alloc_number(&mut next_file)?;
         let snapshot = VersionState {
             levels: version.metas(),
             log_number: floor,
@@ -8369,17 +8389,18 @@ mod tests {
     }
 
     /// The shared file-number counter (slice 018) hands out each number
-    /// once, and reports overflow instead of wrapping to reuse numbers.
+    /// once, and past the last one, `NUMBER_LIMIT - 2` (slice FMT-D), reports
+    /// an error instead of wrapping to reuse numbers.
     #[test]
     fn shared_file_numbers_are_unique_and_never_wrap() {
         let next = AtomicU64::new(7);
         assert_eq!(alloc_shared(&next).unwrap(), 7);
         assert_eq!(alloc_shared(&next).unwrap(), 8);
         assert_eq!(next.load(Ordering::Relaxed), 9);
-        let next = AtomicU64::new(u64::MAX - 1);
-        assert_eq!(alloc_shared(&next).unwrap(), u64::MAX - 1);
+        let next = AtomicU64::new(NUMBER_LIMIT - 2);
+        assert_eq!(alloc_shared(&next).unwrap(), NUMBER_LIMIT - 2);
         assert!(matches!(alloc_shared(&next), Err(Error::Corruption(_))));
-        assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(next.load(Ordering::Relaxed), NUMBER_LIMIT - 1);
 
         let next = Arc::new(AtomicU64::new(1));
         let handles: Vec<_> = (0..4)

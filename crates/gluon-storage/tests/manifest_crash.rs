@@ -1524,6 +1524,8 @@ fn appended_edits_recover_in_order() {
 /// Extreme field values and key sizes, in the snapshot and in an edit.
 #[test]
 fn edge_tables_round_trip() {
+    /// The largest file number (slice FMT-D).
+    const LAST: u64 = (1 << 63) - 2;
     let big = vec![0xFF; MAX_KEY_LEN];
     let snap = Model::default().applied(&[
         Ident(Identity {
@@ -1531,21 +1533,13 @@ fn edge_tables_round_trip() {
             origin_shard: u32::MAX,
             writer_epoch: u64::MAX,
         }),
-        LogNumber(u64::MAX - 1),
-        NextFile(u64::MAX),
+        LogNumber(LAST),
+        NextFile(LAST),
         LastSeq(MAX_SEQ),
         Add(0, meta(1, 0, b"", &big, 1, MAX_SEQ, 0)),
         Add(
             0,
-            meta(
-                u64::MAX - 1,
-                u32::MAX,
-                &big,
-                &big,
-                MAX_SEQ,
-                MAX_SEQ,
-                u64::MAX,
-            ),
+            meta(LAST, u32::MAX, &big, &big, MAX_SEQ, MAX_SEQ, u64::MAX),
         ),
         Add(6, meta(2, 1, &[0x00], &[0x00, 0x00], 1, 1, 1)),
     ]);
@@ -1554,7 +1548,7 @@ fn edge_tables_round_trip() {
     let edit = vec![
         Add(6, meta(4, 0, b"", b"", 1, 1, 0)),
         Add(0, meta(5, 9, &big[..MAX_KEY_LEN - 1], &big, 2, 3, 4)),
-        Remove(0, u64::MAX - 1),
+        Remove(0, LAST),
     ];
     append(&mut w, &edit);
     let model = snap.applied(&edit);

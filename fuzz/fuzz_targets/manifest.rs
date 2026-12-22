@@ -34,6 +34,8 @@ const UUID: [u8; 16] = *b"gluon-fuzz-uuid!";
 /// The live manifest's number, and the log segment's.
 const NUMBER: u64 = 200;
 const SEGMENT: u64 = 100;
+/// §2: every file number is below it.
+const NUMBER_LIMIT: u64 = (1 << 63) - 1;
 const HEAD: usize = 64;
 const FRAME: usize = 32;
 
@@ -584,9 +586,9 @@ impl Reader {
                 Tag::Old => false,
                 Tag::Log(v) => {
                     self.log_number = v;
-                    true
+                    v < NUMBER_LIMIT
                 }
-                Tag::Next(v) => std::mem::replace(&mut self.next_file, v) <= v,
+                Tag::Next(v) => std::mem::replace(&mut self.next_file, v) <= v && v < NUMBER_LIMIT,
                 Tag::Last(v) => {
                     self.last_seq = v;
                     v <= MAX_SEQ
@@ -597,7 +599,11 @@ impl Reader {
                     self.dead.insert(n, t);
                     ok
                 }
-                Tag::Add(l, m) => table_ok(&m) && self.tables.insert(m.number, (l, m)).is_none(),
+                Tag::Add(l, m) => {
+                    (1..NUMBER_LIMIT).contains(&m.number)
+                        && table_ok(&m)
+                        && self.tables.insert(m.number, (l, m)).is_none()
+                }
             };
             if !ok {
                 return None;
@@ -794,7 +800,7 @@ fn reason(p: &Plan, r: &Reader) -> Option<&'static str> {
         return Some("a table above the last sequence number");
     }
     // The open takes two numbers and records the next one.
-    (r.next_file > u64::MAX - 2).then_some("no file number left")
+    (r.next_file > NUMBER_LIMIT - 3).then_some("no file number left")
 }
 
 // ---------------------------------------------------------------------------
@@ -904,10 +910,8 @@ fn run(data: &[u8]) -> bool {
                 .collect()
         }
     };
-    // Known: with `NextFile` at the end of the numbers an open cuts a
-    // torn tail off the log and only then finds no number for the next segment; just below the
-    // end it opens, and no later open does.
-    let spent = matches!(&read, Ok(r) if r.next_file > u64::MAX - 8);
+    // Two numbers for this open and two for the next: with fewer, the next one is refused.
+    let last = matches!(&read, Ok(r) if r.next_file > NUMBER_LIMIT - 5);
     let (r, held) = peak(|| open(&sim, &options()));
     let size: usize = before.values().map(Vec::len).sum();
     assert!(
@@ -922,9 +926,7 @@ fn run(data: &[u8]) -> bool {
         }
         Err(e) => {
             assert!(allowed.contains(&refusal(&e)), "refused: {e}; {allowed:?}");
-            if !spent {
-                assert_unchanged(&sim, &before, "a refused open");
-            }
+            assert_unchanged(&sim, &before, "a refused open");
             return false;
         }
     };
@@ -960,7 +962,12 @@ fn run(data: &[u8]) -> bool {
             assert_eq!(lost, (!live && !dead).then_some(&t.file), "table {n}");
         }
     }
-    if spent {
+    if last {
+        let e = open(&sim, &options())
+            .map(drop)
+            .expect_err("no file number left");
+        assert_eq!(refusal(&e), Refusal::Corrupt, "{e}");
+        assert_unchanged(&sim, &now, "a refused second open");
         return true;
     }
     let db = open(&sim, &options()).expect("the second open");
@@ -991,6 +998,16 @@ fn seeds() -> Vec<Vec<u8>> {
         5,
     ];
     let mut out = Vec::new();
+    // `NextFile` around the limit, over a log with a torn tail.
+    for v in [
+        u64::MAX,
+        NUMBER_LIMIT,
+        NUMBER_LIMIT - 1,
+        NUMBER_LIMIT - 3,
+        NUMBER_LIMIT - 5,
+    ] {
+        out.push([&[0, 5, 0, 0, 0, 0x9A][..], &v.to_le_bytes()].concat());
+    }
     // Tables or not, a log or not, at the floor or not, with a tear.
     for (flags, log) in [
         (0, 0),

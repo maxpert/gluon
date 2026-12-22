@@ -51,7 +51,9 @@ This file specifies every byte Gluon writes to disk. A correct reader can be wri
 
 ## 2. The store directory
 
-A name with a number has exactly 16 lowercase hexadecimal digits, written `{n}` below. Tables, segments and manifests draw their numbers from one counter, so no two share a number. The counter is `NextFile` in the manifest. It may be behind: a writer starts above it and above every number present in the directory, `wal/` and the tables of `lost/`, ignoring numbers of 2^63 − 1 and above in `lost/`.
+A name with a number has exactly 16 lowercase hexadecimal digits, written `{n}` below. Tables, segments and manifests draw their numbers from one counter, so no two share a number. The counter is `NextFile` in the manifest. It may be behind: a writer starts above it and above every number present in the directory, `wal/` and the tables of `lost/`.
+
+**The number limit.** A file number is at least 1, or 0 where this document says "none", and below `NUMBER_LIMIT` = 2^63 − 1. In the manifest ([3.3](#33-manifest-record)), `CURRENT` or a segment header ([4.1](#41-segment-header)), a number at or above the limit breaks a rule, after the check for a newer version. A name that holds one, here, in `wal/` or in `lost/`, is not one of Gluon's: it is "any other name" below. A writer hands out a number only if the next one is below the limit too, since it records that one as `NextFile`. An open for writing takes at least two numbers. If they are not left, it returns `Corruption` before it changes the log, a table, the manifest or `CURRENT`. A read-only open takes none and still works.
 
 | Name | Content |
 |---|---|
@@ -117,8 +119,8 @@ An **edit** is a list of fields that fills the payload exactly. It applies as a 
 
 | Tag | Name | Content |
 |---|---|---|
-| 1 | `LogNumber` | `u64`: the log floor. Segments below it hold nothing the tables do not |
-| 2 | `NextFile` | `u64`: the next file number |
+| 1 | `LogNumber` | `u64`: the log floor. Segments below it hold nothing the tables do not. 0: none |
+| 2 | `NextFile` | `u64`: the next file number. 0: none, as when the field is absent |
 | 3 | `LastSeq` | `u64`: the last sequence number given to an operation below the log floor, or a later one |
 | 4 | — | An old table format. Never written; `Corruption` |
 | 5 | `RemoveTable` | `u8` level, `u64` number |
@@ -150,6 +152,7 @@ With tag 7, `largest` is inclusive. With tag 8, the range covers both the entrie
 **Rules.**
 
 - Record 0 starts with `Identity`, which appears nowhere else. Record 0 is a snapshot of the whole state.
+- `LogNumber`, `NextFile` and the table numbers of tags 5, 7 and 8 are below `NUMBER_LIMIT` ([section 2](#2-the-store-directory)), and a table number is not 0. Otherwise the manifest is `Corruption`.
 - `NextFile` never decreases. `LastSeq` is at most `MAX_SEQ`, and no edit leaves it lower than before.
 - `AddTable` names a table that no level lists. `RemoveTable` names one listed at that level.
 - `min_seq ≤ max_seq ≤ MAX_SEQ`. No listed table has a `max_seq` or `rd_max_seq` above both the final `LastSeq` and the last sequence number in the log.
@@ -166,7 +169,7 @@ Read records from offset 64. At offset `pos`, a frame is **authentic** if 32 byt
 2. **Then the payload:** if it is whole and `pcheck` is right, apply the edit. An unknown tag is `UnsupportedVersion`, and any broken rule is `Corruption`. Otherwise the record is a torn tail if it reaches the end of the file (`pos + 32 + len ≥ file length`), else `Corruption`.
 3. **Not authentic:** `Corruption` if an authentic frame with an index above the expected one starts at any later byte offset, otherwise a torn tail.
 
-Before returning `Corruption` for a record, look through the rest of the file, from that record on, for an authentic frame with an unknown type, or one with a right `pcheck` and an unknown tag. If there is one, refuse with `UnsupportedVersion` ([7.2](#72-newer-or-damaged)).
+Before returning `Corruption` for a record, look through the rest of the file, from that record on, for an authentic frame with an unknown type, or one with a right `pcheck` and an unknown tag. If there is one, refuse with `UnsupportedVersion` ([7.2](#72-newer-or-damaged)). An accepted limit of this search: it may miss a record that lies inside the extents claimed by two damaged records before it. Only a crafted file or a writer bug can produce that.
 
 At a torn tail the state is that of the records before it. If record 0 is not valid, the manifest is `Corruption`. Damage at the end of the file that leaves no later authentic frame cannot be told from a torn tail.
 
@@ -184,7 +187,7 @@ A writer never appends to a manifest it recovered: each open for writing starts 
 | 0x08 | 4 | version | 2 |
 | 0x0C | 4 | flags | 0 |
 | 0x10 | 8 | number | The number in the file name, not 0 |
-| 0x18 | 8 | `prev` | The segment before this one, or 0 |
+| 0x18 | 8 | `prev` | The segment before this one, below `NUMBER_LIMIT`, or 0 for none |
 | 0x20 | 8 | `prev_end` | The offset where the records of `prev` end. 0 if `prev` is 0 |
 | 0x28 | 8 | `first_seq` | The sequence number of the first operation here. 1 to `MAX_SEQ` + 1 |
 | 0x30 | 8 | `store_key` | The store's key, below |
@@ -194,7 +197,9 @@ A writer never appends to a manifest it recovered: each open for writing starts 
 
 A reader takes the key from the `store_uuid` in the manifest's `Identity`, never from the segment it is judging. Without a manifest, the key can be learned from the `store_uuid` in a table's footer or, if there is no table, from a segment header. A repair that rebuilds the manifest and finds no table keeps the segments' key as the first 8 bytes of the `store_uuid` it writes, and draws the other 8 anew. How repair chooses when the files name several stores is not part of the format.
 
-In segment `F`, the log floor, `prev`, `prev_end` and `first_seq` need not match any other segment. Repair can write a `prev_end` past the end of `prev` on purpose, so that nothing replays across the link.
+In segment `F`, the log floor, `prev`, `prev_end` and `first_seq` need not match any other segment, but `prev` is still below the limit. Repair can write a `prev_end` past the end of `prev` on purpose, so that nothing replays across the link.
+
+**The number limit.** A header that verifies with the store's key and has a `prev` at or above `NUMBER_LIMIT` is `Corruption` wherever the segment is, on the chain or off it, with or without `paranoid_checks`. If the segment holds a record of a newer version, it is `UnsupportedVersion`. A `number` at or above the limit is never the one in the file name, so it makes the segment unusable like any other wrong number ([4.4](#44-reading-the-log)).
 
 A header with version 1 and a right checksum is from before 1.0 and is refused with `InvalidArgument`.
 
@@ -248,7 +253,7 @@ The floor `F` is the manifest's `LogNumber`. The store key comes from the manife
 4. **In the tail**, read good records up to the first bad one or the end of the file. What follows is not part of the log.
 5. **Compare with the manifest.** The log must reach `LastSeq`: the last sequence number before the end of the log (the tail's `first_seq` − 1 if the tail has no record) is not below it. If `F` is not 0, segment `F` must exist and be usable; otherwise the store is `Corruption`, with or without `paranoid_checks`. If `F` is 0 and there is no usable segment, some listed table must hold `LastSeq`, unless it is 0. Otherwise the store is `Corruption`.
 
-**Newer versions.** A segment header with a right magic and checksum and an unknown version or flag is `UnsupportedVersion` whatever its key, on the chain or off it. For records: where steps 3 and 4 stop at a bad record, first look at that record and through what follows it (in step 3, up to `prev_end`) for an authentic record with an unknown value ([7.2](#72-newer-or-damaged)). If the bad record's header verifies, what follows starts at the end it gives, otherwise at the next byte. If there is such a record, refuse with `UnsupportedVersion`. Do the same in every segment off the chain, also below `F`. A newer record of another store does not verify with this store's key, so it is not found and refuses nothing.
+**Newer versions.** A segment header with a right magic and checksum and an unknown version or flag is `UnsupportedVersion` whatever its key, on the chain or off it. For records: where steps 3 and 4 stop at a bad record, first look at that record and through what follows it (in step 3, up to `prev_end`) for an authentic record with an unknown value ([7.2](#72-newer-or-damaged)). If the bad record's header verifies, what follows starts at the end it gives, otherwise at the next byte. If there is such a record, refuse with `UnsupportedVersion`. Do the same in every segment off the chain, also below `F`. A newer record of another store does not verify with this store's key, so it is not found and refuses nothing. Two accepted limits of this search, which only a crafted file or a writer bug can meet: it may miss a record that lies inside the extents claimed by two damaged records before it, and it does not look inside the extent claimed by a bad record whose header verifies.
 
 **Torn or damaged.** A write cut off by a crash also leaves a bad record in the tail. A bad record at offset `D` is proven **damaged** if some record `V` later in the segment verifies on its own (`head_check` and checksum; its link cannot be checked), has the version, kind and flags above, has a `seq` not below the one expected at `D`, and has `D < synced_end ≤` its own offset. The bad record had then been synced. If the header at `D` verifies, `V` lies at or after the end it gives.
 

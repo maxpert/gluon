@@ -1074,7 +1074,6 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
             lost_names
                 .iter()
                 .filter_map(|n| parse_floor_marker(n))
-                .filter(|&n| n < db::LOST_NUMBER_LIMIT)
                 .max()
                 .unwrap_or(0),
         )
@@ -1098,13 +1097,22 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     };
     plan.frags.extend(walr.frags);
     let merged = merge(&fs, dir, k, &mut plan, walr.ops, last_seq, &mut sink);
-    if let Err(e) = merged {
-        sink.discard();
-        return Err(e);
-    }
+    // Slice FMT-D: the numbers of the new floor segment `w` and manifest `m`,
+    // taken before anything of the old store is touched.
+    let taken = merged.and_then(|()| {
+        let w = db::alloc_number(&mut sink.next)?;
+        Ok((w, db::alloc_number(&mut sink.next)?))
+    });
+    let (w, m) = match taken {
+        Ok(t) => t,
+        Err(e) => {
+            sink.discard();
+            return Err(e);
+        }
+    };
     let output_tables = sink.numbers.clone();
     let metas = std::mem::take(&mut sink.metas);
-    let next_after_outputs = sink.next;
+    let next_file = sink.next;
 
     // The files that go to lost/, and their names there (reserved before
     // anything else takes one, so that a dry run reports the same names).
@@ -1235,13 +1243,6 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         let early = planted(Canary::RepairMovesBeforeCommit)
             .then(|| lost.rename_reserved(dir, &table_pairs));
         // 5.2 The new WAL floor segment, then the new manifest; 5.3 CURRENT.
-        let w = next_after_outputs;
-        let m = w
-            .checked_add(1)
-            .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
-        let next_file = m
-            .checked_add(1)
-            .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
         if !fs.exists(&wal_dir) {
             fs.create_dir_all(&wal_dir)?;
             fs.sync_dir(dir)?;
@@ -2600,11 +2601,7 @@ fn remove_floor_marker(fs: &dyn Fs, dir: &Path, w: u64) {
 
 /// The segment number a [`floor_marker_name`] names, exactly as written.
 fn parse_floor_marker(name: &str) -> Option<u64> {
-    let stem = name.strip_suffix(FLOOR_MARKER_SUFFIX)?;
-    if stem.len() != 16 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    u64::from_str_radix(stem, 16).ok()
+    db::parse_suffixed(name, FLOOR_MARKER_SUFFIX)
 }
 
 /// Re-review 8 (§25 M1): segment `t` read as open reads a chain's tail:
@@ -3146,11 +3143,7 @@ fn lost_still_lost(
         let now = fs.open(&wal::segment_path(dir, n)).map_or(0, |f| f.len());
         bytes = bytes.saturating_add(len.saturating_sub(now));
     }
-    let max = whole
-        .keys()
-        .copied()
-        .filter(|&n| n < db::LOST_NUMBER_LIMIT)
-        .max();
+    let max = whole.keys().copied().max();
     (bytes, max)
 }
 
@@ -3189,6 +3182,11 @@ fn set_aside(
             Ok(valid) => !valid,
             Err(Error::InvalidArgument(_)) => false,
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => false,
+            // Slice FMT-D: open refuses it with or without a record.
+            Err(Error::Corruption(_)) => {
+                out.push(n);
+                continue;
+            }
             Err(e) => return Err(e),
         };
         if bad && wal_holds_record(fs, dir, n, log)? {
@@ -4176,10 +4174,7 @@ impl Sink<'_> {
             self.cut()?;
         }
         if self.cur.is_none() {
-            let number = self.next;
-            self.next = number
-                .checked_add(1)
-                .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
+            let number = db::alloc_number(&mut self.next)?;
             self.numbers.push(number);
             let out = if self.dry {
                 None

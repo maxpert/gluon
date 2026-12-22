@@ -206,6 +206,7 @@ use crate::batch::{unknown_op, validate_body};
 use crate::coding::{
     SEED_WAL, SEED_WAL_HEAD, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, xxh3, xxh3_parts,
 };
+use crate::db::{check_number, parse_log_name};
 use crate::error::{Error, Result, Unknown};
 use crate::fs::{Fs, ReadableFile, WritableFile};
 use crate::key::{MAX_SEQ, Seq};
@@ -366,8 +367,8 @@ fn names_another_store(seg: &[u8], key: StoreKey) -> bool {
 /// segment `number` of the store with `key`. `None` if it is short or fails
 /// any check: checksum, magic, version, non-zero flags, another store's key,
 /// a number other than the file name's, the number 0 (which `prev` uses for
-/// "none"), a non-zero `prev_end` without a `prev`, or a `first_seq` out of
-/// range.
+/// "none"), a `prev` at the limit of file numbers, a non-zero `prev_end`
+/// without a `prev`, or a `first_seq` out of range.
 fn decode_header(seg: &[u8], number: u64, key: StoreKey) -> Option<SegmentHeader> {
     if header_key(seg)? != key {
         return None;
@@ -384,9 +385,27 @@ fn decode_header(seg: &[u8], number: u64, key: StoreKey) -> Option<SegmentHeader
     };
     let valid = header.number == number
         && number != 0
+        && check_number("", header.prev).is_ok()
         && (header.prev != 0 || header.prev_end == 0)
         && first_seq_in_range(header.first_seq);
     valid.then_some(header)
+}
+
+/// Slice FMT-D: `Corruption` if the header at the start of `seg`, which was
+/// read from segment `number`, verifies with `key` and names a `prev` at the
+/// limit of file numbers. No tear leaves one, so the segment is not garbage,
+/// wherever it is. A stored `number` at the limit needs no such check: it is
+/// not the file name's, which is below the limit, so [`decode_header`]
+/// refuses it as it does any other wrong number.
+fn refuse_prev(seg: &[u8], number: u64, key: StoreKey) -> Result<()> {
+    if header_key(seg) != Some(key) {
+        return Ok(());
+    }
+    check_number(
+        &format!("WAL segment {number}: the segment before it,"),
+        get_u64(seg, 0x18),
+    )
+    .map_err(Error::corruption)
 }
 
 /// Slice 033: `InvalidArgument` naming the WAL version if `seg` (read from
@@ -466,17 +485,6 @@ fn unknown_header(h: &[u8]) -> Option<Unknown> {
 /// Path of the `wal/` directory under the store directory `dir`.
 fn wal_dir(dir: &Path) -> PathBuf {
     dir.join(WAL_DIR)
-}
-
-/// Segment number of a file name of the exact form `{n:016x}.log`.
-fn parse_segment_name(name: &str) -> Option<u64> {
-    let stem = name.strip_suffix(".log")?;
-    // `from_str_radix` alone would accept a sign and upper case, which
-    // `segment_path` never writes.
-    if stem.len() != 16 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    u64::from_str_radix(stem, 16).ok()
 }
 
 /// Creates segment `number` of the store with `key`: file, header, header sync, directory sync.
@@ -1489,7 +1497,9 @@ pub(crate) fn outgrew_its_header(
         // Without a header that verifies no key is known, and no record can
         // be judged.
         if let Some(key) = header_key(&bytes) {
+            let prev = refuse_prev(&bytes, n, key);
             scan_whole(bytes, &path, n, key)?;
+            prev?;
         }
         Ok(longer)
     };
@@ -1588,7 +1598,9 @@ impl HeadRead {
 /// Reads segment `n`'s header: none if the file is shorter than a header or
 /// the header is invalid (one that names a key other than `key` included), `InvalidArgument` if it is a WAL
 /// version 1 header (slice 033), and `UnsupportedVersion` if a newer build
-/// wrote it (slice FMT-A). With `whole`, reads the whole file and
+/// wrote it (slice FMT-A), or, with a `prev` at the limit of file numbers,
+/// a record in it; without one that is `Corruption` ([`refuse_prev`]; the
+/// refusal reads the segment whole, uncharged). With `whole`, reads the whole file and
 /// returns its bytes too. The file is closed on return: recovery holds no
 /// file open per segment (slice 028 review, F1).
 fn read_header(
@@ -1604,7 +1616,10 @@ fn read_header(
         refuse_v1(seg, n)?;
         match newer_header(seg) {
             Some(u) => Err(u.at(path.clone())),
-            None => Ok(()),
+            None => refuse_prev(seg, n, key).or_else(|e| {
+                refuse_newer_segment(fs, dir, n, key, &mut |_| {})?;
+                Err(e)
+            }),
         }
     };
     if whole {
@@ -1761,7 +1776,7 @@ fn find_chain_inner(
     let mut numbers: Vec<u64> = fs
         .list(&wal_dir(dir))?
         .iter()
-        .filter_map(|name| parse_segment_name(name))
+        .filter_map(|name| parse_log_name(name))
         .filter(|&n| n >= floor)
         .collect();
     numbers.sort_unstable();
