@@ -54,7 +54,7 @@ Nothing has been released yet. This section says what 1.0 offers.
 
 **Platforms and testing**
 - Unix only. The file system layer uses Unix APIs.
-- On x86, the SSE4.2 and AVX2 code has run only under emulation, where it matched the scalar code. The AVX-512 code has never run. The speed of AVX2 and AVX-512 is unmeasured. Each is selected on CPUs that support it.
+- On x86, the SSE4.2 code has run on one real machine (Intel Ivy Bridge, Linux). The AVX2 code has run only under emulation, where it matched the scalar code. The AVX-512 code has never run. The speed of AVX2 and AVX-512 is unmeasured. Each is selected on CPUs that support it.
 - Power loss has been tested in a simulator only, not on real hardware.
 - `O_DIRECT` on Linux has run only in Docker.
 
