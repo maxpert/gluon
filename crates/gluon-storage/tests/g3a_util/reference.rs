@@ -1,22 +1,21 @@
-//! The reference writer for table v2 (slice 038), written from the spec and
+//! The reference writer for table v2, written from the format description and
 //! independent of the implementation.
 //!
-//! - **Group and large regions:** G1's oracle (`oracle_region`), which G1
-//!   and G2 check the page builder against.
-//! - **Filter (`GF2`, design 03 §5.3):** `n_blocks = max(1,
-//!   ceil(distinct_keys × millibits / 256,000))`; a key with hash `h =
-//!   XXH3-64(key, SEED_TABLE)` sets, in block `((h >> 32) × n_blocks) >>
-//!   32`, bit `(h as u32).wrapping_mul(SALT[i]) >> 27` of word `i`. With `P`
-//!   planes a page holds `126 P` slots of `32 / P` bytes from `0x20`; plane
-//!   `p` holds words `p × 8/P ..` of each block. Plane by plane.
-//! - **Index (design 04 §1.6, design 03 §1.3):** level 0 has one entry per
-//!   key page, `(last key, last seq, [run, front])`; each level is cut into
-//!   pages by G1's close-rule oracle (rules 1 to 3 apply: no entry is a
-//!   `RunValue`); level `k + 1` has one entry per page of level `k`, `(last
-//!   key, last seq)`, empty value; the level with one page is the root.
-//!   Each page is G1's key-page encoding with `kind = 1`, `ilevel`, `aux`
-//!   and trailer `page_type` 2. `SAME_KEY` and `CONT_PREV`/`CONT_NEXT` are
-//!   level-wide.
+//! - **Group and large regions:** `g1_util`'s oracle (`oracle_region`), which
+//!   the page builder is checked against.
+//! - **Filter (`GF2`):** `n_blocks = max(1, ceil(distinct_keys × millibits /
+//!   256,000))`; a key with hash `h = XXH3-64(key, SEED_TABLE)` sets, in block
+//!   `((h >> 32) × n_blocks) >> 32`, bit `(h as u32).wrapping_mul(SALT[i]) >>
+//!   27` of word `i`. With `P` planes a page holds `126 P` slots of `32 / P`
+//!   bytes from `0x20`; plane `p` holds words `p × 8/P ..` of each block. Plane
+//!   by plane.
+//! - **Index:** level 0 has one entry per key page, `(last key, last seq, [run,
+//!   front])`; each level is cut into pages by `g1_util`'s close-rule oracle
+//!   (rules 1 to 3 apply: no entry is a `RunValue`); level `k + 1` has one
+//!   entry per page of level `k`, `(last key, last seq)`, empty value; the
+//!   level with one page is the root. Each page is `g1_util`'s key-page
+//!   encoding with `kind = 1`, `ilevel`, `aux` and trailer `page_type` 2.
+//!   `SAME_KEY` and `CONT_PREV`/`CONT_NEXT` are level-wide.
 //! - **Footer:** the offsets of [`gluon_storage::table2::Footer`].
 
 use std::cmp::Reverse;
@@ -26,7 +25,7 @@ use super::*;
 /// `SEED_TABLE` of `coding.rs`.
 pub const SEED_TABLE: u64 = u64::from_le_bytes(*b"GLNTABLE");
 
-/// The `GF1` probe salts (design §6.5, Parquet's split-block filter).
+/// The `GF1` probe salts (those of Parquet's split-block filter).
 pub const SALT: [u32; 8] = [
     0x47b6_137b,
     0x4497_4d91,
@@ -134,7 +133,7 @@ pub struct RefIndexPage {
     pub cont_next: bool,
 }
 
-/// Encodes one index page (G1's key-page encoding, then `kind = 1`,
+/// Encodes one index page (`g1_util`'s key-page encoding, then `kind = 1`,
 /// `ilevel`, `aux`, `page_type` 2) and seals it.
 pub fn encode_index_page(p: &RefIndexPage, id: &ObjectIdentity) -> PageBuf {
     let seed = seed_of(id);
@@ -171,9 +170,8 @@ pub fn level0_entries(refs: &[GroupRef]) -> Vec<OEntry> {
 
 /// Every index level, from logical page `first`: level 0 first.
 ///
-/// Slice 060: index pages never take `NO_VEND` (§3: bit 8 stays invalid on
-/// them), so they are partitioned and encoded with `lean_pages` off
-/// whatever `c` says.
+/// Index pages never take `NO_VEND` (bit 8 is invalid on them), so they are
+/// partitioned and encoded with `lean_pages` off whatever `c` says.
 pub fn ref_index(refs: &[GroupRef], c: &BuilderConfig, first: u32) -> Vec<Vec<RefIndexPage>> {
     let c = &BuilderConfig {
         lean_pages: false,
@@ -231,8 +229,8 @@ pub fn encode_footer_raw(f: &Footer) -> PageBuf {
     let mut b = [0u8; PAGE_SIZE];
     b[0..8].copy_from_slice(b"GLUONTB2");
     put32(&mut b, 0x08, 2);
-    // Slice 049a: flag bit 0 and the `rd_*` fields only when `rd` is
-    // `Some`, so a footer without them is byte-identical.
+    // Flag bit 0 and the `rd_*` fields only when `rd` is `Some`, so a footer
+    // without them is byte-identical.
     put32(&mut b, 0x0C, u32::from(f.rd.is_some()));
     put64(&mut b, 0x10, f.object_id);
     put64(&mut b, 0x18, f.nonce);

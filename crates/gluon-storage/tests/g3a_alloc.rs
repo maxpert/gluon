@@ -1,4 +1,4 @@
-//! Slice 038 (G3a), acceptance 7 and the reader's allocation rules, by a
+//! Memory of the table builder and the allocation rules of the reader, by a
 //! counting allocator (thread-local: live bytes, peak, calls):
 //!
 //! - **Streaming:** the builder's memory stays flat as the group region

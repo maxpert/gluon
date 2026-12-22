@@ -1,5 +1,5 @@
-//! Slice 045, acceptance 3 (**verification still catches every
-//! corruption**, through the frame path).
+//! **Verification catches every corruption** on pages read straight into cache
+//! frames.
 //!
 //! - **Key page, every region**
 //!   ([`every_region_of_a_bad_key_page_read_alone_fails_and_its_frame_is_recycled`]):
@@ -295,9 +295,8 @@ fn engine_a_bad_key_page_on_a_full_cache_fails_and_admits_nothing() {
         }
         let entries = db.cache_entries();
         let usage = db.cache_usage();
-        // Slice 055 (ruling 8.3): the ghost's keys are charged against the
-        // shard, so a full cache holds its capacity less the ghost's
-        // charge, in whole pages.
+        // The ghost's keys are charged against the shard, so a full cache holds
+        // its capacity less the ghost's charge, in whole pages.
         let pages = db.page_cache().expect("a block cache");
         assert_eq!(pages.shards(), 1, "{ctx}: test bug: more than one shard");
         assert_eq!(

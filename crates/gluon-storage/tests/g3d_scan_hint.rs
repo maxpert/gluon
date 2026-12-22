@@ -1,5 +1,4 @@
-//! Slice 041, ruling R1: an engine scan sizes each level's first read from
-//! its limit.
+//! An engine scan sizes each level's first read from its limit.
 //!
 //! The rule ([`g3d_util::hint_groups`], [`g3d_util::ReadAhead::hinted`]):
 //! the first read of each table iterator an engine `Db::scan(start, end,
@@ -16,34 +15,26 @@
 //!   runner does), on a cold cache: 8 MiB, and no block cache. The bytes
 //!   read from table files (`*.gtb`, counted by [`g3d_util::LogFs`] from
 //!   the first page on, after the store is open and every table loaded)
-//!   are at most 1.05 times the table files' total length. On `0b4045e`
-//!   (each page's iterators start at one group and double) the last read of
-//!   each page is mostly unreached, unreached groups are not kept, and the
-//!   next page reads them again: 1.466 times, 1,957 reads, at both cache
-//!   sizes.
+//!   are at most 1.05 times the table files' total length. Without the hint,
+//!   the last read of each page would be mostly unreached, unreached groups are
+//!   not kept, and the next page would read them again: about 1.47 times.
 //!
-//!   The test prints a model of the rule beside the measure (not
-//!   asserted; the same model with the unhinted rule reproduces
-//!   `0b4045e`'s measure exactly). At the bench shape (32 entries per
-//!   group, so a page spans exactly 128 groups and the merge's peek lands
-//!   in the 129th) ruling R1 as written (doubling after the first read)
-//!   models 0.987 times with the 8 MiB cache but 1.473 times with no
-//!   cache: the peek group needs a third 64-page read. With 92-byte values
-//!   (about 35 entries per group, `GLUON_G3D_PAGED_VALUE=92`) it models
-//!   1.077 times at both. Bounding every read, not only the first, by
-//!   `hint_groups(entries, key_pages, limit - entries yielded)` models
-//!   0.985 to 1.002 times at 80, 92, 100 and 110 bytes. Meeting 1.05 at
-//!   every shape needs that bound (a scan that does not step a source past
-//!   its last entry would fix only the bench shape's no-cache case): a
-//!   design decision.
+//!   The test prints two models beside the measure (not asserted): the rule in
+//!   force, where every read is bounded by `hint_groups(entries, key_pages,
+//!   limit - entries yielded)`, and one where only the first read is bounded
+//!   and later ones double. The second can miss the bound: at 32 entries per
+//!   group a page spans exactly 128 groups and the merge's peek lands in the
+//!   129th, which costs a third 64-page read (1.473 times with no cache).
+//!   `GLUON_G3D_PAGED_VALUE` changes the value length and so the entries per
+//!   group.
 //! - [`an_e_shaped_cold_scan_reads_once_per_level_it_touches`]: a seek plus
 //!   100 entries on a cold cache, over a store with an L0 table (a quarter
 //!   of the keys), an L1 (a quarter) and an L2 of several tables (half),
 //!   interleaved, reads each table it touches once, when the groups it
 //!   reaches in that table fit in the hinted first read (checked by the
-//!   model; starts where they do not are skipped: none of the 40 here). On `0b4045e` the first read
-//!   is one group, so a level whose part of the 100 entries spans two
-//!   groups reads twice.
+//!   model; starts where they do not are skipped: none of the 40 here). Without
+//!   the hint, a level whose part of the 100 entries spans two groups would be
+//!   read twice.
 //!
 //! Every failure message names the cache size and the scan's start.
 
@@ -66,7 +57,7 @@ use gluon_storage::{Db, Options, WriteBatch};
 const SCAN_PAGE: usize = 4096;
 
 /// The most a paginated full scan may read, in table-file bytes per byte
-/// of the table files (ruling R1).
+/// of the table files.
 const PAGED_READ_RATIO: f64 = 1.05;
 
 /// The bench's `key(i)`: `2i` as 8 big-endian bytes, zero-padded to 16.
@@ -181,11 +172,10 @@ fn paged_opts(cache: u64) -> Options {
 ///
 /// `yielded(t, g)` is how many of the page's entries lie before group `g`
 /// of table `t`. With `remaining_cap`, the rule in force
-/// ([`ReadAhead::load_yielded`]: ruling R1 amended, every read holds at
-/// most `hint_groups(entries, key_pages, limit - yielded)` groups, and
-/// ruling L4, a read with none of the limit left restarts at one group
-/// and doubles uncapped); without, ruling R1 as first written (only the
-/// first read is bounded by the hint).
+/// ([`ReadAhead::load_yielded`]: every read holds at most `hint_groups(entries,
+/// key_pages, limit - yielded)` groups, and a read with none of the limit left
+/// restarts at one group and doubles uncapped); without, only the first read is
+/// bounded by the hint.
 fn model_page_reads(
     level: &[(&String, &TableInfo)],
     start: (usize, u32),
@@ -219,7 +209,7 @@ fn model_page_reads(
     pages
 }
 
-/// Ruling R1: a store of `n` bench-shaped pairs in one level, scanned
+/// A store of `n` bench-shaped pairs in one level, scanned
 /// whole in pages of 4,096 on a cold cache (8 MiB, and none), reads at
 /// most 1.05 times the table files' bytes.
 #[test]
@@ -326,9 +316,9 @@ fn a_paginated_full_scan_reads_each_table_byte_about_once() {
         let line = format!(
             "{ctx}: {pages_n} pages over {} tables: {} reads, {read_bytes} B read of {total} B of \
              table files ({group_bytes} B of groups): {ratio:.3}x (at most {PAGED_READ_RATIO}x); \
-             the model of ruling R1 as written (doubling after the first read): \
+             the model with only the first read bounded: \
              {model_ratio:.3}x; the rule in force (every read bounded by the limit left, \
-             ruling L4 once none is left): {capped_ratio:.3}x (value {} B)",
+             restarting once none is left): {capped_ratio:.3}x (value {} B)",
             level.len(),
             reads.len(),
             value_len()
@@ -356,7 +346,7 @@ fn levels_opts(cache: u64) -> Options {
     o
 }
 
-/// Ruling R1: a seek plus 100 entries on a cold cache reads each table it
+/// A seek plus 100 entries on a cold cache reads each table it
 /// touches once (one read per level whose first table it touches), when
 /// the groups it reaches there fit in the hinted first read: that read
 /// starts at the seek's group and holds every group the scan reaches in

@@ -1,6 +1,5 @@
-//! Slice 032, red test 1 and the `Options` defaults: a write that runs out
-//! of space fails with `Error::NoSpace`, the store poisons, and `close`
-//! reports `NoSpace` (DUR-5).
+//! A full disk and the `Options` defaults: a write that runs out of space fails
+//! with `Error::NoSpace`, the store poisons, and `close` reports `NoSpace`.
 
 mod audit_util;
 mod full_disk_util;
@@ -13,7 +12,7 @@ fn show(r: &Result<impl std::fmt::Debug, Error>) -> String {
     format!("{r:?}")
 }
 
-/// Red test 1: `set_capacity` just above the current use, then synced puts
+/// `set_capacity` just above the current use, then synced puts
 /// until one fails. It fails with `NoSpace` (an `io::Error` of kind
 /// `StorageFull` inside); every later write, synced or not, is `Poisoned`;
 /// `close` returns `NoSpace`. Reads keep working and show every
@@ -59,7 +58,7 @@ fn a_write_on_a_full_disk_fails_with_no_space_then_poisons() {
     );
 }
 
-/// Test 1 without a reserve, and with the disk filled before the open: the
+/// The same without a reserve, and with the disk filled before the open: the
 /// error is `NoSpace` whatever `reserve_bytes` is.
 #[test]
 fn a_write_on_a_full_disk_fails_with_no_space_without_a_reserve() {
@@ -106,9 +105,9 @@ fn a_flush_on_a_full_disk_fails_with_no_space() {
     );
 }
 
-/// The defaults (ruling 1): `reserve_bytes` is `None`, which
-/// open turns into `2 × wal_segment_bytes + 2 × memtable_bytes` of the
-/// options it is given; `read_only` is false.
+/// The defaults: `reserve_bytes` is `None`, which open turns into `2 ×
+/// wal_segment_bytes + 2 × memtable_bytes` of the options it is given;
+/// `read_only` is false.
 #[test]
 fn option_defaults() {
     let o = Options::legacy_runs();
@@ -116,7 +115,7 @@ fn option_defaults() {
     assert!(!o.read_only);
 }
 
-/// Ruling 1: with `reserve_bytes = None`, open creates `RESERVE` of the
+/// With `reserve_bytes = None`, open creates `RESERVE` of the
 /// formula for the options it was given (two sizes, so it is computed, not
 /// fixed).
 #[test]

@@ -1,5 +1,4 @@
-//! Slice 024, requirement 3: prefetch on a cached get, and
-//! `GLUON_PREFETCH=0` turning it off.
+//! Prefetch on a cached get, and `GLUON_PREFETCH=0` turning it off.
 //!
 //! - `testing::prefetch_enabled()` is `false` exactly when
 //!   `GLUON_PREFETCH=0`, and `true` when it is unset or `1`.

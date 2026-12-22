@@ -1,18 +1,19 @@
-//! Slice 038 (G3a), review fix round: new behaviour, red until the fix.
+//! Table v2: cache classes, the builder's and the open table's memory
+//! accounting, and the error order of a cached scan.
 //!
-//! - **Ruling 5, the cache class is checked:** a `Table2Cache` that answers
+//! - **The cache class is checked:** a `Table2Cache` that answers
 //!   a `Run` lookup with a page cached under `Key` for the same page number
 //!   gives `Corruption`, on the point-read path (`get_value`, `get` +
 //!   `read_value`) and through the cached iterator.
-//! - **Ruling 6, the builder's memory is charged:** during `finish`, the
+//! - **The builder's memory is charged:** during `finish`, the
 //!   charge covers the filter pages it allocates (`finish` adds no
 //!   uncharged bytes); and over the whole build the builder's peak live
 //!   bytes are at most its peak charge plus 64 KiB (the counting allocator
 //!   of `g3a_alloc`).
-//! - **Ruling 7, `Table2::resident_bytes()`:** at least the filter pages,
+//! - **`Table2::resident_bytes()`:** at least the filter pages,
 //!   the index pages and index level 0's key bytes; at most twice the bytes
 //!   `open` left allocated.
-//! - **Ruling 8, a cached scan does not fail early:** with group `k`
+//! - **A cached scan does not fail early:** with group `k`
 //!   corrupt, a scan through a cache yields exactly the entries a direct
 //!   scan yields before its first `Corruption` (the read-ahead must not
 //!   verify groups ahead of the one the iterator reaches before it yields
@@ -268,7 +269,7 @@ fn is_prefix(got: &[Owned], want: &[ModelEntry]) -> bool {
             .all(|(g, m)| g.0 == m.key && g.1 == m.seq && g.2 == m.kind && g.3 == m.value)
 }
 
-// ───────────────────────────── ruling 5 ─────────────────────────────
+// ───────────────────────────── the cache class is checked ─────────────────────────────
 
 /// An honest cache, except that while `confuse` is on, a `Run` lookup of a
 /// page number in `planted` returns the page planted there: a page some
@@ -369,9 +370,8 @@ fn key_pages_up_to(n: u32) -> HashMap<u32, Arc<CachedPage>> {
     out
 }
 
-/// Ruling 5: a `Run` lookup answered with a `Key`-class page is
-/// `Corruption` on every path that reads a run value; other values read
-/// correctly. Today the table takes the key page's bytes as run bytes.
+/// A `Run` lookup answered with a `Key`-class page is `Corruption` on every
+/// path that reads a run value; other values read correctly.
 #[test]
 fn a_key_page_returned_for_a_run_lookup_is_corruption() {
     let (c, o) = (512usize, 0usize);
@@ -478,7 +478,7 @@ fn a_key_page_returned_for_a_run_lookup_is_corruption() {
     }
 }
 
-// ───────────────────────────── ruling 6 ─────────────────────────────
+// ───────────────────────────── the builder's memory is charged ─────────────────────────────
 
 /// A sink that keeps nothing and allocates nothing.
 #[derive(Debug, Default)]
@@ -521,7 +521,7 @@ impl BuildCharge for ChargeLog {
 /// them (a hash chunk, a batch of pages).
 const CHARGE_SLACK: i64 = 64 * 1024;
 
-/// Ruling 6: 60,000 distinct keys at 200 bits per key, a filter of about
+/// 60,000 distinct keys at 200 bits per key, a filter of about
 /// 1.5 MiB against about 480 KiB of key hashes. The measure is
 /// `g3a_alloc`'s: the builder's peak live bytes above those before `new`.
 ///
@@ -601,12 +601,11 @@ fn put_key(key: &mut Vec<u8>, i: u64) {
     key.extend_from_slice(&d);
 }
 
-/// Ruling 6, the whole build (follow-up:
-/// every in-memory structure is charged): from before `new` to after
-/// `finish`, the builder's peak live bytes are at most its peak charge plus
-/// [`CHARGE_SLACK`] (allocator and `Vec` growth). Measured as `g3a_alloc`
-/// does, at `C` = 512 and 10 bits per key, with values of 100 B (60,000
-/// keys, inline) and 1.5 KB (20,000 keys, run values).
+/// The whole build: from before `new` to after `finish`, the builder's peak
+/// live bytes are at most its peak charge plus [`CHARGE_SLACK`] (allocator and
+/// `Vec` growth). Measured as `g3a_alloc` does, at `C` = 512 and 10 bits per
+/// key, with values of 100 B (60,000 keys, inline) and 1.5 KB (20,000 keys, run
+/// values).
 ///
 /// On failure the message gives the moment the bytes held were furthest
 /// above the charge in effect, and the live allocations of 512 B or more
@@ -656,12 +655,12 @@ fn the_builder_charges_what_it_holds_over_the_whole_build() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-// ───────────────────────────── ruling 7 ─────────────────────────────
+// ───────────────────────────── resident bytes ─────────────────────────────
 
-/// Ruling 7: `Table2::resident_bytes()` (new API) covers what `open` keeps
-/// resident (the filter pages, the index pages, index level 0's key bytes)
-/// and is at most twice the bytes `open` left allocated (counting
-/// allocator: live bytes after `open` minus before).
+/// `Table2::resident_bytes()` covers what `open` keeps resident (the filter
+/// pages, the index pages, index level 0's key bytes) and is at most twice the
+/// bytes `open` left allocated (counting allocator: live bytes after `open`
+/// minus before).
 #[test]
 fn resident_bytes_covers_what_open_keeps() {
     let mut rng = SimRng::new(0x0038_4E51);
@@ -709,7 +708,7 @@ fn resident_bytes_covers_what_open_keeps() {
     }
 }
 
-// ───────────────────────────── ruling 8 ─────────────────────────────
+// ───────────────────────────── a cached scan does not fail early ─────────────────────────────
 
 /// One-page groups (inline) and groups with runs (`C` = 0): `(name,
 /// model, options)`.
@@ -741,12 +740,11 @@ fn scan_tables() -> Vec<(&'static str, Model, Table2Options)> {
     ]
 }
 
-/// Ruling 8: with group `k` corrupt (its key page, or one of its run
+/// With group `k` corrupt (its key page, or one of its run
 /// pages), a direct scan yields every entry of groups `0..k` and then
 /// `Corruption`; a scan through a cache (cold, or one that evicts) yields
-/// exactly the same entries before its `Corruption`. Today the cached
-/// read-ahead verifies up to 64 pages ahead and fails before yielding the
-/// groups before `k`.
+/// exactly the same entries before its `Corruption`: a read-ahead that verified
+/// groups early would fail before yielding the groups before `k`.
 #[test]
 fn a_cached_scan_yields_what_a_direct_scan_yields_before_a_corrupt_group() {
     for (name, m, o) in scan_tables() {

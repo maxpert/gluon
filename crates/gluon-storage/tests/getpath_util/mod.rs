@@ -1,20 +1,19 @@
-//! Slice 047 (CPU of the get path, second pass): shared helpers for
-//! `tests/getpath_*.rs`.
+//! Shared helpers for `tests/getpath_*.rs` (the CPU cost of the get path).
 //!
 //! Every file that includes this module declares `mod g3c_util; mod
 //! g3d_util; mod g4_util; mod g5_util; mod getcpu_util; mod getpath_util;`.
 //! The gate helpers (`getpath_util/gate.rs`) are included on their own,
 //! with `#[path]`, by the files that need them.
 //!
-//! # The interface under test (slice 047, this red commit)
+//! # The interface under test
 //!
 //! ```text
-//! gluon_storage::fs::gate::FG_SAMPLE = 8            G: Steady samples 1 foreground read in 8
-//! ClassStats::samples                               G: the ops sampled (clock read, latency
+//! gluon_storage::fs::gate::FG_SAMPLE = 8            Steady samples 1 foreground read in 8
+//! ClassStats::samples                               the ops sampled (clock read, latency
 //!                                                   counted, controller fed)
-//! Controller::on_complete_weighted(&Sample, w)      G: a sample standing for `w` ops
+//! Controller::on_complete_weighted(&Sample, w)      a sample standing for `w` ops
 //! gluon_storage::table2::{key_page_checks, KeyPageChecks}
-//!                                                   V: full and identity key-page checks
+//!                                                   full and identity key-page checks
 //! page::canary::Canary::{StitchDropsLastByte16, CacheInsertSkipsExisting,
 //!     VerifiedRecordedAtK1, VerifiedTrustsTrailer}
 //! fs::control::canary::Canary::{GNeverSamples, GCountsSampledOnly}
@@ -29,8 +28,8 @@
 //!   table's pages, geometry and object seed.
 //! - [`SwapFs`]: a wrapper `Fs` whose table pages the test may replace
 //!   while a store is open (a page that changes on disk after a good read).
-//! - [`forge`]: checksum-valid forged key pages (slice 042's
-//!   `g42_hostile` constructions, on an engine table): a wrong tag, a last
+//! - [`forge`]: checksum-valid forged key pages (the constructions of
+//!   `g42_hostile.rs`, on an engine table): a wrong tag, a last
 //!   entry that is not level 0's separator (in key, and in seq alone),
 //!   broken tie order, `kend` past the key heap. Each forgery checks that
 //!   it breaks exactly what it says: a page-level forgery fails the
@@ -200,7 +199,7 @@ pub struct PathStore {
     pub path: PathBuf,
     /// The table file's bytes.
     pub bytes: Vec<u8>,
-    /// The table's object seed (K1's).
+    /// The table's object seed (it seeds the page checksums).
     pub seed: u64,
 }
 
@@ -551,7 +550,7 @@ pub fn kinds_at(i: usize) -> usize {
     0x80 + 128 * (i / 16) + 0x70 + i % 16
 }
 
-/// `SAME_KEY` in a kinds byte (design 04 §1.3).
+/// `SAME_KEY` in a kinds byte.
 pub const SAME_KEY: u8 = 0x80;
 
 /// Entry `i`'s suffix in the key heap: `[start, end)` page offsets (the

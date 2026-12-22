@@ -1,9 +1,10 @@
-//! Slice IL2 (design 06 revision 7, §I.2.4 and §I.2.5): shared support for
-//! `tests/ilv_footer.rs`, `tests/ilv_map_format.rs`,
+//! Shared support for the tests of interleaved (ILV) tables with a get map
+//! (`tests/ilv_footer.rs`, `tests/ilv_map_format.rs`,
 //! `tests/ilv_map_hostile.rs`, `tests/ilv_verify.rs` and
-//! `tests/ilv_repair.rs`.
+//! `tests/ilv_repair.rs`). Rule names (M1, P2, I1, ...) are those of
+//! `verify::Rule`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::table2
@@ -14,36 +15,35 @@
 //!     IlvRecord::decode(&[u8]) -> Result<(IlvRecord, usize)>   Corruption: empty, cut short
 //!   encode_ilv_map(records, first_page, &identity) -> Result<Vec<PageBuf>>   greedy, sealed
 //!   decode_ilv_map(&pages, first_page, &identity, key_pages) -> Result<Vec<u32>>   M1-M4
-//!   Table2::context().ilv          from the footer's ILV_TABLE (rule I1 of IL1)
-//!   Table2::ilv_map_offset(ordinal) -> Option<u32>   level 0's offsets column (§I.2.5)
-//!   Table2::open: M1-M6 on the map pages of a Full load (Q37)
+//!   Table2::context().ilv          from the footer's ILV_TABLE (rule I1)
+//!   Table2::ilv_map_offset(ordinal) -> Option<u32>   level 0's offsets column
+//!   Table2::open: M1-M6 on the map pages of a Full load
 //! ```
 //!
 //! # The independent encoder
 //!
-//! Everything here is written from the spec: the record bytes and their
-//! greedy packing (§I.2.4), the map page (`used`, a zero word, the records,
+//! Everything here is written from the format description: the record bytes and their
+//! greedy packing, the map page (`used`, a zero word, the records,
 //! zeros to `0xFE8`, the common trailer with `page_type` 10), the record a
 //! key page gets (`d`, tags in first-seen order, `x` bit 7 "starts in the
 //! carried page", bits 0-6 the farthest own page a value **ends on**, with
-//! "ends on" = `(end − 1) / 4,096`), and the value stream of §I.2.1-§I.2.2
+//! "ends on" = `(end − 1) / 4,096`), and the value stream
 //! (each key page's range continues the partial page unless the eager
-//! `max_back` close padded it). The key pages are IL1's encoder's
+//! `max_back` close padded it). The key pages come from the encoder
 //! (`tests/ilv_page_util`), their `rhash` entries replaced by the hashes of
-//! the real stream pages; the filter, index and footer are slice 038's
+//! the real stream pages; the filter, index and footer are the
 //! reference writer's (`tests/g3a_util/reference.rs`) with the ILV fields
 //! written here. No engine code runs but the hash crate.
 //!
 //! With [`TableSpec::range_dels`] set, the assembler also writes a
-//! range-tombstone section (design 05 §2.2: stream records of varint
-//! lengths, the bounds and `u64` sequences, 4,064 B a page, `page_type` 9)
-//! between the filter and the map, `HAS_RANGE_DELS` and the footer's
-//! `rd_*` fields, so `index_first = filter_first + ppp + rd_pages +
-//! ilv_map_pages` (§I.2.4, P3).
+//! range-tombstone section (stream records of varint lengths, the bounds and
+//! `u64` sequences, 4,064 B a page, `page_type` 9) between the filter and the
+//! map, `HAS_RANGE_DELS` and the footer's `rd_*` fields, so `index_first =
+//! filter_first + ppp + rd_pages + ilv_map_pages` (P3).
 //!
-//! Every table is IL1's object ([`ID`]): IL1's encoder seals key pages
-//! under it. [`Built::with_identity`] reseals a table as another object
-//! (a store's, for a table placed by a manifest edit).
+//! Every table is the object [`ID`]: the encoder of `tests/ilv_page_util` seals
+//! key pages under it. [`Built::with_identity`] reseals a table as another
+//! object (a store's, for a table placed by a manifest edit).
 //!
 //! # Twins
 //!
@@ -83,10 +83,10 @@ pub use gluon_storage::table2::{
 
 // ───────────────────────────── constants ─────────────────────────────
 
-/// Footer flag bit 0 (design 05) and bit 1 (§I.2.5).
+/// Footer flag bit 0 and bit 1.
 pub const FLAG_HAS_RANGE_DELS: u32 = 1;
 pub const FLAG_ILV_TABLE: u32 = 2;
-/// Footer offsets (D03 §1.5, D04 §1.6, §I.2.5).
+/// Footer offsets (FORMAT.md section 5.2).
 pub const F_FLAGS: usize = 0x0C;
 pub const F_KEY_PAGES: usize = 0x34;
 pub const F_GROUP_PAGES: usize = 0x38;
@@ -108,22 +108,22 @@ pub const MAP_USED: usize = 0x000;
 pub const MAP_ZERO: usize = 0x004;
 pub const MAP_DATA: usize = 0x008;
 pub const MAP_MAX: usize = 4064;
-/// Trailer offsets (design 03 §1.2).
+/// Trailer offsets (FORMAT.md section 5.1).
 pub const T_OBJECT_ID: usize = 0xFE8;
 pub const T_PAGE_NO: usize = 0xFF0;
 pub const T_PAGE_TYPE: usize = 0xFF4;
 pub const T_CODEC: usize = 0xFF5;
 pub const T_RESERVED: usize = 0xFF6;
 pub const T_CHECKSUM: usize = 0xFF8;
-/// `page_type` of a map page, from the spec (§I.2.4).
+/// `page_type` of a map page.
 pub const MAP_TYPE: u8 = 10;
-/// A range-tombstone section page (design 05 §2.2, slice 049a): `used` at
+/// A range-tombstone section page (FORMAT.md section 5.9): `used` at
 /// 0, a zero `u32` at 4, stream bytes from 8; 4,064 B a page.
 pub const RD_TYPE: u8 = 9;
 pub const RD_USED_MAX: usize = 4064;
 /// Filter density of every assembled table.
 pub const MILLIBITS: u32 = 11_000;
-/// Slots per filter page with one plane (design 03 §5.3).
+/// Slots per filter page with one plane.
 pub const SLOTS: u32 = 126;
 
 // ───────────────────────────── seeds ─────────────────────────────
@@ -150,7 +150,7 @@ pub fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// The seed of `id` (design 03 §1.2), from the spec.
+/// The seed of `id` (FORMAT.md section 5.1).
 pub fn seed(id: &ObjectIdentity) -> u64 {
     il1::seed_of(id)
 }
@@ -178,7 +178,7 @@ pub fn sealed_ok(b: &PageBuf, id: &ObjectIdentity) -> bool {
 
 // ───────────────────────────── records ─────────────────────────────
 
-/// A get-map record, the test's own (§I.2.4).
+/// A get-map record, the test's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rec {
     /// `n = 0x00`.
@@ -254,7 +254,7 @@ pub struct Packed {
     pub offsets: Vec<u32>,
 }
 
-/// Packs `records` greedily (§I.2.4): a record goes into the current page
+/// Packs `records` greedily: a record goes into the current page
 /// when it fits in its 4,064 bytes, else into a new page.
 pub fn pack(records: &[Vec<u8>]) -> Packed {
     let mut bufs: Vec<Vec<u8>> = Vec::new();
@@ -295,7 +295,7 @@ pub fn seal_map(payloads: &[PageBuf], first: u32, id: &ObjectIdentity) -> Vec<Pa
         .collect()
 }
 
-/// The reference check of a map section, M1-M4 (§I.2.4): the offsets, or
+/// The reference check of a map section, M1-M4: the offsets, or
 /// the first failing rule.
 pub fn ref_decode(
     pages: &[PageBuf],
@@ -349,7 +349,7 @@ pub fn ref_decode(
 
 // ───────────────────────────── the stream ─────────────────────────────
 
-/// The record of key page `s` (§I.2.4), from its entries and head.
+/// The record of key page `s`, from its entries and head.
 pub fn record_of(s: &PageSpec) -> Rec {
     if !s.has_run() {
         return Rec::Zero;
@@ -387,9 +387,8 @@ pub fn record_of(s: &PageSpec) -> Rec {
 }
 
 /// The group region of key pages holding `pages` (entries in internal
-/// order), laid out as §I.2.1-§I.2.2 say with the eager `max_back` close:
-/// the key page specs (with `base` and `head`) and every value page's
-/// final bytes by logical page.
+/// order), laid out with the eager `max_back` close: the key page specs (with
+/// `base` and `head`) and every value page's final bytes by logical page.
 pub fn place(pages: &[Vec<Ent>], max_back: u32) -> (Vec<PageSpec>, BTreeMap<u32, PageBuf>, u32) {
     let mut specs = Vec::with_capacity(pages.len());
     let mut vals: BTreeMap<u32, PageBuf> = BTreeMap::new();
@@ -457,7 +456,7 @@ pub fn place(pages: &[Vec<Ent>], max_back: u32) -> (Vec<PageSpec>, BTreeMap<u32,
     (specs, vals, q)
 }
 
-/// The filter's blocks (design 03 §5.3) over `keys`, with `n_blocks`
+/// The filter's blocks (FORMAT.md section 5.8) over `keys`, with `n_blocks`
 /// blocks.
 pub fn filter_blocks(keys: &BTreeSet<Vec<u8>>, n_blocks: u32) -> Vec<[u32; 8]> {
     let mut blocks = vec![[0u32; 8]; n_blocks as usize];
@@ -503,7 +502,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-/// The section's stream (design 05 §2.2): per fragment, varint
+/// The section's stream (FORMAT.md section 5.9): per fragment, varint
 /// `start_len`, varint `end_len` (0: unbounded), varint `n_seqs`, the
 /// start, the end, the sequences as `u64` LE.
 pub fn rd_stream(frags: &[RdFrag]) -> Vec<u8> {
@@ -586,7 +585,7 @@ pub struct TableSpec {
     pub map_payloads: Option<Vec<PageBuf>>,
     /// Range tombstones (canonical: sorted, disjoint, sequences
     /// descending): when non-empty, a section between the filter and the
-    /// map, `HAS_RANGE_DELS` and the footer's `rd_*` fields (§I.2.4's
+    /// map, `HAS_RANGE_DELS` and the footer's `rd_*` fields (in the order
     /// `[ filter ][ range-delete section ][ get map ][ index ]`).
     pub range_dels: Vec<RdFrag>,
 }
@@ -675,8 +674,8 @@ impl Built {
     }
 }
 
-/// The footer of an assembled table, unsealed: slice 038's reference
-/// footer with `ILV_TABLE` and `ilv_map_pages` (§I.2.5).
+/// The footer of an assembled table, unsealed: the reference writer's
+/// footer with `ILV_TABLE` and `ilv_map_pages`.
 pub fn footer_payload(f: &Footer) -> PageBuf {
     let mut b = gref::encode_footer_raw(f);
     if f.ilv_map_pages > 0 {
@@ -851,8 +850,8 @@ fn inline(key: &str, seq: u64, len: usize, g: &mut Mix) -> Ent {
     ent(key.as_bytes(), seq, V::Inline(g.bytes(len)))
 }
 
-/// The golden table's key pages (the slice's "4 key pages, a carried page
-/// two back, a shared page"), `(C, O)` = (512, 0), `max_back` 4:
+/// The golden table's key pages (4 key pages, a carried page
+/// two back, a shared page), `(C, O)` = (512, 0), `max_back` 4:
 ///
 /// ```text
 /// page  0  K0  inline 100 B, run 5,000 B          range pages 1, 2 (head 0); record d 0, x 2
@@ -966,7 +965,7 @@ pub fn with_rd(mut spec: TableSpec, frags: Vec<RdFrag>) -> Built {
 }
 
 /// The manifest record (tag 8) of `t` as object `id` (its pages from
-/// [`Built::with_identity`]): design 05 §2.4's extended bounds over the
+/// [`Built::with_identity`]): the extended bounds over the
 /// point bounds and the fragments, the `rd` fields from the footer's.
 pub fn ilv_meta(t: &Built, id: &ObjectIdentity) -> gluon_storage::manifest::TableMeta {
     use gluon_storage::manifest::{TableMeta, TableRd};
@@ -1281,7 +1280,7 @@ pub mod store {
 
     /// A closed store of one table in a level below L0 (`compact_all`),
     /// of `n` keys `c/..` with 8-byte inline values: not pinned by being
-    /// in L0, so it can be demoted and promoted (slice 050's F2, F3).
+    /// in L0, so it can be demoted and promoted.
     pub fn build_compacted(n: u32) -> (SimFs, File) {
         let sim = SimFs::new();
         let fs: Arc<dyn Fs> = Arc::new(sim.clone());

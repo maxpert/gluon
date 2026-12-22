@@ -1,8 +1,8 @@
-//! Slice 038 (G3a), acceptance 2: T-F1 (design 03 §1.5, DUR-6). One user
-//! key with 10^6 versions is written and read back: the table only grows
-//! (page counts are `u32`, byte counters `u64`), every version reads back
-//! through the iterator, and `get` finds the right version at snapshots
-//! across the whole run, through the fence, tree descent and `CONT_NEXT`.
+//! A key with very many versions. One user key with 10^6 versions is written
+//! and read back: the table only grows (page counts are `u32`, byte counters
+//! `u64`), every version reads back through the iterator, and `get` finds the
+//! right version at snapshots across the whole run, through the fence, tree
+//! descent and `CONT_NEXT`.
 //!
 //! Also the named test of the `MissingContNext` canary
 //! (`named::many_versions_iterator_differential`).
@@ -30,7 +30,7 @@ fn value_of(s: Seq) -> [u8; 8] {
 fn t_f1_a_million_versions_of_one_key() {
     let n = env_count("GLUON_G3A_TF1_VERSIONS", 1_000_000);
     for c in [512usize, 0] {
-        let ctx = format!("T-F1 {n} versions, C = {c}");
+        let ctx = format!("{n} versions, C = {c}");
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new(DIR)).unwrap();
         let path = table_path(&ID);

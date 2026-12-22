@@ -1,7 +1,6 @@
-//! Slice FMT-B: whole stores
-//! written by the code of format 1.0, committed under
+//! Whole stores written by the code of format 1.0, committed under
 //! `tests/golden_stores/1.0/`, which every 1.x release must read (FORMAT.md
-//! §7.3).
+//! section 7.3).
 //!
 //! `1.0/<name>/` is a store directory; `1.0/<name>.expected` is what it must
 //! hold, one line per key: `k<key in hex> <value length> <XXH3-64 of the
@@ -17,7 +16,7 @@
 //!   makes no file, `StdFs` makes this empty one.
 //! - `RESERVE` is 4 KiB in `default` and absent elsewhere, not the default
 //!   256 MiB. Nothing recreates it: its size has no meaning, its content is
-//!   never read and it may be absent (FORMAT.md §2).
+//!   never read and it may be absent (FORMAT.md section 2).
 //! - The torn record of `log_only` is cut by the writer, in its middle.
 
 mod audit_util;
@@ -335,7 +334,7 @@ fn every_store_lives_on() {
     }
 }
 
-/// Slice OPS-4: a checkpoint of every store holds what the store holds:
+/// A checkpoint of every store holds what the store holds:
 /// range deletes, large values, dictionaries, a log and no table.
 #[test]
 fn a_checkpoint_of_every_store_holds_it() {
@@ -595,7 +594,7 @@ struct Newer {
     at_open: bool,
 }
 
-/// One store for each field of FORMAT.md §7.1 and each row of §7.2, the
+/// One store for each field of FORMAT.md section 7.1 and each row of 7.2, the
 /// field raised to a value this build does not know and every checksum over
 /// it recomputed.
 fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
@@ -667,7 +666,7 @@ fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
         add("log_only", what, &path, b, Some(u64::from(v)), true);
     }
     // A whole record, its body one byte over this build's limit, which is
-    // not a later version's (§7.1).
+    // not a later version's.
     let (name, mut b) = live_segments(&arc(fs), dir()).swap_remove(1);
     let path = dir().join("wal").join(name);
     let at = wal_records(&b).last().expect("a record").0;
@@ -728,7 +727,7 @@ fn refusal<T>(c: &Newer, r: gluon_storage::Result<T>) -> Option<String> {
     }
 }
 
-/// A store with a newer value in any field FORMAT.md §7.1 keeps for one is
+/// A store with a newer value in any field FORMAT.md section 7.1 keeps for one is
 /// refused as newer by every open, by verify and by repair, and stays as it
 /// was, byte for byte.
 fn check_newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) {

@@ -1,13 +1,11 @@
-//! Slice 041 (scan read-ahead and scan memory): shared helpers for
-//! `tests/g3d_*.rs`. Only public API is used, so every target compiles on
-//! `main` before the fix.
+//! Shared helpers for `tests/g3d_*.rs` (scan read-ahead and scan memory). Only
+//! public API is used.
 //!
 //! - [`Geometry`]: a table's groups as its public accessors give them
 //!   (`Table2::group`, `Table2::group_last`): each group's first page, its
 //!   length in pages, and its last `(key, seq)`; which group holds an
 //!   entry.
-//! - [`ReadAhead`]: the read-ahead rule of slice 041, written from the
-//!   slice file (Contents 1), as the reads it implies:
+//! - [`ReadAhead`]: the read-ahead rule, as the reads it implies:
 //!   - an iterator's first miss reads one group, the one it needs;
 //!   - each further miss, when the scan continues past the last span read,
 //!     doubles the read size (in groups), up to `READAHEAD_PAGES` (64)
@@ -17,16 +15,16 @@
 //!   - a group longer than the current size is read whole;
 //!   - `Direct` iterators (`Table2::iter`, compaction's inputs) read full
 //!     64-page spans from the first read; user scans of a store with no
-//!     block cache follow the adaptive rule above (ruling 6).
+//!     block cache follow the adaptive rule above.
 //!
 //!   A read always starts at the group it needs and holds whole groups:
 //!   it takes groups in order while it holds fewer than the size and the
 //!   next group still fits in 64 pages (the first is always taken). This
-//!   is today's `read_span` with the 64-page cap, plus the size in groups.
+//!   is the 64-page cap of the reader plus the size in groups.
 //!
-//!   **Ruling R1 (the scan's limit as a read-size hint).** An engine
-//!   `Db::scan(start, end, limit)` starts each table iterator it seeks at
-//!   [`hint_groups`] groups instead of 1 (`ReadAhead::hinted`):
+//!   **The scan's limit as a read-size hint.** An engine `Db::scan(start, end,
+//!   limit)` starts each table iterator it seeks at [`hint_groups`] groups
+//!   instead of 1 (`ReadAhead::hinted`):
 //!
 //!   ```text
 //!   hint = ceil(limit * key_pages / entries) + 1      (groups)
@@ -42,18 +40,18 @@
 //!   before. For `limit = usize::MAX` the first read is 64 pages. Table
 //!   level iterators (`iter_cached`, `Table2::iter`) take no hint.
 //!
-//!   **Ruling R1, amended, and ruling L4** ([`ReadAhead::load_yielded`],
+//!   **The hint shrinks as the scan yields** ([`ReadAhead::load_yielded`],
 //!   [`source_reads`]). Each engine scan source counts `yielded`: every
 //!   entry its table iterators returned, shadowed versions and tombstones
 //!   included, counted across a level's tables. A read made when the
 //!   source has yielded `yielded` entries holds at most
 //!   `hint_groups(entries, key_pages, limit - yielded)` groups while
 //!   `limit - yielded > 0`. Once `left = limit - yielded` is 0 and the
-//!   source still reads (L4), the hint is spent: the first such read is 1
+//!   source still reads, the hint is spent: the first such read is 1
 //!   group, and each read after it doubles (1, 2, 4, ...) up to 64 pages,
 //!   with no hint cap. The restart happens once per source: a level
-//!   hands its size, its `yielded` and the spent hint from table to table
-//!   (ruling L1), so a level whose hint was spent in one table goes on
+//!   hands its size, its `yielded` and the spent hint from table to table,
+//!   so a level whose hint was spent in one table goes on
 //!   doubling in the next.
 //!
 //!   [`ReadAhead::load`], [`ReadAhead::seek`] and [`ReadAhead::run`]
@@ -220,7 +218,7 @@ impl From<PageClass> for PageClass2 {
 // ---------------------------------------------------------------------------
 // The read-ahead rule
 
-/// Ruling R1: the first read's size in groups for an engine scan of at
+/// The first read's size in groups for an engine scan of at
 /// most `limit` entries, from the table's footer counts:
 /// `ceil(limit * key_pages / entries) + 1`, saturating; `u64::MAX` when
 /// `entries` is 0.
@@ -232,7 +230,7 @@ pub fn hint_groups(entries: u64, key_pages: u32, limit: usize) -> u64 {
     u64::try_from(need + 1).unwrap_or(u64::MAX)
 }
 
-/// The reads slice 041's read-ahead rule implies for a sequence of group
+/// The reads the read-ahead rule implies for a sequence of group
 /// loads and seeks (see the module docs), as `(first page, pages)`.
 #[derive(Debug, Clone)]
 pub struct ReadAhead<'g> {
@@ -242,19 +240,19 @@ pub struct ReadAhead<'g> {
     /// The next read's size in groups.
     size: u64,
     /// The size a seek outside the span starts again at: 1, or the
-    /// scan's hint (ruling R1).
+    /// scan's hint.
     initial: u64,
     direct: bool,
-    /// A hinted scan's limit (ruling R1): bounds the reads made through
+    /// A hinted scan's limit: bounds the reads made through
     /// [`ReadAhead::load_yielded`].
     limit: Option<u64>,
-    /// Ruling L4: the source read with nothing left of its limit, so the
+    /// The source read with nothing left of its limit, so the
     /// hint is spent: reads restarted at one group and double uncapped.
     exhausted: bool,
     pub reads: Vec<(u32, u64)>,
 }
 
-/// What a level hands from one table's iterator to the next (ruling L1).
+/// What a level hands from one table's iterator to the next.
 /// [`Handoff::ENGINE`] is the rule; the others model a level that drops
 /// one of them (a mutant), for the tests' own checks that their fixtures
 /// tell them apart.
@@ -298,7 +296,7 @@ impl<'g> ReadAhead<'g> {
 
     /// `Direct` (`Table2::iter`, compaction's inputs): 64 pages from the
     /// start. User scans of a store with no block cache are not `Direct`:
-    /// they follow [`ReadAhead::cached`]'s rule (ruling 6).
+    /// they follow [`ReadAhead::cached`]'s rule.
     pub fn direct(geo: &'g Geometry) -> ReadAhead<'g> {
         ReadAhead {
             direct: true,
@@ -306,7 +304,7 @@ impl<'g> ReadAhead<'g> {
         }
     }
 
-    /// An engine scan with `limit` (ruling R1): the first read holds at
+    /// An engine scan with `limit`: the first read holds at
     /// most [`hint_groups`] groups (and 64 pages), then doubling.
     pub fn hinted(geo: &'g Geometry, limit: usize) -> ReadAhead<'g> {
         let h = hint_groups(geo.entries, geo.groups(), limit).max(1);
@@ -318,8 +316,8 @@ impl<'g> ReadAhead<'g> {
         }
     }
 
-    /// The model of the next table of the same level source (ruling L1):
-    /// a hinted iterator over `geo`, given the size, the spent hint (L4)
+    /// The model of the next table of the same level source:
+    /// a hinted iterator over `geo`, given the size, the spent hint
     /// and the limit this one reached, as `h` hands them.
     pub fn next_table<'h>(&self, geo: &'h Geometry, h: Handoff) -> ReadAhead<'h> {
         let mut ra = match self.limit {
@@ -333,17 +331,16 @@ impl<'g> ReadAhead<'g> {
         ra
     }
 
-    /// Whether the hint is spent (ruling L4).
+    /// Whether the hint is spent.
     pub fn exhausted(&self) -> bool {
         self.exhausted
     }
 
     /// The iterator loads group `o` after its source yielded `yielded`
-    /// entries (ruling R1 amended, and L4): a hinted read holds at most
-    /// `hint_groups(entries, key_pages, limit - yielded)` groups while
-    /// some of the limit is left; the first read with none left restarts
-    /// the size at one group, and that read and every later one double
-    /// with no cap. Unhinted: [`ReadAhead::load`].
+    /// entries: a hinted read holds at most `hint_groups(entries, key_pages,
+    /// limit - yielded)` groups while some of the limit is left; the first read
+    /// with none left restarts the size at one group, and that read and every
+    /// later one double with no cap. Unhinted: [`ReadAhead::load`].
     pub fn load_yielded(&mut self, o: u32, yielded: u64) {
         if self.in_span(o) {
             return;
@@ -457,13 +454,12 @@ impl<'g> ReadAhead<'g> {
     }
 }
 
-/// The reads one engine scan source makes on a cold cache (rulings R1,
-/// L1 and L4), per table it touches, as `(first page, pages)`:
-/// `geos[t]` is the geometry of the `t`-th table it touches (in the
-/// order it reads them), and `loads[t]` the groups it loads there, in
-/// order, each with the count of entries the source yielded before it
-/// ([`source_loads`]). The first load is the source's seek; each later
-/// table starts from what the table before hands over (`h`).
+/// The reads one engine scan source makes on a cold cache, per table it
+/// touches, as `(first page, pages)`: `geos[t]` is the geometry of the `t`-th
+/// table it touches (in the order it reads them), and `loads[t]` the groups it
+/// loads there, in order, each with the count of entries the source yielded
+/// before it ([`source_loads`]). The first load is the source's seek; each
+/// later table starts from what the table before hands over (`h`).
 pub fn source_reads<'g>(
     geos: &[&'g Geometry],
     loads: &[Vec<(u32, u64)>],

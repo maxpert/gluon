@@ -1,8 +1,8 @@
-//! Slice 040 (G3c), acceptance 2: a store whose tables were built at
-//! different `C` (and `O`), opened, read and compacted.
+//! A store whose tables were built at different `C` (and `O`), opened, read and
+//! compacted.
 //!
-//! `C` and `O` are per table (each footer records its own, design 04
-//! §1.6), so a reopen with another `Options::inline_value_max` must read
+//! `C` and `O` are per table (each footer records its own, FORMAT.md section
+//! 5.2), so a reopen with another `Options::inline_value_max` must read
 //! the old tables as they were written and write new ones at the new `C`;
 //! a compaction rewrites its inputs at the current `C`.
 //!
@@ -18,12 +18,9 @@
 //!   it. Seeds: `GLUON_G3C_SEEDS` (default 3), `GLUON_G3C_SEED`.
 //! - `options_out_of_range_are_invalid_argument`: `C > 2048`, `O > C` and
 //!   `tie_min_fill > 100` are refused at open with `InvalidArgument`
-//!   (`Options::check`'s rule: a bad option is refused at open, never an
-//!   error on the write path). This reading is ours; the slice names the
-//!   fields, not their checks.
+//!   (`Options::check`'s rule: a bad option is refused at open, never an error
+//!   on the write path).
 //!
-//! This file sets the `Options` fields slice 040 adds; until
-//! they are added it does not compile (red).
 
 mod g3c_util;
 

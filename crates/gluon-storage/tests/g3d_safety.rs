@@ -1,5 +1,4 @@
-//! Slice 041, acceptance 3: safety is unchanged by the adaptive
-//! read-ahead.
+//! Safety of the adaptive read-ahead: corruption and wrong data.
 //!
 //! - **A corrupt group past where a scan stops**
 //!   ([`a_corrupt_group_past_a_short_scan_is_not_reported_or_cached`],
@@ -11,35 +10,33 @@
 //!   which a user scan's merge may peek (see `g3d_short_scan.rs`).
 //! - **A corrupt group at the peek**
 //!   ([`an_engine_scan_whose_peek_group_is_corrupt_returns_no_wrong_data_and_caches_nothing_bad`],
-//!   ruling 2): the scan may succeed or report `Corruption`,
-//!   but never returns a wrong pair, and the bad page is never cached.
+//!   the scan may succeed or report `Corruption`, but never returns a wrong
+//!   pair, and the bad page is never cached.
 //! - **Hostile groups at every read-ahead size**
 //!   ([`hostile_groups_through_a_cache_are_corruption_at_every_read_ahead_size`]):
-//!   038's group-region cases (a flipped byte in a key page or a run page
-//!   at fixed offsets; two adjacent key pages swapped and restamped; a
-//!   middle `CONT_NEXT` cleared), read through a cache: for every start
-//!   group `s` from `c - 126` to `c` (`c` the bad group), so the bad group
-//!   falls at every position of every read size (1, 2, 4, ... 64 groups),
-//!   first point reads of keys around it through the cache (the
-//!   get-before-scan harness: each `Corruption` or the model's answer),
-//!   then a seek to `s` and a drain: the model's entries, then
-//!   `Corruption`; never a wrong entry, never a panic; the bad page never
-//!   cached (for `CONT_NEXT` none: its page is valid by itself); and a
-//!   second drain through the now warm cache ends the same.
+//!   the group-region cases of `g3a_hostile.rs` (a flipped byte in a key page
+//!   or a run page at fixed offsets; two adjacent key pages swapped and
+//!   restamped; a middle `CONT_NEXT` cleared), read through a cache: for every
+//!   start group `s` from `c - 126` to `c` (`c` the bad group), so the bad
+//!   group falls at every position of every read size (1, 2, 4, ... 64 groups),
+//!   first point reads of keys around it through the cache (the get-before-scan
+//!   harness: each `Corruption` or the model's answer), then a seek to `s` and
+//!   a drain: the model's entries, then `Corruption`; never a wrong entry,
+//!   never a panic; the bad page never cached (for `CONT_NEXT` none: its page
+//!   is valid by itself); and a second drain through the now warm cache ends
+//!   the same.
 //! - **Differentials** with scans that stop at random points:
 //!   [`cached_scans_that_stop_at_random_points_match_the_model`] (table
 //!   level, through unbounded and FIFO caches, with re-seeks, against the
 //!   model; also: the cache gets no page of a group the scans did not
-//!   reach, Contents 2) and
-//!   [`engine_scans_with_random_limits_match_the_model`] (`Db::scan` with
-//!   random starts, ends and limits, on a small cache, against a
+//!   reach) and [`engine_scans_with_random_limits_match_the_model`] (`Db::scan`
+//!   with random starts, ends and limits, on a small cache, against a
 //!   `BTreeMap`).
 //!
 //! Seeds: `GLUON_G3D_SEED` replays one; else `0..GLUON_G3D_SEEDS`.
 //!
-//! On `main`: the differential's "only reached groups cached" check fails
-//! (the read-ahead caches up to 64 pages ahead); the other tests pass on
-//! `main` and guard the fix.
+//! With a fixed 64-page read-ahead the differential's "only reached groups
+//! cached" check fails (it caches up to 64 pages ahead).
 
 mod g1_util;
 mod g2_util;
@@ -325,7 +322,7 @@ fn hostile_cases(name: &str, b: &Built) -> Vec<Hostile> {
 }
 
 /// `CONT_NEXT` cleared on a middle key page of [`versions`]
-/// (`g3a_hostile`, ruling 2(c)): every page valid by itself.
+/// (as in `g3a_hostile`): every page valid by itself.
 fn cont_next_case() -> (Built, Hostile) {
     let b = build("versions", &versions(), &topts_co(2048, 2048));
     let n = b.geo.groups();
@@ -511,7 +508,7 @@ fn cached_scans_that_stop_at_random_points_match_the_model() {
                     reached.extend(b.gof.iter().skip(from).take(got.len()));
                 }
             }
-            // Ruling 3: whole groups, at most 64 pages or one group.
+            // Whole groups, at most 64 pages or one group.
             for (page, pages) in group_reads(&cfs.reads.log(), &b.geo, &ctx0) {
                 let g = b.geo.group_at_page(page).unwrap_or_else(|| {
                     panic!("{ctx0}: cache {cap:?}: a read at page {page}: not a key page")
@@ -647,15 +644,14 @@ fn an_engine_scan_that_stops_before_a_corrupt_group_succeeds() {
     }
 }
 
-/// Ruling 2: the corrupt group is the one the merge peeks,
-/// the group of entry `p + 100`, holding no entry the scan returns (entry
-/// `p + 100` is its first). `scan(key p, None, 100)` may succeed or fail
-/// with `Corruption`; if it succeeds its pairs are the model's. Either
-/// way the bad page is never cached: afterwards a scan from the group's
-/// first key is `Corruption` (twice, so a warm cache cannot hide it), a
-/// `get` of that key is `Corruption` when the key page is the bad one, and
-/// a full scan is `Corruption`. With an 8 MiB cache and with none; a
-/// flipped byte (0x47) of the key page, and of the first run page for
+/// The corrupt group is the one the merge peeks, the group of entry `p + 100`,
+/// holding no entry the scan returns (entry `p + 100` is its first). `scan(key
+/// p, None, 100)` may succeed or fail with `Corruption`; if it succeeds its
+/// pairs are the model's. Either way the bad page is never cached: afterwards a
+/// scan from the group's first key is `Corruption` (twice, so a warm cache
+/// cannot hide it), a `get` of that key is `Corruption` when the key page is
+/// the bad one, and a full scan is `Corruption`. With an 8 MiB cache and with
+/// none; a flipped byte (0x47) of the key page, and of the first run page for
 /// `e-runs`.
 #[test]
 fn an_engine_scan_whose_peek_group_is_corrupt_returns_no_wrong_data_and_caches_nothing_bad() {

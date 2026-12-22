@@ -1,6 +1,5 @@
-//! Slice 043, Contents 1 and 2: **a run page a scan needed is admitted
-//! `Low`, "inserted so that it is the first to go"**; a run page a `get`
-//! needed is `Normal`.
+//! **A run page that a scan needed is admitted `Low`**, so that it is the first
+//! to go; a run page that a `get` needed is `Normal`.
 //!
 //! On a 1 MiB cache (about 242 pages, two shards), one L0 table of
 //! 1,500 B values (`C` = 512), with small regions of inline values between
@@ -20,9 +19,9 @@
 //!    scan's `Low` pages are the first to go, so the `Normal` pages of
 //!    step 1 are not evicted while `Low` pages remain.
 //!
-//! On `main` every page is CLOCK's alike, inserted with its reference bit
-//! clear: the hand starts at the oldest slots, step 1's, and evicts them
-//! first; this fails with about 50 of them read again.
+//! A cache that treats every page alike and inserts it with its reference bit
+//! clear would evict the oldest pages, step 1's, first: about 50 of them would
+//! be read again.
 //!
 //! A guard in the same file: the scan's run pages are admitted (Contents
 //! 2: `Low`, not `Bypass`): the same scan again reads nothing.

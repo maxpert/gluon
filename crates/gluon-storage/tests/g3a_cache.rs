@@ -1,13 +1,11 @@
-//! Slice 038 follow-up (speed pass): reads through a `Table2Cache` answer
-//! exactly as direct reads, with an empty cache, a warm one and one that
-//! evicts; `get_value` equals `get` + `read_value`; the read-ahead
-//! iterator makes fewer reads than groups; and corruption read through a
-//! cache is `Corruption`, never a panic.
+//! Reads through a `Table2Cache` answer exactly as direct reads, with an empty
+//! cache, a warm one and one that evicts; `get_value` equals `get` +
+//! `read_value`; the read-ahead iterator makes fewer reads than groups; and
+//! corruption read through a cache is `Corruption`, never a panic.
 //!
-//! Review rulings (slice 038): every read an iterator makes is at most
-//! [`READAHEAD_PAGES`] pages of whole groups, or exactly one group when a
-//! group is longer (ruling 3); after an error the iterator is fused: the
-//! next `next()` is `Ok(None)` (ruling 4).
+//! Every read an iterator makes is at most [`READAHEAD_PAGES`] pages of whole
+//! groups, or exactly one group when a group is longer; after an error the
+//! iterator is fused: the next `next()` is `Ok(None)`.
 
 mod g1_util;
 mod g2_util;
@@ -247,7 +245,7 @@ fn corruption_read_through_a_cache_is_corruption() {
     }
 }
 
-// ───────────────────────────── review rulings 3 and 4 ─────────────────────────────
+// ───────────────────────────── bounded read-ahead and the fused iterator ─────────────────────────────
 
 /// One-page groups (12,000 keys, inline values of 20 to 59 bytes): more
 /// than two read-ahead windows.
@@ -288,8 +286,8 @@ fn long_groups() -> (Model, Table2Options) {
     (m, topts_co(512, 0))
 }
 
-/// Checks the reads an iterator made (`log`, after open) against ruling
-/// 3: each read in the group region starts at a key page and ends at a
+/// Checks the reads an iterator made (`log`, after open) against the read-ahead
+/// bound: each read in the group region starts at a key page and ends at a
 /// group's end, and is at most `READAHEAD_PAGES` pages, or exactly one
 /// group when that group is longer. Reads past the group region (large
 /// extents) are not read-ahead. Returns the number of group-region reads.
@@ -331,7 +329,7 @@ fn check_read_ahead(t: &Table2, log: &[(u64, u64)], ctx: &str) -> usize {
     n
 }
 
-/// Ruling 3: the read-ahead is bounded, direct and through a cache (cold,
+/// The read-ahead is bounded, direct and through a cache (cold,
 /// and through a 3-page cache that evicts), at every level.
 #[test]
 fn iterator_reads_are_at_most_64_pages_or_one_group() {
@@ -404,10 +402,8 @@ fn until_error<C: Table2Cache + ?Sized>(
     }
 }
 
-/// Ruling 4: after the iterator yields an error loading a group, it is
-/// fused: every later `next()` is `Ok(None)` (the iteration ended), direct
-/// and through a cache. (`Table2Iter`'s doc does not name the fused value;
-/// `load`'s comment says an error ends the iteration, which is `Ok(None)`.)
+/// After the iterator yields an error loading a group, it is fused: every later
+/// `next()` is `Ok(None)` (the iteration ended), direct and through a cache.
 #[test]
 fn the_iterator_is_fused_after_an_error() {
     let (m, o) = one_page_groups();

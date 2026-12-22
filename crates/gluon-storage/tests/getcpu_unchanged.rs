@@ -1,9 +1,8 @@
-//! Slice 045, acceptance 6 (**unchanged**) and Contents 4 (hash reuse).
+//! **Unchanged** results of the point path, and hash reuse.
 //!
 //! - `an_8_mib_cache_holds_at_least_1936_pages`: the cache holds at least
-//!   1,936 pages at 8 MiB (the head-to-head capacity), with `PAGE_CHARGE`
-//!   as the new frame layout makes it (a guard). The exact counts of
-//!   `g5_counts` are that file's own guard.
+//!   1,936 pages at 8 MiB, with `PAGE_CHARGE` as the frame layout makes it. The
+//!   exact counts of `g5_counts` are that file's own guard.
 //! - `get_value_hashed_is_get_value_gap`: `Table2::get_value_hashed`
 //!   with `key_hash(key)` gives the same result, value, reads, admissions
 //!   and verifications as `get_value_gap`, for every key of random tables
@@ -41,7 +40,7 @@ fn an_8_mib_cache_holds_at_least_1936_pages() {
     );
     assert!(
         held >= 1_936,
-        "an 8 MiB cache holds {held} pages, fewer than the 1,936 of the head-to-head \
+        "an 8 MiB cache holds {held} pages, fewer than the 1,936 expected \
          (PAGE_CHARGE {PAGE_CHARGE} B + ENTRY_OVERHEAD {ENTRY_OVERHEAD} B per page)"
     );
 }

@@ -1,17 +1,16 @@
-//! Slice 047, acceptance 2 (**corruption still caught**), through
-//! `Db::get`.
+//! **Corruption is caught** through `Db::get`.
 //!
 //! - **One flipped bit per region** of a key page
 //!   ([`every_region_of_a_key_page_flipped_is_corruption`]): trailer,
 //!   header, section gaps, hints, groups (heads, `kend`, kinds), seq
-//!   column, `vend`, key heap, value heap and tags, unresealed (K1 catches
+//!   column, `vend`, key heap, value heap and tags, unresealed (the checksum catches
 //!   them); then resealed flips of every entry's tag, a hint, `n` and the
-//!   zero gaps, which the rules past K1 must catch. For each, on three key
+//!   zero gaps, which the rules past the checksum must catch. For each, on three key
 //!   pages, with the cache off and on: the `get` is `Corruption`, the bad
 //!   page is not resident (the cache's entries do not grow), a following
 //!   good `get` is right, and a repeat `get` of the bad page fails again.
-//! - **Checksum-valid forged pages** (`getpath_util::forge`, slice 042's
-//!   `g42_hostile` constructions on an engine table): a wrong tag, the
+//! - **Checksum-valid forged pages** (`getpath_util::forge`, the constructions
+//!   of `g42_hostile.rs` on an engine table): a wrong tag, the
 //!   last entry not level 0's separator in key and in seq alone, broken
 //!   tie order, `kend` past the key heap
 //!   ([`forged_pages_fail_every_time`], [`forged_separators_are_corruption`]).

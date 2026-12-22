@@ -1,34 +1,31 @@
-//! Slice 035 (G2), acceptances 6 to 8: the measurement harnesses. All
-//! `#[ignore]`: run them by hand, release, on a RAM disk, with
-//! nothing else heavy running:
+//! Speed of the `GB2` page code per SIMD level. All `#[ignore]`: run them by
+//! hand, release, on a RAM disk, with nothing else heavy running:
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release \
 //!     --test g2_bench -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! - [`gb2_against_gb1_build_and_parse_bound`] (acceptance 6, the bound):
+//! - [`gb2_against_gb1_build_and_parse_bound`] (a bound):
 //!   `GB2` build and parse at every level against `GB1`, interleaved A/B,
 //!   judged by the median of per-round ratios at the best level. Fails,
-//!   naming the cells, when a cell is over 1.0 (then report it with a
-//!   profile before going further).
-//! - [`page_stage_ns_per_level`] (acceptance 6, the report): ns per page
-//!   for K4 at page level (`validate_key_page`) and the view's parse, and
-//!   ns per search for K2 (`seek`) and K3 (`get`), each level against
-//!   scalar. The kernel-only report is `gluon-simd/tests/g2_bench.rs`.
-//! - [`t1_tie_min_fill_search_cost`] (acceptance 7, experiment T1): ns per
-//!   cached `get` and per seek on shape 3 at 16, 32 and 64 keys per entity,
-//!   `tie_min_fill` 0, 75 and 100, per level. A report, not a test: it
-//!   prints the kill line (seeks at 75 over 1.5× those at 0) and never
-//!   fails on it.
-//! - [`runvalue_fast_path_question`] (acceptance 8): on key-only pages at
-//!   `C` = 0, ns per K3 lookup with its value location through the view
-//!   (`get` + `value`), and a model of the step the fast path would change,
-//!   with and without the "every kind is `RunValue`" test; and K7's mask
-//!   step alone, modelled (K7 arrives with G6).
+//! naming the cells, when a cell is over 1.0.
+//! - [`page_stage_ns_per_level`] (a report): ns per page for the full
+//!   validation (`validate_key_page`) and the view's parse, and ns per search
+//!   for the page seek (`seek`) and the point search (`get`), each level
+//!   against scalar. The kernel-only report is `gluon-simd/tests/g2_bench.rs`.
+//! - [`t1_tie_min_fill_search_cost`] (a report): ns per cached `get` and per
+//!   seek on shape 3 at 16, 32 and 64 keys per entity,
+//! `tie_min_fill` 0, 75 and 100, per level. It says whether seeks at 75 cost
+//! over 1.5× those at 0 and never fails on it.
+//! - [`runvalue_fast_path_question`] (a report): on key-only pages at `C` = 0,
+//!   ns per point search with its value location through the view (`get` +
+//!   `value`), and a model of the step a fast path would change, with and
+//!   without the "every kind is `RunValue`" test; and a model of a scan's
+//!   tombstone mask step alone.
 //!
 //! - [`k1_against_xxhash_rust_ns`] (report only, no bound, never fails):
-//!   K1 at 4,096 and 4,088 bytes at each level against
+//!   the page checksum at 4,096 and 4,088 bytes at each level against
 //!   `xxhash_rust::xxh3::xxh3_64_with_seed` on the same pages, interleaved
 //!   per round.
 //!
@@ -335,9 +332,9 @@ fn page_stage_ns_per_level() {
         let c = cfg_co(0, 0);
         let r = build(&m, &c, name);
         let pages = pages_with_keys(&r, &c, name);
-        // K4 and the view's parse: ns per page.
+        // Full validation and the view's parse: ns per page.
         for (stage, f) in [
-            ("K4 validate_key_page (per page)", 0),
+            ("validate_key_page (per page)", 0),
             ("view parse_with_kernels (per page)", 1),
         ] {
             let mut ns: Vec<Vec<f64>> = vec![Vec::new(); lv.len()];
@@ -389,14 +386,14 @@ fn page_stage_ns_per_level() {
         let probes = probe_list(&pages, nprobes, 0x5EE4);
         for (stage, res) in [
             (
-                "K2 seek (per search)",
-                time_probes(&format!("K2 seek | {name}"), &pages, &probes, &|v, k| {
+                "seek (per search)",
+                time_probes(&format!("seek | {name}"), &pages, &probes, &|v, k| {
                     v.seek(k)
                 }),
             ),
             (
-                "K3 get (per search)",
-                time_probes(&format!("K3 get | {name}"), &pages, &probes, &|v, k| {
+                "get (per search)",
+                time_probes(&format!("get | {name}"), &pages, &probes, &|v, k| {
                     v.get(k, MAX_SEQ).unwrap_or(0)
                 }),
             ),
@@ -414,11 +411,11 @@ fn page_stage_ns_per_level() {
 }
 
 #[test]
-#[ignore = "experiment T1: run by hand, release, on a RAM disk"]
+#[ignore = "benchmark: run by hand, release, on a RAM disk"]
 fn t1_tie_min_fill_search_cost() {
     let nprobes = env_count("GLUON_G2_BENCH_PROBES", 200_000) as usize;
     let lv = levels();
-    println!("T1: shape 3, 100 B values, C = 0; cached key pages; ns per in-page search");
+    println!("tie_min_fill: shape 3, 100 B values, C = 0; cached key pages; ns per in-page search");
     println!(
         "| keys per entity | tie_min_fill | level | key pages | longest head tie | get ns | seek ns |"
     );
@@ -438,13 +435,13 @@ fn t1_tie_min_fill_search_cost() {
                 .unwrap_or(0);
             let probes = probe_list(&pages, nprobes, 0x71 + per);
             let gets = time_probes(
-                &format!("T1 get | {per} per entity | tie {tie}"),
+                &format!("get | {per} per entity | tie {tie}"),
                 &pages,
                 &probes,
                 &|v, k| v.get(k, MAX_SEQ).unwrap_or(0),
             );
             let seeks = time_probes(
-                &format!("T1 seek | {per} per entity | tie {tie}"),
+                &format!("seek | {per} per entity | tie {tie}"),
                 &pages,
                 &probes,
                 &|v, k| v.seek(k),
@@ -463,7 +460,7 @@ fn t1_tie_min_fill_search_cost() {
         for (i, k) in lv.iter().enumerate() {
             let ratio = seek_at[i][1] / seek_at[i][0];
             println!(
-                "T1 {per} per entity, level {}: seek at 75 / seek at 0 = {ratio:.3}",
+                "{per} per entity, level {}: seek at 75 / seek at 0 = {ratio:.3}",
                 k.level()
             );
             if ratio > 1.5 {
@@ -472,14 +469,14 @@ fn t1_tie_min_fill_search_cost() {
         }
     }
     if kill.is_empty() {
-        println!("T1 kill line (seeks at 75 over 1.5x those at 0): not crossed");
+        println!("no cell has seeks at 75 over 1.5x those at 0");
     } else {
-        println!("T1 KILL LINE CROSSED: {kill:?}");
+        println!("SEEKS AT 75 OVER 1.5x THOSE AT 0: {kill:?}");
     }
 }
 
 #[test]
-#[ignore = "experiment (acceptance 8): run by hand, release, on a RAM disk"]
+#[ignore = "benchmark: run by hand, release, on a RAM disk"]
 fn runvalue_fast_path_question() {
     let nprobes = env_count("GLUON_G2_BENCH_PROBES", 200_000) as usize;
     let lv = levels();
@@ -510,9 +507,9 @@ fn runvalue_fast_path_question() {
         100.0 * share
     );
     let probes = probe_list(&pages, nprobes, 0x8);
-    // The engine path: K3 then the value's location.
+    // The engine path: `get`, then the value's location.
     let res = time_probes(
-        "K3 get + value | all RunValue",
+        "get + value | all RunValue",
         &pages,
         &probes,
         &|v, k| match v.get(k, MAX_SEQ).map(|i| v.value(i)) {
@@ -522,7 +519,7 @@ fn runvalue_fast_path_question() {
     );
     for (i, k) in lv.iter().enumerate() {
         println!(
-            "K3 get + value, level {}: {:.1} ns ({:.3} of scalar)",
+            "get + value, level {}: {:.1} ns ({:.3} of scalar)",
             k.level(),
             res[i].0,
             res[i].1
@@ -578,19 +575,19 @@ fn runvalue_fast_path_question() {
         }
     }
     println!(
-        "rounds: K3 value step (model) | with the kind test ns {} | fast path ns {} | ratio fast/with {}",
+        "rounds: value step (model) | with the kind test ns {} | fast path ns {} | ratio fast/with {}",
         list(&with_test, 2),
         list(&without, 2),
         list(&step_ratio, 3)
     );
     println!(
-        "K3 value step (model): with the kind test {:.2} ns, all-RunValue fast path {:.2} ns",
+        "value step (model): with the kind test {:.2} ns, all-RunValue fast path {:.2} ns",
         median(&mut with_test),
         median(&mut without)
     );
-    // K7's mask step alone (model): kinds to a tombstone mask per group of
-    // 16 with match16 on the codes, against the fast path (all RunValue: no
-    // tombstone, the mask is 0).
+    // A scan's tombstone mask step alone (model): kinds to a tombstone mask per
+    // group of 16 with match16 on the codes, against the fast path (all
+    // RunValue: no tombstone, the mask is 0).
     for &k in &lv {
         let mut with_mask = Vec::new();
         for round in 0..rounds() {
@@ -614,12 +611,12 @@ fn runvalue_fast_path_question() {
             }
         }
         println!(
-            "rounds: K7 mask step (model) | {} | ns per page {}",
+            "rounds: mask step (model) | {} | ns per page {}",
             k.level(),
             list(&with_mask, 1)
         );
         println!(
-            "K7 mask step (model), level {}: {:.1} ns per page with the kinds mask; 0 with the all-RunValue fast path",
+            "mask step (model), level {}: {:.1} ns per page with the kinds mask; 0 with the all-RunValue fast path",
             k.level(),
             median(&mut with_mask)
         );
@@ -635,7 +632,7 @@ fn random_array<const N: usize>(rng: &mut SimRng) -> [u8; N] {
     a
 }
 
-/// One K1 cell: for each level, `kernel` against the `xxhash-rust` crate on
+/// One checksum cell: for each level, `kernel` against the `xxhash-rust` crate on
 /// the same pages and seed, interleaved per round (the crate, then the level,
 /// for each level, so drift hits both alike). Each timed pass hashes `iters`
 /// pages, cycling through `pages`. Prints the median ns for both, the median
@@ -696,7 +693,7 @@ fn k1_cell<const N: usize>(
     for (i, k) in lv.iter().enumerate() {
         // Per-round values in round order, before `median` sorts them.
         println!(
-            "rounds: {label} | {} | crate ns {} | K1 ns {} | ratio {}",
+            "rounds: {label} | {} | crate ns {} | gluon ns {} | ratio {}",
             k.level(),
             list(&crate_ns[i], 1),
             list(&kern_ns[i], 1),
@@ -712,7 +709,7 @@ fn k1_cell<const N: usize>(
     }
 }
 
-/// K1 (`xxh3_4096` and `xxh3_4088`) at each level against
+/// The page checksum (`xxh3_4096` and `xxh3_4088`) at each level against
 /// `xxhash_rust::xxh3::xxh3_64_with_seed` on the same random pages, with a
 /// non-zero seed. A report: no bound, and it does not fail (a digest
 /// mismatch is printed as a WARNING).
@@ -730,11 +727,11 @@ fn k1_against_xxhash_rust_ns() {
         .map(|p| p[..CHECKSUM_LEN].try_into().expect("4,088 bytes"))
         .collect();
     println!(
-        "K1 against xxhash-rust: {} random pages, seed {seed:#x}, {iters} hashes per timed pass, ns per hash",
+        "page checksum against xxhash-rust: {} random pages, seed {seed:#x}, {iters} hashes per timed pass, ns per hash",
         pages.len()
     );
     println!(
-        "| size | level | crate ns (median) | K1 ns (median) | K1 / crate (median of rounds) |"
+        "| size | level | crate ns (median) | gluon ns (median) | gluon / crate (median of rounds) |"
     );
     println!("|---|---|---:|---:|---:|");
     k1_cell("4096 B", &pages, seed, rounds, iters, |k, p, s| {

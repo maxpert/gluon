@@ -1,5 +1,4 @@
-//! Slice 034 (G1), acceptance 6: golden files at page level (design 04
-//! §1.9 "Golden files").
+//! Golden files of the `GB2` format at page level.
 //!
 //! Each case has a fixed input (from a local splitmix64 generator, so the
 //! input does not depend on any engine code), a fixed object identity and
@@ -7,11 +6,10 @@
 //! the writer numbers, the identity, the page counts, an XXH3-64 of the
 //! input stream, and one line per page of the group and large regions:
 //! `<logical page> <XXH3-64 of the 4,096 bytes, seed 0, 16 hex digits>`.
-//! (Table files arrive in G3.) Each case also reads back through the walk
-//! and equals its input, and its bytes equal the spec oracle's.
+//! Each case also reads back through the walk and equals its input, and its
+//! bytes equal the test oracle's.
 //!
-//! **Blessing.** The expected files do not exist at the red commit. The
-//! implementer writes them once the slice is green, with
+//! **Blessing.** Golden files are written with
 //!
 //! ```sh
 //! GLUON_BLESS=1 cargo test -p gluon-storage --release --test g1_golden
@@ -20,9 +18,8 @@
 //! and commits them. After that, a golden file changes only in a
 //! commit that names the format change.
 //!
-//! The cases (§1.9, and the slice's G-default). Unless a case says
-//! otherwise its numbers are `C` = 0, `O` = 0, `tie_min_fill` = 75, `S` =
-//! 128, `R` = 2 (§1.9):
+//! The cases. Unless a case says otherwise its numbers are `C` = 0, `O` = 0,
+//! `tie_min_fill` = 75, `S` = 128, `R` = 2:
 //!
 //! | File | Content | `(C, O, tie, S, R)` |
 //! |---|---|---|
@@ -36,11 +33,10 @@
 //! | `g-default` | the G-mixed input at the defaults | (512, 0, 75, 128, 2) |
 //! | `g-large` | values of 65,537 B and of 33 MiB + 1 (529 segments, two directory pages), between two small run values | (0, 0, 75, 128, 2) |
 //!
-//! Two spec gaps, recorded in the slice report: G-close's `(S, R)` = (128,
-//! 2) case has the same five numbers as its `tie_min_fill` = 75 case under
-//! §1.9's defaults (kept as two files, as listed); and G-versions' "`O` =
-//! `C`" is the same as `O` = 0 at the default `C` = 0, so it uses `C` = 512
-//! (the store default of the decision "Inline cutoff default 512 B").
+//! `g-close-tie75` and `g-close-s128-r2` have the same five numbers; both files
+//! are kept so that each group of cases is complete. `g-versions-oc` needs `O`
+//! = `C` to differ from `O` = 0, so the two versions cases use `C` = 512, the
+//! store's default.
 
 mod g1_util;
 
@@ -208,7 +204,7 @@ fn cap_input() -> Model {
 /// entries.
 const HUGE_LEN: usize = 33 * 1024 * 1024 + 1;
 
-/// G-large's input (§1.9): a value of 65,537 bytes and one of 33 MiB + 1,
+/// G-large's input: a value of 65,537 bytes and one of 33 MiB + 1,
 /// between two small values.
 fn large_input() -> Model {
     let mut g = Mix(0x6B2_0006);
@@ -220,7 +216,7 @@ fn large_input() -> Model {
     m
 }
 
-/// Slice 060: G-seq0's input. 700 unique keys of 18 to 57 bytes, every seq
+/// G-seq0's input. 700 unique keys of 18 to 57 bytes, every seq
 /// 0 (a bottom table written with no snapshot held), values of 1 to 300
 /// bytes (runs at `C` = 0), every ninth value empty (inline, no heap
 /// bytes), and two values of more than 65,536 bytes (large: the page that
@@ -243,7 +239,7 @@ fn seq0_input() -> Model {
     m
 }
 
-/// Slice 060: G-seq0-held's input. 320 keys under a held snapshot: about
+/// G-seq0-held's input. 320 keys under a held snapshot: about
 /// a third hold 1 to 3 versions kept above the snapshot, with seqs above
 /// 2^32 (pages holding them have `seq_w` 8), a tenth of those tombstones;
 /// then each key's newest version at or below the snapshot, zeroed (seq
@@ -319,8 +315,7 @@ fn golden_text(name: &str, m: &Model, c: &BuilderConfig, r: &GroupRegion) -> Str
         c.tie_min_fill,
         c.small_value_max,
         c.run_cap_pages,
-        // Slice 060: only the lean cases name the option, so the files of
-        // the cases written before it do not change.
+        // Only the lean cases name the option in their header.
         if c.lean_pages { " lean_pages=true" } else { "" }
     )
     .unwrap();
@@ -372,8 +367,8 @@ fn golden(name: &str, m: &Model, c: BuilderConfig) {
     }
     let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
-            "{name}: golden file {} is missing ({e}). The implementer blesses it once \
-             the slice is green: GLUON_BLESS=1 cargo test --test g1_golden",
+            "{name}: golden file {} is missing ({e}). Write it with \
+             GLUON_BLESS=1 cargo test --test g1_golden",
             path.display()
         )
     });
@@ -487,18 +482,16 @@ fn golden_inputs_exercise_their_cases() {
     assert_eq!(dirs, vec![0, 18, 19], "g-large: directory pages");
 }
 
-// ───────────────────────────── slice 060 ─────────────────────────────
+// ───────────────────────────── lean pages ─────────────────────────────
 
-/// Slice 060 §4.4/§5: `g-seq0`, every seq 0 at `C` = 0, built with
-/// `lean_pages` (so `NO_VEND` on every key page with an empty value heap).
-/// The file does not exist at the red commit; the implementer blesses it
-/// in the commit "slice 060: goldens for the NO_VEND format change" (R7).
+/// `g-seq0`, every seq 0 at `C` = 0, built with `lean_pages` (so `NO_VEND` on
+/// every key page with an empty value heap).
 #[test]
 fn golden_g_seq0() {
     golden("g-seq0", &seq0_input(), lean(cfg(0, 0, 75, 128, 2)));
 }
 
-/// Slice 060: `g-seq0-held`, zeroed and held entries mixed (held seqs
+/// `g-seq0-held`, zeroed and held entries mixed (held seqs
 /// above 2^32), `C` = 0, `lean_pages`.
 #[test]
 fn golden_g_seq0_held() {
@@ -509,8 +502,8 @@ fn golden_g_seq0_held() {
     );
 }
 
-/// Slice 060: the lean golden inputs reach what their cases are for (from
-/// the spec oracle alone).
+/// The lean golden inputs reach what their cases are for (from
+/// the test oracle alone).
 #[test]
 fn golden_seq0_inputs_exercise_their_cases() {
     let c = lean(cfg(0, 0, 75, 128, 2));
@@ -547,8 +540,8 @@ fn golden_seq0_inputs_exercise_their_cases() {
         h.entries.iter().any(|e| e.seq == 0 && e.same_key),
         "g-seq0-held: a zeroed entry under a held version of its key"
     );
-    // The two encodings differ only where `NO_VEND` applies: the lean
-    // oracle with the option off is the pre-slice layout.
+    // The two encodings differ only where `NO_VEND` applies: the oracle with
+    // the option off always writes the `vend` column.
     let off = oracle_region(&seq0_input(), &cfg(0, 0, 75, 128, 2), GOLDEN_ID);
     assert_ne!(off.pages, z.pages, "g-seq0: lean changes the bytes");
 }

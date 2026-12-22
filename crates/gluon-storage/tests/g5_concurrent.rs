@@ -1,7 +1,6 @@
-//! Slice 044a, acceptance 5 (`get`): **8 threads of `get` and `get_at`,
-//! with scans and compactions running, on a 64-page cache, at `g` = 1 and
-//! 4: every result equals the model, and the charge equals the resident
-//! pages at quiescence.**
+//! **8 threads of `get` and `get_at`, with scans and compactions running, on a
+//! 64-page cache, at `g` = 1 and 4: every result equals the model, and the
+//! charge equals the resident pages at quiescence.**
 //!
 //! The store is the mixed store of the engine-level counts (one L0 table:
 //! inline groups, groups with short runs read whole, long runs, empty

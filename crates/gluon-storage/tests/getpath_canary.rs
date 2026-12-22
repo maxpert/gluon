@@ -1,7 +1,7 @@
-//! Slice 047, acceptance 6 and 7 (canaries): **each planted bug must fail
-//! a named test.** Compiled only with the cfg `gluon_canary`; a planted
-//! bug applies to the planting thread only, and the named tests carry it
-//! to the threads they spawn (`getpath_util::Planted`):
+//! Canaries of the get path: **each planted bug must fail a named test.**
+//! Compiled only with the cfg `gluon_canary`; a planted bug applies to the
+//! planting thread only, and the named tests carry it to the threads they spawn
+//! (`getpath_util::Planted`):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -14,19 +14,18 @@
 //! | Planted bug | Named tests |
 //! |---|---|
 //! | `page::StitchDropsLastByte16`: the full check's key stitch drops byte 16 of a 16-byte key | `db_matches_the_model` |
-//! | `control::GNeverSamples`: G never samples (the gate never leaves Startup) | `sampling_follows_the_mode`; `engine_leaves_startup_with_exact_counts` |
-//! | `control::GCountsSampledOnly`: G counts `ops` and `bytes` of sampled reads only | `counts_equal_the_file_system_1_thread`; `engine_leaves_startup_with_exact_counts` |
-//! | `page::CacheInsertSkipsExisting`: C's insert skips the existing-key check | `a_key_inserted_twice_is_charged_once`; `concurrent_cold_gets_keep_the_charge_exact` |
-//! | `page::VerifiedRecordedAtK1`: V records a page at K1, before the full check | `forged_pages_fail_every_time` |
-//! | `page::VerifiedTrustsTrailer`: V trusts a recorded trailer without computing K1 | `a_flip_after_a_good_read_is_corruption` |
+//! | `control::GNeverSamples`: the I/O gate never samples (it never leaves Startup) | `sampling_follows_the_mode`; `engine_leaves_startup_with_exact_counts` |
+//! | `control::GCountsSampledOnly`: the gate counts `ops` and `bytes` of sampled reads only | `counts_equal_the_file_system_1_thread`; `engine_leaves_startup_with_exact_counts` |
+//! | `page::CacheInsertSkipsExisting`: the cache's insert skips the existing-key check | `a_key_inserted_twice_is_charged_once`; `concurrent_cold_gets_keep_the_charge_exact` |
+//! | `page::VerifiedRecordedAtK1`: a page is recorded as verified after its checksum, before the full check | `forged_pages_fail_every_time` |
+//! | `page::VerifiedTrustsTrailer`: a recorded trailer is trusted without computing the checksum | `a_flip_after_a_good_read_is_corruption` |
 //!
-//! **Review 1, R4** ([`a_k1_zero_key_page_is_never_trusted_on_a_fresh_table`])
-//! uses the test hook `page::KeyPageK1Zero` (not a bug): on the planting
-//! thread the K1 checksum V computes for a key page on the get path stands
-//! as 0, since no real page with a K1 of 0 can be built. A key page whose
-//! trailer is 0 then passes K1, and on a fresh table (nothing recorded, the
-//! column all 0) only V's `recorded != 0` sentinel keeps it from the
-//! identity check.
+//! [`a_k1_zero_key_page_is_never_trusted_on_a_fresh_table`] uses the test hook
+//! `page::KeyPageK1Zero` (not a bug): on the planting thread the checksum
+//! computed for a key page on the get path stands as 0, since no real page with
+//! a checksum of 0 can be built. A key page whose trailer is 0 then passes the
+//! checksum, and on a fresh table (nothing recorded, the column all 0) only the
+//! `recorded != 0` check keeps it from the identity check.
 
 #![cfg(gluon_canary)]
 
@@ -166,7 +165,7 @@ fn canary_verified_trusting_the_trailer() {
     );
 }
 
-/// The trailer (K1's checksum) of a 4 KiB page: its last 8 bytes.
+/// The checksum at the end of a 4 KiB page: its last 8 bytes.
 const TRAILER: std::ops::Range<usize> = 4_088..4_096;
 
 /// `(full, identity)` key-page checks `f` runs on this thread, with the
@@ -180,9 +179,9 @@ fn with_k1_zero<R>(f: impl FnOnce() -> R) -> (u64, u64, R) {
     (b.full - a.full, b.identity - a.identity, r)
 }
 
-/// **Review 1, R4: V's `recorded != 0` sentinel.** On a fresh table (the
-/// verified column all 0), a key page whose computed K1 is 0 (the hook)
-/// and whose trailer is 0 is never trusted, cache off:
+/// **The `recorded != 0` check.** On a fresh table (the verified column all 0),
+/// a key page whose computed checksum is 0 (the hook) and whose trailer is 0 is
+/// never trusted, cache off:
 ///
 /// - the page's own bytes with the trailer zeroed: each of three `get`s of
 ///   a key on it runs the full check (never identity), with the model's
@@ -200,7 +199,7 @@ fn a_k1_zero_key_page_is_never_trusted_on_a_fresh_table() {
     let mut zero = s.page(p);
     zero[TRAILER].fill(0);
     let ctx = format!(
-        "{}: key page {p} (group {o}), trailer 0, K1 standing as 0",
+        "{}: key page {p} (group {o}), trailer 0, its checksum standing as 0",
         s.name
     );
     let (db, swap) = s.open(cache_off(), &ctx);
@@ -211,7 +210,7 @@ fn a_k1_zero_key_page_is_never_trusted_on_a_fresh_table() {
         assert_eq!(
             (full, identity),
             (1, 0),
-            "{ctx}: (full, identity) key-page checks: a page with K1 0 is never trusted"
+            "{ctx}: (full, identity) key-page checks: a page with checksum 0 is never trusted"
         );
     }
     db.close().unwrap();
@@ -221,7 +220,7 @@ fn a_k1_zero_key_page_is_never_trusted_on_a_fresh_table() {
     let p = s.key_page(o);
     let k = key_in(&s, o);
     let ctx = format!(
-        "{}: a LastKey forgery on key page {p} (group {o}), trailer 0, K1 standing as 0",
+        "{}: a LastKey forgery on key page {p} (group {o}), trailer 0, its checksum standing as 0",
         s.name
     );
     let (db, swap) = s.open(cache_off(), &ctx);

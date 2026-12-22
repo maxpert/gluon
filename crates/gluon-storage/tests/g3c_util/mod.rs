@@ -1,11 +1,10 @@
-//! Slice 040 (G3c, the engine switches to table v2): shared helpers for
-//! `tests/g3c_*.rs`.
+//! Shared helpers for `tests/g3c_*.rs` (the engine on table v2).
 //!
 //! - **Is the store on table v2?** [`assert_store_v2`] recovers the
 //!   manifest (`manifest::recover`, read-only), and for every live table
 //!   checks that its file is whole 4 KiB pages, that its last page starts
 //!   with the v2 footer magic `GLUONTB2`, and that `Table2::open` accepts
-//!   it under the identity the manifest records for it (slice 039: the
+//!   it under the identity the manifest records for it (the
 //!   file number, the store uuid and shard, and the table's nonce). A v1
 //!   table fails the first or second check, with a message that says so.
 //! - [`IoFs`]: a wrapper `Fs` that counts every read (`read_exact_at` and
@@ -13,8 +12,6 @@
 //!   `get` reads nothing".
 //! - A `BTreeMap` model and its checks through `get`, `multi_get`,
 //!   `scan`, `get_at` and `scan_at`; seeds; deterministic values.
-//!
-//! Nothing here uses the `Options` fields slice 040 adds, so every target
 //! that includes this module compiles before they exist.
 
 #![allow(dead_code)]
@@ -40,7 +37,7 @@ pub fn dir() -> &'static Path {
     Path::new(DIR)
 }
 
-/// The value lengths acceptance 1 names: empty, inline at every `C` but 0
+/// The value lengths the tests use: empty, inline at every `C` but 0
 /// (100), inline only at `C = 2048` (600), a run value at every `C`
 /// (5,000) and a large value (70,000 > `RUN_VALUE_MAX`).
 pub const VALUE_LENS: [usize; 5] = [0, 100, 600, 5_000, 70_000];
@@ -157,8 +154,8 @@ pub fn table_path_in(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("{number:016x}.gtb"))
 }
 
-/// The identity a table v2 of the store is bound to (slice 040: the file
-/// number, the store uuid and shard, and the table's nonce, slice 039).
+/// The identity a table v2 of the store is bound to (the file number, the store
+/// uuid and shard, and the table's nonce).
 pub fn identity(m: &TableMeta) -> ObjectIdentity {
     ObjectIdentity {
         store_uuid: m.store_uuid,

@@ -1,9 +1,9 @@
-//! Slice 044a (G5, the cold `get`): shared helpers for `tests/g5_*.rs`.
+//! Shared helpers for `tests/g5_*.rs` (the cold `get`).
 //!
 //! Every file that includes this module declares `mod g3c_util; mod
 //! g3d_util; mod g4_util; mod g5_util;`.
 //!
-//! # The API under test (slice 044a)
+//! # The API under test
 //!
 //! ```text
 //! gluon_storage::Options::read_gap_pages: u8         default 1, 0..=63, else InvalidArgument at open;
@@ -15,9 +15,8 @@
 //!
 //! # The rule, as the tests read it ([`expect_get`])
 //!
-//! Written from the slice file (Contents 2, ruling 2 and ruling 12) and
-//! design 04 §3.2 "Cold path", for one table and a cache state `resident`
-//! (a set of `(page, class)`):
+//! The rule of a cold `get`, for one table and a cache state `resident` (a set
+//! of `(page, class)`):
 //!
 //! - The lookup visits key pages in order (the fence's group, then each
 //!   `CONT_NEXT` successor). For each visited key page `p` with run `r`:
@@ -39,14 +38,13 @@
 //!     missing pages) are at most `g`; one read per cluster, from its first
 //!     to its last missing page. Missing pages are verified and admitted
 //!     `Normal`; resident pages inside a cluster are served from the cache.
-//!   - large: one read of the extent (directory pages, then the segments),
-//!     as on `main`.
+//!   - large: one read of the extent (directory pages, then the segments).
 //! - Every page verified is verified exactly once: `page_checks` grows by
 //!   the number of pages admitted.
 //!
 //! Order of reads: the key pages' reads come first, in visit order (each
 //! depends on the one before); the value's cluster reads follow, in an
-//! order the slice does not fix (compared as a sorted list).
+//! order that is not specified (compared as a sorted list).
 //!
 //! # Fixtures
 //!
@@ -85,7 +83,7 @@ use crate::g3d_util::{Geometry, LogFs, PageClass2};
 /// Bytes of a page.
 pub const PS: u64 = PAGE_SIZE as u64;
 
-/// The gaps acceptance 1 and 2 name.
+/// The read gaps the tests run at.
 pub const GAPS: [u8; 3] = [0, 1, 4];
 
 // ---------------------------------------------------------------------------
@@ -374,7 +372,7 @@ pub fn pages_of_reads(log: &[crate::g3d_util::Read], ctx: &str) -> Vec<(u32, u64
 
 /// A [`Table2Cache`] for one table: unbounded, logging every insert with
 /// its priority (`None` for `Table2Cache::insert`, which the table must not
-/// call: slice 043), and counting hits and misses. Pages may be put in or
+/// call), and counting hits and misses. Pages may be put in or
 /// taken out directly, to set a cache state.
 #[derive(Default)]
 pub struct G5Cache {
@@ -470,7 +468,7 @@ impl Table2Cache for G5Cache {
 
 /// Every page of a fixture's group region, verified: each key page
 /// (`Key`) and each run page (`Run`), from `get_value` of every entry at
-/// its own seq through a cache of its own (`main`'s API, on the oracle).
+/// its own seq through a cache of its own.
 pub struct Donor {
     pub pages: HashMap<(u32, PageClass2), Arc<CachedPage>>,
 }
@@ -868,7 +866,7 @@ pub fn ok_or_corruption(fx: &Fixture, got: &Got, key: &[u8], snap: Seq, ctx: &st
 // Table fixtures for exact counts
 
 /// Value length of entry `i` of [`small_runs`]: 100 (inline), 1,000 and
-/// 900 (run values within `S` = 1,024, so rule 5 caps each group's run
+/// 900 (run values within `S` = 1,024, so the small-value cap limits each group's run
 /// at `R` pages; 1,000 B values often lie on two pages), empty, a
 /// tombstone (`None`), and now and then a large value.
 pub fn small_runs_len(i: usize) -> Option<usize> {

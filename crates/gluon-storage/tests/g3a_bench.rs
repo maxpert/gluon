@@ -1,8 +1,7 @@
-//! Slice 038 (G3a), acceptance 8: the speed microbenchmarks, table v2
-//! against v1 tables holding the same keys, interleaved A/B, at the scalar
-//! level and at the best level this CPU has (NEON on the Mac). `#[ignore]`:
-//! run by hand, release, on a RAM disk, nothing else heavy running,
-//! and profile any cell slower than v1:
+//! Speed microbenchmarks of tables: v2 against v1 tables holding the same keys,
+//! interleaved A/B, at the scalar level and at the best level this CPU has
+//! (NEON on the Mac). `#[ignore]`: run by hand, release, on a RAM disk, nothing
+//! else heavy running, and profile any cell slower than v1:
 //!
 //! ```sh
 //! GLUON_BENCH_DIR=$ram/bench cargo test \
@@ -52,7 +51,7 @@ impl Scratch {
         let root =
             std::env::var_os("GLUON_BENCH_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let r = RandomState::new().hash_one((std::process::id(), name));
-        let p = root.join(format!("gluon-038-{name}-{r:016x}"));
+        let p = root.join(format!("gluon-g3a-{name}-{r:016x}"));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
     }

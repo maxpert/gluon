@@ -1,9 +1,8 @@
-//! Slice 045, acceptance 1 (**no copy**) and Contents 1: a point miss
-//! that reads a single page reads it straight into the cache frame that
-//! holds it, verifies it there and admits that frame; a multi-page read
-//! (a whole group, a longer cluster) goes into one aligned scratch and
-//! copies each page it admits into a frame once, its read-through pages
-//! never. Every `CachedPage` holds its bytes in a 4 KiB-aligned frame,
+//! **No copy**: a point miss that reads a single page reads it straight into
+//! the cache frame that holds it, verifies it there and admits that frame; a
+//! multi-page read (a whole group, a longer cluster) goes into one aligned
+//! scratch and copies each page it admits into a frame once, its read-through
+//! pages never. Every `CachedPage` holds its bytes in a 4 KiB-aligned frame,
 //! scans' pages included.
 //!
 //! Table level: `Table2::get_value_gap` through a `G5Cache` (it keeps
@@ -363,6 +362,6 @@ fn scan_pages_are_held_in_aligned_frames_with_the_files_bytes() {
 
 #[test]
 fn spare_pages_is_4() {
-    // Ruling 1: up to 4 uncharged spare frames per thread.
+    // Up to 4 uncharged spare frames per thread.
     assert_eq!(gluon_storage::pipeline::SPARE_PAGES, 4);
 }

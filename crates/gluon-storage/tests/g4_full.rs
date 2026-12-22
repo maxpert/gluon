@@ -1,30 +1,27 @@
-//! Slice 043, acceptance 4: **a cache full of protected key pages still
-//! serves every read correctly**; run pages are read and returned, even
-//! if never admitted.
+//! **A cache full of protected key pages still serves every read correctly**;
+//! run pages are read and returned, even if never admitted.
 //!
 //! The store (one L0 table, `C` = 512) has more `Key`-class pages (groups
 //! with runs) than the caches below hold. Each cache (one shard: under
 //! 1 MiB) is first filled with key pages: an inline key of every group is
 //! read, twice, so the cache holds nothing but protected key pages (at a
-//! share of 100%, set explicitly: slice 061 made the default 50). Then every read runs against a `BTreeMap` model
-//! (`g4_util::check_every_read`): every key by `get` (run values of 700 B
-//! and 1,500 B, some across two run pages, inline values, empty values,
-//! tombstones), absent keys (keys of `FF` bytes among them), `multi_get`
-//! batches, and scans with limits and to the end. The charge and capacity
-//! invariants hold after each step.
+//! share of 100%, set explicitly; the default is 50). Then every read runs
+//! against a `BTreeMap` model (`g4_util::check_every_read`): every key by `get`
+//! (run values of 700 B and 1,500 B, some across two run pages, inline values,
+//! empty values, tombstones), absent keys (keys of `FF` bytes among them),
+//! `multi_get` batches, and scans with limits and to the end. The charge and
+//! capacity invariants hold after each step.
 //!
 //! Caches of exactly 1, 2 and 3 pages, 64 KiB and 512 KiB, and one a byte
 //! short of a page (it caches nothing).
 //!
-//! Slice 055 (S3-FIFO, ruling 5 on its red tests): the ghost's keys are
-//! charged against the shard, so a full cache holds its capacity less the
-//! ghost's charge, in whole pages: `(capacity - ghost_bytes) / PAGE_COST`
-//! (`BlockCache::s3fifo_stats`), and no longer the capacity's pages. Every
+//! The block cache (S3-FIFO) charges its ghost's keys against the shard, so a
+//! full cache holds its capacity less the ghost's charge, in whole pages:
+//! `(capacity - ghost_bytes) / PAGE_COST` (`BlockCache::s3fifo_stats`). Every
 //! cache here is one shard (under 1 MiB).
 //!
-//! A guard on `main` (every page is CLOCK's, and reads are correct): it
-//! fails if a change lets protected key pages starve a read of the run
-//! page it needs, or charge pages it did not admit.
+//! It fails if a change lets protected key pages starve a read of the run page
+//! it needs, or charge pages it did not admit.
 
 mod g3c_util;
 mod g3d_util;
@@ -32,9 +29,8 @@ mod g4_util;
 
 use g4_util::*;
 
-/// [`read_opts`] at an explicit `key_page_share` of 100, the share this
-/// target was written for (slice 043's default; slice 061 made the default
-/// 50, which `kps_default.rs` tests).
+/// [`read_opts`] at an explicit `key_page_share` of 100 (the default of 50 is
+/// tested in `kps_default.rs`).
 fn opts_at_full_share(cache: u64) -> gluon_storage::Options {
     let mut o = read_opts(cache);
     o.key_page_share = 100;

@@ -1,6 +1,6 @@
-//! Slice 041, ruling (implementer's test): a long scan across
-//! a level of many tables makes a bounded number of allocations of 64 KiB
-//! or more, and that number does not grow with the table count.
+//! A long scan across a level of many tables makes a bounded number of
+//! allocations of 64 KiB or more, and that number does not grow with the table
+//! count.
 //!
 //! A store holds one level of tables (L0 empty, the memtable empty), cut
 //! at `table_bytes` = 512 KiB (about 128 pages each, so a table's scan
@@ -13,10 +13,10 @@
 //!
 //! The level iterator hands one read-ahead buffer from table to table, so
 //! a full scan allocates its read-ahead buffers while the read size grows
-//! (16, 32 and 64 pages are 64 KiB or more) and then reuses them. Before
-//! the fix every table's iterator allocated a fresh 64-page buffer: the
-//! count was the table count. With a block cache (1 MiB, smaller than the
-//! data, so the measured scan misses) and without one.
+//! (16, 32 and 64 pages are 64 KiB or more) and then reuses them. If every
+//! table's iterator allocated its own 64-page buffer, the count would grow with
+//! the table count. With a block cache (1 MiB, smaller than the data, so the
+//! measured scan misses) and without one.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

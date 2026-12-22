@@ -1,7 +1,6 @@
-//! Slice 044a, acceptance 2 (canaries): **each planted bug must fail a
-//! named test.** Compiled only with the cfg `gluon_canary`
-//! (`page::canary::{Canary, plant}`, as slice 038's; a planted bug applies
-//! to the planting thread only):
+//! Canaries: **each planted bug must fail a named test.** Compiled only with
+//! the cfg `gluon_canary` (`page::canary::{Canary, plant}`; a planted bug
+//! applies to the planting thread only):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \

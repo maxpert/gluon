@@ -1,4 +1,4 @@
-//! Slice FMT-A: which refusal a sealed page or footer gets. A page whose
+//! Which refusal a sealed page or footer gets. A page whose
 //! seal verifies (checksum, `object_id`, `page_no`, `page_type`) and that
 //! holds a version, layout byte, codec or flag no page of this build has is
 //! [`Error::UnsupportedVersion`], whatever else is wrong with it; every
@@ -6,9 +6,8 @@
 //!
 //! "Unknown" is a value this build never writes on any page: layout other
 //! than 2, trailer codec above 1, page flag bits 9 and up, footer flag bits
-//! 2 and up, `codec_mask` bits other than 1. A known value in the wrong
-//! place (codec 1 on a footer, `FLAG_ILV` on an index page) stays
-//! `Corruption`, as the frozen rule tests (F1, I1) say.
+//! 2 and up, `codec_mask` bits other than 1. A known value in the wrong place
+//! (codec 1 on a footer, `FLAG_ILV` on an index page) stays `Corruption`.
 //!
 //! Included with `#[path]` by the page judges, so it uses nothing of theirs.
 

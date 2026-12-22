@@ -1,15 +1,14 @@
-//! Slice 043 review: three test gaps the review found, closed.
+//! How key pages are admitted by `multi_get` and by scans, and the cache's
+//! bypass check.
 //!
-//! 1. **Key pages first read by `multi_get` are `Protected`** (Contents 2:
-//!    "key page on a point read or scan: `Protected`"). `g4_priority.rs`
-//!    covers key pages first read by `get`; here the same workload loads
-//!    the key pages with `Db::multi_get` instead, at a share of 100: a
-//!    stream of run pages (each needed by a `get`, over 4x the cache) must
-//!    leave every one resident. Fails if `multi_get`'s batch view of the
-//!    cache admits its key pages as `Normal`.
-//! 2. **Key pages first read by a scan are `Normal`** (slice 062, which
-//!    reverses 043's rule here: a scan's key pages no longer take
-//!    protection, so a long scan cannot push point reads' key pages out of
+//! 1. **Key pages first read by `multi_get` are `Protected`**, as on any point
+//!    read. `g4_priority.rs` covers key pages first read by `get`; here the
+//!    same workload loads the key pages with `Db::multi_get` instead, at a
+//!    share of 100: a stream of run pages (each needed by a `get`, over 4x the
+//!    cache) must leave every one resident. Fails if `multi_get`'s batch view
+//!    of the cache admits its key pages as `Normal`.
+//! 2. **Key pages first read by a scan are `Normal`** (a scan's key pages take
+//!    no protection, so a long scan cannot push point reads' key pages out of
 //!    it): key pages of groups with runs, loaded by a scan over their
 //!    groups at a share of 100, are all resident and none is protected.
 //!    Fails if the scan's fill admits its key pages as `Protected`.
@@ -138,8 +137,8 @@ fn multi_get_key_pages_are_protected() {
     );
 }
 
-/// Gap 2 (slice 062): key pages (of groups with runs) first read by a scan
-/// are cached `Normal`, not `Protected`, at a share of 100.
+/// Key pages (of groups with runs) first read by a scan are cached `Normal`,
+/// not `Protected`, at a share of 100.
 #[test]
 fn scan_key_pages_are_normal() {
     let ctx = "share 100, Key pages first read by a scan";
@@ -178,7 +177,7 @@ fn scan_key_pages_are_normal() {
         protected,
         0,
         "{ctx}: {protected} B protected ({} pages) after a scan of {} key pages with runs into \
-         a fresh cache: slice 062 admits a scan's key pages Normal",
+         a fresh cache: a scan's key pages are admitted Normal",
         protected / PAGE_COST,
         keys.len()
     );

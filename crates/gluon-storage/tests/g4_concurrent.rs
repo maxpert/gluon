@@ -1,5 +1,5 @@
-//! Slice 043, acceptance 6: **8 threads of mixed `get`, `multi_get` and
-//! `scan` keep the charge equal to the resident pages at quiescence.**
+//! **8 threads of mixed `get`, `multi_get` and `scan` keep the charge equal to
+//! the resident pages at quiescence.**
 //!
 //! One store (one L0 table, `C` = 512): groups with runs (700 B and
 //! 1,500 B run values, some across two run pages), groups of inline
@@ -21,8 +21,8 @@
 //! then every key reads correctly once more and the invariant still holds.
 //!
 //! `GLUON_G4_SEEDS` (default 2) sets the seeds, `GLUON_G4_SEED` replays
-//! one. A guard on `main` (CLOCK keeps the charge exact): it pins the
-//! invariant while priorities change the insert and eviction paths.
+//! one. It pins the invariant while priorities change the insert and eviction
+//! paths.
 
 mod g3c_util;
 mod g3d_util;

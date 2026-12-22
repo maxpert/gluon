@@ -1,18 +1,17 @@
-//! Slice 043, ruling 2 (implementer tests): **a deleted
-//! table's cached pages leave the block cache**, their charges released.
+//! **A deleted table's cached pages leave the block cache**, their charges
+//! released.
 //!
 //! Without that, at `key_page_share` 100, the protected key pages of
 //! tables a compaction deleted kept their protection until other key pages
 //! displaced them: a cache filled with them bypassed every run page, so a
 //! store that compacts stopped caching values.
 //!
-//! - **Dead key pages give their room back:** at share 100 (explicit since
-//!   slice 061 made the default 50), every group's
-//!   key page of a table is read until the cache holds nothing else (all
-//!   protected); the store compacts, deleting that table; then `get`s of
-//!   run values of the new table, twice. The second pass must read nothing
-//!   (run pages cached), the deleted tables must have no page left, and
-//!   the protected charge must be the live tables' alone.
+//! - **Dead key pages give their room back:** at share 100 (set explicitly; the
+//!   default is 50), every group's key page of a table is read until the cache
+//!   holds nothing else (all protected); the store compacts, deleting that
+//!   table; then `get`s of run values of the new table, twice. The second pass
+//!   must read nothing (run pages cached), the deleted tables must have no page
+//!   left, and the protected charge must be the live tables' alone.
 //! - **Readers during deletions:** 4 threads of `get`, `multi_get` and
 //!   scans, checked against the model, while the writer rewrites keys,
 //!   flushes and compacts (each compaction deletes its inputs). At
@@ -34,9 +33,8 @@ use g4_util::*;
 
 const CACHE: u64 = 512 << 10;
 
-/// [`read_opts`] at an explicit `key_page_share` of 100, the share this
-/// target was written for (slice 043's default; slice 061 made the default
-/// 50, which `kps_default.rs` tests).
+/// [`read_opts`] at an explicit `key_page_share` of 100 (the default of 50 is
+/// tested in `kps_default.rs`).
 fn opts_at_full_share(cache: u64) -> gluon_storage::Options {
     let mut o = read_opts(cache);
     o.key_page_share = 100;

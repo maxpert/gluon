@@ -1,12 +1,11 @@
-//! Slice IL5 (design 06 revision 7, §I.3.1, §I.6, §I.8 IL5): the cold get
-//! through the get map, and `Options::interleave_get_pages`.
+//! The cold get of an interleaved (ILV) table through the get map, and
+//! `Options::interleave_get_pages`.
 //!
 //! Every get here is cold (the table's cached pages erased first) on the
 //! fixtures of `tests/ilv_path_util` (read there for their layouts), and
 //! its reads in the table's group region are logged (`LogFs`). The
-//! expected read is §I.3.1 step 3's, computed from the key page's map
-//! record (decoded from the table's bytes) by `Fx::plan`, and each test
-//! also states it as a literal:
+//! expected read is computed from the key page's map record (decoded from the
+//! table's bytes) by `Fx::plan`, and each test also states it as a literal:
 //!
 //! | Record | The read |
 //! |---|---|
@@ -36,7 +35,7 @@
 //! - `unlisted_record_falls_back`: a key page whose record is `0xFF` (255
 //!   distinct tags): at 8 the group (39 pages) is too long, so key page 0
 //!   alone then the value's two pages; at 64, one read of the group.
-//! - `shell_table_falls_back`: the IL5 fixture held as a shell: every
+//! - `shell_table_falls_back`: the fixture held as a shell: every
 //!   key's cold get reads by the fallback rule.
 //! - `wrong_but_valid_map_gives_the_same_answers`: `named::wrong_map`.
 //! - `read_through_pages_are_neither_admitted_nor_verified`:
@@ -46,8 +45,7 @@
 //! - `interleave_get_pages_is_validated`: 1..=64 open; 0 and 65 are
 //!   `InvalidArgument`.
 //!
-//! Not tested here (no observable hook): the record prefetch (a
-//! microbenchmark's, §I.8 IL5's proof).
+//! Not tested here (no observable hook): the record prefetch.
 //!
 //! Run: `cargo test -p gluon-storage --release --test ilv_get_reads`.
 
@@ -73,7 +71,7 @@ fn get_reads_as(fx: &Fx, db: &gluon_storage::Db, log: &LogFs, key: &[u8], pages:
     let plan = fx.plan(key, pages, false);
     assert_eq!(
         plan.1, want,
-        "{what}: test bug: the spec's read for this record"
+        "{what}: test bug: the plan computed for this record"
     );
     let reads = fx.cold_get(db, log, key, &what);
     fx.assert_reads(key, plan, &reads, &what);

@@ -1,7 +1,6 @@
-//! The bodies of the tests that §1.9's canaries name (slice 034,
-//! acceptance 5). Each is a plain function that panics on failure; the test
-//! files call it from a `#[test]`, and `g1_canary.rs` calls it with each
-//! planted bug and requires it to fail.
+//! The bodies of the tests that the canaries name. Each is a plain function
+//! that panics on failure; the test files call it from a `#[test]`, and
+//! `g1_canary.rs` calls it with each planted bug and requires it to fail.
 //!
 //! | Planted bug (`page::canary::Canary`) | Named test |
 //! |---|---|
@@ -50,10 +49,9 @@ pub fn useful_share(m: &Model, r: &GroupRegion) -> f64 {
     useful as f64 / ((r.group_pages + r.large_pages) as usize * PAGE_SIZE) as f64
 }
 
-/// V1's bound (design 04 §8): groups store values of 1.1 to 4.5 KiB at 95%
-/// useful bytes or more (P3 measured 97.7% to 98.7% at `C` = 0, K1), and
-/// 8,000 B at 90% or more (V1's kill line). Random 16 B and sequential
-/// keys, 1,200 entries per cell, `C` = 0, tie 75, `S` = 128, `R` = 2.
+/// Groups store values of 1.1 to 4.5 KiB at 95% useful bytes or more, and 8,000
+/// B at 90% or more. Random 16 B and sequential keys, 1,200 entries per cell,
+/// `C` = 0, tie 75, `S` = 128, `R` = 2.
 pub fn space_v1_bound() {
     for (len, floor) in [(1100usize, 0.95), (1536, 0.95), (4500, 0.95), (8000, 0.90)] {
         for shape in [Shape::Random16, Shape::Sequential] {
@@ -77,7 +75,7 @@ pub fn space_v1_bound() {
             let share = useful_share(&m, &r);
             assert!(
                 share >= floor,
-                "{ctx}: useful share {:.1}% is below {:.0}% (V1)",
+                "{ctx}: useful share {:.1}% is below {:.0}%",
                 100.0 * share,
                 100.0 * floor
             );
@@ -90,9 +88,9 @@ pub fn space_v1_bound() {
 
 // ───────────────────────────── run pages (SkipRhash) ─────────────────────────────
 
-/// A flipped value byte in a run page is `Corruption` (§1.8 "Run page":
-/// `rhash`). The flips are inside the run's bytes, not its zero padding,
-/// so only the hash can catch them.
+/// A flipped value byte in a run page is `Corruption`, by the page's `rhash`.
+/// The flips are inside the run's bytes, not its zero padding, so only the hash
+/// can catch them.
 pub fn run_page_flipped_value_byte() {
     let (_, c, base) = t_mix();
     let meta = meta_of(&base, &c, ID);
@@ -119,9 +117,8 @@ pub fn run_page_flipped_value_byte() {
 
 // ───────────────────────────── refs (TrustRefRun) ─────────────────────────────
 
-/// A ref (index level 0 or fence entry) whose `run` or `front` byte
-/// disagrees with the key page's header is `Corruption` (§1.8 "Group
-/// position").
+/// A ref (index level 0 or fence entry) whose `run` or `front` byte disagrees
+/// with the key page's header is `Corruption`.
 pub fn ref_run_and_front_must_match_the_header() {
     let (_, c, t) = t_mix();
     let meta = meta_of(&t, &c, ID);
@@ -160,8 +157,8 @@ pub fn ref_run_and_front_must_match_the_header() {
 
 // ───────────────────────────── kinds (OldVersionInline) ─────────────────────────────
 
-/// Every entry's kind is the one §1.1 gives its length and `SAME_KEY` bit
-/// under `(C, O)`, old versions included, and the bytes equal the oracle's.
+/// Every entry's kind is the one its length and `SAME_KEY` bit give under `(C,
+/// O)`, old versions included, and the bytes equal the oracle's.
 /// Keys with 1 to 40 versions of 1 to 600 B values at `C` = 512 and at
 /// `C` = 1,024, each with `O` = 0 and `O` = `C`.
 pub fn kinds_agree_with_lengths() {
@@ -200,7 +197,7 @@ pub fn kinds_agree_with_lengths() {
 
 // ───────────────────────────── close rules ─────────────────────────────
 
-/// Checks G1's partition of `m` under `c` against the greedy oracle, and
+/// Checks the builder's partition of `m` under `c` against the greedy oracle, and
 /// that the region reads back. Returns the partition.
 #[track_caller]
 pub fn partition_matches(m: &Model, c: &BuilderConfig, ctx: &str) -> Vec<usize> {
@@ -214,7 +211,7 @@ pub fn partition_matches(m: &Model, c: &BuilderConfig, ctx: &str) -> Vec<usize> 
 }
 
 /// `tie_min_fill` in {0, 50, 75, 100} on shape 3 at 4, 16, 32, 64 and 150
-/// keys per entity (§1.9): the partition equals the greedy oracle and the
+/// keys per entity: the partition equals the greedy oracle and the
 /// region reads back. Values: 100 B at `C` = 0 (run values), 1,536 B at
 /// `C` = 1,024 (run values) and 30 B at `C` = 1,024 (inline); `S` = 0 (no
 /// cap) and `(S, R)` = (128, 2). (A guard checks that the data exercise the
@@ -296,10 +293,9 @@ pub fn mutated_sizes(m: &Model, c: &BuilderConfig, drop: usize) -> Vec<usize> {
     out
 }
 
-/// One case per fill share in which that share alone decides a gated close
-/// (§1.9, "one case per fill share, each caught by mutation"): G1's
-/// partition equals the oracle's, and the oracle with that share dropped
-/// differs, so a builder that drops it fails here.
+/// One case per fill share in which that share alone decides a gated close: the
+/// builder's partition equals the oracle's, and the oracle with that share
+/// dropped differs, so a builder that drops it fails here.
 pub fn fill_share_alone(share: usize) {
     let names = ["payload", "run", "n"];
     let cases: Vec<(Model, BuilderConfig, &str)> = match share {
@@ -369,7 +365,7 @@ pub fn small_model(len: usize, n: usize, seed: u64) -> Model {
     m
 }
 
-/// Rule 5 (§1.9): `S` in {0, 128, 4,096} and `R` in {1, 2, 5, 64}; a run
+/// The small-value run cap: `S` in {0, 128, 4,096} and `R` in {1, 2, 5, 64}; a run
 /// that ends exactly at `R` pages; values of `S` and `S + 1` bytes arriving
 /// at the cap; a group that becomes mixed at the cap and runs on to 64
 /// pages. Each partition equals the oracle and reads back.
@@ -384,7 +380,7 @@ pub fn run_cap_partitions() {
             }
         }
     }
-    // With S = 128 and R = 2, 100 B values close at 81 entries (§1.4's model).
+    // With S = 128 and R = 2, 100 B values close at 81 entries.
     let m = small_model(100, 400, 0xCA9);
     let sizes = partition_matches(&m, &cfg(0, 0, 75, 128, 2), "cap: 100 B at (128, 2)");
     assert_eq!(sizes[0], 81, "cap: 100 B at (128, 2): {sizes:?}");

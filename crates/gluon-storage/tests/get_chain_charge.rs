@@ -1,5 +1,4 @@
-//! Slice 024, acceptance 3, and requirement 2: one allocation per cached
-//! block, and an honest charge.
+//! One allocation per cached block, and an honest charge.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, records every allocation it makes (address,
@@ -18,25 +17,21 @@
 //!   the payload, so it is at least the payload's length, and it is within
 //!   [`HEADER_MAX`] bytes above the framed block (the `Arc` header and the
 //!   layout fields).
-//! - **Charge (acceptance 3).** Each fill raises `cache_usage()` by that
+//! - **Charge.** Each fill raises `cache_usage()` by that
 //!   allocation's size plus `ENTRY_OVERHEAD`, and after N fills
 //!   `cache_usage()` is the sum of the N sizes plus N × `ENTRY_OVERHEAD`.
-//! - **One allocation (requirement 2).** A fill retains nothing else,
-//!   except when the cache's own map or ring grows, which happens
-//!   O(log N) times; at most [`allowance`]`(N)` fills may retain more than
-//!   one allocation. Today every fill retains two: the `Arc<DataBlock>`
-//!   header and the block buffer.
-//! - **`ENTRY_OVERHEAD` recomputed (requirement 2).** With the `Arc` header
-//!   and the layout inside the block's allocation, the per-entry overhead
-//!   is the cache's own memory only (ring slot, map bucket). Checked
-//!   against what the cache's structures actually retain after N fills:
-//!   `N × ENTRY_OVERHEAD` is at most twice that. Twice, because the
-//!   overhead is a worst case (a ring with half its slots spare, a map
-//!   just after it doubled).
+//! - **One allocation.** A fill retains nothing else, except when the cache's
+//!   own map or ring grows, which happens O(log N) times; at most
+//!   [`allowance`]`(N)` fills may retain more than one allocation.
+//! - **`ENTRY_OVERHEAD`.** With the `Arc` header and the layout inside the
+//!   block's allocation, the per-entry overhead is the cache's own memory only
+//!   (ring slot, map bucket). Checked against what the cache's structures
+//!   actually retain after N fills: `N × ENTRY_OVERHEAD` is at most twice that.
+//!   Twice, because the overhead is a worst case (a ring with half its slots
+//!   spare, a map just after it doubled).
 //!
 //! The fills run on the test's own thread (`Table`'s read path runs on the
-//! caller's), so nothing else is counted. Readings are listed in the
-//! red-commit report.
+//! caller's), so nothing else is counted.
 
 mod get_chain_util;
 
@@ -320,8 +315,8 @@ fn check(fills: &[FillRec], usage: u64, path_name: &str) {
     );
 }
 
-/// Requirement 2: `ENTRY_OVERHEAD` counts the cache's own memory, not the
-/// `Arc` header the block's allocation now holds. `live` is every tracked
+/// `ENTRY_OVERHEAD` counts the cache's own memory, not the
+/// `Arc` header the block's allocation holds. `live` is every tracked
 /// live byte after the fills; the blocks' allocations are subtracted.
 fn check_overhead(fills: &[FillRec], live: usize, path_name: &str) {
     let blocks: u64 = fills

@@ -1,8 +1,6 @@
-//! Slice 024, acceptance 1: `get`, `get_at`, `multi_get`, `scan` and
-//! `scan_at` checked against a `BTreeMap` model across flushes,
-//! compactions and block-cache eviction churn, with `GLUON_PREFETCH` on and
-//! off and at every SIMD level this CPU has (`scalar` and `neon` on the dev
-//! Mac).
+//! `get`, `get_at`, `multi_get`, `scan` and `scan_at` checked against a
+//! `BTreeMap` model across flushes, compactions and block-cache eviction churn,
+//! with `GLUON_PREFETCH` on and off and at every SIMD level this CPU has.
 //!
 //! - [`diff_in_this_process`] runs the model check under the process's own
 //!   environment, so the gate's `GLUON_SIMD=scalar` run covers it too.
@@ -348,7 +346,7 @@ fn run_seed(seed: u64, ops: usize) {
     );
 }
 
-/// Acceptance 1 under this process's environment.
+/// The differential under this process's environment.
 #[test]
 fn diff_in_this_process() {
     let ops = ops_per_seed();
@@ -357,7 +355,7 @@ fn diff_in_this_process() {
     }
 }
 
-/// Acceptance 1 with `GLUON_PREFETCH` unset, `1` and `0`, at every SIMD
+/// The differential with `GLUON_PREFETCH` unset, `1` and `0`, at every SIMD
 /// level this CPU has, each in its own process.
 #[test]
 fn diff_across_prefetch_and_simd() {

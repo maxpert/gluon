@@ -1,5 +1,5 @@
-//! Slice 040 (G3c), acceptance 4: the block cache holds 4 KiB pages of
-//! table v2, keyed by (table, logical page, class).
+//! The block cache holds 4 KiB pages of table v2, keyed by (table, logical
+//! page, class).
 //!
 //! The fixture is one store on `SimFs` (through `g3c_util::IoFs`, which
 //! counts every file read) holding one L0 table, flushed from 200 keys
@@ -15,7 +15,7 @@
 //!
 //! - **Cold, then warm.** A cold `get` verifies the key page and each run
 //!   page it pages in (`table2::page_checks`, the thread-local count of
-//!   K1/K4 verifications), inserts exactly those pages, and charges one
+//!   page verifications), inserts exactly those pages, and charges one
 //!   page-sized entry each. The same `get` again reads nothing from `Fs`,
 //!   verifies nothing, and changes neither the entries nor the charge;
 //!   except that a large value is read again (it bypasses the cache) and
@@ -23,9 +23,7 @@
 //! - **Charge.** Every entry is charged the same: one page plus
 //!   `cache::ENTRY_OVERHEAD`, plus at most [`HANDLE_SLACK`] bytes for the
 //!   page's shared handle (its reference counts and derived layout); so
-//!   `cache_usage() == cache_entries() × per-entry`. This bound on the
-//!   handle is our reading ("charging stays as today": an entry charges
-//!   its allocation plus the overhead).
+//!   `cache_usage() == cache_entries() × per-entry`.
 //! - **Keys.** Page 0 of two tables are two entries; a key page and a run
 //!   page are two entries.
 //! - **Bounds.** Under a 64 KiB cache, random `get`s of a larger store
@@ -39,11 +37,9 @@
 //!   nothing and verifies nothing.
 //! - **Allocations per cached `get`.** Counted by this binary's global
 //!   allocator: an inline or run hit allocates exactly 1 (the value), a
-//!   cached tombstone 0 (slice 020's bound, kept). The counts are printed
-//!   (`--nocapture`) for the v1 comparison before the v2 check runs.
+//!   cached tombstone 0 (it has no value to return). The counts are printed
+//!   (`--nocapture`).
 //!
-//! Before 040 every test here fails at the v2 check (`assert_store_v2`):
-//! the engine writes table v1.
 
 mod g3c_util;
 

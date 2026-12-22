@@ -1,8 +1,8 @@
-//! Slice 043, acceptance 2 and Contents 3: **after a point miss on a group
-//! with runs, only the key page and the needed run pages are resident,
-//! and the verification count is 1 + the needed run pages.**
+//! **After a point miss on a group with runs, only the key page and the needed
+//! run pages are resident, and the verification count is 1 + the needed run
+//! pages.**
 //!
-//! "Needed" is design 04 §2.4's: for a `get`, the run pages of the value's
+//! "Needed" means: for a `get`, the run pages of the value's
 //! interval (one or two for a 1,500 B value); for a `multi_get`, the pages
 //! of any value of the batch. The needed pages of a key come from the
 //! table itself (`g4_util::Store::needed`: `Table2::get`'s `ValueLoc`).
@@ -20,19 +20,12 @@
 //!   verifies only those. A `multi_get` adds and verifies exactly the
 //!   union of its keys' key pages and needed run pages.
 //!
-//! The slice says a miss "still reads the group in one request" (G5
-//! decides partial reads). How many requests a miss makes is not pinned
-//! here: `main` reads the key page and then each needed run page, which
-//! the slice text does not describe; the reads a test asserts are only
-//! that a repeated `get` reads nothing.
+//! How many requests a miss makes is not pinned here; the reads a test asserts
+//! are only that a repeated `get` reads nothing.
 //!
-//! **On `main` these pass** (guards): the point path reads the key page
-//! alone and then only the run pages the value needs, and verifies and
-//! inserts just those. The slice's evidence ("a miss reads and verifies
-//! the whole group") describes the scan path (`Table2Iter::fill`), not
-//! `get_value`. They pin the rule against a change that reads the whole
-//! group in one request and then admits or verifies pages no operation
-//! asked for.
+//! The tests guard against a change that reads the whole group in one request
+//! and then admits or verifies pages no operation asked for. (The scan path,
+//! `Table2Iter::fill`, does read and verify whole groups.)
 
 mod g3c_util;
 mod g3d_util;

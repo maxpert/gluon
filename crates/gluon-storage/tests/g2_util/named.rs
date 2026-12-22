@@ -1,6 +1,6 @@
-//! The named test bodies of slice 035's page-level canaries (acceptance 5).
-//! `g2_search.rs` runs each as a `#[test]`; `g2_canary.rs` runs it with one
-//! bug planted and requires it to fail.
+//! The named test bodies of the page-level canaries. `g2_search.rs` runs each
+//! as a `#[test]`; `g2_canary.rs` runs it with one bug planted and requires it
+//! to fail.
 //!
 //! | Planted bug (`page::canary::Canary`) | Named test |
 //! |---|---|
@@ -24,7 +24,7 @@ pub fn search_pages(seed: u64) -> Vec<(KeyPageCase, Vec<Vec<u8>>)> {
     out
 }
 
-/// K2 (acceptance 4): at every level, `seek` on every key page of the
+/// Page seek: at every level, `seek` on every key page of the
 /// search corpus equals the oracle's lower bound for keys present, absent,
 /// before the first and after the last, inside tie runs and `SAME_KEY`
 /// runs, on `CONT_PREV` and `CONT_NEXT` pages, at `tie_min_fill` 0, 75 and
@@ -57,8 +57,8 @@ pub fn k2_seek_equals_lower_bound() {
     }
 }
 
-/// K3 (acceptance 4): at every level, `find` and `get` on every key page of
-/// the search corpus equal a linear scan of G1's decoded entries: present
+/// Point search: at every level, `find` and `get` on every key page of
+/// the search corpus equal a linear scan of the decoded entries: present
 /// and absent keys, every version's seq, one below it, 0 and `MAX_SEQ`,
 /// tie runs that cross groups, `SAME_KEY` runs and `CONT` pages.
 pub fn k3_find_and_get_equal_linear_scan() {

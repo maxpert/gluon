@@ -1,7 +1,6 @@
-//! Slice 024, acceptance 2: the block cache is keyed by `(table number,
-//! block index)`, the index taken from the fence position, so a cache hit
-//! reads no block handle from the table's index; the handle is read only on
-//! a miss (requirement 1).
+//! The block cache is keyed by `(table number, block index)`, the index taken
+//! from the fence position, so a cache hit reads no block handle from the
+//! table's index; the handle is read only on a miss.
 //!
 //! - **No handle read on a hit.** `testing::debug_handle_reads` is a
 //!   debug-only thread-local count of data-block handle reads, the pattern
@@ -10,9 +9,8 @@
 //!   release builds it is `None` and these tests check only results and
 //!   `Fs` reads.
 //! - **Scans** over cached blocks are checked separately
-//!   ([`scan_hits_read_no_handle`]): the spec's "a hit makes no read of the
-//!   index's handle arrays" is read as covering every cache probe, the
-//!   iterator's included (see the red-commit report).
+//!   ([`scan_hits_read_no_handle`]): a hit reads no handle on any cache probe,
+//!   the iterator's included.
 //! - **Two tables never collide.** Six L0 tables hold the same keys with
 //!   values of the same length, so their blocks sit at the same indices
 //!   and offsets; snapshots between the flushes make one key's read visit
@@ -276,8 +274,7 @@ fn db_hits_read_no_handle() {
 }
 
 /// Scans and table iterators over cached blocks read no handle: the
-/// iterator probes the cache by block index as a point read does. (A
-/// reading of the spec; see the module notes.)
+/// iterator probes the cache by block index as a point read does.
 #[test]
 fn scan_hits_read_no_handle() {
     const N: u32 = 1500;
@@ -369,10 +366,9 @@ fn tables_never_collide_in_the_shared_cache() {
             ROUNDS as usize,
             "{ctx0}: premise: one table per round"
         );
-        // Slice 040 re-baseline (format-neutral): the tables hold entries
-        // of the same sizes in the same order, so equal file lengths mean
-        // the same layout (v1 blocks or v2 pages), and several 4 KiB pages
-        // mean several cache keys per table.
+        // The tables hold entries of the same sizes in the same order, so equal
+        // file lengths mean the same layout, and several 4 KiB pages mean
+        // several cache keys per table.
         let layout: Vec<u64> = paths
             .iter()
             .map(|p| cfs.inner.open(p).unwrap().len())

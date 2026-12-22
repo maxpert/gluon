@@ -1,5 +1,4 @@
-//! Slice 041, acceptance 4: the memory of concurrent short scans is
-//! bounded.
+//! The memory of concurrent short scans is bounded.
 //!
 //! Eight threads run YCSB-E-shaped scans (`Db::scan(random key, None,
 //! 100)`) concurrently on one store with a small block cache. A counting
@@ -32,38 +31,18 @@
 //! from keys drawn by its own `SimRng`. Cache `GLUON_G3D_MEM_CACHE_KIB`
 //! (default 2,048), threads `GLUON_G3D_MEM_THREADS` (default 8). The file
 //! system is `GLUON_G3D_MEM_FS`: `sim` (`SimFs`), `std` (`StdFs`) or
-//! `uncached` (`StdFs::uncached`, as the head-to-head ran; the default),
+//! `uncached` (`StdFs::uncached`, direct I/O; the default),
 //! in a directory under the temp dir, removed at the end.
 //!
-//! The evidence: YCSB E at 8
-//! readers peaked at 7,518 MiB RSS (3,566 MiB physical footprint) against
-//! a 256 MiB budget, and at 32–34 MiB at 1 and 4 readers.
+//! Process RSS is not asserted. On macOS the allocator keeps freed large
+//! blocks, so RSS can grow far past the live heap when many threads allocate
+//! and free buffers of 64 KiB or more. `MallocSpaceEfficient=1` keeps RSS at
+//! its base, which shows that the memory is the allocator's and not live heap.
 //!
-//! **This test passes on `main`: the live heap does not blow up.** Measured
-//! on an Apple M-series, 6 performance and 6 efficiency
-//! cores; RSS and footprint from `/usr/bin/time -l` on this binary):
+//! # Allocations of a scan
 //!
-//! - live heap above the base: 4.2 MiB at 8 threads (bound 5.5 MiB), 3.1
-//!   MiB at 4, 5.4 MiB at 12; the same at 1,500 and 6,000 scans per
-//!   thread; at the head-to-head's scale (1M keys, 8 MiB cache, 5,000
-//!   scans per thread) 10.2 MiB (bound 11.5 MiB);
-//! - but process RSS does blow up, past 6 threads only: 48 MiB at 4 to 6
-//!   threads, 113–505 MiB at 7 and 8 (`uncached`), 1.3–3.8 GiB at 8 on
-//!   `sim` (growing with the scan count), 2.4 GiB at the head-to-head's
-//!   scale;
-//! - `MallocLargeCache=0` keeps the footprint at its base (40 MB) and
-//!   `MallocSpaceEfficient=1` keeps both RSS and footprint there: the
-//!   memory is the macOS allocator's, holding freed large blocks, not live
-//!   heap;
-//! - `main` allocates 566 KiB per short scan, 0.93 allocations of 64 KiB
-//!   or more (the 256 KiB read-ahead buffer, fresh per iterator), printed
-//!   below with `--nocapture`.
-//!
-//! # What the fix must change (ruling on item 4)
-//!
-//! The cause is the allocator keeping freed blocks, driven by a fresh
-//! 256 KiB read-ahead buffer per iterator; process RSS is not asserted (it
-//! depends on the allocator). So the same counting allocator also counts,
+//! The way to keep the allocator from holding blocks is to not allocate large
+//! ones per scan. So the same counting allocator also counts,
 //! per thread, the bytes each allocation asks for (an `alloc` its size, a
 //! `realloc` its growth) and the allocations of 64 KiB or more (fresh ones
 //! and `realloc`s to that size apart), and a wrapper `Fs` ([`TlFs`]) counts,
@@ -85,25 +64,16 @@
 //!   one cached `CachedPage` allocation (`cache::PAGE_CHARGE`); the
 //!   result: the returned pairs' buffers and the result `Vec`, counted
 //!   exactly; `SCAN_FIXED` (24 KiB): the iterators' own buffers and the
-//!   merge. (Our reading of the ruling's "pages read × 4 KiB + 16 KiB":
-//!   the copy each verified page makes into the cache, and the result the
-//!   caller receives, are counted apart. Measured on `main`, what is left
-//!   after the reads, the verified pages and the result is 11.2 KiB for
-//!   the worst scan at 1 thread (one 64-page read) and 16.7 KiB for the
-//!   worst at 8 threads (two reads, 67 pages, likely a scan crossing a
-//!   table's end); with 16 KiB that one scan failed the byte bound on
-//!   `main`, so the allowance is 24 KiB.)
+//!   merge (the most measured was 16.7 KiB).
 //! - **(b) long scans**
 //!   ([`a_full_scan_makes_a_bounded_number_of_large_allocations`]): a full
 //!   `scan(b"", None, usize::MAX)` of a one-table store, after a warm-up
 //!   full scan, makes at most [`LONG_SCAN_BIG`] fresh allocations of 64
 //!   KiB or more, at 50,000 and at 200,000 keys, and no more at the larger
 //!   size than at the smaller. (The result `Vec`'s own growth is a
-//!   `realloc`, counted apart and only printed.) **This passes on
-//!   `main`**: 2 fresh large allocations at both sizes, because a table
-//!   iterator passes its span buffer back as the spare for its next read.
-//!   It guards the fix: adaptive read sizes must not allocate a buffer per
-//!   read or per span.
+//!   `realloc`, counted apart and only printed.) A table iterator passes its
+//!   span buffer back as the spare for its next read, so adaptive read sizes
+//!   must not allocate a buffer per read or per span.
 //!
 //! The tests of this file run one at a time ([`SERIAL`]): the live-heap
 //! test reads process-wide counters.

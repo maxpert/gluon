@@ -1,30 +1,30 @@
-//! Shared support for slice 035's page-level tests (`tests/g2_*.rs`). It
-//! builds on G1's test support (`tests/g1_util`, included by each test
-//! file as `mod g1_util;`, unchanged): the model, the key shapes, the spec
-//! oracle for the bytes (`oracle_region`) and the page encoder.
+//! Shared support for the page-level tests `tests/g2_*.rs`. It builds on
+//! `tests/g1_util` (included by each test file as `mod g1_util;`): the model,
+//! the key shapes, the test oracle for the bytes (`oracle_region`) and the page
+//! encoder.
 //!
-//! # The API under test (slice 035; `gluon_storage::page`)
+//! # The API under test (`gluon_storage::page`)
 //!
 //! ```text
 //! GroupBuilder::with_kernels(BuilderConfig, ObjectIdentity, &'static Kernels)
 //!     -> Result<GroupBuilder>                 the builder at one SIMD level
 //! validate_key_page(&page, page_no, &TableContext, &'static Kernels) -> Result<()>
-//!                                             K4 at page level: G1's verdict
+//!                                             full validation: parse_key_page's verdict
 //! KeyPageView::parse_with_kernels(&page, page_no, &TableContext, &'static Kernels)
 //!     -> Result<KeyPageView>                  the in-place reader
 //! KeyPageView: len, page_no, flags, run_pages, run_len, all_run,
 //!     entry(i) -> PageEntry, value(i) -> ValueLoc,
-//!     seek(key) -> usize                      K2: first entry with key >= needle
-//!     find(key) -> Option<usize>              K3: first entry with key == needle
-//!     get(key, snapshot) -> Option<usize>     K3: first entry with key == needle, seq <= snapshot
-//!     wanted_pages(&[u64; 4]) -> u64          K15 over the page's rend
-//!     verify_run_page(j, &run_page) -> Result<()>   K1 at 4,096 bytes
+//!     seek(key) -> usize                      first entry with key >= needle
+//!     find(key) -> Option<usize>              first entry with key == needle
+//!     get(key, snapshot) -> Option<usize>     first entry with key == needle, seq <= snapshot
+//!     wanted_pages(&[u64; 4]) -> u64          run pages the selected entries need
+//!     verify_run_page(j, &run_page) -> Result<()>   checksum of 4,096 bytes
 //! page::canary::Canary::{K2NoTieSearch, K3StopAtGroupEnd} (only under --cfg gluon_canary)
 //! ```
 //!
-//! The oracle for every page-level answer is G1's scalar parser,
-//! `parse_key_page`, and its decoded entries: a linear scan over them for
-//! K2, K3 and K15.
+//! The oracle for every page-level answer is the scalar parser `parse_key_page`
+//! and its decoded entries: a linear scan over them for the searches and the
+//! wanted pages.
 //!
 //! Seeds: `GLUON_G2_SEED` replays one seed; otherwise `0..GLUON_G2_SEEDS`
 //! (default per test). Every failure names its seed, case and level.
@@ -66,8 +66,8 @@ pub fn g2_seeds(default: u64) -> Vec<u64> {
     (0..env_count("GLUON_G2_SEEDS", default)).collect()
 }
 
-/// Runs `f`, turning a panic into an error message (so a red
-/// `unimplemented!()` or a kernel panic is reported with its context).
+/// Runs `f`, turning a panic into an error message (so a kernel panic is
+/// reported with its context).
 pub fn no_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).map_err(|e| panic_text(e.as_ref()))
 }
@@ -127,7 +127,7 @@ pub fn key_page_cases(name: &str, r: &GroupRegion, c: &BuilderConfig) -> Vec<Key
 
 // ───────────────────────────── corpora ─────────────────────────────
 
-/// D03 §1.8's edge keys (as G1's differential has them): empty, `FF` bytes
+/// Edge keys (as in `g1_differential.rs`): empty, `FF` bytes
 /// of many lengths up to 1,024, zero bytes, shared prefixes, keys of 1 to 6
 /// bytes (every head count).
 pub fn edge_keys() -> Vec<Vec<u8>> {
@@ -171,7 +171,7 @@ pub fn edge_keys() -> Vec<Vec<u8>> {
     ks
 }
 
-/// §1.9's lengths for `C`.
+/// The edge lengths for `C`.
 pub fn edge_lengths(c: usize) -> Vec<usize> {
     let mut v = vec![0, 1, c, c + 1, 2048, 2049, 4095, 4096, 4097, 65_536, 65_537];
     v.sort();
@@ -180,7 +180,8 @@ pub fn edge_lengths(c: usize) -> Vec<usize> {
 }
 
 /// Edge keys, each with a newest version and an older one of edge lengths,
-/// and now and then a tombstone between (G1's `differential_edge_keys`).
+/// and now and then a tombstone between (as `differential_edge_keys` in
+/// `g1_differential.rs`).
 pub fn edge_model(c: usize, o: usize) -> Model {
     let keys = edge_keys();
     let lens = edge_lengths(c);
@@ -267,11 +268,11 @@ pub fn run_edge_models() -> Vec<(String, Model)> {
     ]
 }
 
-/// The search corpus of acceptance 4: shape 3 at 16, 32 and 64 keys per
-/// entity at `tie_min_fill` 0, 75 and 100 (`C` = 0); 300 versions of one
-/// key (`SAME_KEY` runs, `CONT_PREV` and `CONT_NEXT` pages) at several
-/// `(C, O)`; a 100-entry tie run; a full page of 256; edge keys; random
-/// models of each shape; run edges. Each as `(name, model, config)`.
+/// The search corpus: shape 3 at 16, 32 and 64 keys per entity at
+/// `tie_min_fill` 0, 75 and 100 (`C` = 0); 300 versions of one key (`SAME_KEY`
+/// runs, `CONT_PREV` and `CONT_NEXT` pages) at several `(C, O)`; a 100-entry
+/// tie run; a full page of 256; edge keys; random models of each shape; run
+/// edges. Each as `(name, model, config)`.
 pub fn search_corpus(seed: u64) -> Vec<(String, Model, BuilderConfig)> {
     let mut out = Vec::new();
     for per in [16u64, 32, 64] {
@@ -317,10 +318,10 @@ pub fn search_corpus(seed: u64) -> Vec<(String, Model, BuilderConfig)> {
     out
 }
 
-/// G1's decoded entries of a key page: the oracle.
+/// The entries `parse_key_page` decodes from a key page: the oracle.
 pub fn decoded(c: &KeyPageCase) -> KeyPage {
     parse_key_page(&c.page, c.page_no, &c.ctx)
-        .unwrap_or_else(|e| panic!("{}: G1 rejects a built page: {e}", c.name))
+        .unwrap_or_else(|e| panic!("{}: parse_key_page rejects a built page: {e}", c.name))
 }
 
 /// The in-place view of a built page at level `k` (which must accept it).
@@ -391,24 +392,24 @@ pub fn probes(entries: &[PageEntry], others: &[Vec<u8>], rng: &mut SimRng) -> Ve
     out
 }
 
-/// The oracle's K2: the first entry whose user key is `>= key`.
+/// The oracle's seek: the first entry whose user key is `>= key`.
 pub fn o_seek(es: &[PageEntry], key: &[u8]) -> usize {
     es.iter()
         .position(|e| e.key.as_slice() >= key)
         .unwrap_or(es.len())
 }
 
-/// The oracle's K3: the first entry whose user key equals `key`.
+/// The oracle's point search: the first entry whose user key equals `key`.
 pub fn o_find(es: &[PageEntry], key: &[u8]) -> Option<usize> {
     es.iter().position(|e| e.key == key)
 }
 
-/// The oracle's K3 at a snapshot.
+/// The oracle's point search at a snapshot.
 pub fn o_get(es: &[PageEntry], key: &[u8], snap: Seq) -> Option<usize> {
     es.iter().position(|e| e.key == key && e.seq <= snap)
 }
 
-/// The oracle's K15 over decoded entries: each selected `RunValue`'s pages.
+/// The oracle's wanted pages over decoded entries: each selected `RunValue`'s pages.
 pub fn o_wanted(es: &[PageEntry], select: &[u64; 4]) -> u64 {
     let mut w = 0u64;
     for (i, e) in es.iter().enumerate() {
@@ -425,7 +426,7 @@ pub fn o_wanted(es: &[PageEntry], select: &[u64; 4]) -> u64 {
 }
 
 /// Length of the longest run of equal stored heads in a page: the tie runs
-/// K2 and K3 must cross.
+/// the seek and the point search must cross.
 pub fn longest_head_tie(page: &PageBuf) -> usize {
     let h = hdr(page);
     let head = |i: usize| {

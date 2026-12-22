@@ -1,7 +1,6 @@
-//! The bodies of the tests that slice 038's canaries name (acceptance 6).
-//! Each is a plain function that panics on failure; the test files call it
-//! from a `#[test]`, and `g3a_canary.rs` calls it with each planted bug and
-//! requires it to fail.
+//! The bodies of the tests that the canaries name. Each is a plain function
+//! that panics on failure; the test files call it from a `#[test]`, and
+//! `g3a_canary.rs` calls it with each planted bug and requires it to fail.
 //!
 //! | Planted bug (`page::canary::Canary`) | Named test |
 //! |---|---|
@@ -16,9 +15,8 @@ use super::*;
 /// 2,000 versions of one key between keys of 3 versions, at `C` = 0 and
 /// 512: the key spans many key pages, each linked by `CONT_NEXT` and
 /// `CONT_PREV`. Through the iterator and through `get` at snapshots inside
-/// the run of versions, the table equals the model (design 03 §1.8: "a
-/// builder that forgets `CONT_NEXT` must fail the table-iterator
-/// differential test").
+/// the run of versions, the table equals the model. A builder that forgets
+/// `CONT_NEXT` must fail this test.
 pub fn many_versions_iterator_differential() {
     let mut rng = SimRng::new(0x2000);
     let mut m = Model::default();
@@ -96,11 +94,11 @@ pub fn deep_index_table() -> (RefTable, usize) {
     (t, j)
 }
 
-/// Design 03 §1.6 and §1.8: an index page whose `aux` names itself. Its
-/// children `[P, P + n)` lie inside the index region, so only the level
-/// check (a child of a level 1 page has `ilevel` 0) stops descent from
-/// visiting `P` again. Descent must return `Corruption` after at most
-/// `index_levels` fetches; the fetcher panics after 64 (a loop).
+/// An index page whose `aux` names itself. Its children `[P, P + n)` lie inside
+/// the index region, so only the level check (a child of a level 1 page has
+/// `ilevel` 0) stops descent from visiting `P` again. Descent must return
+/// `Corruption` after at most `index_levels` fetches; the fetcher panics after
+/// 64 (a loop).
 pub fn descent_rejects_a_self_naming_index_page() {
     let (mut t, j) = deep_index_table();
     t.levels[1][j].aux = t.levels[1][j].page_no;
@@ -179,8 +177,8 @@ pub fn runs_table() -> (Model, RefTable, usize) {
     (m, t, i)
 }
 
-/// Design 04 §1.8 "Group position" and §1.9's canary "a reader that takes
-/// `run_pages` from the index and not the header": level 0 gives child `i`
+/// A key page's header must agree with the index entry that names it: a reader
+/// must not take `run_pages` from the index alone. Level 0 gives child `i`
 /// one run page more and child `i + 1` one less, so the tiling still ends
 /// at `group_pages` and open accepts the table. A `get` of child `i`'s keys
 /// reads the right key page, whose header disagrees with the index's

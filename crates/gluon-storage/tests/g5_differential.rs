@@ -1,5 +1,5 @@
-//! Slice 044a, acceptance 2 (`get` and `get_at`): **differentials against
-//! the model, at `g` = 0, 1 and 4.**
+//! `get` and `get_at`: **differentials against the model, at `g` = 0, 1 and
+//! 4.**
 //!
 //! - `table_gets_follow_the_model_and_the_rule_on_random_tables`: random
 //!   tables (`g5_util::random_fixture`: random `C`, `O`, `S`, `R`; keys of

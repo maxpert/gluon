@@ -1,11 +1,10 @@
-//! Slice 034 (G1), acceptance 1: the `GB2` group builder and parser against
-//! a `BTreeMap` model (design 04 §1.9 "Differential"), and the builder's
-//! input rules (§1.1, §1.4).
+//! The `GB2` group builder and parser against a `BTreeMap` model, and the
+//! builder's input rules.
 //!
 //! # The API these tests call (`gluon_storage::page`)
 //!
-//! Designed from design 04 §1 and the lab oracle (`gluon-lab/src/groups`),
-//! mirroring the lab where it fits:
+//! The names follow the reference implementation in `gluon-lab/src/groups`
+//! where they fit:
 //!
 //! ```text
 //! BuilderConfig { inline_max (C), old_inline_max (O), tie_min_fill,
@@ -30,10 +29,10 @@
 //! page::canary (only under --cfg gluon_canary): plant(Some(Canary::..)), planted()
 //! ```
 //!
-//! The walk in `g1_util/walk.rs` composes these into a table reader shaped
-//! like the lab's `Reader`. Every build is also compared byte for byte with
-//! the spec oracle in `g1_util` (`oracle_region`), which applies all five
-//! close rules of §1.4.
+//! The walk in `g1_util/walk.rs` composes these into a table reader shaped like
+//! the lab crate's `Reader`. Every build is also compared byte for byte with
+//! the test oracle in `g1_util` (`oracle_region`), which applies all five close
+//! rules (listed in `g1_close.rs`).
 //!
 //! Seeds: `GLUON_G1_SEEDS` (default 3) or `GLUON_G1_SEED` to replay one.
 
@@ -45,8 +44,7 @@ use g1_util::*;
 /// A bad `add`: key, seq, kind, value, and what is wrong with it.
 type BadEntry<'a> = (&'a [u8], Seq, Kind, &'a [u8], &'static str);
 
-/// The `(C, O)` grid of the slice: `C` in {0, 1, 512, 1,024, 2,048} and `O`
-/// in {0, `C`}.
+/// The `(C, O)` grid: `C` in {0, 1, 512, 1,024, 2,048} and `O` in {0, `C`}.
 fn grid() -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for c in [0usize, 1, 512, 1024, 2048] {
@@ -81,7 +79,7 @@ fn defaults_are_the_decided_writer_numbers() {
             d.run_cap_pages
         ),
         (512, 0, 75, 128, 2),
-        "defaults: C = 512 (decision \"Inline cutoff default 512 B\"), O = 0, tie 75, S = 128, R = 2"
+        "defaults: C = 512, O = 0, tie 75, S = 128, R = 2"
     );
     assert_eq!(BuilderConfig::DEFAULT_INLINE_MAX, 512);
     assert_eq!(BuilderConfig::DEFAULT_OLD_INLINE_MAX, 0);
@@ -168,7 +166,7 @@ fn cutoffs_range_and_class_table() {
                 assert_eq!(
                     got,
                     class(c, o, Kind::Value, len, same),
-                    "(C, O) = ({c}, {o}): class of {len} B, same_key {same} (§1.1)"
+                    "(C, O) = ({c}, {o}): class of {len} B, same_key {same}"
                 );
             }
         }
@@ -182,7 +180,7 @@ fn cutoffs_range_and_class_table() {
 
 #[test]
 fn object_seed_is_design_03s() {
-    assert_eq!(ID.seed(), seed_of(&ID), "object seed (design 03 §1.2)");
+    assert_eq!(ID.seed(), seed_of(&ID), "object seed");
     let zero = ObjectIdentity {
         store_uuid: [0; 16],
         origin_shard: 0,
@@ -257,7 +255,7 @@ fn bad_input_is_invalid_argument_and_leaves_the_builder_unchanged() {
 
 #[test]
 fn any_single_entry_fits_a_fresh_group() {
-    // §1.4: inline up to 3,344 B of page, run up to 16 run pages, large.
+    // Inline up to 3,344 B of page, run up to 16 run pages, large.
     let key = vec![0xFFu8; 1024];
     let mut rng = SimRng::new(3);
     for (c, len, kind) in [
@@ -348,7 +346,7 @@ fn differential_random_writer_numbers() {
     }
 }
 
-/// D03 §1.8's edge keys: empty, `FF` bytes of many lengths up to 1,024,
+/// Edge keys: empty, `FF` bytes of many lengths up to 1,024,
 /// zero bytes, shared prefixes, keys of 1 to 6 bytes (every head-count).
 fn edge_keys() -> Vec<Vec<u8>> {
     let mut ks: Vec<Vec<u8>> = vec![
@@ -391,7 +389,7 @@ fn edge_keys() -> Vec<Vec<u8>> {
     ks
 }
 
-/// §1.9's lengths for `C`: 0, 1, `C`, `C + 1`, 2,048, 2,049, 4,095, 4,096,
+/// The edge lengths for `C`: 0, 1, `C`, `C + 1`, 2,048, 2,049, 4,095, 4,096,
 /// 4,097, 65,536 and 65,537.
 fn edge_lengths(c: usize) -> Vec<usize> {
     let mut v = vec![0, 1, c, c + 1, 2048, 2049, 4095, 4096, 4097, 65_536, 65_537];
@@ -410,7 +408,7 @@ fn differential_edge_keys_and_lengths() {
         let mut seq = 1_000;
         for (i, k) in keys.iter().enumerate() {
             // A newest version and an older one, each of an edge length, so
-            // both columns of §1.1's table are exercised; now and then a
+            // both inline limits, `C` and `O`, are exercised; now and then a
             // tombstone in between.
             let newest = lens[i % lens.len()];
             let older = lens[(i * 7 + 3) % lens.len()];
@@ -476,7 +474,7 @@ fn differential_300_versions_of_one_key_across_groups() {
         assert_eq!(
             partition_of(&r),
             oracle_sizes(&m, &co),
-            "{ctx}: partition against the §1.4 oracle"
+            "{ctx}: partition against the oracle"
         );
         assert!(
             r.key_pages >= min_pages,
@@ -517,8 +515,8 @@ fn differential_group_of_exactly_64_run_pages() {
     let mut rng = SimRng::new(64);
     for c in [0usize, 512] {
         // The trailing value is `C + 1` bytes, a run value at every tested
-        // `C` (§1.1), so only the 64-page cap (§1.4 rule 4) closes the
-        // first group: 4 x 65,536 B is exactly 64 run pages.
+        // `C`, so only the 64-page cap closes the first group: 4 x 65,536 B is
+        // exactly 64 run pages.
         let m = lens_model(&[65_536, 65_536, 65_536, 65_536, c + 1], 64);
         let co = cfg_co(c, 0);
         let ctx = format!("4 x 65,536 B then {} B (C = {c})", c + 1);
@@ -605,7 +603,7 @@ fn kinds_agree_with_lengths() {
 #[test]
 fn empty_values_are_inline_and_all_plain_only_for_plain_pages() {
     // At C = 0 only a page of empty values with 4 valid head bytes has
-    // ALL_PLAIN (§1.3).
+    // ALL_PLAIN.
     let mut m = Model::default();
     for i in 0..20u32 {
         m.put(format!("{i:02}-plain-key").as_bytes(), 9, Kind::Value, &[]);
@@ -633,7 +631,7 @@ fn empty_values_are_inline_and_all_plain_only_for_plain_pages() {
 
 #[test]
 fn all_plain_with_exactly_4_key_bytes_past_cp() {
-    // §1.3: ALL_PLAIN means every entry is an inline Value with 4 valid
+    // ALL_PLAIN means every entry is an inline Value with 4 valid
     // head bytes. "k0000" and "k1111" share cp_len 1, so each key has
     // exactly 4 bytes past the prefix (all head bytes, no suffix): the
     // flag is set. With "k000" (3 bytes past the prefix) it is not.

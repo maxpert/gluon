@@ -1,9 +1,8 @@
-//! Slice 034 (G1), acceptance 5: the page-level canaries of design 04
-//! §1.9. Each planted bug must make its named test fail.
+//! Page-level canaries: each planted bug must make its named test fail.
 //!
-//! Compiled only with the cfg `gluon_canary`, which the implementer wires
-//! into `page.rs` (`page::canary::{Canary, plant}`; a planted bug applies to
-//! the planting thread only):
+//! Compiled only with the cfg `gluon_canary`, which adds
+//! `page::canary::{Canary, plant}` to `page.rs` (a planted bug applies to the
+//! planting thread only):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -11,8 +10,8 @@
 //! ```
 //!
 //! For each canary the named test runs twice on this thread: with nothing
-//! planted it must pass (so a red build fails here too), and with the bug
-//! planted it must fail (panic).
+//! planted it must pass (so a build that is already broken fails here too), and
+//! with the bug planted it must fail (panic).
 //!
 //! | Planted bug | Named test |
 //! |---|---|
@@ -24,11 +23,10 @@
 //! | A builder that drops one of the three fill shares | `g1_close::fill_share_{payload,run,n}_alone_decides` |
 //! | A builder that applies rule 5 to a mixed group, or ignores it | `g1_close::run_cap_partitions` |
 //!
-//! Not page-level, so not here: "a reader that does not check the frame
-//! class" (the forged-page test at the cache level is G4's; at page level
-//! the walk's frame class is test code, see `g1_hostile`'s
-//! `a_run_page_is_never_parsed_as_a_key_page`), and "a passthrough that
-//! copies a group with `HAS_LARGE`" (G7).
+//! Not page-level, so not here: a reader that does not check the frame class
+//! (at page level the walk's frame class is test code, see `g1_hostile`'s
+//! `a_run_page_is_never_parsed_as_a_key_page`), and a passthrough that copies a
+//! group with `HAS_LARGE`.
 
 #![cfg(gluon_canary)]
 

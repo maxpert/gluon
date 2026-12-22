@@ -1,5 +1,5 @@
-//! Slice 047, acceptance 1 (**unchanged results**) and 8 (**unchanged**:
-//! the cache's page count at 8 MiB, scans and `multi_get`).
+//! **Results of the get path** against a model, and the cache's page count at 8
+//! MiB.
 //!
 //! - **Engine** ([`db_matches_the_model`]): `get`, `get_at`, `multi_get`
 //!   and a full scan against a model, with the cache off, at 8 pages and
@@ -9,13 +9,8 @@
 //!   values. Seeds: `GLUON_GETPATH_SEEDS` (default 2).
 //! - **Cache size** ([`an_8_mib_cache_holds_at_least_1936_pages`]).
 //!
-//! Scans and `multi_get` are checked for their results here; their read
-//! counts are pinned by the existing `g5_counts` and `scan_merge_*`
-//! targets, which this slice keeps green.
-//!
-//! Both pass before the slice (they pin today's answers). The table-level
-//! test of the fused find (F) and the stitch (S) went with those items,
-//! which slice 047 dropped.
+//! Scans and `multi_get` are checked for their results here; their read counts
+//! are pinned by `g5_counts` and `scan_merge_*`.
 //!
 //! Run: `cargo test -p gluon-storage --release --test getpath_differential`.
 
@@ -37,9 +32,9 @@ fn db_matches_the_model() {
     }
 }
 
-/// Acceptance 8: an 8 MiB cache holds at least 1,936 pages, by its
-/// charge and in the engine (one key of every group of a store of more
-/// than 2,400 key pages read once through it).
+/// An 8 MiB cache holds at least 1,936 pages, by its charge and in the engine
+/// (one key of every group of a store of more than 2,400 key pages read once
+/// through it).
 #[test]
 fn an_8_mib_cache_holds_at_least_1936_pages() {
     let cache = 8u64 << 20;

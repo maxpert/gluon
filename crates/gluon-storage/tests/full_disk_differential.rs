@@ -1,11 +1,10 @@
-//! Slice 032, red test 5: the read-only differential. For every crash image
-//! of a workload shaped as `crash.rs`'s (the same options, key universe and
-//! op mix: puts, deletes and batches, synced or not, flushes and
-//! compactions; a power cut at a random op or none; a power loss, a
-//! process crash, or both; opens cut at random and crashed again), a
-//! read-only open of a fork of the image must show exactly the key/value
-//! set a read-write open of another fork shows, and must perform zero
-//! mutating ops (open, reads and close). If the read-write open fails, the
+//! The read-only differential. For every crash image of a workload shaped as
+//! `crash.rs`'s (the same options, key universe and op mix: puts, deletes and
+//! batches, synced or not, flushes and compactions; a power cut at a random op
+//! or none; a power loss, a process crash, or both; opens cut at random and
+//! crashed again), a read-only open of a fork of the image must show exactly
+//! the key/value set a read-write open of another fork shows, and must perform
+//! zero mutating ops (open, reads and close). If the read-write open fails, the
 //! read-only one must fail too, and the reverse.
 //!
 //! The generator is a copy of `crash.rs`'s rather than a shared module, so
@@ -236,7 +235,7 @@ fn run_seed(seed: u64, knobs: &Knobs) -> u64 {
     images
 }
 
-/// Red test 5.
+/// A read-only open shows what a read-write open shows, and writes nothing.
 #[test]
 fn read_only_open_matches_read_write_on_every_crash_image() {
     let knobs = Knobs::from_env();

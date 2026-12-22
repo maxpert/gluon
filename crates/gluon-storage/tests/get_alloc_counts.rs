@@ -1,12 +1,11 @@
-//! Slice 020 (point reads without per-call allocations), acceptance 1 and
-//! 4: allocation counts of `Db::get`, `Db::get_at` and `Db::multi_get`.
+//! Allocation counts of `Db::get`, `Db::get_at` and `Db::multi_get`.
 //!
 //! This binary installs a global allocator that forwards to `System` and
 //! counts the allocations (`alloc`, `alloc_zeroed` and `realloc`) made by
 //! the thread that armed it, logging each one's size. Tests run on their
 //! own threads, so background work and other tests never count.
 //!
-//! # Bounds (requirement 2)
+//! # Bounds
 //!
 //! - A hit allocates exactly 1: the returned value. Every value in these
 //!   tests is non-empty and of a length no other allocation has
@@ -15,11 +14,10 @@
 //! - A read that misses the block cache may also allocate, per block it
 //!   reads, the block buffer and the cache entry: at most
 //!   [`BLOCK_ALLOCS`] = 2. The uncached tests check that the read missed by
-//!   counting `Fs` reads (slice 040 re-baseline; it was the one allocation
-//!   of block size).
+//!   counting `Fs` reads.
 //! - `multi_get` of k keys allocates its result `Vec`, one value per hit,
 //!   and at most [`MULTI_GET_SCRATCH`] more, for every k and any number of
-//!   tables (requirement 3, "O(1) per call").
+//!   tables (O(1) per call).
 //!
 //! # Warm-up (steady state)
 //!
@@ -38,7 +36,7 @@
 //! measured key's block was evicted; the log checks that a block buffer
 //! was allocated.
 //!
-//! # Readings the spec left open (see the red-commit report)
+//! # Notes on the bounds
 //!
 //! - `Db::get_at` is held to the same bounds as `Db::get`: it is the same
 //!   lookup at a snapshot's seq.
@@ -48,7 +46,7 @@
 //! - A store with the block cache off allocates at most the buffer and one
 //!   more per block read, as with the cache on.
 //!
-//! # Microbenchmark (acceptance 4)
+//! # Microbenchmark
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test get_alloc_counts -- --ignored --nocapture
@@ -57,8 +55,8 @@
 //!
 //! `get_cached_ns_and_allocs_per_op` reports ns/op and allocations/op of
 //! cached `Db::get` hits and misses at 1M keys (`GLUON_GET_BENCH_KEYS`). It
-//! uses only the `Db` API, so the same test gives the "before" figure on
-//! the parent commit.
+//! uses only the `Db` API, so the same test also runs on an older commit, for a
+//! comparison.
 
 mod g3c_util;
 
@@ -174,10 +172,9 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 /// Value length of the cached fixtures; odd, so no buffer of `u64`s or
 /// pointers, nor any block buffer, has it.
 const VLEN: usize = 99;
-/// Value length of the uncached fixture: about 7 entries per 4 KiB block or
-/// key page. Slice 040 re-baseline: 501 (was 1,001), so the value is inline
-/// at the default `C` = 512 and an uncached `get` reads one page (a run
-/// value would read its run pages too); still odd, so no other allocation
+/// Value length of the uncached fixture: about 7 entries per 4 KiB key page.
+/// The value is inline at the default `C` = 512, so an uncached `get` reads one
+/// page (a run value would read its run pages too); odd, so no other allocation
 /// has its length.
 const VLEN_BIG: usize = 501;
 /// Allocations a read that misses the block cache may add per block: the
@@ -216,8 +213,7 @@ fn opts() -> Options {
 
 struct Store {
     fs: Arc<dyn Fs>,
-    /// Counts every table read (slice 040 re-baseline: a read, not a
-    /// buffer size, tells a cache miss).
+    /// Counts every table read (a read, not a buffer size, tells a cache miss).
     io: g3c_util::IoFs,
     db: Db,
 }
@@ -244,8 +240,8 @@ impl Store {
         }
     }
 
-    /// Every live table of the store, opened on its own (no cache). Slice 040
-    /// re-baseline: as a table v2, under its manifest identity.
+    /// Every live table of the store, opened on its own (no cache) under its
+    /// manifest identity.
     fn tables(&self) -> Vec<Arc<Table2>> {
         g3c_util::assert_store_v2(&self.fs, "tables")
             .into_iter()
@@ -613,9 +609,8 @@ impl Uncached {
 
 /// The block part of an uncached read: everything but `values` value
 /// allocations of `vlen` bytes. Checks that the read made exactly one table
-/// read (`reads`), i.e. that it did miss the cache. Slice 040 re-baseline:
-/// the premise counts `Fs` reads, not allocations of block size, which
-/// depend on how a format reads its pages.
+/// read (`reads`), i.e. that it did miss the cache. `Fs` reads are counted, not
+/// allocations of block size, which depend on how a format reads its pages.
 fn block_part(case: &str, a: &Allocs, reads: u64, vlen: usize, values: usize) -> usize {
     eprintln!(
         "{case}: {} allocations, sizes {:?}, {reads} reads",
@@ -810,10 +805,8 @@ fn multi_get_scratch_is_constant() {
     }
 }
 
-/// Guardrail G3 stays: keys of one block are read with one block read.
-/// With the cache off every block (v2: key page) is read from the file, so
-/// `Fs` reads count block reads (slice 040 re-baseline: v2 key pages, from
-/// index level 0, and `Fs` reads rather than buffers).
+/// Keys of one block (key page) are read with one block read. With the cache
+/// off every key page is read from the file, so `Fs` reads count block reads.
 #[test]
 fn multi_get_reads_each_block_once() {
     let s = Store::open({
@@ -866,7 +859,7 @@ fn get_cached_ns_and_allocs_per_op() {
     let s = Store::open({
         let mut o = Options::legacy_runs();
         o.block_cache_bytes = 1 << 30;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     });

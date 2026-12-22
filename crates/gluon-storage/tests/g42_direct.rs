@@ -1,10 +1,9 @@
-//! Slice 042, acceptance 2, direct form (ruling 1 on the red tests): the
-//! verifier through its `testing` hook (`page::testing::test_check`)
-//! against the frozen verifier of `434e670` (`g42_util::reference`), at
-//! every SIMD level this CPU supports: the same accept or reject (every
-//! rejection `Error::Corruption`, never a panic), the same `Layout` field
-//! for field, and, on index pages, the same collected keys (production
-//! collects only on index level 0; ruling 2).
+//! The verifier through its `testing` hook (`page::testing::test_check`)
+//! against the reference copy (`g42_util::reference`), at every SIMD level this
+//! CPU supports: the same accept or reject (every rejection
+//! `Error::Corruption`, never a panic), the same `Layout` field for field, and,
+//! on index pages, the same collected keys (production collects only on index
+//! level 0).
 //!
 //! The corpus is `g42_util`'s: random key pages and index pages at levels
 //! 0 to 2 (head ties, shared prefixes up to 64 bytes, `n` = 1 and 256,

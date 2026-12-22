@@ -1,7 +1,7 @@
-//! Slice 038 follow-up: table build speed, v2 (`Table2Builder` into a
-//! `FileSink`) against v1 (`TableBuilder`) on the same keys, interleaved
-//! A/B, at 100 B and 1.5 KB values. `#[ignore]`: run by hand,
-//! release, on a RAM disk, nothing else heavy running:
+//! Table build speed, v2 (`Table2Builder` into a `FileSink`) against v1
+//! (`TableBuilder`) on the same keys, interleaved A/B, at 100 B and 1.5 KB
+//! values. `#[ignore]`: run by hand, release, on a RAM disk, nothing else heavy
+//! running:
 //!
 //! ```sh
 //! GLUON_SIMD=scalar GLUON_BENCH_DIR=$ram/bench \
@@ -47,7 +47,7 @@ impl Scratch {
         let root =
             std::env::var_os("GLUON_BENCH_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let r = RandomState::new().hash_one((std::process::id(), name));
-        let p = root.join(format!("gluon-038-{name}-{r:016x}"));
+        let p = root.join(format!("gluon-g3a-{name}-{r:016x}"));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
     }

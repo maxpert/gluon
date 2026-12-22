@@ -1,14 +1,14 @@
-//! Slice 043, acceptance 3: **a hot set of key pages keeps at least 95% of
-//! its hits through a scan of 10× the cache** (at `key_page_share` 100%,
-//! set explicitly: slice 061 made the default 50, and `kps_default.rs`
-//! runs this workload at the default).
+//! **A hot set of key pages keeps at least 95% of its hits through a scan of
+//! 10× the cache** (at `key_page_share` 100%,
+//! set explicitly; the default is 50, and `kps_default.rs` runs this workload
+//! at the default).
 //!
 //! The store (one L0 table, `C` = 512) has two regions:
 //!
 //! - `h`: keys whose values alternate 1,500 B (run values) and 100 B
 //!   (inline), so every group has a run (its key page is of the `Key`
-//!   class of design 04 §2.3, protected on admission) and each odd key is
-//!   answered from its key page alone;
+//!   class, protected on admission) and each odd key is answered from its key
+//!   page alone;
 //! - `s`: keys of 1,500 B values, whose groups take at least ten times the
 //!   cache (2 MiB).
 //!
@@ -18,7 +18,7 @@
 //! entries walking the region); then the hot set is read again, and its
 //! hits counted: a hit is a `get` that reads no page (an inline hot key) or
 //! does not read its key page (a run-valued hot key, whose run page may
-//! go: run pages are `Normal` and the scan's `Low`, and the slice protects
+//! go: run pages are `Normal` and the scan's `Low`; the cache protects
 //! only key pages).
 //!
 //! The scan's key pages are protected too (Contents 2: "key page on a
@@ -27,7 +27,7 @@
 //! fit well inside the cache, and at 100% none of them may be evicted by
 //! run pages.
 //!
-//! On `main` (CLOCK, every page alike) the scan sweeps the hand round the
+//! Under a CLOCK cache that treats every page alike the scan sweeps the hand round the
 //! cache about ten times, and the hot set, not touched meanwhile, is gone:
 //! these fail with about 0% of the hits kept.
 
@@ -41,9 +41,8 @@ use g4_util::*;
 const CACHE: u64 = 2 << 20;
 const HOT_GROUPS: usize = 32;
 
-/// [`read_opts`] at an explicit `key_page_share` of 100, the share this
-/// target was written for (slice 043's default; slice 061 made the default
-/// 50, which `kps_default.rs` tests).
+/// [`read_opts`] at an explicit `key_page_share` of 100 (the default of 50 is
+/// tested in `kps_default.rs`).
 fn opts_at_full_share(cache: u64) -> gluon_storage::Options {
     let mut o = read_opts(cache);
     o.key_page_share = 100;

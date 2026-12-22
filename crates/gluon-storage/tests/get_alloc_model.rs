@@ -1,7 +1,6 @@
-//! Slice 020, acceptance 2: `Db::get`, `Db::get_at` and `Db::multi_get`
-//! against a `BTreeMap` model, under random puts, deletes, flushes,
-//! compactions (explicit and triggered) and snapshots. The slice changes
-//! how a point read walks the store, never what it returns.
+//! `Db::get`, `Db::get_at` and `Db::multi_get` against a `BTreeMap` model,
+//! under random puts, deletes, flushes, compactions (explicit and triggered)
+//! and snapshots.
 //!
 //! - Keys stress ordering and the filter: empty, NUL and `FF` bytes, a
 //!   prefix of another key, a 300-byte key, and 160 short keys; absent

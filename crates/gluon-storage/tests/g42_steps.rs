@@ -1,8 +1,5 @@
-//! Slice 042, Contents 1: the step breakdown of page verification, ns per
-//! page, through the `page::testing` hook (so it builds only where the hook
-//! exists: the first slice 042 commit, which adds the hook to the verifier
-//! of `434e670` unchanged, and later). `#[ignore]`: run by
-//! hand, release, on a RAM disk:
+//! The step breakdown of page verification, ns per page, through the
+//! `page::testing` hook. `#[ignore]`: run by hand, release, on a RAM disk:
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release \
@@ -12,21 +9,17 @@
 //! The verifier stops after each step (`testing::Step`): the time of a
 //! step is the difference of two stops. Steps:
 //!
-//! - `K1`: the trailer, with the checksum by K1 at 4,088 bytes;
+//! - `checksum`: the trailer, with the checksum of 4,088 bytes;
 //! - `header`: the header, section offsets, zero gaps, `prefix16`;
-//! - `K4`: `validate_groups`;
-//! - `columns`: K16 (`order_heads`), K17 (`value_rules`) and the page-wide
+//! - `blocks`: `validate_groups`;
+//! - `columns`: `order_heads`, `value_rules` and the page-wide
 //!   rules;
 //! - `keys`: the pass over the keys (length, tag, tied order);
 //! - `collect`: index level 0 only, the key collection (`KeyCollect`).
 //!
-//! (At the first slice 042 commit, `1721acc`, the verifier of `434e670`
-//! has no `Columns` stop: its table has one `entries` column, the
-//! per-entry loop and the page-wide rules, in place of `columns` and
-//! `keys`.)
 //!
-//! Also, per level: K1 alone (`xxh3_4088`) and a 4,088-byte `memcpy`, the
-//! bandwidth bound to judge K1 by (P2 measured 47.4 GB/s for `memcpy`).
+//! Also, per level: the checksum alone (`xxh3_4088`) and a 4,088-byte `memcpy`,
+//! the bandwidth bound to judge the checksum by.
 //!
 //! Each cell is measured in `GLUON_G42_STEPS_ROUNDS` rounds (default 7,
 //! the first a warm-up), the stops interleaved within a round; the table
@@ -169,7 +162,7 @@ fn k1_bound(k: &'static Kernels, c: &Corpus) {
     }
     let (h, m) = (median(&mut h), median(&mut m));
     println!(
-        "K1 at {}: xxh3_4088 {h:.0} ns ({:.1} GB/s), memcpy 4,088 B {m:.0} ns ({:.1} GB/s)",
+        "checksum at {}: xxh3_4088 {h:.0} ns ({:.1} GB/s), memcpy 4,088 B {m:.0} ns ({:.1} GB/s)",
         k.level(),
         4088.0 / h,
         4088.0 / m
@@ -274,7 +267,9 @@ fn verification_steps_ns_per_page() {
         );
     }
     let sets = sets(&a, &r, &p);
-    println!("| pages | level | count | K1 | header | K4 | columns | keys | collect | total |");
+    println!(
+        "| pages | level | count | checksum | header | blocks | columns | keys | collect | total |"
+    );
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
     for k in levels() {
         for s in &sets {

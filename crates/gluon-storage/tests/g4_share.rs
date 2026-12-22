@@ -1,51 +1,38 @@
-//! Slice 043, acceptance 5 and Contents 4: **`Options::key_page_share`**
-//! (percent, default 50 since slice 061 (100 before), valid `0..=100`).
-//!
-//! This target names the new field, so it does not compile until the
-//! field exists (the brief allows that for this one field; every other
-//! `g4_*` target compiles on `main` and fails on behaviour).
+//! **`Options::key_page_share`** (percent, default 50, valid `0..=100`).
 //!
 //! - **Default and validation:** `Options::default().key_page_share` is
-//!   50 (slice 061; it was 100); an open with 101, 150 or 255 is
+//! 50; an open with 101, 150 or 255 is
 //!   `InvalidArgument`; 0, 1, 50, 99 and 100 open.
 //! - **At 0% nothing is protected:** no protected charge, and the
 //!   workload of `g4_priority.rs` (key pages of 20% of the cache, then a
 //!   stream of run pages of over 4x the cache, each needed by a `get`)
-//!   loses at least 95% of the key pages. Slice 055: that stream's run
-//!   pages are each read by about 2.7 consecutive `get`s, so they are hit
-//!   and churn S3-FIFO's main queue; the replay tool's `s3fifo-1` model,
-//!   ghost charged, keeps 0 of 48 (see `g4_priority.rs`). Over a one-hit
-//!   stream (`g4_stream_util::Stream::OneHit`) the same pages, hit twice,
-//!   are all kept (ruling 5: "hit pages now survive a one-hit stream"; the
-//!   model keeps 48 of 48, CLOCK none).
+//!   loses at least 95% of the key pages: that stream's run pages are each read
+//!   by about 2.7 consecutive `get`s, so they are hit and churn S3-FIFO's main
+//!   queue (see `g4_priority.rs`). Over a one-hit stream
+//!   (`g4_stream_util::Stream::OneHit`) the same pages, hit twice, are all
+//!   kept.
 //! - **At 100% key pages are never evicted by run pages while they fit:**
 //!   the same workload keeps every one.
 //! - **At 50%:** key pages of about 15% of the cache (with the stream's
 //!   own, about 22%) fit the share and are all kept; key pages of about
 //!   80% of the cache overflow it, and the stream leaves about the share:
 //!   at least the share's pages less the stream's own key pages (which may
-//!   take protected room: "within the protected set, `Key` frames evict
-//!   each other") less 8 pages of slack, and at most the share's pages
-//!   plus 8 ("above the share, key pages compete as `Normal`"), with no
-//!   more than the share's charge protected. Slice 055 (ruling 5): the
-//!   upper bound follows the S3-FIFO rule. The pages above the share were
-//!   hit (frequency 2) and so reach the main queue, but this stream's run
-//!   pages are hit too and churn main: the `s3fifo-1` model, ghost
-//!   charged, keeps 103 or 104 (the share's 120 pages less the stream's
-//!   17 key pages, and at most one page above it), so the bound stays the
-//!   share plus 8. The probe reads the keys in reverse
-//!   (`g4_stream_util::Probe::Reversed`): in order, its own misses demote
-//!   protected pages it has yet to read, and whether those survive until
-//!   it reaches them depends on where a demoted page goes, which the slice
-//!   leaves to the implementer (the model: 0 to 103 kept in order, 103 or
-//!   104 in reverse; CLOCK 103 in order, 104 in reverse).
+//!   take protected room: within the protected set, `Key` frames evict
+//!   each other) less 8 pages of slack, and at most the share's pages
+//!   plus 8 (above the share, key pages compete as `Normal`), with no more than
+//!   the share's charge protected. The pages above the share were hit
+//!   (frequency 2) and so reach the main queue, but this stream's run pages are
+//!   hit too and churn main, so the pages above the share leave. The probe
+//!   reads the keys in reverse (`g4_stream_util::Probe::Reversed`): in order,
+//!   its own misses demote protected pages it has yet to read, and whether
+//!   those survive until it reaches them depends on where a demoted page goes.
 //! - **Every read is correct at every share** (0, 1, 50, 100), on a cache
 //!   of 1 MiB and one of 64 KiB, with the charge and capacity invariants
 //!   after each step.
 //!
 //! The share is of the whole cache's capacity in bytes; with pages of
 //! `PAGE_CHARGE + ENTRY_OVERHEAD` bytes, 50% of 1 MiB is about 121 pages
-//! (60 per shard of the two a 1 MiB cache has). Whether the implementer
+//! (60 per shard of the two a 1 MiB cache has). Whether the cache
 //! applies the share per shard or over the cache, the bounds above hold.
 
 mod g3c_util;
@@ -66,7 +53,7 @@ fn with_share(cache: u64, share: u8) -> Options {
     o
 }
 
-/// Slice 061: the default is 50 (slice 043 shipped 100; POC I7).
+/// The default is 50.
 #[test]
 fn key_page_share_defaults_to_50() {
     assert_eq!(Options::default().key_page_share, 50);
@@ -165,8 +152,8 @@ fn at_share_0_nothing_is_protected() {
     );
 }
 
-/// Slice 055 (ruling 5): at 0% the key pages are `Normal`, and those hit
-/// twice survive a one-hit stream of run pages of over 4x the cache.
+/// At 0% the key pages are `Normal`, and those hit twice survive a one-hit
+/// stream of run pages of over 4x the cache.
 #[test]
 fn at_share_0_key_pages_that_were_hit_survive_a_one_hit_run_stream() {
     let (r, protected) = run_stream_with(0, 20, 2_100, Stream::OneHit, Probe::InOrder);

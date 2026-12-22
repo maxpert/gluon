@@ -1,17 +1,16 @@
-//! Shared support for slice 042's tests (`tests/g42_*.rs`): faster page
-//! verification with identical verdicts. Each test file includes it as
-//! `mod g1_util; mod g2_util; mod g42_util;` (G1's model, oracle encoder
-//! and headers; G2's levels and `no_panic`), unchanged.
+//! Shared support for `tests/g42_*.rs`: page verification must give identical
+//! verdicts however fast it is. Each test file includes it as `mod g1_util; mod
+//! g2_util; mod g42_util;` (the model, oracle encoder and headers; the SIMD
+//! levels and `no_panic`).
 //!
 //! # The oracle
 //!
-//! [`reference::ref_check`] is the verifier of `main` at `434e670`
-//! (`page/view.rs` `check_collect`), frozen as a copy in this directory
-//! with every rule and the K4 scalar reference it calls. It returns the
-//! page's layout (`Layout`, field for field) and every entry's full user
-//! key (what `KeyCollect` receives). Its verdict is also checked against
-//! G1's `parse_key_page` on every key page, so a slip in the copy shows as
-//! a test bug, not as an engine failure.
+//! [`reference::ref_check`] is a copy of the page verifier (`page/view.rs`
+//! `check_collect`), kept unchanged in this directory with every rule and the
+//! scalar block check it calls. It returns the page's layout (`Layout`, field
+//! for field) and every entry's full user key (what `KeyCollect` receives). Its
+//! verdict is also checked against `parse_key_page` on every key page, so a
+//! slip in the copy shows as a test bug, not as an engine failure.
 //!
 //! # The paths under test (all public; nothing private is reached)
 //!
@@ -30,9 +29,8 @@
 //! `front()` and every inline slot's page offsets, `cp`, `kheap_off`,
 //! `kheap_len` through every key, `seq_off`, `seq_w`, `seq_base` through
 //! every seq, `rend_off` through every run range and `wanted_pages`,
-//! `rhash_off` through `verify_run_page`. A direct comparison of `Layout`
-//! and of `KeyCollect` needs a `testing` hook the engine does not have yet
-//! (see the slice 042 red-test report).
+//! `rhash_off` through `verify_run_page`. `tests/g42_direct.rs` compares
+//! `Layout` and `KeyCollect` directly through the engine's `testing` hook.
 //!
 //! Seeds: `GLUON_G42_SEED` replays one seed; otherwise `0..GLUON_G42_SEEDS`
 //! (default per test). Every failure names its seed, case and level.
@@ -41,7 +39,7 @@
 
 pub mod reference;
 
-/// Slice FMT-A: which of the two refusals a sealed page gets.
+/// Which of the two refusals a sealed page gets.
 #[path = "../fmta_util/mod.rs"]
 pub mod fmta_util;
 
@@ -121,7 +119,7 @@ pub fn region_cases(name: &str, r: &GroupRegion, c: &BuilderConfig) -> Vec<PageC
 
 // ───────────────────────────── the key-page judge ─────────────────────────────
 
-/// The pages a selection of entries touches in the run (K15's meaning),
+/// The pages a selection of entries touches in the run (what `wanted_pages` returns),
 /// from the reference's run ranges.
 fn ref_wanted(page: &PageBuf, l: &RefLayout, select: &[u64; 4]) -> u64 {
     let mut out = 0u64;
@@ -161,7 +159,7 @@ fn want_corruption<T>(got: &Result<T, Error>, what: &dyn Fn() -> String) {
     want_refusal(got, false, what);
 }
 
-/// Slice FMT-A: a refusal of a `newer` build's page is `UnsupportedVersion`,
+/// A refusal of a `newer` build's page is `UnsupportedVersion`,
 /// any other `Corruption`.
 #[track_caller]
 fn want_refusal<T>(got: &Result<T, Error>, newer: bool, what: &dyn Fn() -> String) {
@@ -170,8 +168,8 @@ fn want_refusal<T>(got: &Result<T, Error>, newer: bool, what: &dyn Fn() -> Strin
     }
 }
 
-/// Judges one key page at every level this CPU supports: the frozen
-/// reference's verdict (checked against G1's) against `validate_key_page`
+/// Judges one key page at every level this CPU supports: the
+/// reference's verdict (checked against `parse_key_page`'s) against `validate_key_page`
 /// and `KeyPageView::parse_with_kernels`; on acceptance, the view's layout
 /// and every entry against the reference's layout and collected keys, and
 /// each of `run` through `verify_run_page`. Returns whether the reference
@@ -186,11 +184,11 @@ pub fn judge_key(
     let want = no_panic(|| ref_check(page, page_no, &RefRole::Key(*ctx)))
         .unwrap_or_else(|p| panic!("{}: test bug: the reference panicked: {p}", what()));
     let g1 = no_panic(|| parse_key_page(page, page_no, ctx))
-        .unwrap_or_else(|p| panic!("{}: G1's parser panicked: {p}", what()));
+        .unwrap_or_else(|p| panic!("{}: parse_key_page panicked: {p}", what()));
     assert_eq!(
         want.is_ok(),
         g1.is_ok(),
-        "{}: test bug: the frozen reference says {:?}, G1 says {:?}",
+        "{}: test bug: the reference says {:?}, parse_key_page says {:?}",
         what(),
         want.as_ref().map(|_| ()),
         g1.as_ref().map(|_| ())
@@ -226,12 +224,12 @@ pub fn judge_key(
         }
     }
     if let (Ok(r), Ok(d)) = (&want, &g1) {
-        // The reference's run-page verdicts are G1's.
+        // The reference's run-page verdicts are the parser's.
         for (j, rp) in run.iter().enumerate() {
             assert_eq!(
                 ref_run_page_ok(page, &r.layout, j as u32, rp),
                 d.verify_run_page(j as u32, rp).is_ok(),
-                "{}: test bug: the reference's run page {j} verdict is not G1's",
+                "{}: test bug: the reference's run page {j} verdict is not the parser's",
                 what()
             );
         }
@@ -239,8 +237,8 @@ pub fn judge_key(
     want.is_ok()
 }
 
-/// A verified view against the reference's layout and keys and G1's
-/// decoded entries.
+/// A verified view against the reference's layout and keys and
+/// `parse_key_page`'s decoded entries.
 fn compare_view(
     view: &KeyPageView<'_>,
     page: &PageBuf,
@@ -274,10 +272,10 @@ fn compare_view(
         "{}: cont_next",
         at()
     );
-    assert_eq!(g1.len(), l.n, "{}: test bug: G1's entry count", at());
+    assert_eq!(g1.len(), l.n, "{}: test bug: entry count", at());
     for i in 0..l.n {
         let e = view.entry(i);
-        assert_eq!(e, g1[i], "{}: entry {i} differs from G1's", at());
+        assert_eq!(e, g1[i], "{}: entry {i} differs", at());
         assert_eq!(e.key, r.keys[i], "{}: entry {i}: the collected key", at());
         assert_eq!(e.seq, ref_seq(page, l, i), "{}: entry {i}: seq", at());
         assert_eq!(

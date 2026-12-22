@@ -1,13 +1,12 @@
-//! Shared support for slice 034's tests (`tests/g1_*.rs`): the API under
-//! test, seeds, the `BTreeMap` model, key shapes, and an independent oracle
-//! for the bytes and the partition of design 04 §1.3 to §1.5.
+//! Shared support for `tests/g1_*.rs`: the API under test, seeds, the
+//! `BTreeMap` model, key shapes, and an independent oracle for the bytes of the
+//! key, run and large-value pages and for the partition into key pages.
 //!
-//! The oracle is written from the spec (it follows the lab's test oracle,
-//! `gluon-lab/tests/groups_util`, which P3 checked against the spec, and adds
-//! §1.4's rule 5 and the `R × 4,096` fill share, which the lab does not
-//! have). It partitions the entry stream with the five close rules of §1.4
-//! and encodes every key page, run page and large extent, so every test can
-//! compare G1's bytes with it under any five writer numbers.
+//! The oracle is written from the format description, not from the engine. It
+//! partitions the entry stream with the builder's five close rules (listed in
+//! `tests/g1_close.rs`) and encodes every key page, run page and large extent,
+//! so every test can compare the builder's bytes with it under any five writer
+//! numbers.
 //!
 //! # The API under test (`gluon_storage::page`)
 //!
@@ -19,7 +18,7 @@
 //! Parser: [`parse_key_page`]`(page, page_no, &`[`TableContext`]`) ->`
 //! [`KeyPage`]; [`KeyPage::verify_run_page`]; [`read_large`];
 //! [`KeyPage::check_first`], `check_last`, `check_after`, `check_ref`.
-//! [`walk`] composes them into a table reader shaped like the lab's.
+//! [`walk`] composes them into a table reader shaped like the lab crate's.
 
 #![allow(dead_code, unused_imports)]
 
@@ -63,9 +62,8 @@ pub const CONT_NEXT: u16 = 1 << 3;
 pub const HAS_TOMBSTONE: u16 = 1 << 4;
 pub const HAS_LARGE: u16 = 1 << 5;
 pub const HAS_RUN: u16 = 1 << 6;
-/// Slice 060 (§3, §0 item 1): a key page without its `vend` column
-/// (`vheap_len` = 0, written only with `BuilderConfig::lean_pages`). Bit 7
-/// is reserved for design 06's `FLAG_REGION` and stays unknown until VR1.
+/// A key page without its `vend` column (`vheap_len` = 0, written only with
+/// `BuilderConfig::lean_pages`).
 pub const NO_VEND: u16 = 1 << 8;
 pub const SAME_KEY: u8 = 0x80;
 pub const PAD_HEAD: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F];
@@ -106,7 +104,7 @@ pub fn cfg(c: usize, o: usize, tie: u8, s: usize, r: usize) -> BuilderConfig {
     }
 }
 
-/// Slice 060: `c` with `lean_pages` set (`NO_VEND` on every key page with
+/// `c` with `lean_pages` set (`NO_VEND` on every key page with
 /// an empty value heap).
 pub fn lean(c: BuilderConfig) -> BuilderConfig {
     BuilderConfig {
@@ -115,7 +113,7 @@ pub fn lean(c: BuilderConfig) -> BuilderConfig {
     }
 }
 
-/// `(C, O)` with §1.4's other defaults (tie 75, `S` = 128, `R` = 2).
+/// `(C, O)` with the other defaults (tie 75, `S` = 128, `R` = 2).
 pub fn cfg_co(c: usize, o: usize) -> BuilderConfig {
     cfg(c, o, 75, 128, 2)
 }
@@ -124,7 +122,7 @@ pub fn cut(c: usize, o: usize) -> Cutoffs {
     Cutoffs::new(c, o).unwrap_or_else(|e| panic!("Cutoffs::new({c}, {o}): {e}"))
 }
 
-/// The object seed of design 03 §1.2, from the spec.
+/// The object seed (FORMAT.md section 5.1), computed independently.
 pub fn seed_of(id: &ObjectIdentity) -> u64 {
     let mut b = Vec::with_capacity(36);
     b.extend_from_slice(&id.store_uuid);
@@ -171,8 +169,8 @@ pub struct ModelEntry {
 
 impl Model {
     pub fn put(&mut self, key: &[u8], seq: Seq, kind: Kind, value: &[u8]) {
-        // Slice 060: seq 0 is a stored seq (a version zeroed at the
-        // bottom); golden inputs pass it explicitly.
+        // Seq 0 is a stored seq (a version zeroed at the bottom); golden inputs
+        // pass it explicitly.
         assert!(seq <= MAX_SEQ, "test bug: seq {seq}");
         assert!(key.len() <= 1024, "test bug: key of {} bytes", key.len());
         let v = match kind {
@@ -220,7 +218,8 @@ impl Model {
     }
 }
 
-/// The class design 04 §1.1 gives an entry, from the spec.
+/// The class of an entry by the inline limits `C` and `O`, computed
+/// independently.
 pub fn class(c: usize, o: usize, kind: Kind, len: usize, same_key: bool) -> ValueKind {
     if kind == Kind::Tombstone {
         return ValueKind::Tombstone;
@@ -266,7 +265,7 @@ pub fn own(e: &Entry) -> (Seq, Kind, Vec<u8>) {
 }
 
 /// Reads `r` back through the walk and checks it against `model`: the scan
-/// equals the model's entries in order with the §1.1 class of each, every
+/// equals the model's entries in order with the expected class of each, every
 /// group reads through its ref, and `get` at the latest snapshot and at
 /// each entry's own seq equals the model (with `sample` random snapshots
 /// and misses per key, from `rng`).
@@ -359,7 +358,7 @@ pub fn check_against_model(
 
 // ───────────────────────────── key shapes and data ─────────────────────────────
 
-/// Design 03's key shapes, numbered as in P1 and P3.
+/// The key shapes the tests build tables from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// 1: random 16 B.
@@ -416,7 +415,7 @@ pub fn value_bytes(rng: &mut SimRng, len: usize) -> Vec<u8> {
     v
 }
 
-/// A value length weighted to §1.9's lengths for `(c, o)`, to page
+/// A value length weighted to the edge lengths for `(c, o)`, to page
 /// boundaries, and now and then a large value.
 pub fn value_len(rng: &mut SimRng, c: usize, o: usize, large: bool) -> usize {
     let edges = [
@@ -543,7 +542,7 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// Design 01 §6.1: the stored head of `rest` as page bytes.
+/// The stored head of `rest` as page bytes.
 pub fn stored_head(rest: &[u8]) -> [u8; 4] {
     let mut b = [0u8; 4];
     let valid = rest.len().min(4);
@@ -624,7 +623,7 @@ pub fn kinds_at(i: usize) -> usize {
     0x80 + 128 * (i / 16) + 0x70 + i % 16
 }
 
-/// `vend[i]`; 0 on a `NO_VEND` page, which has no column (slice 060).
+/// `vend[i]`; 0 on a `NO_VEND` page, which has no column.
 pub fn vend(b: &[u8], h: &Hdr, i: usize) -> usize {
     if h.flags & NO_VEND != 0 {
         return 0;
@@ -680,7 +679,7 @@ impl OEntry {
             ValueKind::Inline => &self.value,
             ValueKind::Large => self.large_ref.as_ref().expect("large ref"),
             ValueKind::Tombstone | ValueKind::Run => &[],
-            // Slice CB: G1's models hold no packed value.
+            // These models hold no packed value.
             ValueKind::PackedValue | ValueKind::PackedRun => &[],
         }
     }
@@ -694,7 +693,7 @@ impl OEntry {
     }
 }
 
-/// Section offsets of a key page holding some entries (§1.3).
+/// Section offsets of a key page holding some entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Offs {
     pub n: usize,
@@ -714,19 +713,18 @@ pub struct Offs {
     pub run_pages: usize,
     /// End of the last section.
     pub end: usize,
-    /// Slice 060: the page has no `vend` column (`NO_VEND`).
+    /// The page has no `vend` column (`NO_VEND`).
     pub no_vend: bool,
 }
 
-/// Lays out a key page holding `es` (§1.3; `es` sorted, so the common
-/// prefix of the first and last key is the page's `cp_len`), with the
-/// `vend` column always present: the layout before slice 060, and the one
-/// `lean_pages: false` keeps.
+/// Lays out a key page holding `es` (sorted, so the common prefix of the first
+/// and last key is the page's `cp_len`), with the `vend` column always present,
+/// as `lean_pages: false` writes it.
 pub fn layout(es: &[OEntry]) -> Offs {
     layout_lean(es, false)
 }
 
-/// [`layout`] under `lean_pages` = `lean` (slice 060 §3): with `lean` and
+/// [`layout`] under `lean_pages` = `lean`: with `lean` and
 /// an empty value heap, the page has no `vend` column, `vend_off` is 0,
 /// and the next section starts at the next multiple of 8 after the seq
 /// column (or the groups, at `seq_w` 0).
@@ -798,7 +796,7 @@ pub fn layout_lean(es: &[OEntry], lean: bool) -> Offs {
     }
 }
 
-/// Which share(s) of the open page's fill reach `tie_min_fill` (§1.4):
+/// Which share(s) of the open page's fill reach `tie_min_fill`:
 /// `[payload, run, n]`.
 pub fn fill_shares(open: &[OEntry], c: &BuilderConfig) -> [bool; 3] {
     let p = usize::from(c.tie_min_fill);
@@ -824,7 +822,7 @@ pub fn rule5_live(open: &[OEntry], c: &BuilderConfig) -> bool {
     s > 0 && runs.peek().is_some() && runs.all(|e| e.value.len() <= s)
 }
 
-/// Which §1.4 rule closes a page holding `open` before `next`, if any.
+/// Which close rule closes a page holding `open` before `next`, if any.
 pub fn close_reason(open: &[OEntry], next: &OEntry, c: &BuilderConfig) -> Option<&'static str> {
     let mut with: Vec<OEntry> = open.to_vec();
     with.push(next.clone());
@@ -930,7 +928,7 @@ pub fn oracle_entries(model: &Model, c: &BuilderConfig) -> Vec<OEntry> {
         .collect()
 }
 
-/// The greedy partition of §1.4 under `c`: entry ranges, and the rule that
+/// The greedy partition under `c`: entry ranges, and the rule that
 /// closed each page but the last.
 pub fn oracle_partition(
     es: &[OEntry],
@@ -1025,7 +1023,7 @@ pub fn oracle_region(model: &Model, c: &BuilderConfig, id: ObjectIdentity) -> Or
     }
 }
 
-/// Encodes one key page (§1.3) and returns it with its run bytes (not
+/// Encodes one key page and returns it with its run bytes (not
 /// padded), with the `vend` column always present (`lean_pages` false).
 pub fn encode_key_page(
     es: &[OEntry],
@@ -1037,7 +1035,7 @@ pub fn encode_key_page(
     encode_key_page_lean(es, cont_next, page_no, object_id, seed, false)
 }
 
-/// [`encode_key_page`] under `lean_pages` = `lean` (slice 060 §3): a page
+/// [`encode_key_page`] under `lean_pages` = `lean`: a page
 /// whose value heap is empty has `NO_VEND` set and no `vend` column.
 pub fn encode_key_page_lean(
     es: &[OEntry],
@@ -1247,7 +1245,7 @@ pub fn diff_page(actual: &[u8], expected: &[u8], is_key_page: bool) -> Option<St
     ))
 }
 
-/// Asserts that G1's region equals the oracle's, page for page and in its
+/// Asserts that the builder's region equals the oracle's, page for page and in its
 /// counts and refs.
 #[track_caller]
 pub fn assert_region_eq(got: &GroupRegion, want: &OracleRegion, ctx: &str) {

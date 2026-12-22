@@ -1,10 +1,9 @@
-//! Slice 045 (CPU of the point `get`): shared helpers for
-//! `tests/getcpu_*.rs`.
+//! Shared helpers for `tests/getcpu_*.rs` (CPU of the point `get`).
 //!
 //! Every file that includes this module declares `mod g3c_util; mod
 //! g3d_util; mod g4_util; mod g5_util; mod getcpu_util;`.
 //!
-//! # The interface under test (slice 045)
+//! # The interface under test
 //!
 //! ```text
 //! CachedPage::bytes()                         a 4 KiB-aligned frame: the buffer the
@@ -333,7 +332,7 @@ pub fn assert_resident_is_the_file(cache: &mut G5Cache, fx: &Fixture, aligned: b
 // ---------------------------------------------------------------------------
 // Pages
 
-/// Header fields of a key page used to aim flips (design 04 §1.3).
+/// Header fields of a key page used to aim flips.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyHdr {
     pub n: usize,
@@ -369,16 +368,14 @@ pub fn key_hdr(page: &[u8]) -> KeyHdr {
     }
 }
 
-/// Offset of entry `i`'s tag byte in a key page: group `i / 16` (128 bytes
-/// each from `0x80`), then its tags column at `+0x40` (`layout.rs`
-/// `G_TAGS`; design 03: heads `+0x00`, tags `+0x40`, `kend` `+0x50`, kinds
-/// `+0x70`).
+/// Offset of entry `i`'s tag byte in a key page: block `i / 16` (128 bytes each
+/// from `0x80`), then its tags at `+0x40` (FORMAT.md section 5.4).
 pub fn tag_at(i: usize) -> usize {
     0x80 + 128 * (i / 16) + 0x40 + i % 16
 }
 
-/// Rewrites a page's trailer checksum (K1: XXH3-64 of bytes `0..0xFF8`
-/// with the object seed), so a flip reaches the rules past K1.
+/// Rewrites a page's trailer checksum (XXH3-64 of bytes `0..0xFF8` with the
+/// object seed), so a flip reaches the rules past the checksum.
 pub fn reseal(page: &mut [u8], seed: u64) {
     let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&page[..0xFF8], seed);
     page[0xFF8..0x1000].copy_from_slice(&sum.to_le_bytes());
@@ -394,11 +391,10 @@ pub struct Flip {
     pub resealed: bool,
 }
 
-/// One unresealed bit flip in every region of key page `page` (design 04
-/// §1.3): trailer, header, hints, groups (heads, `kend`, kinds), tags,
-/// sections (seq, `vend`, `rend`, `rhash`), key heap and value heap; then
-/// resealed flips the rules past K1 must catch: every entry's tag, the
-/// first hint, and `n`.
+/// One unresealed bit flip in every region of key page `page`: trailer, header,
+/// hints, blocks (heads, `kend`, kinds), tags, sections (seq, `vend`, `rend`,
+/// `rhash`), key heap and value heap; then resealed flips the rules past the
+/// checksum must catch: every entry's tag, the first hint, and `n`.
 pub fn key_page_flips(page: &[u8]) -> Vec<Flip> {
     let h = key_hdr(page);
     assert!(h.n >= 1, "test bug: a key page with no entries");

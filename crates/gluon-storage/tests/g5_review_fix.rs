@@ -1,22 +1,23 @@
-//! Slice 044a review gaps (implementer's tests, fix round 1).
+//! Coalesced reads and pages that are already cached, failed whole-group reads,
+//! and the copies of a point read.
 //!
-//! - **M1, a resident page inside a read is served from the cache**
+//! - **A resident page inside a read is served from the cache**
 //!   ([`a_cached_page_changed_on_disk_inside_a_whole_group_read_keeps_its_cached_bytes`],
 //!   [`a_cached_page_changed_on_disk_inside_a_value_cluster_keeps_its_cached_bytes`]):
 //!   a page cached (its verified bytes), then changed on disk, then moved
 //!   again by a coalesced read (a whole-group read, a value cluster) that
 //!   needs it: the `get` returns the cached bytes' value, never the disk's,
 //!   and the page is not admitted again.
-//! - **M11, a failed whole-group read admits nothing**
-//!   ([`a_failed_whole_group_read_leaves_the_key_page_out_too`]): when a
-//!   run page the value needs is bad, the `get` is `Corruption` and the key
-//!   page, though it verified, is not resident either (ruling 2).
-//! - **The point read's copies (mixed regression)**
-//!   ([`an_aligned_uncached_read_lands_in_the_callers_buffer`]): an
-//!   uncached `StdFs` `read_exact_at` of whole aligned blocks into an
-//!   aligned buffer is one OS read straight into that buffer (no bounce
-//!   buffer, no copy); unaligned reads keep their bytes, and a read past
-//!   the end is `UnexpectedEof` with no OS read.
+//! - **A failed whole-group read admits nothing**
+//!   ([`a_failed_whole_group_read_leaves_the_key_page_out_too`]): when a run
+//!   page the value needs is bad, the `get` is `Corruption` and the key page,
+//!   though it verified, is not resident either.
+//! - **The point read's copies**
+//!   ([`an_aligned_uncached_read_lands_in_the_callers_buffer`]): an uncached
+//!   `StdFs` `read_exact_at` of whole aligned blocks into an aligned buffer is
+//!   one OS read straight into that buffer (no bounce buffer, no copy);
+//!   unaligned reads keep their bytes, and a read past the end is
+//!   `UnexpectedEof` with no OS read.
 
 mod g3c_util;
 mod g3d_util;
@@ -52,7 +53,7 @@ fn run_start(v: &ValueLoc) -> u32 {
     }
 }
 
-/// M1, whole-group read: in a group of run `g + 1` read whole for a run
+/// Whole-group read: in a group of run `g + 1` read whole for a run
 /// key, the value's first page `j` (not the group's last run page) is
 /// resident with its verified bytes and the first byte of the value is
 /// flipped on disk. The read moves the whole group, `j` included; the
@@ -122,7 +123,7 @@ fn a_cached_page_changed_on_disk_inside_a_whole_group_read_keeps_its_cached_byte
     }
 }
 
-/// M1, value cluster: a run value on at least three pages, its key page
+/// Value cluster: a run value on at least three pages, its key page
 /// resident (so the value is read in clusters), its second page resident
 /// with its verified bytes and changed on disk. At gaps 1 and 4 the value's
 /// missing pages form one cluster that moves the resident page too; the
@@ -182,7 +183,7 @@ fn a_cached_page_changed_on_disk_inside_a_value_cluster_keeps_its_cached_bytes()
     }
 }
 
-/// M11: in a group of run `g + 1` (read whole), a run key's first value
+/// In a group of run `g + 1` (read whole), a run key's first value
 /// page is bad. The `get` is `Corruption`, and nothing of the read is
 /// resident: not the bad page, and not the key page, which verified.
 #[test]
@@ -238,7 +239,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> TempDir {
-        let p = std::env::temp_dir().join(format!("gluon-044a-{}-{name}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("gluon-g5-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -253,10 +254,9 @@ impl Drop for TempDir {
 
 /// The point read's scratch is aligned to 4 KiB and reads whole pages, so
 /// the uncached `StdFs` must read it in place: one OS read whose buffer is
-/// the caller's, of exactly the range. Before the fix every `read_exact_at`
-/// read into a buffer of its own and copied (the `mixed` regression's
-/// memcpy). Unaligned reads still read through a buffer of their own and
-/// return the file's bytes.
+/// the caller's, of exactly the range. A `read_exact_at` that
+/// reads into a buffer of its own and copies costs a memcpy per read. Unaligned
+/// reads still read through a buffer of their own and return the file's bytes.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn an_aligned_uncached_read_lands_in_the_callers_buffer() {

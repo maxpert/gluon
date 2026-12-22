@@ -1,6 +1,6 @@
-//! Slice 045, acceptance 2 (**no allocation**) and Contents 2 (recycled
-//! frames): once the cache is full, or with the cache off, a cold
-//! single-page `get` allocates nothing but its result.
+//! **No allocation** on a cold `get`, by recycled frames: once the cache is
+//! full, or with the cache off, a cold single-page `get` allocates nothing but
+//! its result.
 //!
 //! - **Full 64-page cache** ([`full_cache_simfs`], [`full_cache_stdfs_uncached`]):
 //!   1,000 cold single-page `get`s of values allocate exactly 1,000 times
@@ -8,14 +8,14 @@
 //! - **Cache off** ([`cache_off_simfs`], [`cache_off_stdfs_uncached`]): the same.
 //! - **While the cache fills** ([`while_the_cache_fills_a_miss_allocates_at_most_2_per_page_admitted`]):
 //!   at most 2 allocations per page admitted besides the value (a guard:
-//!   044a's bound).
+//! the bound for coalesced reads too).
 //! - **Live heap** ([`live_heap_after_10000_gets_grows_by_at_most_spare_pages_frames`]):
 //!   after 10,000 `get`s (cache full, and cache off) the live heap has
 //!   grown by at most `SPARE_PAGES` frames of `PAGE_CHARGE` bytes (a
 //!   guard).
 //! - **`PAGE_CHARGE` is exact** ([`a_frame_costs_exactly_page_charge`]):
 //!   a cold single-page miss with no spare frame allocates exactly
-//!   `PAGE_CHARGE` bytes for the page it admits (a guard: Contents 2).
+//!   `PAGE_CHARGE` bytes for the page it admits (a guard).
 //!
 //! The store: one L0 table of 91,000 keys of 8 bytes, 100 B values,
 //! every tenth key deleted (a tombstone in the table) and every tenth key
@@ -240,7 +240,7 @@ const N: usize = 91_000;
 const STRIDE: usize = 61;
 /// The measured sweep stays below this key; the warm-up reads above it.
 const SWEEP_END: usize = 82_000;
-/// The value gets the acceptance names.
+/// How many value gets are measured.
 const VALUE_GETS: usize = 1_000;
 /// Pages of the full cache.
 const CACHE_PAGES: u64 = 64;
@@ -456,7 +456,7 @@ fn sweep() -> Vec<usize> {
     out
 }
 
-/// Acceptance 2: after the warm-up, each measured cold single-page read
+/// After the warm-up, each measured cold single-page read
 /// allocates exactly its result: 1 for a value, 0 for a tombstone or an
 /// absent key.
 fn only_results(backing: Backing, cache_bytes: u64, name: &str) {
@@ -464,9 +464,8 @@ fn only_results(backing: Backing, cache_bytes: u64, name: &str) {
     let s = AllocStore::new(backing, cache_bytes, name);
     s.warm();
     if cache_bytes > 0 {
-        // Slice 055 (ruling 8.3): the ghost's keys are charged against the
-        // shard, so a full cache holds its capacity less the ghost's
-        // charge, in whole pages.
+        // The ghost's keys are charged against the shard, so a full cache holds
+        // its capacity less the ghost's charge, in whole pages.
         let pages = s.db().page_cache().expect("a block cache");
         assert_eq!(
             pages.shards(),

@@ -1,8 +1,6 @@
-//! Slice 043 (G4, cache classes and admission): shared helpers for
-//! `tests/g4_*.rs`. Public API only, and none of the `Options` fields the
-//! slice adds, so every target that includes this module compiles on
-//! `main` (only `g4_share.rs` names `Options::key_page_share`; since slice
-//! 061, `g4_erase.rs`, `g4_full.rs` and `g4_scan_hot.rs` set it to 100).
+//! Shared helpers for `tests/g4_*.rs` (cache classes and admission). Public API
+//! only. `g4_erase.rs`, `g4_full.rs`, `g4_scan_hot.rs` and `g4_share.rs` set
+//! `Options::key_page_share`; the others run at its default.
 //!
 //! - [`Store`]: a store on `SimFs` holding one L0 table, built from
 //!   [`Region`]s of keys (16 bytes, `prefix` then a zero-padded index) with
@@ -44,7 +42,7 @@ pub const PAGE_COST: u64 = PAGE_CHARGE + ENTRY_OVERHEAD;
 /// Bytes of a page.
 pub const PS: u64 = PAGE_SIZE as u64;
 
-/// A run value at `C` = 512 (the "1.5 KB" of the slice).
+/// A run value at `C` = 512.
 pub const RUN_LEN: usize = 1_500;
 /// An inline value at `C` = 512.
 pub const INLINE_LEN: usize = 100;
@@ -153,8 +151,8 @@ pub fn alternating(i: usize) -> usize {
     }
 }
 
-/// Every fourth value a run value of 700 bytes, the rest inline (the
-/// `e-runs` shape of slice 041: groups of a key page and about two run
+/// Every fourth value a run value of 700 bytes, the rest inline (as the
+/// `e-runs` shape of `tests/g3d_*.rs`: groups of a key page and about two run
 /// pages, so key pages are about a third of the pages).
 pub fn quarter_runs(i: usize) -> usize {
     if i.is_multiple_of(4) { 700 } else { INLINE_LEN }
@@ -505,14 +503,14 @@ pub fn check_every_read(db: &Db, s: &Store, capacity: u64, seed: u64, ctx: &str)
 }
 
 // ---------------------------------------------------------------------------
-// Key pages against a stream of run pages (acceptance 5)
+// Key pages against a stream of run pages
 
 /// The share workload's store: regions
 ///
 /// - `k`: `k_keys` keys of [`quarter_runs`] (groups with runs, three
 ///   pages each; their inline keys read the key page alone);
-/// - `d`: `d_keys` keys of 100 B (groups with no run: the `Data` class of
-///   design 04 §2.3);
+/// - `d`: `d_keys` keys of 100 B (groups with no run: the `Data`
+///   class);
 /// - `t`: `t_keys` keys of 1,500 B (a long run per group; reading every
 ///   key of the region reads every run page once, a stream of run pages
 ///   that are each needed by a `get`).
@@ -562,7 +560,7 @@ pub struct StreamResult {
     pub capacity_pages: u64,
 }
 
-/// Acceptance 5's workload on `db` (a fresh reopen of `s`):
+/// The workload on `db` (a fresh reopen of `s`):
 ///
 /// 1. `get` each of `keys` twice (each reads its key page alone: inline
 ///    values), so their key pages are resident and referenced; all of them

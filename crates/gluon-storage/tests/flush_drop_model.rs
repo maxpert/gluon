@@ -1,5 +1,5 @@
-//! Slice 022, acceptance 1: a model differential over every mode, with
-//! snapshots held across flushes, compactions and reopens.
+//! A model differential over every background mode, with snapshots held across
+//! flushes, compactions and reopens.
 //!
 //! # What is checked
 //!
@@ -801,13 +801,12 @@ fn canary_a_flush_that_ignores_snapshots_breaks_a_snapshot_read() {
 // ---------------------------------------------------------------------------
 // Threads: readers pinning during a held flush
 
-/// Acceptance 1 and requirement 2 in `Threads` mode. A memtable of hot
-/// overwrites with a snapshot S0 in the middle is sealed by `flush()`,
-/// whose flush is held at its table sync. While it is held, readers that
-/// pinned before the hold and readers that start during it (each taking
-/// snapshots, all after S0, so S0 stays the oldest) read the sealed
-/// memtable; the writer overwrites the hot keys again and takes and drops
-/// snapshots of its own. The flush is released and the readers go on
+/// `Threads` mode. A memtable of hot overwrites with a snapshot S0 in the
+/// middle is sealed by `flush()`, whose flush is held at its table sync. While
+/// it is held, readers that pinned before the hold and readers that start
+/// during it (each taking snapshots, all after S0, so S0 stays the oldest) read
+/// the sealed memtable; the writer overwrites the hot keys again and takes and
+/// drops snapshots of its own. The flush is released and the readers go on
 /// across the install. Every snapshot read matches the model exactly. The
 /// flushed table is exactly the rule at S0, whether or not S0 was released
 /// during the hold: `oldest` is computed once, before the merge.

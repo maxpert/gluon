@@ -1,9 +1,19 @@
-//! Slice 034 (G1), acceptance 3: the five close rules of design 04 §1.4.
+//! When the group builder closes a key page. It closes the open page before the
+//! next entry when one of five rules says so:
 //!
-//! The partition into key pages must equal a greedy oracle written from
-//! §1.4 (`g1_util::oracle_partition`, all five rules and the three fill
-//! shares with `run_limit = R × 4,096` while rule 5 can apply), every
-//! region must read back, and each page's bytes must equal the oracle's.
+//! 1. the page's layout would pass its 4,072-byte payload;
+//! 2. it would hold more than 256 entries;
+//! 3. the tie rule: the next key starts a new entity (the common prefix
+//!    shrinks by more than 4 bytes) and the page is at least `tie_min_fill`
+//!    percent full by one of its three fill shares: payload, run, entries;
+//! 4. its run would pass 64 pages;
+//! 5. the small-value run cap: a group whose run values are all at most `S`
+//!    bytes would pass `R` run pages.
+//!
+//! The partition into key pages must equal a greedy oracle
+//! (`g1_util::oracle_partition`, all five rules and the three fill shares with
+//! `run_limit = R × 4,096` while rule 5 can apply), every region must read
+//! back, and each page's bytes must equal the oracle's.
 //!
 //! - `tie_min_fill` in {0, 50, 75, 100} on shape 3 at 4, 16, 32, 64 and 150
 //!   keys per entity.
@@ -18,11 +28,11 @@
 //!
 //! The API is documented at the top of `g1_differential.rs`.
 //!
-//! Not covered here: "a table built at one `(tie_min_fill, S, R)` is read,
-//! and passed through by compaction, by a store configured with another".
-//! The page parser takes only `(C, O)` ([`TableContext`]), so a reader has
-//! no `(tie_min_fill, S, R)` to differ in; every region below is read with
-//! the same context whatever numbers built it. Passthrough is G7's.
+//! A table built at one `(tie_min_fill, S, R)` can be read by a store
+//! configured with another: the page parser takes only `(C, O)`
+//! ([`TableContext`]), so a reader has no `(tie_min_fill, S, R)` to differ in,
+//! and every region below is read with the same context whatever numbers built
+//! it.
 
 mod g1_util;
 
@@ -177,9 +187,9 @@ fn close_rules_random_writer_numbers_match_the_oracle() {
 
 #[test]
 fn the_parser_checks_no_close_decision() {
-    // §1.8 "What the parser does not check": a page emptier than any rule
-    // would leave it is valid. The oracle's encoder writes each entry in its
-    // own key page (one-entry groups), and the walk must read it.
+    // A page emptier than any close rule would leave it is valid. The oracle's
+    // encoder writes each entry in its own key page (one-entry groups), and the
+    // walk must read it.
     let m = lens_model(&[10, 100, 1000, 5000, 0], 11);
     let c = cfg_co(0, 0);
     let es = oracle_entries(&m, &c);
@@ -215,9 +225,9 @@ fn the_parser_checks_no_close_decision() {
     assert!(got.is_ok(), "one entry per group must read: {got:?}");
 }
 
-// ───────────────────────────── each fill share at exact equality (review round 1) ─────────────────────────────
+// ───────────────────────────── each fill share at exact equality ─────────────────────────────
 //
-// §1.4 tests each share with `≥`. The cases below put the open page at
+// The tie rule tests each share with `≥`. The cases below put the open page at
 // exactly `p` percent of one share (and below `p` of the other two) when
 // the tie rule's entity boundary arrives, so the page closes there; one
 // unit less and it runs on. Each partition is checked against the oracle

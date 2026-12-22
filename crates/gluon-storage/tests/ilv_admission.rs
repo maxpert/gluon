@@ -1,8 +1,7 @@
-//! Slice IL8 (design 06 revision 7, §I.3.3, §I.8 IL8): the cache class of
-//! each page an ILV read admits, read through the page cache's trace
-//! (`Db::page_cache`: `trace_start` / `trace_take`, as slice 062's tests
-//! read it), one test per row of §I.3.3's table, on the IL5 fixture
-//! (`tests/ilv_path_util::fx_get`) unless named:
+//! The cache class of each page an interleaved (ILV) read admits, read through
+//! the page cache's trace (`Db::page_cache`: `trace_start` / `trace_take`), one
+//! test per row of this table, on the fixture `tests/ilv_path_util::fx_get`
+//! unless named:
 //!
 //! | Row | Test |
 //! |---|---|
@@ -11,16 +10,14 @@
 //! | Value page the get needed: `Normal` | `point_reads_admit_needed_value_pages_normal` (K0's e00: pages 1, 2) |
 //! | Value page of a group a scan loaded: `Low`, a shared page once | `scans_admit_value_pages_low_once` |
 //! | Hole filled on demand: `Low` | pinned by `tests/ilv_scan_holes.rs` `holes_past_the_hint_are_filled_one_page_each` (`named::holes_past_hint`), not repeated here |
-//! | Read-through page: never admitted | `read_through_key_pages_are_never_admitted` (K2's get reads `[2, 5)`: key page 3, K1, lies between the carried page and its user; the value-page case is IL5's `read_through_pages_are_neither_admitted_nor_verified`) |
+//! | Read-through page: never admitted | `read_through_key_pages_are_never_admitted` (K2's get reads `[2, 5)`: key page 3, K1, lies between the carried page and its user; the value-page case is `ilv_get_reads.rs`'s `read_through_pages_are_neither_admitted_nor_verified`) |
 //! | Compaction input: `Bypass` | `compaction_inputs_admit_nothing` |
-//! | Runs table key page, point read: `Protected` with run pages, as today | `runs_table_key_pages_keep_their_rule` (the same entries under `Runs`) |
+//! | Runs table key page, point read: `Protected` with run pages | `runs_table_key_pages_keep_their_rule` (the same entries under `Runs`) |
 //!
 //! And `protected_usage_stays_zero_under_point_reads`: an ILV-only store
 //! holds no protected byte after point reads of every key.
 //!
-//! Not tested: `Bypass` for verify and backup (verify refuses an ILV table
-//! until IL9; no backup exists) and `fill_cache = false` (no such option
-//! on `main`).
+//! Not tested: `Bypass` for verify.
 //!
 //! Run: `cargo test -p gluon-storage --release --test ilv_admission`.
 
@@ -40,7 +37,7 @@ use std::collections::BTreeMap;
 use gluon_storage::cache::Priority;
 use ilv_path_util::*;
 
-/// The first key of each key page of the IL5 fixture.
+/// The first key of each key page of the fixture.
 fn first_keys() -> Vec<Vec<u8>> {
     (0..6).map(|g| get_key(g, 0)).collect()
 }
@@ -146,7 +143,7 @@ fn read_through_key_pages_are_never_admitted() {
     assert_eq!(
         reads,
         vec![(2, 3)],
-        "fixture (IL5): K2's get reads [2, 5), K1's key page 3 between"
+        "fixture: K2's get reads [2, 5), K1's key page 3 between"
     );
     let mut ins: Vec<(u32, u8)> = inserts(&db, fx.cache_id())
         .into_iter()
@@ -204,7 +201,7 @@ fn runs_table_key_pages_keep_their_rule() {
         assert_eq!(
             k,
             vec![want],
-            "a runs table's key page {} keeps today's point-read class (inserts {ins:?})",
+            "a runs table's key page {} keeps the runs layout's point-read class (inserts {ins:?})",
             kp[o].0
         );
     }

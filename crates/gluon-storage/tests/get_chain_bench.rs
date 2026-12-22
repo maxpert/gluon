@@ -1,5 +1,5 @@
-//! Slice 024, acceptance 4: cached `readrandom`, ns per op, with
-//! `GLUON_PREFETCH` on and off (`#[ignore]`).
+//! Cached `readrandom`, ns per op, with `GLUON_PREFETCH` on and off
+//! (`#[ignore]`).
 //!
 //! ```sh
 //! # 1M keys:
@@ -8,11 +8,10 @@
 //! GLUON_GET_CHAIN_BENCH_10M=1 cargo test -p gluon-storage --release --test get_chain_bench -- --ignored --nocapture
 //! ```
 //!
-//! The store is the payoff doc's shape (`simd-payoff-2026-12-12.md`,
-//! Method): 16-byte keys, 100-byte values, 4 KiB blocks, loaded in key
-//! order and then fully compacted (`compact_all`). It is written with
-//! `StdFs` to a scratch directory on the SSD, `$TMPDIR/gluon-024-<random>`
-//! (or under `GLUON_GET_CHAIN_BENCH_DIR`), and removed afterwards.
+//! The store: 16-byte keys, 100-byte values, 4 KiB blocks, loaded in key order
+//! and then fully compacted (`compact_all`). It is written with `StdFs` to a
+//! scratch directory, `$TMPDIR/gluon-get-chain-<random>` (or under
+//! `GLUON_GET_CHAIN_BENCH_DIR`), and removed afterwards.
 //!
 //! Each mode then runs in its own child process, as `GLUON_PREFETCH` is
 //! read once per process: it opens the store with a 2.5 GiB block cache,
@@ -21,10 +20,8 @@
 //! The figure is the median of 3 passes of `GLUON_GET_CHAIN_BENCH_GETS`
 //! gets (default 2,000,000).
 //!
-//! It uses only the `Db` API, so the same test on the parent commit gives
-//! the "before" figure (there `GLUON_PREFETCH` changes nothing). The target
-//! (slice 024) is at least 20% below 814 ns at 10M; report what is
-//! achieved.
+//! It uses only the `Db` API, so the same test runs on an older commit for
+//! comparison.
 
 mod get_chain_util;
 
@@ -67,7 +64,7 @@ fn options(cache: u64) -> Options {
         o.sync_writes = false;
         o.block_cache_bytes = cache;
         o.background = Background::Inline;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     }
@@ -88,7 +85,7 @@ impl Scratch {
         let root = std::env::var_os("GLUON_GET_CHAIN_BENCH_DIR")
             .map_or_else(std::env::temp_dir, PathBuf::from);
         let r = RandomState::new().hash_one((std::process::id(), name));
-        let p = root.join(format!("gluon-024-{name}-{r:016x}"));
+        let p = root.join(format!("gluon-get-chain-{name}-{r:016x}"));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
     }

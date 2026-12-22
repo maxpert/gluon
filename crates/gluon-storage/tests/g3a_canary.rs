@@ -1,5 +1,4 @@
-//! Slice 038 (G3a), acceptance 6: the table-level canaries (design 03
-//! §1.8, design 04 §1.9). Each planted bug must make its named test fail.
+//! Table-level canaries: each planted bug must make its named test fail.
 //!
 //! Compiled only with the cfg `gluon_canary` (`page::canary::{Canary,
 //! plant}`; a planted bug applies to the planting thread only):
@@ -10,8 +9,8 @@
 //! ```
 //!
 //! For each canary the named test runs twice on this thread: with nothing
-//! planted it must pass (so a red build fails here too), and with the bug
-//! planted it must fail (panic).
+//! planted it must pass (so a build that is already broken fails here too), and
+//! with the bug planted it must fail (panic).
 //!
 //! | Planted bug | Named test |
 //! |---|---|

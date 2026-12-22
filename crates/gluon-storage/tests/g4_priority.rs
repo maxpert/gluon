@@ -1,10 +1,7 @@
-//! Slice 043, acceptance 5 at the default `key_page_share` (100% until
-//! slice 061, 50% since: the set of 20% of the cache, with the stream's
-//! own key pages, fits either share; the explicit 100% case is
-//! `g4_share.rs`'s `at_share_100_...`), with no
-//! use of the new field (so this target compiles on `main`; the explicit
-//! shares 0%, 50% and 100% and the option's validation are in
-//! `g4_share.rs`).
+//! Key pages against a stream of run pages at the default `key_page_share`
+//! (50%). The set of 20% of the cache, with the stream's own key pages, fits
+//! the share. The explicit shares 0%, 50% and 100% and the option's validation
+//! are in `g4_share.rs`.
 //!
 //! The workload (`g4_util::key_pages_against_a_run_stream`), on a 1 MiB
 //! cache (about 242 pages):
@@ -16,29 +13,21 @@
 //!    read once, needed by a `get` and admitted `Normal`;
 //! 3. the set is read again, and the key pages still resident counted.
 //!
-//! - **`Key` pages are never evicted by run pages while they fit**
-//!   (Contents 1, acceptance 5): a set of `Key`-class pages (groups with
-//!   runs) of about 20% of the cache is kept whole. On `main` (CLOCK) the
-//!   stream evicts all of it: this fails with about 0 kept.
-//! - **A key page with no run is `Normal`** (Contents 2: "`Normal` for a
-//!   key page with no runs, the `Data` class of §2.3"): the same workload
-//!   over a set of `Data`-class pages (groups of 100 B values) loses it.
-//!   A guard: it fails if the change protects every key page.
+//! - **`Key` pages are never evicted by run pages while they fit**: a set of
+//!   `Key`-class pages (groups with runs) of about 20% of the cache is kept
+//!   whole. Plain CLOCK would evict all of it.
+//! - **A key page with no run is `Normal`** (the `Data` class): the same
+//!   workload over a set of `Data`-class pages (groups of 100 B values) loses
+//!   it. This fails if the cache protects every key page.
 //! - The charge and capacity invariants hold after every phase.
 //!
-//! **Slice 055 (S3-FIFO, ruling 5 on its red tests).** This stream is not
-//! a one-hit stream: a run value is 1,500 B, so each run page is read by
-//! about 2.7 consecutive `get`s (a miss, then hits). Replayed through the
-//! replay tool's `s3fifo-1` model (promotion at frequency > 0) with the
-//! ghost charged, every such run page moves to the main queue and churns
-//! it, and the `Data` pages (frequency 2) leave: 0 of 48 kept, for every
-//! ghost charge from 0 to 64 B a key and wherever demoted pages go. So the
-//! `Normal` guard above holds under S3-FIFO as it did under CLOCK, and is
-//! kept. What S3-FIFO adds, the ruling's "hit pages now survive a one-hit
-//! stream", is asserted over a stream that is one-hit
-//! (`g4_stream_util::Stream::OneHit`: each run page read once): the same
-//! `Data` pages, hit twice, are all kept (the model: 48 of 48; CLOCK keeps
-//! none, so that test is red until the slice lands).
+//! **Why the `Data` pages leave under S3-FIFO.** This stream is not a one-hit
+//! stream: a run value is 1,500 B, so each run page is read by about 2.7
+//! consecutive `get`s (a miss, then hits). S3-FIFO promotes a page at
+//! frequency > 0, so every such run page moves to the main queue and churns
+//! it, and the `Data` pages (frequency 2) leave. Over a stream that is
+//! one-hit (`g4_stream_util::Stream::OneHit`: each run page read once), the
+//! same `Data` pages, hit twice, are all kept; CLOCK would keep none.
 
 mod g3c_util;
 mod g3d_util;
@@ -124,11 +113,11 @@ fn key_pages_with_no_run_compete_with_run_pages() {
     );
 }
 
-/// Slice 055 (ruling 5): `Data`-class key pages (no run, `Normal`) that
-/// were hit survive a one-hit stream of run pages of over 4x the cache:
-/// S3-FIFO moves a page hit on the small queue to main, and a stream whose
-/// pages are never hit is evicted from the small queue (its keys to the
-/// ghost) without touching main. CLOCK evicts them all.
+/// `Data`-class key pages (no run, `Normal`) that were hit survive a one-hit
+/// stream of run pages of over 4x the cache: S3-FIFO moves a page hit on the
+/// small queue to main, and a stream whose pages are never hit is evicted from
+/// the small queue (its keys to the ghost) without touching main. CLOCK evicts
+/// them all.
 #[test]
 fn key_pages_with_no_run_that_were_hit_survive_a_one_hit_run_stream() {
     let ctx = "default share, Data pages of 20% of the cache, one-hit stream";

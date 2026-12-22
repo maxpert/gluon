@@ -1,6 +1,6 @@
-//! Slice 043, acceptance 8: the targeted microbenchmark of `Db::get`
-//! through the block cache (`#[ignore]`; not a red test). ns per `get` and
-//! table reads per `get`, A (`main`) against B (this slice), interleaved.
+//! A targeted microbenchmark of `Db::get` through the block cache
+//! (`#[ignore]`). ns per `get` and table reads per `get`, A (a baseline commit)
+//! against B (this tree), interleaved.
 //!
 //! Cells, each at the readers of `GLUON_G4_BENCH_READERS` (default `1,8`):
 //!
@@ -19,15 +19,13 @@
 //!   as `uncached_get`, warmed by as many scans; ops are a fiftieth of
 //!   `GLUON_G4_BENCH_OPS` per reader. Reads per op are per scan.
 //!
-//! Uses only the `Db` API and options that exist at `main` `434e670`, so
-//! the same file builds A. One store per value size, shared by A and B (the
-//! slice changes no format): `$GLUON_BENCH_DIR/g4-<value>` (required: a RAM
-//! disk), loaded once by the `fillrandom` cell (marker
-//! `LOADED`), then compacted into one level.
+//! One store per value size, shared by A and B (both must write the same
+//! format): `$GLUON_BENCH_DIR/g4-<value>` (required: a RAM disk), loaded once
+//! by the `fillrandom` cell (marker `LOADED`), then compacted into one level.
 //!
 //! ```sh
-//! # A: main 434e670 with this file copied in; B: this branch.
-//! git worktree add $ram/a 434e670 && cp crates/gluon-storage/tests/g4_bench.rs $ram/a/crates/gluon-storage/tests/
+//! # A: a baseline commit ($base) with this file copied in; B: this tree.
+//! git worktree add $ram/a $base && cp crates/gluon-storage/tests/g4_bench.rs $ram/a/crates/gluon-storage/tests/
 //! (cd $ram/a && cargo test -p gluon-storage --release --test g4_bench --no-run)
 //! cargo test -p gluon-storage --release --test g4_bench --no-run
 //! for v in 100 1500; do
@@ -390,9 +388,9 @@ fn read_cells(cfg: &Cfg) {
                 }
             }
             "scan100_cold" => {
-                // Ruling 3: a seek to a random key plus 100
-                // entries through the same uncached store and 5% cache as
-                // `uncached_get` (scans admit run pages `Low` on B).
+                // A seek to a random key plus 100 entries through the same
+                // uncached store and 5% cache as `uncached_get` (scans admit
+                // run pages `Low` on B).
                 let cache = table_bytes(&dir) * cfg.cache_pct / 100;
                 let ops = cfg.ops / 50;
                 for &r in &cfg.readers {

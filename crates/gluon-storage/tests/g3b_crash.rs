@@ -1,5 +1,5 @@
-//! Slice 039 (G3b): the store identity and every table's nonce survive
-//! crashes around create, flush, compaction and the manifest roll.
+//! The store identity and every table's nonce survive crashes around create,
+//! flush, compaction and the manifest roll.
 //!
 //! Each seed runs `CYCLES` crash cycles on one `SimFs` timeline. A cycle
 //! checks the crash image, opens the store (the first open creates it;

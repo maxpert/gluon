@@ -1,13 +1,12 @@
-//! Slice 035 (G2), acceptance 4 (search) and the in-place reader's reads:
-//! K2 page seek and K3 point search on built pages, at every level, against
-//! a linear scan of G1's decoded entries; the view's entries, value
-//! locations and header numbers against G1's; K15 over a page's `rend`
-//! against the per-entry oracle.
+//! Search on built pages at every SIMD level: page seek and point search
+//! against a linear scan of the entries `parse_key_page` decodes; the view's
+//! entries, value locations and header numbers against the same parser's; and
+//! the wanted-pages kernel over a page's `rend` against a per-entry oracle.
 //!
 //! The corpus (`g2_util::search_corpus`): shape 3 at 16, 32 and 64 keys per
 //! entity at `tie_min_fill` 0, 75 and 100; 300 versions of one key (long
 //! `SAME_KEY` runs, `CONT_PREV` and `CONT_NEXT` pages); a 100-entry head tie
-//! run over 7 groups; a full page of 256 entries; D03 §1.8's edge keys;
+//! run over 7 groups; a full page of 256 entries; edge keys;
 //! random models of each shape; a 64-page group and values ending on run
 //! page boundaries. Probes: every key, its neighbours, keys of other pages,
 //! the empty key and 1,100 bytes of `FF`.
@@ -34,7 +33,7 @@ fn k3_find_and_get_equal_linear_scan() {
 
 #[test]
 fn search_corpus_has_what_acceptance_4_names() {
-    // Test-bug guards, from G1's parser alone: tie runs that cross a group,
+    // Test-bug guards, from `parse_key_page` alone: tie runs that cross a group,
     // SAME_KEY runs, CONT_PREV and CONT_NEXT pages, a full page, and every
     // tie_min_fill setting.
     let pages = named::search_pages(0);
@@ -258,7 +257,7 @@ fn view_verify_run_page_equals_g1() {
                     assert_eq!(
                         got.is_ok(),
                         want.is_ok(),
-                        "{}: level {}: {what}: got {got:?}, G1 {want:?}",
+                        "{}: level {}: {what}: got {got:?}, parse_key_page {want:?}",
                         kp.name,
                         k.level()
                     );

@@ -1,7 +1,7 @@
-//! Slice 038 follow-up (speed pass): read microbenchmarks, table v2 against
-//! v1 holding the same keys, interleaved A/B, at the scalar level and the
-//! best level this CPU has, plus the space table. `#[ignore]`: run by
-//! hand, release, on a RAM disk, nothing else heavy running:
+//! Read microbenchmarks, table v2 against v1 holding the same keys, interleaved
+//! A/B, at the scalar level and the best level this CPU has, plus the space
+//! table. `#[ignore]`: run by hand, release, on a RAM disk, nothing else heavy
+//! running:
 //!
 //! ```sh
 //! GLUON_BENCH_DIR=$ram/bench cargo test \
@@ -54,7 +54,7 @@ impl Scratch {
         let root =
             std::env::var_os("GLUON_BENCH_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let r = RandomState::new().hash_one((std::process::id(), name));
-        let p = root.join(format!("gluon-038-{name}-{r:016x}"));
+        let p = root.join(format!("gluon-g3a-{name}-{r:016x}"));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
     }

@@ -1,14 +1,13 @@
-//! Slice 035 (G2), acceptance 2: verdict identity. At every level this CPU
-//! supports (iterated inside each test), `validate_key_page` (K4 at page
-//! level) and `KeyPageView::parse_with_kernels` (the in-place reader)
-//! accept exactly the key pages G1's `parse_key_page` accepts, and reject
-//! the others with `Error::Corruption` (for a newer build's page
-//! `UnsupportedVersion`, slice FMT-A), never a panic, allocating at most
-//! [`ALLOC_MAX`] bytes per call. When all accept, the view reads the same
-//! entries as G1.
+//! Verdict identity across SIMD levels. At every level this CPU supports
+//! (iterated inside each test), `validate_key_page` (the full validation) and
+//! `KeyPageView::parse_with_kernels` (the in-place reader) accept exactly the
+//! key pages the scalar `parse_key_page` accepts, and reject the others with
+//! `Error::Corruption` (for a newer build's page `UnsupportedVersion`), never a
+//! panic, allocating at most [`ALLOC_MAX`] bytes per call. When all accept, the
+//! view reads the same entries as `parse_key_page`.
 //!
 //! The pages:
-//! - **Built pages** of many shapes (`base_pages`): G1's fixtures (`t_mix`
+//! - **Built pages** of many shapes (`base_pages`): the fixtures of `g1_util` (`t_mix`
 //!   and friends), key-only and inline pages, large references, a 64-page
 //!   group, `CONT` pages, a full page of 256, edge keys, every seq width,
 //!   prefixes over 16 bytes.
@@ -18,7 +17,7 @@
 //! - **Field mutations, resealed:** each header field and each column
 //!   entry stepped by ±1 and ±8, set to 0 and to its maximum.
 //! - **The hostile constructions of `g1_hostile.rs`** that are not single
-//!   bytes, ported through G1's page encoder (`g1_util::encode_key_page`):
+//!   bytes, through the page encoder (`g1_util::encode_key_page`):
 //!   entries out of order, a repeated `(key, seq)`, `SAME_KEY` on a
 //!   different key or with a rising seq, kinds that disagree with `(C, O)`,
 //!   257 entries, a 1,025-byte key, a seq above `MAX_SEQ`, large references
@@ -26,7 +25,7 @@
 //!   `RunValue`.
 //! - **The canonical-form constructions of `g1_hostile.rs`** that re-encode
 //!   a page around one wrong field (`canonical_constructions_same_verdict`,
-//!   through `g1_hostile.rs`'s `Spec` encoder, ported): `cp_len` 1 and 0
+//!   through a copy of `g1_hostile.rs`'s `Spec` encoder): `cp_len` 1 and 0
 //!   where the keys share 2, `seq_w` wider than the span needs, a short
 //!   head with a suffix, an unclaimed key- or value-heap byte, `seq_base`
 //!   below every seq, and a consistent group of 65 run pages: no single
@@ -37,10 +36,10 @@
 //! - **Seeded random mutations** of 2 to 6 bytes, resealed, and unresealed
 //!   flips.
 //!
-//! On the lab corpus of `g1_parity`: the lab's hostile and review cases
-//! were ported into `g1_hostile.rs` (slice 034) and the lab builder's pages
-//! are G1's bytes at `S` = 0 (`g1_parity`), so the corpus here covers them
-//! as page bytes; it does not link `gluon-lab` (see the slice report).
+//! The lab crate's hostile pages have twins in `g1_hostile.rs`, and its
+//! builder's pages are this builder's bytes at `S` = 0
+//! (`gluon-lab/tests/g1_parity.rs`), so the corpus here covers them as page
+//! bytes without linking `gluon-lab`.
 //!
 //! Env: `GLUON_G2_SEEDS` (default 2) or `GLUON_G2_SEED`; `GLUON_G2_SWEEP`
 //! (default 8) base pages swept byte by byte; `GLUON_G2_FUZZ` (default 60)
@@ -59,8 +58,8 @@ use g2_util::*;
 // ───────────────────────────── counting allocator ─────────────────────────────
 
 /// Most bytes one `validate_key_page` or `parse_with_kernels` call may
-/// allocate, whatever the page: G1's bound for its own parser
-/// (`g1_hostile.rs`, `PARSE_ALLOC_MAX`).
+/// allocate, whatever the page: the bound `g1_hostile.rs` sets for
+/// `parse_key_page` (`PARSE_ALLOC_MAX`).
 const ALLOC_MAX: u64 = 1 << 20;
 
 struct Counting;
@@ -109,11 +108,12 @@ fn allocated() -> u64 {
 
 // ───────────────────────────── the judge ─────────────────────────────
 
-/// Judges one page at every level: G1's verdict against K4's and the
-/// view's. Returns whether G1 accepted.
+/// Judges one page at every level: `parse_key_page`'s verdict against
+/// `validate_key_page`'s and the view's. Returns whether `parse_key_page`
+/// accepted.
 fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &dyn Fn() -> String) -> bool {
     let g1 = no_panic(|| parse_key_page(page, page_no, ctx))
-        .unwrap_or_else(|e| panic!("{}: G1's parser panicked: {e}", what()));
+        .unwrap_or_else(|e| panic!("{}: parse_key_page panicked: {e}", what()));
     for k in levels() {
         let lv = k.level();
         let before = allocated();
@@ -128,7 +128,7 @@ fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &dyn Fn() -> St
         assert_eq!(
             v.is_ok(),
             g1.is_ok(),
-            "{}: level {lv}: validate_key_page says {v:?}, G1 says {:?}",
+            "{}: level {lv}: validate_key_page says {v:?}, parse_key_page says {:?}",
             what(),
             g1.as_ref().map(|_| ())
         );
@@ -158,7 +158,7 @@ fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &dyn Fn() -> St
                 fmta_util::check_refusal(e, newer, &format!("{}: level {lv}: view", what()));
             }
             _ => panic!(
-                "{}: level {lv}: the view says {:?}, G1 says {:?}",
+                "{}: level {lv}: the view says {:?}, parse_key_page says {:?}",
                 what(),
                 w.as_ref().map(|_| ()),
                 g1.as_ref().map(|_| ())
@@ -176,7 +176,7 @@ fn base_pages() -> Vec<KeyPageCase> {
         let r = build(m, &c, name);
         out.extend(key_page_cases(name, &r, &c));
     };
-    // G1's fixtures.
+    // The fixtures of `g1_util`.
     let (m, c, _) = g1_util::named::t_mix();
     add("t_mix", &m, c);
     let mut rng = SimRng::new(2);
@@ -270,7 +270,7 @@ fn every_built_page_is_accepted_at_every_level() {
     for b in &bases {
         assert!(
             judge(&b.page, b.page_no, &b.ctx, &|| b.name.clone()),
-            "{}: G1 rejects a built page",
+            "{}: parse_key_page rejects a built page",
             b.name
         );
     }
@@ -338,7 +338,7 @@ fn unresealed_flips_and_trailer_fields_same_verdict() {
             let what = || format!("{}: unresealed flip at {at:#05x}", b.name);
             assert!(
                 !judge(&p, b.page_no, &b.ctx, &what),
-                "{}: G1 accepts a bad checksum",
+                "{}: parse_key_page accepts a bad checksum",
                 what()
             );
         }
@@ -587,7 +587,7 @@ fn large_ref(first_page: u32, len: u32, check: u64) -> [u8; 16] {
 }
 
 /// Key pages that break one rule while staying consistent elsewhere, built
-/// with G1's page encoder: `(name, entries, (C, O))`.
+/// with `g1_util`'s page encoder: `(name, entries, (C, O))`.
 fn constructed() -> Vec<(&'static str, Vec<OEntry>, (usize, usize))> {
     use ValueKind::*;
     let v = |n: usize| vec![0x5A; n];
@@ -800,7 +800,7 @@ fn constructed_hostile_pages_same_verdict() {
 
 // ─────────────────── canonical form (from g1_hostile.rs) ───────────────────
 
-/// `g1_hostile.rs`'s `Spec`, ported: distinct keys in ascending order with
+/// `g1_hostile.rs`'s `Spec`, copied: distinct keys in ascending order with
 /// inline values, and overrides for the fields a case breaks. The encoder
 /// keeps every other field consistent with the overrides, so no single
 /// byte or field change of a built page reaches these pages.
@@ -828,7 +828,7 @@ impl Spec {
         }
     }
 
-    /// The same entries for G1's page encoder.
+    /// The same entries for `g1_util`'s page encoder.
     fn oentries(&self) -> Vec<OEntry> {
         self.entries
             .iter()
@@ -837,8 +837,8 @@ impl Spec {
     }
 }
 
-/// `g1_hostile.rs`'s `encode_at` at page 0, ported: an inline-only key
-/// page from `spec` (§1.3) with the overrides, sealed for `ID`.
+/// `g1_hostile.rs`'s `encode_at` at page 0, copied: an inline-only key page
+/// from `spec` with the overrides, sealed for `ID`.
 fn encode_spec(spec: &Spec) -> PageBuf {
     let es = &spec.entries;
     let n = es.len();
@@ -933,20 +933,20 @@ fn encode_spec(spec: &Spec) -> PageBuf {
     b
 }
 
-/// The natural encoding of `base`, checked against G1's page encoder (so the
-/// port above writes G1's bytes when nothing is overridden).
+/// The natural encoding of `base`, checked against `g1_util`'s page encoder (so
+/// the copy above writes the same bytes when nothing is overridden).
 fn natural(base: &Spec, name: &str) -> PageBuf {
     let b = encode_spec(base);
     let (g1, _) = encode_key_page(&base.oentries(), false, 0, ID.object_id, seed_of(&ID));
     if let Some(d) = diff_page(&b, &g1, true) {
-        panic!("{name}: test bug: the ported encoder differs from G1's: {d}");
+        panic!("{name}: test bug: the copied encoder differs from g1_util's: {d}");
     }
     b
 }
 
-/// Page 0 of a one-page table, each with G1's expected verdict: `(name,
-/// page, (C, O), accepted)`. The rejected pages break one rule of §1.8 and
-/// keep every other rule true, except where a case says otherwise.
+/// Page 0 of a one-page table, each with its expected verdict: `(name,
+/// page, (C, O), accepted)`. The rejected pages break one rule of the key page
+/// format and keep every other rule true, except where a case says otherwise.
 fn canonical_constructed() -> Vec<(String, PageBuf, (usize, usize), bool)> {
     let mut out: Vec<(String, PageBuf, (usize, usize), bool)> = Vec::new();
     let mut add = |name: String, page: PageBuf, accepted: bool| {
@@ -1081,9 +1081,10 @@ fn canonical_constructed() -> Vec<(String, PageBuf, (usize, usize), bool)> {
 
 #[test]
 fn canonical_constructions_same_verdict() {
-    // Each page is judged at every level (`judge`: the view's and K4's
-    // verdicts equal G1's), and G1's verdict is the one the case expects,
-    // so a rejected case is rejected by every level.
+    // Each page is judged at every level (`judge`: the view's and
+    // `validate_key_page`'s verdicts equal `parse_key_page`'s), and that
+    // verdict is the one the case expects, so a rejected case is rejected by
+    // every level.
     for (name, page, (c, o), want) in canonical_constructed() {
         let ctx = wide_ctx(c, o);
         let what = || format!("canonical \"{name}\"");
@@ -1091,7 +1092,7 @@ fn canonical_constructions_same_verdict() {
         assert_eq!(
             got,
             want,
-            "{}: G1 {} the page",
+            "{}: parse_key_page {} the page",
             what(),
             if got { "accepts" } else { "rejects" }
         );
@@ -1133,9 +1134,9 @@ fn seeded_random_mutations_same_verdict() {
 
 #[test]
 fn run_page_padding_with_matching_rhash_same_verdict() {
-    // §1.9: a non-zero padding byte in the last run page, with rhash
+    // A non-zero padding byte in the last run page, with rhash
     // recomputed and the key page resealed. Every view rejects the run page
-    // as G1 does; the key page itself stays valid.
+    // as `parse_key_page` does; the key page itself stays valid.
     let m = lens_model(&[1000, 3096, 100, 50], 9);
     let c = cfg_co(0, 0);
     let r = build(&m, &c, "padding");
@@ -1150,10 +1151,10 @@ fn run_page_padding_with_matching_rhash_same_verdict() {
     assert!(judge(&page, base.page_no, &base.ctx, &|| {
         "padding: key page".into()
     }));
-    let d = parse_key_page(&page, base.page_no, &base.ctx).expect("G1 accepts the key page");
+    let d = parse_key_page(&page, base.page_no, &base.ctx).expect("the key page parses");
     assert!(
         is_corruption(&d.verify_run_page(1, &run_last)),
-        "G1 rejects the padding"
+        "parse_key_page rejects the padding"
     );
     for k in levels() {
         let v = KeyPageView::parse_with_kernels(&page, base.page_no, &base.ctx, k).expect("view");

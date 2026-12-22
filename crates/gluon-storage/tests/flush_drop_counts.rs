@@ -1,24 +1,23 @@
-//! Slice 022:
-//! acceptance 2 (drop counts), acceptance 4 (edit fields and the next seq
-//! after reopen) and requirement 4 (no format change).
+//! Counts of the versions a flush drops, the manifest edit's fields after such
+//! a flush, the next sequence number after a reopen, and the unchanged table
+//! bytes when nothing is dropped.
 //!
 //! Each count is checked three ways: `Db::shape().entries` (the per-level
-//! sum of the tables' recorded entry counts; added for this slice), the
-//! manifest's `TableMeta::entries` of the flushed table, and the entries
-//! read back from the table file, which must be exactly the versions the
-//! rule keeps (`flush_drop_util::expected`). Every count test runs in
-//! `Inline`, `Manual` and `Threads` mode; no compaction triggers (L0's
-//! trigger is far away), so the flushed table stays in L0 to be read.
+//! sum of the tables' recorded entry counts), the manifest's
+//! `TableMeta::entries` of the flushed table, and the entries read back from
+//! the table file, which must be exactly the versions the rule keeps
+//! (`flush_drop_util::expected`). Every count test runs in `Inline`, `Manual`
+//! and `Threads` mode; no compaction triggers (L0's trigger is far away), so
+//! the flushed table stays in L0 to be read.
 //!
-//! Tombstones follow the ruling (see `flush_drop_util`): a
-//! shadowed tombstone is dropped, the newest version at or below `oldest`
-//! is kept even if it is a tombstone. Every check is exact.
+//! A shadowed tombstone is dropped; the newest version at or below `oldest` is
+//! kept even if it is a tombstone (see `flush_drop_util`). Every check is
+//! exact.
 //!
-//! Acceptance 4 note: under requirement 1 the version that carries a
-//! memtable's `last_seq` is always the newest version of its key, so it is
-//! always kept and cannot itself be dropped. The edit tests use the
-//! closest case the rule allows: every write is a batch that writes one
-//! key twice, so the version at `last_seq - 1` is dropped, and the
+//! The version that carries a memtable's `last_seq` is always the newest
+//! version of its key, so it is always kept and cannot itself be dropped. The
+//! edit tests use the closest case the rule allows: every write is a batch that
+//! writes one key twice, so the version at `last_seq - 1` is dropped, and the
 //! sealed memtable's `last_seq` is below `visible` when its flush runs.
 
 mod flush_drop_util;
@@ -154,7 +153,7 @@ fn val(round: usize, i: usize) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: no snapshot
+// No snapshot
 
 /// k versions of each of n keys, no snapshot: the flush writes exactly n
 /// entries, each key's newest version. k = 1 has nothing to drop.
@@ -225,7 +224,7 @@ fn all_keys(n: usize) -> Vec<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: snapshots
+// Snapshots
 
 /// With a snapshot at s, each key keeps its versions above s and its
 /// newest version at or below s. Keys written only before s keep one
@@ -336,7 +335,7 @@ fn released_and_current_snapshots_hold_nothing_back() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: tombstones
+// Tombstones
 
 /// A flush never drops a tombstone that is a key's newest version at or
 /// below `oldest`, nor one above it; the puts it shadows are dropped. A
@@ -384,7 +383,7 @@ fn tombstones_are_never_dropped_by_a_flush() {
             // A tombstone above `oldest`, and the snapshot's put below it.
             ("put-snap-del", 1, 1),
             ("put-put-snap-del", 1, 1),
-            // Shadowed tombstones are dropped (the ruling): by a put, and
+            // Shadowed tombstones are dropped: by a put, and
             // by a newer tombstone.
             ("del-put", 0, 1),
             ("del-del", 1, 0),
@@ -457,12 +456,11 @@ fn a_flushed_tombstone_still_hides_data_below_l0() {
 }
 
 // ---------------------------------------------------------------------------
-// Requirement 4: no format change
+// No format change
 
 /// The bytes `Table2Builder` writes for `entries` under the identity the
-/// manifest records for `m`, with the writer numbers of `o` (slice 040: a
-/// flush builds its table with `Table2Builder`; `S` and `R` at G1's
-/// defaults).
+/// manifest records for `m`, with the writer numbers of `o` (`S` and `R` at
+/// their defaults).
 fn builder_bytes(entries: &[V], m: &TableMeta, o: &Options) -> Vec<u8> {
     let options = Table2Options {
         groups: BuilderConfig {
@@ -488,13 +486,10 @@ fn builder_bytes(entries: &[V], m: &TableMeta, o: &Options) -> Vec<u8> {
     sink.pages.as_flattened().to_vec()
 }
 
-/// A memtable with nothing to drop flushes to the same bytes as before the
-/// slice. Slice 040 re-baseline: the v1 golden (main `fff09f2`: number 4,
-/// 23,257 bytes, XXH3 15627983061120365713) no longer applies. The flushed
-/// table must be the bytes `Table2Builder` writes for its entries (whose
-/// bytes `tests/g3a_golden.rs` pins), and, once blessed, the golden
-/// [`GOLDEN_V2`]; until then the test prints `(number, length, xxh3)`.
-/// (`SimFs` nonces are deterministic, so the identity is too.)
+/// A memtable with nothing to drop flushes to exactly the bytes `Table2Builder`
+/// writes for its entries (whose bytes `tests/g3a_golden.rs` pins), and to the
+/// golden [`GOLDEN_V2`]. Without a golden the test prints `(number, length,
+/// xxh3)`. (`SimFs` nonces are deterministic, so the identity is too.)
 #[test]
 fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
     for mode in MODES {
@@ -527,11 +522,11 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
     }
 }
 
-/// The table v2 golden `(number, length, xxh3)`: blessed once
-/// slice 040's flush writes table v2.
+/// The table's golden `(number, length, xxh3)` at 10,000 filter millibits per
+/// key.
 const GOLDEN_V2: Option<(u64, usize, u64)> = Some((4, 28672, 13850219813105750639));
-/// [`GOLDEN_V2`] at the filter density slice 051 made the default, 11,000
-/// millibits per key: only the filter bytes differ (same page count).
+/// [`GOLDEN_V2`] at the default filter density, 11,000 millibits per key: only
+/// the filter bytes differ (same page count).
 const GOLDEN_V2_11_BITS: Option<(u64, usize, u64)> = Some((4, 28672, 13228219001729235757));
 
 /// The golden of the default filter density. A flush takes
@@ -546,10 +541,8 @@ fn golden_v2() -> Option<(u64, usize, u64)> {
     }
 }
 
-/// Tables only hold fewer entries: a flush that drops versions writes
-/// exactly the bytes a `Table2Builder` writes for the kept versions, with
-/// the same identity and options (slice 040 re-baseline: was v1's
-/// `TableBuilder`).
+/// A flush that drops versions writes exactly the bytes a `Table2Builder`
+/// writes for the kept versions, with the same identity and options.
 #[test]
 fn a_flush_that_drops_writes_the_table_of_the_kept_versions() {
     for mode in MODES {
@@ -583,7 +576,7 @@ fn a_flush_that_drops_writes_the_table_of_the_kept_versions() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 4: edit fields and the next seq
+// Edit fields and the next seq
 
 /// Writes two-op batches (one hot key twice, so the first op is shadowed
 /// by the second) until a memtable seals in `Manual` mode, then some more
@@ -623,7 +616,7 @@ fn wal_segments(fs: &Arc<dyn Fs>) -> Vec<u64> {
     v
 }
 
-/// Acceptance 4. The sealed memtable's flush drops versions (the one at
+/// The sealed memtable's flush drops versions (the one at
 /// its `last_seq - 1` among them) and runs after later writes made
 /// `visible` larger; its edit still records the memtable's own `last_seq`
 /// and the WAL segment its seal rolled to, and the table's `max_seq` is
@@ -679,13 +672,12 @@ fn a_flush_that_drops_versions_records_the_sealed_last_seq_and_log_number() {
     }
 }
 
-/// Acceptance 4, the next seq. Two-op batches (each shadowing its own
-/// first op), all synced, then a flush that drops versions, then `more`
-/// synced writes; the store is reopened after a clean close, a process
-/// crash or a power loss. Every write was synced, so all are recovered,
-/// and the first new write gets the seq right after the last one. With
-/// nothing written after the flush the WAL holds no record, so the seq
-/// comes from the edit's `last_seq`.
+/// The next seq. Two-op batches (each shadowing its own first op), all synced,
+/// then a flush that drops versions, then `more` synced writes; the store is
+/// reopened after a clean close, a process crash or a power loss. Every write
+/// was synced, so all are recovered, and the first new write gets the seq right
+/// after the last one. With nothing written after the flush the WAL holds no
+/// record, so the seq comes from the edit's `last_seq`.
 #[test]
 fn after_reopen_a_new_write_gets_a_seq_above_every_earlier_one() {
     for more in [0usize, 4] {

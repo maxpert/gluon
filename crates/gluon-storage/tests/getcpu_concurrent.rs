@@ -1,7 +1,6 @@
-//! Slice 045, acceptance 5 (**frames are never shared wrongly**): 8
-//! getter threads and 2 long scanners on a 16-page cache, with background
-//! compaction: every `get` and every scan row equals the model, and the
-//! charge equals the resident pages at quiescence.
+//! **Frames are never shared wrongly**: 8 getter threads and 2 long scanners on
+//! a 16-page cache, with background compaction: every `get` and every scan row
+//! equals the model, and the charge equals the resident pages at quiescence.
 //!
 //! The store is `g5_util::engine::mixed_store` (one L0 table: inline
 //! groups, groups with short runs read whole, long runs, empty values,

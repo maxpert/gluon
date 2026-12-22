@@ -1,14 +1,12 @@
-//! Slice 035 (G2), acceptance 1: byte identity. At every level this CPU
-//! supports (iterated inside each test), `GroupBuilder::with_kernels` gives
-//! exactly the bytes of G1's spec oracle (`g1_util::oracle_region`, against
-//! which G1's scalar builder is checked) over G1's differential inputs, and
-//! exactly the checked-in golden files of slice 034
-//! (`tests/golden/gb2/*.txt`), which are read here and never written.
+//! Byte identity across SIMD levels. At every level this CPU supports (iterated
+//! inside each test), `GroupBuilder::with_kernels` gives exactly the bytes of
+//! the test oracle (`g1_util::oracle_region`) over the inputs of
+//! `g1_differential.rs`, and exactly the checked-in golden files
+//! `tests/golden/gb2/*.txt`, which are read here and never written.
 //!
-//! Also K1's normative check (acceptance 3, design 03 §9.3): at every level
-//! K1 equals `xxhash-rust`'s XXH3-64 at both fixed lengths, over random
-//! pages and several seeds. It lives here because `gluon-simd` has no
-//! `xxhash-rust` dependency.
+//! Also the reference check of the page checksum: at every level it equals
+//! `xxhash-rust`'s XXH3-64 at both fixed lengths, over random pages and several
+//! seeds. It lives here because `gluon-simd` has no `xxhash-rust` dependency.
 //!
 //! Seeds: `GLUON_G2_SEEDS` (default 2) or `GLUON_G2_SEED`.
 
@@ -22,7 +20,7 @@ use g1_util::*;
 use g2_util::*;
 
 /// Builds `m` under `c` at every level and compares each region with the
-/// spec oracle.
+/// test oracle.
 fn identical_at_every_level(m: &Model, c: &BuilderConfig, id: ObjectIdentity, ctx: &str) {
     let want = oracle_region(m, c, id);
     for k in levels() {
@@ -44,7 +42,7 @@ fn grid() -> Vec<(usize, usize)> {
     out
 }
 
-// ───────────────────────────── G1's differential inputs ─────────────────────────────
+// ───────────────────────────── the inputs of g1_differential.rs ─────────────────────────────
 
 #[test]
 fn bytes_equal_the_oracle_on_random_models_every_cutoff_and_shape() {
@@ -182,8 +180,8 @@ fn bytes_equal_the_oracle_on_run_edges_and_large_values() {
 
 #[test]
 fn bytes_equal_the_oracle_under_other_object_identities() {
-    // The object seed reaches every key page's checksum (K1 at 4,088
-    // bytes) and only those; rhash (K1 at 4,096) uses SEED_FILE.
+    // The object seed reaches every key page's checksum (over 4,088
+    // bytes) and only those; rhash (over 4,096 bytes) uses SEED_FILE.
     let m = random_model(7, Shape::Random16, 200, 0, 0, true);
     for id in [
         ObjectIdentity {
@@ -220,9 +218,9 @@ fn new_builds_the_same_bytes_as_with_kernels() {
 
 // ───────────────────────────── golden files at every level ─────────────────────────────
 
-// The inputs of `g1_golden.rs` (slice 034), copied: that file is frozen and
-// its generators are private. Each golden file records an XXH3-64 of its
-// input stream, so a drifted copy fails on the `input` line, not silently.
+// The inputs of `g1_golden.rs`, copied because its generators are private. Each
+// golden file records an XXH3-64 of its input stream, so a drifted copy fails
+// on the `input` line, not silently.
 
 const GOLDEN_ID: ObjectIdentity = ObjectIdentity {
     store_uuid: *b"golden-gb2-uuid!",
@@ -493,9 +491,9 @@ fn golden_g_large_at_every_level() {
     golden_at_every_level("g-large", &large_input(), cfg(0, 0, 75, 128, 2));
 }
 
-// ───────────────────────────── K1 against xxhash-rust ─────────────────────────────
+// ───────────────────────────── the page checksum against xxhash-rust ─────────────────────────────
 
-/// K1 at both lengths equals `xxhash_rust::xxh3::xxh3_64_with_seed` at
+/// The page checksum at both lengths equals `xxhash_rust::xxh3::xxh3_64_with_seed` at
 /// every level, over random pages, page-shaped pages and several seeds.
 #[test]
 fn k1_equals_xxhash_rust_at_both_lengths() {
@@ -526,7 +524,7 @@ fn k1_equals_xxhash_rust_at_both_lengths() {
                     assert_eq!(
                         got88,
                         w88,
-                        "seed {seed} page {pi} hash seed {hs:#x}: K1 4,088 at {}",
+                        "seed {seed} page {pi} hash seed {hs:#x}: checksum of 4,088 bytes at {}",
                         k.level()
                     );
                     let got96 = no_panic(|| k.xxh3_4096(p, hs)).unwrap_or_else(|e| {
@@ -535,7 +533,7 @@ fn k1_equals_xxhash_rust_at_both_lengths() {
                     assert_eq!(
                         got96,
                         w96,
-                        "seed {seed} page {pi} hash seed {hs:#x}: K1 4,096 at {}",
+                        "seed {seed} page {pi} hash seed {hs:#x}: checksum of 4,096 bytes at {}",
                         k.level()
                     );
                 }
@@ -546,8 +544,8 @@ fn k1_equals_xxhash_rust_at_both_lengths() {
 
 #[test]
 fn k1_reproduces_built_checksums_and_rhash() {
-    // On G1's own pages: the trailer checksum is K1 at 4,088 bytes under
-    // the object seed, and rhash[j] is K1 at 4,096 bytes under SEED_FILE.
+    // On built pages: the trailer checksum is over 4,088 bytes under the object
+    // seed, and rhash[j] is over 4,096 bytes under SEED_FILE.
     let m = random_model(11, Shape::TenantEntityId, 200, 0, 0, false);
     let r = build(&m, &cfg_co(0, 0), "k1 built");
     let seed = seed_of(&ID);

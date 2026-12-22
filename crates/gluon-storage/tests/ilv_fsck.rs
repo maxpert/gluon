@@ -1,11 +1,9 @@
-//! Slices IL9+IL10 (design 06 revision 7, §I.5.2): `gluon-fsck` on an ILV
-//! store prints the new counts and each problem's rule. The built binary
-//! (`CARGO_BIN_EXE_gluon-fsck`) runs on the shared fixture
-//! (`tests/ilv_verify_util`) written to a `StdFs` directory under
-//! `$TMPDIR` (the RAM disk).
+//! `gluon-fsck` on a store with interleaved (ILV) tables prints their counts
+//! and each problem's rule. The built binary (`CARGO_BIN_EXE_gluon-fsck`) runs
+//! on the shared fixture (`tests/ilv_verify_util`) written to a `StdFs`
+//! directory under `$TMPDIR` (the RAM disk).
 //!
-//! The interface this red commit fixes (the spec names the counts, not
-//! their spelling):
+//! The output the tests expect:
 //!
 //! - **Text:** one line per table, `table <file> ilv|runs key_pages=N
 //!   value_pages=N shared_pages=N padded_bytes=N map_pages=N` (the tokens
@@ -261,7 +259,7 @@ fn num(v: Option<&Json>) -> Option<u64> {
 // ───────────────────────────── the tests ─────────────────────────────
 
 /// A clean ILV store: exit 0; the text and the JSON carry the table's
-/// counts (§I.5.1 item 7), the reference reader's.
+/// counts, equal to the reference reader's.
 #[test]
 fn clean_ilv_store_prints_its_counts() {
     let s = Store::new("clean");

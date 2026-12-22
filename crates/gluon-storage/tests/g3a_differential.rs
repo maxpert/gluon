@@ -1,7 +1,7 @@
-//! Slice 038 (G3a), acceptance 1: table v2 against a model, through `get`
-//! and the iterator, at every SIMD level this CPU supports, with `C` in
-//! {0, 512, 2,048} and `O` in {0, `C`}; byte identity across levels and
-//! with the spec's reference writer (`g3a_util::reference`).
+//! Table v2 against a model, through `get` and the iterator, at every SIMD
+//! level this CPU supports, with `C` in {0, 512, 2,048} and `O` in {0, `C`};
+//! byte identity across levels and with the tests' reference writer
+//! (`g3a_util::reference`).
 //!
 //! Also: the fence and tree descent against first principles, `MemSink`
 //! and `FileSink` give the same bytes, the builder's argument checks, index
@@ -17,7 +17,7 @@ mod g3a_util;
 use g3a_util::*;
 
 /// The models of one seed at `(c, o)`: random keys of each shape (with
-/// large values), the edge keys with §1.9's lengths, 300 versions of one
+/// large values), the edge keys with the edge lengths, 300 versions of one
 /// key, and the run edges (a 64-page group, values ending on run-page
 /// boundaries).
 fn corpus(seed: u64, c: usize, o: usize) -> Vec<(String, Model)> {
@@ -70,8 +70,8 @@ fn differential_every_level_every_cutoff() {
 fn differential_index_cuts_under_every_tie_min_fill() {
     // Shape 3 at 16 keys per entity over 1,200 entities: hundreds of key
     // pages, so index level 0 spans several pages whose separators share
-    // long prefixes, and the index tie rule (§1.4, "Index pages follow the
-    // same rule with the same minimum fill") decides some cuts.
+    // long prefixes, and the tie rule, which index pages follow with the same
+    // minimum fill, decides some cuts.
     let m = entity_model(16, 1200, 100);
     let mut rng = SimRng::new(0x7135);
     for tie in [0u8, 50, 75, 100] {

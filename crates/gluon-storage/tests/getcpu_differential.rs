@@ -1,6 +1,5 @@
-//! Slice 045: the seeded differential of the point path through
-//! recycled frames, against a `BTreeMap`-style model (guards: they pass on
-//! the 044a code and must stay green).
+//! The seeded differential of the point path through recycled frames, against a
+//! `BTreeMap`-style model.
 //!
 //! - **Table level** ([`table_gets_through_recycled_frames_match_the_model`]):
 //!   a random table (`g5_util::random_fixture`: every value class, `FF`

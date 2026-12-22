@@ -1,26 +1,23 @@
-//! Slice 038 (G3a), acceptance 4: golden tables (design 04 §1.9 "Golden
-//! files", as whole table v2 objects).
+//! Golden tables: whole table v2 files.
 //!
-//! The inputs are G1's (`g3a_util::inputs`, pinned to the input hashes in
-//! G1's golden files), with G1's golden identity and the writer numbers of
-//! §1.9. For every case:
+//! The inputs are those of `g1_golden.rs` (`g3a_util::inputs`, pinned to the
+//! input hashes in the page-level golden files), with the same golden identity
+//! and writer numbers. For every case:
 //!
 //! 1. every SIMD level builds the same bytes, equal to the reference writer;
-//! 2. the group and large regions equal G1's checked-in golden page hashes
-//!    (`tests/golden/gb2/<case>.txt`), so the table wraps exactly the pages
-//!    slice 034 pinned;
+//! 2. the group and large regions equal the checked-in page-level golden page hashes
+//!   (`tests/golden/gb2/<case>.txt`), so the table wraps exactly the pages
+//!   those files pin;
 //! 3. the table reads back as the input;
 //! 4. the bytes equal the checked-in golden file:
-//!    `tests/golden/gtb2/<case>.gtb`, the whole object, for every case
-//!    §1.9 stores "as the whole table"; `tests/golden/gtb2/<case>.txt`, a
-//!    per-page XXH3-64 list (seed 0) with the section of each page, for
-//!    G-cap and G-large.
+//!   `tests/golden/gtb2/<case>.gtb`, the whole object, for most cases;
+//!   `tests/golden/gtb2/<case>.txt`, a per-page XXH3-64 list (seed 0) with the
+//!   section of each page, for the two big ones, G-cap and G-large.
 //!
 //! A reader test opens each checked-in `.gtb` and compares every entry with
 //! the input, so a file written on one architecture is read on the other.
 //!
-//! **Blessing.** The files do not exist at the red commit; they are
-//! written in one commit once the slice is green:
+//! **Blessing.** The files are written with:
 //!
 //! ```sh
 //! GLUON_BLESS=1 cargo test -p gluon-storage --release --test g3a_golden
@@ -117,22 +114,22 @@ fn hash_list(name: &str, m: &Model, c: &BuilderConfig, t: &RefTable, pages: &[Pa
     s
 }
 
-/// The bytes of `want` equal G1's golden page hashes for the group and
-/// large regions.
+/// The bytes of `want` equal the golden page hashes for the group and
+/// large regions in `g1_golden.rs`'s file `g1`.
 fn regions_equal_g1(name: &str, g1: &str, pages: &[PageBuf], f: &Footer) {
     let hs = g1_page_hashes(g1);
     let regions = (f.group_pages + f.large_pages) as usize;
     assert_eq!(
         hs.len(),
         regions,
-        "{name}: G1's {g1} has {} pages",
+        "{name}: page golden {g1} has {} pages",
         hs.len()
     );
     for (p, h) in hs {
         assert_eq!(
             xxh3(&pages[p as usize], 0),
             h,
-            "{name}: logical page {p} differs from G1's golden {g1}"
+            "{name}: logical page {p} differs from page golden {g1}"
         );
     }
 }
@@ -178,7 +175,7 @@ fn golden(name: &str, g1: Option<&str>, m: &Model, c: BuilderConfig, stored: Sto
             let have = std::fs::read(&path).unwrap_or_else(|e| {
                 panic!(
                     "{name}: golden table {} is missing ({e}). Bless it \
-                     once the slice is green: GLUON_BLESS=1 cargo test --test g3a_golden",
+                     with GLUON_BLESS=1 cargo test --test g3a_golden",
                     path.display()
                 )
             });
@@ -203,7 +200,7 @@ fn golden(name: &str, g1: Option<&str>, m: &Model, c: BuilderConfig, stored: Sto
             let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
                 panic!(
                     "{name}: golden file {} is missing ({e}). Bless it \
-                     once the slice is green: GLUON_BLESS=1 cargo test --test g3a_golden",
+                     with GLUON_BLESS=1 cargo test --test g3a_golden",
                     path.display()
                 )
             });
@@ -225,7 +222,7 @@ fn golden(name: &str, g1: Option<&str>, m: &Model, c: BuilderConfig, stored: Sto
     }
 }
 
-/// The whole-table cases: `(file, G1 file, input, writer numbers)`.
+/// The whole-table cases: `(file, page golden, input, writer numbers)`.
 fn whole_table_cases() -> Vec<(&'static str, Option<&'static str>, Model, BuilderConfig)> {
     let c0 = cfg(0, 0, 75, 128, 2);
     vec![
@@ -298,7 +295,7 @@ fn golden_inputs_are_g1s() {
         assert_eq!(
             g1_input_line(name),
             want,
-            "{name}: the copied input drifted from G1's"
+            "{name}: the copied input drifted from g1_golden.rs's"
         );
     }
 }
@@ -504,13 +501,11 @@ fn golden_tables_read_back_from_the_checked_in_files() {
     }
 }
 
-// ───────────────────────────── slice 060 ─────────────────────────────
+// ───────────────────────────── lean pages ─────────────────────────────
 
-/// Slice 060 §4.4/§5: the lean whole-table cases, `C` = 0 with
-/// `lean_pages`: `(file, G1 file, input)`. Their files do not exist at the
-/// red commit; the implementer blesses them in the commit "slice 060:
-/// goldens for the NO_VEND format change" (R7). Index pages stay without
-/// `NO_VEND` (the reference writer encodes them with the option off).
+/// The lean whole-table cases, `C` = 0 with `lean_pages`: `(file, page golden,
+/// input)`. Index pages stay without `NO_VEND` (the reference writer encodes
+/// them with the option off).
 fn seq0_cases() -> Vec<(&'static str, &'static str, Model)> {
     vec![
         ("g-seq0", "g-seq0", seq0_input()),
@@ -544,8 +539,8 @@ fn golden_g_seq0_held() {
     }
 }
 
-/// Slice 060: the copied lean inputs hash to G1's golden files' input
-/// lines (once blessed).
+/// The copied lean inputs hash to the input lines of the page-level golden
+/// files.
 #[test]
 fn golden_seq0_inputs_are_g1s() {
     for (name, g1, m) in seq0_cases() {
@@ -553,12 +548,12 @@ fn golden_seq0_inputs_are_g1s() {
         assert_eq!(
             g1_input_line(g1),
             want,
-            "{name}: the copied input drifted from G1's"
+            "{name}: the copied input drifted from g1_golden.rs's"
         );
     }
 }
 
-/// Slice 060: every checked-in lean table opens and reads back its input
+/// Every checked-in lean table opens and reads back its input
 /// at every level, and its footer records the stored seqs (min 0; the
 /// golden inputs pass no original maximum, so `max_seq` is the stored
 /// maximum: 0 for `g-seq0`).
@@ -572,7 +567,7 @@ fn golden_seq0_tables_read_back_from_the_checked_in_files() {
         let path = gtb2_path(name, "gtb");
         let bytes = std::fs::read(&path).unwrap_or_else(|e| {
             panic!(
-                "{name}: golden table {} is missing ({e}); the implementer blesses it (R7)",
+                "{name}: golden table {} is missing ({e}); write it with GLUON_BLESS=1",
                 path.display()
             )
         });

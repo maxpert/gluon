@@ -9,7 +9,7 @@ use gluon_storage::key::MAX_SEQ;
 
 use super::*;
 
-/// Acceptance 1, row "Inline, group run `g` + 1, cold": one read of `g` +
+/// An inline value, group run `g` + 1, cold: one read of `g` +
 /// 2 pages, with only the key page verified and admitted. At `g` = 0, 1
 /// and 4, on groups whose run is exactly `g` + 1 (`R` = `g` + 1).
 pub fn cold_inline_group_read_verifies_and_admits_only_the_key_page() {
@@ -46,7 +46,7 @@ pub fn cold_inline_group_read_verifies_and_admits_only_the_key_page() {
     }
 }
 
-/// Acceptance 1, row "Run, group run `g` + 1, cold": one read of `g` + 2
+/// A run value, group run `g` + 1, cold: one read of `g` + 2
 /// pages; the key page and the value's one or two run pages verified and
 /// admitted, the other run pages read-through.
 pub fn cold_run_group_read_admits_the_key_page_and_the_needed_run_pages() {
@@ -88,7 +88,7 @@ pub fn cold_run_group_read_admits_the_key_page_and_the_needed_run_pages() {
     }
 }
 
-/// Acceptance 3, "a bad read-through page": a `get` that does not need it
+/// A bad read-through page: a `get` that does not need it
 /// succeeds and leaves it non-resident; a later `get` that needs it fails
 /// with `Corruption`, and it is still not resident. At `g` = 0, 1 and 4,
 /// for the last run page of a group of run `g` + 1, read whole for an

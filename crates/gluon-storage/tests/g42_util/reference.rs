@@ -1,17 +1,15 @@
-//! The frozen reference verifier of slice 042: `page/view.rs`'s
-//! `check_collect` as it is on `main` at `434e670`, copied rule for rule,
-//! with everything it calls (the section derivation of `page/layout.rs`,
-//! `check_large_bounds` of `page/parse.rs`, and K4's scalar reference
-//! `validate_groups_ref` of `gluon-simd/src/page.rs`) copied with it.
+//! The reference verifier: a copy of `page/view.rs`'s `check_collect`, rule for
+//! rule, with everything it calls (the section derivation of `page/layout.rs`,
+//! `check_large_bounds` of `page/parse.rs`, and the scalar reference
+//! `validate_groups_ref` of `gluon-simd/src/page.rs`).
 //!
 //! It shares no code with the engine but the format's hash functions: the
-//! checksum is `xxhash-rust` (K1's normative oracle), the tag is
-//! `gluon_storage::key::{key_hash, tag}`. So the implementer of slice 042
-//! may rewrite the verifier and its kernels freely; this copy stays the
-//! verdict, the layout and the collected keys every change must keep.
+//! checksum is `xxhash-rust`, the tag is `gluon_storage::key::{key_hash, tag}`.
+//! The engine's verifier and its kernels can be rewritten freely; this copy
+//! stays the verdict, the layout and the collected keys every change must keep.
 //!
-//! Do not edit the rules below to follow a change of the engine: a
-//! difference between this copy and the engine is the finding.
+//! Do not edit the rules below to follow a change of the engine: a difference
+//! between this copy and the engine is what the tests look for.
 
 #![allow(dead_code)]
 
@@ -212,7 +210,7 @@ impl Sections {
     }
 }
 
-// ───────────────────────────── K4, scalar (gluon-simd page.rs) ─────────────────────────────
+// ───────────────────────────── the block check, scalar (gluon-simd page.rs) ─────────────────────────────
 
 fn head_at(i: usize) -> usize {
     GROUPS_OFF + GROUP_SIZE * (i / 16) + 4 * (i % 16)
@@ -246,7 +244,7 @@ fn hints_want(page: &PageBuf, n: usize) -> [u8; 64] {
 }
 
 /// `GroupCheck`'s fields, as the verifier fills them (each already bounded
-/// to its field's width by the header rules before K4 runs).
+/// to its field's width by the header rules before the block check runs).
 struct GroupCheck {
     n: u16,
     cp_len: u16,
@@ -381,8 +379,8 @@ pub struct RefOut {
     pub keys: Vec<Vec<u8>>,
 }
 
-/// The verdict of `check_collect` at `434e670` on `page` at `page_no`:
-/// the layout and collected keys, or the rule broken.
+/// The reference verdict on `page` at `page_no`: the layout and collected keys,
+/// or the rule broken.
 pub fn ref_check(page: &PageBuf, page_no: u32, role: &RefRole) -> Result<RefOut, String> {
     let b = page;
     let at = |msg: &str| format!("page {page_no}: {msg}");
@@ -503,7 +501,7 @@ pub fn ref_check(page: &PageBuf, page_no: u32, role: &RefRole) -> Result<RefOut,
         return Err(at("prefix16"));
     }
 
-    // K4.
+    // The block check.
     let gc = GroupCheck {
         n: n as u16,
         cp_len: cp as u16,
@@ -513,7 +511,7 @@ pub fn ref_check(page: &PageBuf, page_no: u32, role: &RefRole) -> Result<RefOut,
         seq_span: span,
     };
     if !validate_groups(b, &gc) {
-        return Err(at("K4 column rule"));
+        return Err(at("block column rule"));
     }
 
     // Entries.

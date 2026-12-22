@@ -1,6 +1,5 @@
-//! Slice 047, acceptance 3 (**allocation**): the get path's changes that
-//! slice 047 kept (G's lean gate path, V's identity check) allocate
-//! nothing.
+//! **Allocation**: the I/O gate's fast path and the identity check of a key
+//! page that was verified before allocate nothing.
 //!
 //! - **Engine** ([`full_cache_adaptive`], [`cache_off_adaptive`],
 //!   [`full_cache_static`], [`cache_off_static`]): with a full 64-page cache
@@ -21,8 +20,7 @@
 //!
 //! The store is `getcpu_alloc`'s (one L0 table of 91,000 keys of 8 B,
 //! 100 B values, every tenth key a tombstone and every tenth absent at a
-//! snapshot; a key-page miss is one 4 KiB read). `getcpu_alloc`,
-//! `get_alloc_*`, `g5_alloc` and `aio_alloc` stay as they are (green).
+//! snapshot; a key-page miss is one 4 KiB read).
 //!
 //! The counting allocator is `getcpu_alloc`'s: it forwards to `System`,
 //! counting on the armed thread; the tests run one at a time.
@@ -478,17 +476,16 @@ fn measured_sweep(s: &AllocStore, pass: &str) {
     );
 }
 
-/// Acceptance 3 for one configuration: the warm-up, then two measured
-/// sweeps (first reads, then re-reads of the same pages).
+/// One configuration: the warm-up, then two measured sweeps (first reads, then
+/// re-reads of the same pages).
 fn only_results(gate: Gate, cache_bytes: u64, memtable: bool, name: &str) {
     let _g = serial();
     getpath_gate_util::on_fresh_thread(|| {
         let s = AllocStore::new(gate, cache_bytes, memtable, name);
         s.warm(if gate == Gate::Adaptive { 10 } else { 1 });
         if cache_bytes > 0 {
-            // Slice 055 (ruling 8.3): the ghost's keys are charged against
-            // the shard, so a full cache holds its capacity less the
-            // ghost's charge, in whole pages.
+            // The ghost's keys are charged against the shard, so a full cache
+            // holds its capacity less the ghost's charge, in whole pages.
             let pages = s.db().page_cache().expect("a block cache");
             assert_eq!(
                 pages.shards(),

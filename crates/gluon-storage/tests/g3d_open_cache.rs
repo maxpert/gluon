@@ -1,7 +1,7 @@
-//! Slice 041, review ruling L3: `Db::open` sizes its block cache for the
-//! pages it holds (`Pages::for_pages`), so that inserting a page never
-//! allocates beyond the page, from the first insert into the empty cache
-//! through its first evictions and on.
+//! `Db::open` sizes its block cache for the pages it holds
+//! (`Pages::for_pages`), so that inserting a page never allocates beyond the
+//! page, from the first insert into the empty cache through its first evictions
+//! and on.
 //!
 //! This binary installs a global allocator that forwards to `System` and
 //! counts the allocations (`alloc`, `alloc_zeroed`, `realloc`) made by the
@@ -16,27 +16,26 @@
 //! filling the empty cache and then evicting (about four times the
 //! cache's pages). Each get's allocations are counted alone.
 //!
-//! **The rule** (slice 045, Contents 2): a get that finds a spare frame on
-//! its thread reads its page into it and allocates its value alone; a get
-//! that finds none allocates exactly the page beyond that (its
-//! `Arc<CachedPage>` and its frame). Each get that evicts hands the
-//! evicted page to the thread as a spare (at most `SPARE_PAGES`); a get
-//! that fills the cache evicts nothing. So while the cache fills each get
-//! allocates the page (but where a shard already churns and left a
-//! spare), and in the churn every get allocates its value alone. Nothing
-//! else: a cache whose maps, rings and free lists start empty
+//! **The rule**: a get that finds a spare frame on its thread reads its page
+//! into it and allocates its value alone; a get that finds none allocates
+//! exactly the page beyond that (its `Arc<CachedPage>` and its frame). Each get
+//! that evicts hands the evicted page to the thread as a spare (at most
+//! `SPARE_PAGES`); a get that fills the cache evicts nothing. So while the
+//! cache fills each get allocates the page (but where a shard already churns
+//! and left a spare), and in the churn every get allocates its value alone.
+//! Nothing else: a cache whose maps, rings and free lists start empty
 //! (`Pages::new`) grows them while it fills and when it first evicts, each
-//! growth one more allocation in the get that caused it, at fixed points:
-//! the test fails on every run, not on an unlucky one.
+//! growth one more allocation in the get that caused it, at fixed points: the
+//! test fails on every run, not on an unlucky one.
 //!
-//! **Slice 054 (§10, ruling R3).** The rule above holds as it is with
+//! **With the frame arena.** The rule above holds as it is with
 //! `wire_frames = false` (boxed frames). With the frame arena (the default,
 //! `wire_frames = true`), a get that finds no spare takes its frame from
 //! the arena: it allocates its value and the page's handle (its
 //! `Arc<CachedPage>`), never a page frame (no 4 KiB-aligned 4 KiB
 //! allocation), plus at most one allocation, the slab, in the get that
 //! opens a new slab of the arena (`FrameStats::slabs` grows by one across
-//! it, ruling R1). A spare comes from the arena's pool as it came from the
+//! it). A spare comes from the arena's pool as it came from the
 //! thread's, so the churn allocates the value alone, as before.
 
 mod g1_util;
@@ -128,14 +127,14 @@ const VALUE: usize = 100;
 const CACHE: u64 = 1 << 20;
 /// A `get`'s own allocation: the value it returns.
 const VALUE_ALLOCS: u64 = 1;
-/// A page admitted with no spare frame to reuse (slice 045): its
-/// `Arc<CachedPage>` and its 4 KiB-aligned frame.
+/// A page admitted with no spare frame to reuse: its `Arc<CachedPage>` and its
+/// 4 KiB-aligned frame.
 const PAGE_ALLOCS: u64 = 2;
-/// Slice 054 (ruling R3): a page whose frame comes from the frame arena
-/// allocates its handle (`Arc<CachedPage>`) alone.
+/// A page whose frame comes from the frame arena allocates its handle
+/// (`Arc<CachedPage>`) alone.
 const HANDLE_ALLOCS: u64 = 1;
-/// Slice 054 (ruling R3): what a get may allocate beyond that in the get
-/// that opens a new slab of the arena: the slab.
+/// What a get may allocate beyond that in the get that opens a new slab of the
+/// arena: the slab.
 const SLAB_ALLOCS: u64 = 1;
 
 fn key(i: u64) -> Vec<u8> {
@@ -160,7 +159,7 @@ fn opts(cache: u64) -> Options {
     opts_wired(cache, false)
 }
 
-/// [`opts`] with `wire_frames` (slice 054).
+/// [`opts`] with `wire_frames`.
 fn opts_wired(cache: u64, wire: bool) -> Options {
     let mut o = Options::legacy_runs();
     o.wire_frames = wire;
@@ -172,12 +171,12 @@ fn opts_wired(cache: u64, wire: bool) -> Options {
     o
 }
 
-/// Ruling L3: from the first insert into the empty cache through its
+/// From the first insert into the empty cache through its
 /// churn, a `get` that misses allocates the same as every other: the
 /// cache's insert path allocates nothing.
 ///
-/// Slice 054 (ruling R3): today's assertion with `wire_frames = false`,
-/// then the wired case (see the module notes).
+/// Runs with `wire_frames = false`, then with the frame arena (see the module
+/// notes).
 #[test]
 fn every_cold_get_allocates_alike_from_an_empty_cache_through_its_churn() {
     cold_gets(false);
@@ -237,7 +236,7 @@ fn cold_gets(wire: bool) {
     let mut counts: Vec<u64> = Vec::new();
     let mut entries = Vec::new();
     let mut filling = Vec::new();
-    // Slice 054: per get, the heap page frames it allocated and the slabs
+    // Per get, the heap page frames it allocated and the slabs
     // of the arena it opened.
     let mut frames = Vec::new();
     let mut opened = Vec::new();
@@ -272,16 +271,14 @@ fn cold_gets(wire: bool) {
         counts.len(),
         first_full + 1
     );
-    // Slice 045 (Contents 2): a get reads its page into one of the
-    // thread's spare frames when it holds one, and allocates its value
-    // alone; with no spare it allocates its value and the page (its
-    // `Arc<CachedPage>` and its frame). A get that evicts (churning) hands
-    // the evicted page to the thread as a spare, after its read; a get
-    // that fills the cache evicts nothing. In the churn every get finds
-    // the spare the get before it left, so it allocates its value alone.
-    // The insert path adds nothing to either.
-    // Slice 054 (ruling R3): with the arena, the page is its handle alone;
-    // a get that opens a slab may allocate the slab too (below).
+    // A get reads its page into one of the thread's spare frames when it holds
+    // one, and allocates its value alone; with no spare it allocates its value
+    // and the page (its `Arc<CachedPage>` and its frame). A get that evicts
+    // (churning) hands the evicted page to the thread as a spare, after its
+    // read; a get that fills the cache evicts nothing. In the churn every get
+    // finds the spare the get before it left, so it allocates its value alone.
+    // The insert path adds nothing to either. With the arena, the page is its
+    // handle alone; a get that opens a slab may allocate the slab too (below).
     let churning = VALUE_ALLOCS;
     let page = if wire { HANDLE_ALLOCS } else { PAGE_ALLOCS };
     let filled = VALUE_ALLOCS + page;
@@ -323,7 +320,7 @@ fn cold_gets(wire: bool) {
         })
         .collect();
     if wire {
-        // Ruling R3: never a page frame, and at most one slab per get.
+        // Never a page frame, and at most one slab per get.
         let framed: Vec<String> = frames
             .iter()
             .enumerate()

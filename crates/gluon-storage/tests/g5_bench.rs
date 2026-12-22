@@ -1,8 +1,8 @@
-//! Slice 044a, §6 "A/B microbenchmark": `Db::get` through the block cache
-//! (`#[ignore]`; not a red test). ns per `get`, table reads per `get` and
-//! KiB read per `get`, A (`main`) against B (this slice), interleaved.
+//! `Db::get` through the block cache, an A/B microbenchmark (`#[ignore]`). ns
+//! per `get`, table reads per `get` and KiB read per `get`, A (a baseline
+//! commit) against B (this tree), interleaved.
 //!
-//! **Builds against `main`'s API**, so the same file builds A and B. The
+//! **Uses only the common API**, so the same file builds A and B. The
 //! reader gap: A has none; B runs at its default, `g` = 1. The B-only
 //! cells at `g` = 4 come from a **separate B build with the cfg
 //! `gluon_g5_gap`**, which sets `Options::read_gap_pages` from
@@ -22,13 +22,13 @@
 //!
 //! Values (`GLUON_G5_BENCH_VALUE`): `100`, `1500` or `mixed` (every fourth
 //! value 700 B, the rest 100 B). One store per value shape, shared by A
-//! and B (the slice changes no format at `g` = 1): `$GLUON_BENCH_DIR/g5-<value>-<keys>`
+//! and B (both must write the same format): `$GLUON_BENCH_DIR/g5-<value>-<keys>`
 //! (a RAM disk), loaded once by the `fillrandom` cell (marker
 //! `LOADED`), then compacted into one level.
 //!
 //! ```sh
-//! # A: main with this file copied in; B: this branch; B4: this branch with the cfg.
-//! git worktree add $ram/a main && cp crates/gluon-storage/tests/g5_bench.rs $ram/a/crates/gluon-storage/tests/
+//! # A: a baseline commit ($base) with this file copied in; B: this tree; B4: this tree with the cfg.
+//! git worktree add $ram/a $base && cp crates/gluon-storage/tests/g5_bench.rs $ram/a/crates/gluon-storage/tests/
 //! (cd $ram/a && cargo test -p gluon-storage --release --test g5_bench --no-run)
 //! cargo test -p gluon-storage --release --test g5_bench --no-run
 //! RUSTFLAGS='--cfg gluon_g5_gap' CARGO_TARGET_DIR=$ram/target-b4 \

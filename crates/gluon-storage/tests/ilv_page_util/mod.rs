@@ -1,15 +1,14 @@
-//! Slice IL1 (design 06 revision 7, §I.2.3): shared support for
-//! `tests/ilv_page_format.rs` and `tests/ilv_page_hostile.rs`.
+//! Shared support for `tests/ilv_page_format.rs` and
+//! `tests/ilv_page_hostile.rs` (key pages of interleaved, ILV, tables).
 //!
 //! **An independent encoder.** [`encode`] writes one key page from a
-//! [`PageSpec`], from the spec alone: design 04 §1.3 (the `GB2` key page),
-//! slice 060 (`NO_VEND`) and design 06 §I.2.3 (`FLAG_ILV`, the 8-byte head
-//! at `rend_off + 4n`, `rhash` sized by `covered`, `run_pages` = own
-//! pages). It calls no engine code but the identity of the hash
-//! (`xxhash-rust`), so the goldens it writes are not the code under test's.
-//! It also lays out the value stream around the page (the carried page's
-//! bytes before `head`, the values, the zero pad) so every `rhash` entry is
-//! the XXH3-64 of a real covered page.
+//! [`PageSpec`], from the format description alone (FORMAT.md sections 5.4 and
+//! 5.5): the key page, `NO_VEND`, `FLAG_ILV`, the 8-byte head at `rend_off +
+//! 4n`, `rhash` sized by `covered`, `run_pages` = own pages). It calls no
+//! engine code but the identity of the hash (`xxhash-rust`), so the goldens it
+//! writes are not the code under test's. It also lays out the value stream
+//! around the page (the carried page's bytes before `head`, the values, the
+//! zero pad) so every `rhash` entry is the XXH3-64 of a real covered page.
 //!
 //! Every knob that breaks a rule ([`PageSpec::run_pages`],
 //! [`PageSpec::rhash_count`], [`PageSpec::head_in_layout`],
@@ -17,15 +16,15 @@
 //! rule: the encoder derives every other field from the result, so each
 //! hostile page fails one clause.
 //!
-//! **The API under test** (`gluon_storage::page`): `parse_key_page` (G1's
-//! parser), `validate_key_page` and `KeyPageView::parse_with_kernels` at
-//! every SIMD level (G2's), `KeyPageView::trusted`, and IL1's accessors
-//! `ilv()`, `covered_page(j)`, `covered_hash(j)` on `KeyPage` and
-//! `KeyPageView`, with `TableContext::ilv` (rule I1).
+//! **The API under test** (`gluon_storage::page`): `parse_key_page`,
+//! `validate_key_page` and `KeyPageView::parse_with_kernels` at every SIMD
+//! level, `KeyPageView::trusted`, and the ILV accessors `ilv()`,
+//! `covered_page(j)`, `covered_hash(j)` on `KeyPage` and `KeyPageView`, with
+//! `TableContext::ilv` (rule I1).
 
 #![allow(dead_code, unused_imports)]
 
-/// Slice FMT-A: which of the two refusals a sealed page gets.
+/// Which of the two refusals a sealed page gets.
 #[path = "../fmta_util/mod.rs"]
 pub mod fmta_util;
 
@@ -43,7 +42,7 @@ pub use gluon_storage::page::{
 
 pub const PAGE: usize = 4096;
 pub const PAYLOAD_END: usize = 0xFE8;
-/// `SEED_FILE` and `SEED_TABLE` of `coding.rs`, from their spec bytes.
+/// `SEED_FILE` and `SEED_TABLE` of `coding.rs`, written out.
 pub const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 pub const SEED_TABLE: u64 = u64::from_le_bytes(*b"GLNTABLE");
 
@@ -54,28 +53,28 @@ pub const CONT_NEXT: u16 = 1 << 3;
 pub const HAS_TOMBSTONE: u16 = 1 << 4;
 pub const HAS_LARGE: u16 = 1 << 5;
 pub const HAS_RUN: u16 = 1 << 6;
-/// Design 06 §I.2.3: header flag bit 7.
+/// Header flag bit 7.
 pub const FLAG_ILV: u16 = 1 << 7;
-/// Slice 060: header flag bit 8.
+/// Header flag bit 8.
 pub const NO_VEND: u16 = 1 << 8;
 pub const SAME_KEY: u8 = 0x80;
 pub const PAD_HEAD: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F];
 
-/// `page_type` of a key page and of an index page (design 03 §1.2).
+/// `page_type` of a key page and of an index page.
 pub const PAGE_TYPE_DATA: u8 = 1;
 pub const PAGE_TYPE_INDEX: u8 = 2;
 
-/// The longest `rend` step and the most covered pages (§I.2.3, D04).
+/// The longest `rend` step and the most covered pages.
 pub const RUN_VALUE_MAX: usize = 65_536;
 pub const MAX_COVERED: usize = 64;
-/// The format bound on `p − base` (`ILV_BACK_MAX`, §I.2.2).
+/// The format bound on `p − base` (`ILV_BACK_MAX`).
 pub const BACK_MAX: u32 = 16;
 
-/// `(C, O)` of every IL1 table unless a test says otherwise.
+/// `(C, O)` of every table unless a test says otherwise.
 pub const C: usize = 512;
 pub const O: usize = 0;
 
-/// The object of every IL1 page.
+/// The object every page belongs to.
 pub const ID: ObjectIdentity = ObjectIdentity {
     store_uuid: *b"gluon-il1-uuid-!",
     origin_shard: 11,
@@ -89,7 +88,7 @@ pub fn xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
 }
 
-/// The object seed (design 03 §1.2), from the spec.
+/// The object seed (FORMAT.md section 5.1).
 pub fn seed_of(id: &ObjectIdentity) -> u64 {
     let mut b = Vec::with_capacity(36);
     b.extend_from_slice(&id.store_uuid);
@@ -99,12 +98,12 @@ pub fn seed_of(id: &ObjectIdentity) -> u64 {
     xxh3(&b, SEED_FILE)
 }
 
-/// `key::tag(key_hash(key))`, from the spec (§I.2.4 gives the formula).
+/// `key::tag(key_hash(key))`, written out.
 pub fn tag_of(key: &[u8]) -> u8 {
     (xxh3(key, SEED_TABLE).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
 }
 
-/// Design 01 §6.1: the stored head of `rest`.
+/// The stored head of `rest`.
 pub fn stored_head(rest: &[u8]) -> [u8; 4] {
     let mut b = [0u8; 4];
     let valid = rest.len().min(4);
@@ -272,8 +271,7 @@ pub struct PageSpec {
     pub entries: Vec<Ent>,
     /// `NO_VEND` (no `vend` column) when the value heap is empty.
     pub lean: bool,
-    /// `FLAG_ILV` and the ILV layout (§I.2.3). Off: a runs table's page
-    /// (design 04 §1.3, byte-identical to today's).
+    /// `FLAG_ILV` and the ILV layout. Off: a runs table's page.
     pub ilv: bool,
     /// The head's `base`, `head` and reserved word (ILV with a run only).
     pub base: u32,
@@ -336,7 +334,7 @@ impl PageSpec {
     }
 
     /// `covered` = `ceil((head + rend[n-1]) / 4,096)` on an ILV page with
-    /// a run (§I.2.3); 0 otherwise.
+    /// a run; 0 otherwise.
     pub fn covered(&self) -> usize {
         if self.ilv && self.has_run() {
             (usize::from(self.head) + self.run_len()).div_ceil(PAGE)
@@ -346,8 +344,8 @@ impl PageSpec {
     }
 
     /// The header's `run_pages` under the rules: own pages, `covered −
-    /// (head > 0 ? 1 : 0)`, on an ILV page (§I.2.3, I2); `ceil(rend[n-1] /
-    /// 4,096)` on a runs page (D04 §1.3).
+    /// (head > 0 ? 1 : 0)`, on an ILV page (rule I2); `ceil(rend[n-1] /
+    /// 4,096)` on a runs page.
     pub fn rule_run_pages(&self) -> usize {
         if !self.has_run() {
             0
@@ -368,7 +366,7 @@ impl PageSpec {
         }
     }
 
-    /// The page map (§I.2.3, I4): covered page `j`'s logical page.
+    /// The page map (rule I4): covered page `j`'s logical page.
     pub fn covered_page(&self, j: usize) -> u32 {
         if j == 0 {
             self.base
@@ -386,8 +384,7 @@ impl PageSpec {
     }
 }
 
-/// Section offsets of a page (D04 §1.3 with slice 060's `NO_VEND` and
-/// §I.2.3's head), derived as the spec says: each section at the next
+/// Section offsets of a page, derived from the format: each section at the next
 /// multiple of 8 after the previous one, in the order seq, `vend`, `rend`
 /// (+ head), key heap, value heap, `rhash`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,7 +688,7 @@ pub fn ctx(ilv: bool, group_pages: u32) -> TableContext {
     }
 }
 
-/// Large region pages of every IL1 context: room for [`large_entry`]'s
+/// Large region pages of every context: room for [`large_entry`]'s
 /// extent (one directory page and 17 pages of 65,537 bytes).
 pub const LARGE_PAGES: u32 = 18;
 
@@ -734,7 +731,7 @@ pub fn no_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 /// Every parser's verdict on `page` at `page_no`: `parse_key_page`, and at
 /// every level `validate_key_page` and `KeyPageView::parse_with_kernels`.
 /// They must agree, a rejection must be `Corruption` (for a
-/// newer build's page `UnsupportedVersion`, slice FMT-A), and none may panic.
+/// newer build's page `UnsupportedVersion`), and none may panic.
 /// Returns whether the page is accepted and the first rejection.
 pub fn judge(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) -> (bool, String) {
     let mut verdicts: Vec<(String, Result<(), Error>)> = Vec::new();
@@ -786,7 +783,7 @@ pub fn reject(page: &PageBuf, page_no: u32, ctx: &TableContext, what: &str) {
     assert!(!ok, "{what}: a hostile page is accepted");
 }
 
-/// An index page's verdict at `level` (G2's verifier, the role of an index
+/// An index page's verdict at `level` (the page verifier in the role of an index
 /// page, at every level): it must agree across levels and never panic.
 pub fn judge_index(
     page: &PageBuf,

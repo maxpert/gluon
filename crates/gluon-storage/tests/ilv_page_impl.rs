@@ -1,11 +1,10 @@
-//! Slice IL1 (design 06 §I.2.3): implementer's tests, beside the frozen
+//! More tests of the interleaved (ILV) key page's accessors, beside
 //! `ilv_page_format` and `ilv_page_hostile`.
 //!
 //! - The run-page checks of a runs table (`verify_run_page` on `KeyPage`
 //!   and `KeyPageView`) refuse an ILV key page with `Corruption`: its
 //!   `rhash` is by covered page, so "run page `j`" means nothing there
-//!   (`covered_hash` is the ILV accessor; ILV value pages are checked from
-//!   IL4 on).
+//!   (`covered_hash` is the ILV accessor).
 //! - `KeyPageView::trusted` sizes `rhash` by `covered` (the head read from
 //!   the page): on pages filled to `0xFE8`, with `head > 0` and `head ==
 //!   0`, it reads every entry and the ILV range as the verified view does.

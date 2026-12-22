@@ -1,6 +1,5 @@
-//! Slice 047, item G (lean gate fast path): the gate tests' helpers and
-//! the tests the gate's canaries name. Included with `#[path]` (it needs
-//! only `gluon_storage`):
+//! The helpers of the I/O gate's tests and the tests that the gate's canaries
+//! name. Included with `#[path]` (it needs only `gluon_storage`):
 //!
 //! ```ignore
 //! #[path = "getpath_util/gate.rs"]
@@ -154,7 +153,7 @@ thread_local! {
     static FREEZE_ME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Marks this thread's clock reads as freezable (review 1, R3: a thread
+/// Marks this thread's clock reads as freezable (a thread
 /// that reads the clock while holding the gate's lock, as a grant in
 /// `wake_locked` does, then holds that lock until [`ScriptClock::thaw`]).
 pub fn freeze_this_thread(on: bool) {
@@ -534,8 +533,8 @@ fn checked_fg_read(
     (if want { 0 } else { since + 1 }, mode)
 }
 
-/// **G, acceptance 4 (sampling).** On a fresh thread, through an adaptive
-/// gate over [`ScriptFs`], foreground reads only:
+/// **Sampling.** On a fresh thread, through an adaptive gate over [`ScriptFs`],
+/// foreground reads only:
 ///
 /// - Startup samples every read;
 /// - Steady samples exactly the `FG_SAMPLE`-th read since the thread's
@@ -619,9 +618,9 @@ pub fn sampling_follows_the_mode() {
     });
 }
 
-/// **G, acceptance 4 (sampling with background in flight).** In Steady,
-/// while a background read is held inside the file system, every
-/// foreground read is sampled; once it completes, 1 in 8 again.
+/// **Sampling with background in flight.** In Steady, while a background read
+/// is held inside the file system, every foreground read is sampled; once it
+/// completes, 1 in 8 again.
 pub fn a_background_op_in_flight_samples_every_read() {
     on_fresh_thread(|| {
         let (fs, g, f) = script_gate();
@@ -720,11 +719,11 @@ fn assert_counts(g: &GatedFs, c: &ClassCounts, want: [(u64, u64); 2], ctx: &str)
     }
 }
 
-/// **G, acceptance 4 (counts, 1 thread).** 3,000 foreground reads, 500
-/// background, 3,000 foreground (sizes of [`SIZES`]) on one thread through
-/// an adaptive gate over a [`ClassCountFs`]: the gate's per-class `ops`
-/// and `bytes` equal the file system's, and the run reached Steady (where
-/// most foreground reads are not sampled).
+/// **Counts, 1 thread.** 3,000 foreground reads, 500 background, 3,000
+/// foreground (sizes of [`SIZES`]) on one thread through an adaptive gate over
+/// a [`ClassCountFs`]: the gate's per-class `ops` and `bytes` equal the file
+/// system's, and the run reached Steady (where most foreground reads are not
+/// sampled).
 pub fn counts_equal_the_file_system_1_thread() {
     on_fresh_thread(|| {
         let script = ScriptFs::new();
@@ -746,9 +745,8 @@ pub fn counts_equal_the_file_system_1_thread() {
     });
 }
 
-/// **G, acceptance 4 (counts, 8 threads).** Six foreground threads and
-/// two background threads, 3,000 reads each, at once: exact per-class
-/// counts at quiescence.
+/// **Counts, 8 threads.** Six foreground threads and two background threads,
+/// 3,000 reads each, at once: exact per-class counts at quiescence.
 pub fn counts_equal_the_file_system_8_threads() {
     let script = ScriptFs::new();
     let cf = ClassCountFs::over(script.arc());
@@ -916,7 +914,7 @@ pub fn reading(c: &Controller) -> (Vec<IoRound>, IoStats) {
 }
 
 // ---------------------------------------------------------------------------
-// Review 1 (R1-R3): weights
+// Weights
 
 /// Foreground reads on `f` until the gate is in Steady (at most 100,000).
 pub fn to_steady(g: &GatedFs, f: &Arc<dyn ReadableFile>, ctx: &str) {
@@ -934,7 +932,7 @@ pub fn to_steady(g: &GatedFs, f: &Arc<dyn ReadableFile>, ctx: &str) {
 
 /// Runs `last` (this thread's last foreground reads) while a background
 /// read is held inside `fs` (at [`HOLD_OFFSET`], through `g`): every
-/// foreground read is then sampled, and by ruling R1/R2 carries the reads
+/// foreground read is then sampled, and carries the reads
 /// its countdown counted before it. With one such read per countdown in
 /// use, the foreground's sample weights sum to its reads.
 pub fn with_background_held<R>(g: &Arc<GatedFs>, fs: &ScriptFs, last: impl FnOnce() -> R) -> R {
@@ -962,8 +960,7 @@ pub fn fg_weight(g: &GatedFs) -> (u64, u64, u64) {
     (s.fg.ops, s.fg.weight, s.fg.samples)
 }
 
-/// Ruling R1/R2's invariant, after the run has settled: the foreground's
-/// sample weights sum to its reads.
+/// After the run has settled, the foreground's sample weights sum to its reads.
 #[track_caller]
 pub fn assert_weights_sum_to_reads(g: &GatedFs, ctx: &str) {
     let (ops, weight, samples) = fg_weight(g);
@@ -979,20 +976,19 @@ pub fn assert_weights_sum_to_reads(g: &GatedFs, ctx: &str) {
 /// must carry the rest.
 pub const WEIGHT_READS: u64 = 4_099;
 
-/// **R1.** Two adaptive gates (two [`ScriptFs`]), both in Steady, read in
+/// Two adaptive gates (two [`ScriptFs`]), both in Steady, read in
 /// strict alternation on one thread (A, B, A, B, ...): each gate's
 /// controller is fed (its foreground samples and its rounds advance), and
 /// each gate's sample weights sum to its own reads. A countdown kept per
-/// thread rather than per gate samples only the gate whose reads land on
-/// its `FG_SAMPLE`-th step (the reviewer's run: "samples A 0 B 24576;
-/// rounds A +0 B +6").
+/// thread rather than per gate would sample only the gate whose reads land on
+/// its `FG_SAMPLE`-th step.
 pub fn two_gates_in_turn_each_feed_their_controller() {
     on_fresh_thread(|| {
         const N: u64 = 65_539;
         let (fs_a, a, fa) = script_gate();
         let (fs_b, b, fb) = script_gate();
-        to_steady(&a, &fa, "R1, gate A");
-        to_steady(&b, &fb, "R1, gate B");
+        to_steady(&a, &fa, "gate A");
+        to_steady(&b, &fb, "gate B");
         let (a0, b0) = (a.stats(), b.stats());
         let mut buf = [0u8; 1];
         for _ in 0..N {
@@ -1005,7 +1001,7 @@ pub fn two_gates_in_turn_each_feed_their_controller() {
         with_background_held(&b, &fs_b, || read(&fb, IoClass::Foreground, 0, &mut buf));
         let (a1, b1) = (a.stats(), b.stats());
         let ctx = format!(
-            "R1, two gates read in turn on one thread, {N} reads each in Steady: \
+            "two gates read in turn on one thread, {N} reads each in Steady: \
              samples A +{} B +{}; rounds A +{} B +{}",
             a1.fg.samples - a0.fg.samples,
             b1.fg.samples - b0.fg.samples,
@@ -1025,7 +1021,7 @@ pub fn two_gates_in_turn_each_feed_their_controller() {
     });
 }
 
-/// **R2.** One thread's foreground reads in Steady, each overlapping a
+/// One thread's foreground reads in Steady, each overlapping a
 /// held background op with chance 1 in 4 (seeded), the last one always:
 /// the overlapping reads are sampled and carry the reads their countdown
 /// counted before them, so the foreground's sample weights sum to its
@@ -1033,7 +1029,7 @@ pub fn two_gates_in_turn_each_feed_their_controller() {
 pub fn overlapping_reads_carry_their_countdown(seed: u64) {
     on_fresh_thread(|| {
         const N: u64 = 1_024;
-        let ctx = format!("R2, seed {seed}");
+        let ctx = format!("overlapping reads, seed {seed}");
         let (fs, g, f) = script_gate();
         to_steady(&g, &f, &ctx);
         let mut rng = SimRng::new(seed);
@@ -1057,13 +1053,13 @@ pub fn overlapping_reads_carry_their_countdown(seed: u64) {
     });
 }
 
-/// **R3, the weight invariant.** `threads` threads each make
-/// [`WEIGHT_READS`] foreground reads in Steady (with `background`, while
-/// another thread makes background reads all along); then each makes one
-/// more with a background op held in flight (sampled, carrying its
-/// countdown). The foreground's sample weights sum to its reads.
+/// **The weight invariant.** `threads` threads each make [`WEIGHT_READS`]
+/// foreground reads in Steady (with `background`, while another thread makes
+/// background reads all along); then each makes one more with a background op
+/// held in flight (sampled, carrying its countdown). The foreground's sample
+/// weights sum to its reads.
 pub fn weights_sum_to_reads(threads: usize, background: bool) {
-    let ctx = format!("R3, {threads} thread(s), background reads all along: {background}");
+    let ctx = format!("weights, {threads} thread(s), background reads all along: {background}");
     let (fs, g, f) = script_gate();
     to_steady(&g, &f, &ctx);
     let stop = AtomicBool::new(false);
@@ -1215,13 +1211,13 @@ fn a_new_read_does_not_overtake(
     );
 }
 
-/// **R3, the fast-path admission guard, a foreground waiter.** Limits
+/// **The fast-path admission guard, a foreground waiter.** Limits
 /// forced to `(1, 1)`: one foreground read held, two waiting. Forcing
 /// `(0xFFFF, 1)` opens the fast path; its wake grants one waiter and
 /// freezes. A new foreground read must not overtake the other.
 pub fn a_new_read_does_not_overtake_a_foreground_waiter() {
     a_new_read_does_not_overtake(
-        "R3, a foreground waiter",
+        "a foreground waiter",
         IoClass::Foreground,
         (1, 1),
         &|g| g.force_limits(Some((0xFFFF, 1))),
@@ -1229,14 +1225,14 @@ pub fn a_new_read_does_not_overtake_a_foreground_waiter() {
     );
 }
 
-/// **R3, the fast-path admission guard, a promoted background waiter.**
+/// **The fast-path admission guard, a promoted background waiter.**
 /// Limits forced to `(0xFFFF, 1)` (the fast path open): one background
 /// read held, two waiting (`B` = 1). Raising the stall promotes them; its
 /// wake grants one and freezes. A new foreground read must not overtake
 /// the other while the stall is up.
 pub fn a_new_read_does_not_overtake_a_promoted_background_waiter() {
     a_new_read_does_not_overtake(
-        "R3, a promoted background waiter while stalled",
+        "a promoted background waiter while stalled",
         IoClass::Background,
         (0xFFFF, 1),
         &|g| g.set_stalled(true),
@@ -1244,7 +1240,7 @@ pub fn a_new_read_does_not_overtake_a_promoted_background_waiter() {
     );
 }
 
-/// **R3, `op_done`'s batch flush.** Through an adaptive gate (outside
+/// **`op_done`'s batch flush.** Through an adaptive gate (outside
 /// Static, where `op_done` counts), observed as `IoStats::user_ops` (the
 /// ops handed to the controller):
 ///
@@ -1270,7 +1266,7 @@ pub fn op_done_reaches_the_controller_at_a_sample_and_at_thread_exit() {
         assert_eq!(
             user_ops(),
             5,
-            "R3 op_done: 5 ops done, then a sampled read on the same thread (Startup)"
+            "op_done: 5 ops done, then a sampled read on the same thread (Startup)"
         );
         g.op_done(7);
     });
@@ -1278,9 +1274,9 @@ pub fn op_done_reaches_the_controller_at_a_sample_and_at_thread_exit() {
     assert_eq!(
         user_ops(),
         12,
-        "R3 op_done: 7 more ops done on a thread that then exited, then a sampled read"
+        "op_done: 7 more ops done on a thread that then exited, then a sampled read"
     );
-    to_steady(&g, &f, "R3 op_done");
+    to_steady(&g, &f, "op_done");
     let before = user_ops();
     on_fresh_thread(|| {
         let mut buf = [0u8; 1];
@@ -1292,13 +1288,13 @@ pub fn op_done_reaches_the_controller_at_a_sample_and_at_thread_exit() {
             n += 1;
             assert!(
                 n <= u64::from(FG_SAMPLE),
-                "R3 op_done: no sample within {FG_SAMPLE} reads in Steady"
+                "op_done: no sample within {FG_SAMPLE} reads in Steady"
             );
         }
         assert_eq!(
             user_ops() - before,
             3,
-            "R3 op_done: 3 ops done in Steady, then this thread's reads up to a sample \
+            "op_done: 3 ops done in Steady, then this thread's reads up to a sample \
              ({n} reads)"
         );
     });

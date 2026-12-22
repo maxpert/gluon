@@ -1,4 +1,4 @@
-//! Slice 044a, acceptance 4 (budget, `get` and `get_at`): **after every
+//! The memory charge of `get` and `get_at`: **after every
 //! op `g4_util::assert_charge` holds, and no read-through page is
 //! resident.**
 //!

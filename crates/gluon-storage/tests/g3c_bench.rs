@@ -1,5 +1,4 @@
-//! Slice 040 (G3c), acceptance 6: engine microbenchmarks, table v2 against
-//! v1 (`#[ignore]`; not a red test).
+//! Engine microbenchmarks, table v2 against v1 (`#[ignore]`).
 //!
 //! Cells, each at readers 1, 4 and 8 (`fillrandom` has one writer):
 //!
@@ -13,13 +12,12 @@
 //!   (`sync = false`, `Background::Threads`), ns per op including the
 //!   flushes and compactions it triggers, then `compact_all`.
 //!
-//! The file uses only the `Db` API and options that exist at `main`
-//! `4503188` (v1), so the same file builds the baseline. Stores live under
-//! `$GLUON_BENCH_DIR` (required: a RAM disk), one per
-//! label (`$GLUON_BENCH_DIR/g3c-<label>`), loaded once by `fillrandom`'s
-//! first run and reused by the read cells (marker file `LOADED`). A v1
-//! store and a v2 store are different directories: run each binary with
-//! its own label.
+//! The file uses only the `Db` API and options that a v1 commit also has, so
+//! the same file builds the baseline. Stores live under `$GLUON_BENCH_DIR`
+//! (required: a RAM disk), one per label (`$GLUON_BENCH_DIR/g3c-<label>`),
+//! loaded once by `fillrandom`'s first run and reused by the read cells (marker
+//! file `LOADED`). A v1 store and a v2 store are different directories: run
+//! each binary with its own label.
 //!
 //! # Interleaved A/B
 //!
@@ -27,8 +25,8 @@
 //! ram=<mount point of a RAM disk>
 //! export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp GLUON_BENCH_DIR=$ram/bench
 //! mkdir -p $TMPDIR $GLUON_BENCH_DIR
-//! # A: v1 at main 4503188, with this file copied in.
-//! git worktree add $ram/v1 4503188 && cp crates/gluon-storage/tests/g3c_bench.rs $ram/v1/crates/gluon-storage/tests/
+//! # A: a v1 commit ($base), with this file copied in.
+//! git worktree add $ram/v1 $base && cp crates/gluon-storage/tests/g3c_bench.rs $ram/v1/crates/gluon-storage/tests/
 //! (cd $ram/v1 && cargo test -p gluon-storage --release --test g3c_bench --no-run)
 //! # B: this branch.
 //! cargo test -p gluon-storage --release --test g3c_bench --no-run

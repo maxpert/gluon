@@ -1,5 +1,4 @@
-//! Slice 044a, acceptance 3: **corruption stays `Corruption`: never a
-//! panic, never a wrong value.**
+//! **Corruption stays `Corruption`: never a panic, never a wrong value.**
 //!
 //! - **A bad key page in a whole-group read**
 //!   ([`a_bad_key_page_in_a_whole_group_read_admits_nothing_from_that_read`]):
@@ -24,10 +23,9 @@
 //!   the same three cases through `Db::get` on a reopened store with a
 //!   flipped table file.
 //!
-//! On a read-through page, which needs no `get` of the group, the rule
-//! is "not verified": that a bad one does not fail the `get` is what the
-//! slice asks. A bad key page fails the `get` that reads it, whatever the
-//! value's pages.
+//! A read-through page, which no `get` of the group needs, is not verified, so
+//! a bad one does not fail the `get`. A bad key page fails the `get` that reads
+//! it, whatever the value's pages.
 
 mod g3c_util;
 mod g3d_util;
@@ -53,7 +51,7 @@ fn a_bad_read_through_page_does_not_fail_a_get_that_does_not_need_it() {
 }
 
 /// Offsets flipped in a page: the first byte, inside the header, the
-/// middle, the last byte K1 covers, and the trailer.
+/// middle, the last byte the checksum covers, and the trailer.
 const OFFSETS: [u64; 5] = [0, 77, 2_048, 4_087, 4_095];
 
 #[test]

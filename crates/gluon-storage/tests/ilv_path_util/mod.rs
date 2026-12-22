@@ -1,9 +1,9 @@
-//! Slices IL5-IL8 (design 06 revision 7, §I.3, §I.3.1-§I.3.3, §I.8):
-//! shared support for `tests/ilv_get_reads.rs`, `tests/ilv_scan_reads.rs`,
+//! Shared support for the read tests of interleaved (ILV) tables:
+//! `tests/ilv_get_reads.rs`, `tests/ilv_scan_reads.rs`,
 //! `tests/ilv_scan_memo.rs`, `tests/ilv_scan_holes.rs`,
 //! `tests/ilv_admission.rs` and `tests/ilv_read_canary.rs`.
 //!
-//! # The interface under test (this red commit)
+//! # The interface under test
 //!
 //! ```text
 //! gluon_storage::Options { .., interleave_get_pages: u8 }   default 8; 1..=64, else InvalidArgument
@@ -20,11 +20,11 @@
 //!   (pages `0..group_pages`); metadata pages (a shell's index and filter
 //!   pages, its tail) are outside it.
 //! - **Admission:** the engine's page cache's diagnostics
-//!   (`Db::page_cache`: `trace_start` / `trace_take`), as slice 062's tests
-//!   read them: an insert's class is the cache key's low two bits (0 key
-//!   page, 1 value or run page) and its priority is the `Insert` event's.
+//!   (`Db::page_cache`: `trace_start` / `trace_take`): an insert's class is the
+//!   cache key's low two bits (0 key page, 1 value or run page) and its
+//!   priority is the `Insert` event's.
 //! - **Verification:** `table2::ilv_value_hashes` (each value page hashed
-//!   against a key page's `rhash[j]`, L2 a).
+//!   against a key page's `rhash[j]`).
 //! - **Cold:** before each cold get the store's cached pages of the table
 //!   are erased (`BlockCache::erase_files`).
 //!
@@ -35,11 +35,11 @@
 //! (`ilv_util::gkey`) is one key page, then read back with the reference
 //! reader (`ilv_util::ref_read`), which also gives every key page's map
 //! record ([`Rec`], decoded here from the table's bytes) and every value's
-//! pages. Expected reads are computed from those by the spec's rules
+//! pages. Expected reads are computed from those by the read rules
 //! ([`Fx::plan`], [`Fx::forward_reads`], [`Fx::reverse_reads`]); the
 //! fixture constructors also assert the literal layouts they rely on.
 //!
-//! - [`fx_get`] (IL5, IL8; `max_back` 4, `C` 512): six key pages, each a
+//! - [`fx_get`] (`max_back` 4, `C` 512): six key pages, each a
 //!   record shape: K0 p0 one 5,000 B value in its own pages 1-2; K1 p3 no
 //!   out-of-line value (`0x00`); K2 p4 a 600 B value wholly in carried
 //!   page 2 (`d` 2; K1 lies between); K3 p5 a 3,000 B value crossing
@@ -48,13 +48,13 @@
 //!   8-17 (a range of 11 pages); K5 p18 a 1,200 B value crossing carried
 //!   page 17 and own page 19, on a key page where an inline key shares its
 //!   tag (a tag collision). 20 group pages.
-//! - [`fx_unlisted`] (IL5): one key page of 255 out-of-line values with
+//! - [`fx_unlisted`]: one key page of 255 out-of-line values with
 //!   pairwise distinct tags: its record is `0xFF`.
-//! - [`fx_uniform`] (IL6): `n` key pages, each with four 4,121 B values
+//! - [`fx_uniform`]: `n` key pages, each with four 4,121 B values
 //!   (16,484 B): every range after the first continues the previous key
 //!   page's last own page 100 B further on, so each group is a key page
 //!   and 4 own pages (the first 5) and has a carried page.
-//! - [`fx_holes`] (IL7): K0 p0 a 5,000 B value (pages 1-2); K1 p3 values
+//! - [`fx_holes`]: K0 p0 a 5,000 B value (pages 1-2); K1 p3 values
 //!   at e01 (5,000 B: carried page 2 and page 4), e05 (5,000 B: pages 4-5)
 //!   and e09 (2,000 B: pages 5-6), optionally tombstones at e02-e04.
 //!
@@ -211,7 +211,7 @@ impl Fs for LogFs {
 
 // ───────────────────────────── the get map, decoded here ─────────────────────────────
 
-/// One get-map record (§I.2.4), as the table's map pages hold it.
+/// One get-map record, as the table's map pages hold it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rec {
     /// `n = 0x00`: no out-of-line value.
@@ -277,7 +277,7 @@ pub fn encode_rec(rec: &Rec) -> Vec<u8> {
     }
 }
 
-/// A key's tag (§I.2.4): `tag(key_hash(key))`.
+/// A key's tag: `tag(key_hash(key))`.
 pub fn tag_of(key: &[u8]) -> u8 {
     tag(key_hash(key))
 }
@@ -287,7 +287,7 @@ pub fn tag_of(key: &[u8]) -> u8 {
 /// The table's group region in pages, as `(first page, pages)` reads.
 pub type Reads = Vec<(u32, u32)>;
 
-/// How a cold get reads (§I.3.1 step 3).
+/// How a cold get reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plan {
     /// One read of pages `[start, end)`.
@@ -428,7 +428,7 @@ impl Fx {
         self.open_with(o)
     }
 
-    /// The store opened with its table held as a shell (slice 050: a
+    /// The store opened with its table held as a shell (a
     /// metadata share of 1 B), over a [`LogFs`].
     pub fn open_shell(&self, f: impl FnOnce(&mut Options)) -> (Db, LogFs) {
         let (db, log) = self.open(|o| {
@@ -491,7 +491,7 @@ impl Fx {
             .collect()
     }
 
-    /// §I.2.5: the carried page of key page `o` from level 0 alone: walk
+    /// The carried page of key page `o` from level 0 alone: walk
     /// back over entries with `run` = 0 (at most 16 entries); the first
     /// with `run` > 0 gives its last own page.
     pub fn walk_carried(&self, o: usize) -> Option<u32> {
@@ -522,7 +522,7 @@ impl Fx {
             .unwrap_or_default()
     }
 
-    /// §I.3.1's read for a cold get of `key` at `interleave_get_pages`
+    /// The read for a cold get of `key` at `interleave_get_pages`
     /// `get_pages`, with the map (`shell` false) or without (a shell: the
     /// fallback), and the key page's ordinal.
     pub fn plan(&self, key: &[u8], get_pages: u8, shell: bool) -> (usize, Plan) {
@@ -600,13 +600,13 @@ impl Fx {
             Plan::Range(s, e) => assert_eq!(
                 reads,
                 &vec![(s, e - s)],
-                "{what}: cold get of {}: §I.3.1 reads pages [{s}, {e}) in one read",
+                "{what}: cold get of {}: the map says pages [{s}, {e}) in one read",
                 show(key)
             ),
             Plan::KeyAlone => {
                 assert!(
                     reads.first() == Some(&(p, 1)),
-                    "{what}: cold get of {}: §I.3.1 reads key page {p} alone first, got {reads:?}",
+                    "{what}: cold get of {}: the rule reads key page {p} alone first, got {reads:?}",
                     show(key)
                 );
                 let vp = self.value_pages_of(key);
@@ -647,7 +647,7 @@ impl Fx {
         }
     }
 
-    // ── scan spans (§I.3.2) ──
+    // ── scan spans ──
 
     /// Group `o`'s length in pages: its key page and its own pages.
     pub fn len_of(&self, o: usize) -> u32 {
@@ -663,7 +663,7 @@ impl Fx {
     }
 
     /// The reads of an uncached forward scan from group `from` to the end
-    /// (slice 041's adaptive rule: the first read one group, each next
+    /// (the adaptive rule: the first read one group, each next
     /// one twice as many, at most 64 pages of groups, a read holding whole
     /// groups), each a span from its first group's carried page.
     pub fn forward_reads(&self, from: usize) -> Reads {
@@ -688,9 +688,8 @@ impl Fx {
     }
 
     /// The reads of an uncached reverse scan from group `from` down
-    /// (slice 048b R4: each read one ascending block that ends at the
-    /// group needed, sized as forward), each a span from its first group's
-    /// carried page.
+    /// (each read one ascending block that ends at the group needed, sized as
+    /// forward), each a span from its first group's carried page.
     pub fn reverse_reads(&self, from: usize) -> Reads {
         let (mut o, mut size, mut out) = (from, 1usize, Vec::new());
         loop {
@@ -726,7 +725,7 @@ pub fn show(k: &[u8]) -> String {
 
 // ───────────────────────────── fixtures ─────────────────────────────
 
-/// The IL5 fixture's collision group: the first group number at or past
+/// The [`fx_get`] fixture's collision group: the first group number at or past
 /// 5 whose 16 keys hold two with one tag, and those two entries.
 pub fn collision_group() -> (usize, usize, usize) {
     for g in 5..10_000 {
@@ -742,7 +741,7 @@ pub fn collision_group() -> (usize, usize, usize) {
     unreachable!("a tag collision among 16 keys")
 }
 
-/// The IL5 entries (see the module docs).
+/// The entries of [`fx_get`] (see the module docs).
 pub fn get_ins() -> Vec<In> {
     let (gc, a, _) = collision_group();
     let spec: Vec<(usize, Vec<(usize, usize)>)> = vec![
@@ -760,13 +759,13 @@ pub fn get_ins() -> Vec<In> {
         .collect()
 }
 
-/// The IL5 fixture under `layout`, compacted to one bottom table (so it
+/// The [`fx_get`] fixture under `layout`, compacted to one bottom table (so it
 /// can also be held as a shell).
 pub fn fx_get_with(layout: ValueLayout) -> Fx {
     Fx::build("fx_get", &get_ins(), base_opts(layout), true)
 }
 
-/// The IL5 fixture (`max_back` 4), its layout asserted.
+/// The get fixture (`max_back` 4), its layout asserted.
 pub fn fx_get() -> Fx {
     let fx = fx_get_with(ilv(4));
     let kp: Vec<(u32, u32)> = fx.level0.clone();
@@ -780,7 +779,7 @@ pub fn fx_get() -> Fx {
     fx
 }
 
-/// Key `i` of the IL5 fixture's group `g` (the collision group is `5`).
+/// Key `i` of the [`fx_get`] fixture's group `g` (the collision group is `5`).
 pub fn get_key(g: usize, i: usize) -> Vec<u8> {
     if g == 5 {
         gkey(collision_group().0, i)
@@ -865,7 +864,7 @@ pub fn fx_uniform(n: usize, compact: bool) -> Fx {
     fx
 }
 
-/// The IL7 entries (see the module docs), with tombstones at K1's e02-e04
+/// The entries of [`fx_holes`] (see the module docs), with tombstones at K1's e02-e04
 /// when `tombstones`.
 pub fn holes_ins(tombstones: bool) -> Vec<In> {
     let mut ins = groups(
@@ -882,7 +881,7 @@ pub fn holes_ins(tombstones: bool) -> Vec<In> {
     ins
 }
 
-/// The IL7 fixture: flushed (L0) with tombstones, or compacted (no
+/// The fixture with holes: flushed (L0) with tombstones, or compacted (no
 /// tombstones, so it can be held as a shell).
 pub fn fx_holes(tombstones: bool) -> Fx {
     let fx = Fx::build(
@@ -943,7 +942,7 @@ pub fn inserts(db: &Db, file: u64) -> Vec<(u32, u8, Priority)> {
         .collect()
 }
 
-/// Value-page hashes on this thread so far (the IL6 check counter).
+/// Value-page hashes on this thread so far (the engine's counter).
 pub fn hashes() -> u64 {
     gluon_storage::table2::ilv_value_hashes()
 }

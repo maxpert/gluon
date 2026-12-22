@@ -1,7 +1,6 @@
-//! Slice IL2 (design 06 revision 7, §I.2.4, Q37 as amended): the open
-//! checks M1-M6 on the get map, one planted fault per clause, each
-//! `Corruption` at every SIMD level and never a panic; and what a damaged
-//! map page does to a store (m1).
+//! Hostile get maps: the open checks M1-M6 (named as in `verify::Rule`), one
+//! planted fault per clause, each `Corruption` at every SIMD level and never a
+//! panic; and what a damaged map page does to a store.
 //!
 //! The tables are the golden ILV table (`ilv_map_util::golden`) with one
 //! fault planted, rebuilt whole by the test's assembler (a fault that
@@ -31,12 +30,12 @@
 //!   `d` passing a key page with `run` ≥ 1 (K3 `d` 4); `d` past the first
 //!   key page (K2 `d` 5, K0 `d` 1).
 //! - **Accepted** (controls): the golden table; a map that is wrong but
-//!   passes M1-M6 (K1 given `d` 1, `x` 0x80: M7, which only verify checks,
-//!   IL9); `0xFF` for any key page (`ilv_map_format`).
+//!   passes M1-M6 (K1 given `d` 1, `x` 0x80: M7, which only verify checks);
+//!   `0xFF` for any key page (`ilv_map_format`).
 //! - **Every byte** of the map page changed and resealed: `Ok` or
 //!   `Corruption`, never a panic; seeded edits of the records likewise.
-//! - **A store (m1, Q37 as amended).** A one-table store below L0 whose
-//!   table is made an ILV twin (`ilv_map_util::ilv_twin`):
+//! - **A store.** A one-table store below L0 whose table is made an ILV twin
+//!   (`ilv_map_util::ilv_twin`):
 //!   - a damaged map page on disk: the table opens as a **shell** (metadata
 //!     share 1 B), reads no byte of the map page, and every key reads its
 //!     value;
@@ -127,7 +126,7 @@ fn the_golden_table_opens_and_a_wrong_but_valid_map_opens() {
     open_ok(&golden().pages, "golden");
     // K1 has no out-of-line value, but a record with d 1 and a value
     // wholly in the carried page passes M5 (run 0, x 0x80) and M6 (K0 has
-    // run 2 and ends at page 2 = 3 - 1): only M7 (IL9) catches it.
+    // run 2 and ends at page 2 = 3 - 1): only M7 (verify's) catches it.
     let t = with_record(
         1,
         Rec::Listed {
@@ -173,9 +172,9 @@ fn a_carried_page_16_back_opens() {
     );
 }
 
-/// Review round 1, finding 2: M5's `d` ≤ 16 on its own. Both `d` = 17
-/// cases above also fail M6 (no key page 17 back, or one with own pages),
-/// so they pass even without M5's bound. Here M6 holds for `d` = 17:
+/// M5's `d` ≤ 16 on its own. Both `d` = 17 cases above also fail M6 (no key
+/// page 17 back, or one with own pages), so they pass even without M5's bound.
+/// Here M6 holds for `d` = 17:
 ///
 /// ```text
 /// page  0     K0   a 600 B run: own page 1 (level-0 run 1)
@@ -666,7 +665,7 @@ fn assert_open_corrupt(r: gluon_storage::Result<Db>, page: &str, what: &str) {
     }
 }
 
-/// Q37 as amended: a map page that fails on a Full load makes open return
+/// A map page that fails on a Full load makes open return
 /// `Corruption` for the table, as a failed filter or index page does. Both
 /// tables of `store::build` are in L0, so the open loads each Full.
 #[test]
@@ -718,10 +717,10 @@ fn a_map_page_damaged_before_open_fails_the_open_as_a_filter_page_does() {
 /// its pinned charge leaves the share room for the ILV table's Full load.
 const A_KEYS: u32 = 100;
 
-/// Q37 as amended, after open: a table below L0, loaded Full and not
-/// pinned, unloaded (`Db::empty_table_cache`); its map page goes bad; the
-/// next Full load (a `get`) is `Corruption`, never a panic, and the
-/// store's other table still reads.
+/// After open: a table below L0, loaded Full and not pinned, unloaded
+/// (`Db::empty_table_cache`); its map page goes bad; the next Full load (a
+/// `get`) is `Corruption`, never a panic, and the store's other table still
+/// reads.
 #[test]
 fn a_map_page_damaged_after_open_fails_the_next_full_load() {
     let (sim, f, twin) = ilv_store();

@@ -1,11 +1,10 @@
-//! Slice 042: the fixed page corpus of the verification microbenchmarks
-//! (`tests/g42_bench.rs`, `tests/g42_steps.rs`). Built deterministically
-//! from fixed seeds through the table builder (`g3a_util::build_pages`), so
-//! the same bytes come out at any commit that writes the same format (the
-//! digest printed with each corpus shows it). It uses only APIs that exist
-//! at `main` `434e670`, so `g42_bench.rs` builds the A side there.
+//! The fixed page corpus of the verification microbenchmarks
+//! (`tests/g42_bench.rs`, `tests/g42_steps.rs`). Built deterministically from
+//! fixed seeds through the table builder (`g3a_util::build_pages`), so the same
+//! bytes come out at any commit that writes the same format (the digest printed
+//! with each corpus shows it).
 //!
-//! Corpora (design 04 pages; 16-byte keys unless noted):
+//! Corpora (16-byte keys unless noted):
 //!
 //! - `kp100`: key pages of random 16-byte keys with 100-byte inline values
 //!   (`C` = 512, `O` = 0), one version each; and their table's index pages;

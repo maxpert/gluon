@@ -1,38 +1,34 @@
-//! Slice 034 (G1), acceptance 7: space against `GB1` (experiment Y1),
-//! reproducing P3's K1 shares at `S` = 0; and V1's bound, the test the
-//! canary "a builder that pads each run value to a page" must fail.
+//! Space of `GB2` tables against the older `GB1` layout: the expected
+//! useful-byte shares of table [`K1`] at `S` = 0, and a lower bound that a
+//! builder which pads each run value to a page cannot meet.
 //!
-//! **Method (P3, "K1" and "The `GB1`-style
-//! baseline").** One version per key, every value of a cell the same
+//! **Method.** One version per key, every value of a cell the same
 //! length. Useful bytes are key bytes plus value bytes; stored bytes are
 //! `(group_pages + large_pages) × 4,096`. Index, fence, filter and footer are
 //! not counted.
-//! - `C` = 0: G1's builder at `(C, O, tie, S, R)` = (0, 0, 75, 0, 2).
-//! - The `GB1`-style baseline: G1's builder at (2,048, 0, 0, 0, 2) (P3 used
-//!   the lab builder's default tie rule, design 03's, which is
-//!   `tie_min_fill` = 0), each value over 2,048 B replaced by a 16-byte
-//!   stand-in, plus `ceil(len / 4,096)` overflow pages per such value.
+//! - `C` = 0: the builder at `(C, O, tie, S, R)` = (0, 0, 75, 0, 2).
+//! - The `GB1`-style baseline: the same builder at (2,048, 0, 0, 0, 2), each
+//!   value over 2,048 B replaced by a 16-byte stand-in, plus `ceil(len /
+//!   4,096)` overflow pages per such value.
 //!
 //! **Two runs.**
 //! - [`y1_k1_shares_small_cells`] (default): 2 MiB cells. Shapes 2 and 3
-//!   must land within [`TOL_SHAPED`] points of K1's table and shape 1
+//!   must land within [`TOL_SHAPED`] points of [`K1`] and shape 1
 //!   within [`TOL_RANDOM`]. Random keys of a smaller set share fewer prefix
-//!   bytes, so a key page holds a few entries fewer than in P3's 128 MiB
-//!   cells (measured with the lab builder at 512 B values: 137.6 entries per
-//!   key page at 16 MiB, 143.1 at 128 MiB), and a run cell's share moves
-//!   with how its run rounds up to whole pages (144 x 512 B is exactly 18
-//!   pages; 138 x 512 B is 17.25, padded to 18): 93.6% against K1's 97.1%,
-//!   at 2 MiB and at 16 MiB alike. The other random cells are within 1.4
-//!   points. `gluon-lab/tests/g1_parity.rs` runs the same harness with
-//!   the lab builder (a control that these tolerances hold for the oracle)
-//!   and checks that G1 and the lab build the same bytes for these cells.
-//! - [`y1_k1_full_size_report`] (`#[ignore]`, a measurement): P3's exact
-//!   key generator at 128 MiB per cell (`GLUON_Y1_MIB` to change it), which
-//!   must equal K1 to its printed precision, ±0.051 points (the lab builder
-//!   does, every cell and both columns: `GLUON_Y1_CONTROL_MIB=128` on the
-//!   lab's control, 24 s), and M0's real
-//!   `GB1` table size (8 KiB blocks, every value inline, no filter bits)
-//!   printed alongside.
+//!   bytes, so a key page holds a few entries fewer than in the 128 MiB cells
+//!   [`K1`] was measured with (at 512 B values: 137.6 entries per key page at
+//!   16 MiB, 143.1 at 128 MiB), and a run cell's share moves with how its run
+//!   rounds up to whole pages (144 x 512 B is exactly 18 pages; 138 x 512 B is
+//!   17.25, padded to 18): 93.6% against 97.1% in [`K1`], at 2 MiB and at 16
+//!   MiB alike. The other random cells are within 1.4 points.
+//!   `gluon-lab/tests/g1_parity.rs` runs the same harness with the lab crate's
+//!   builder and checks that both builders write the same bytes for these
+//!   cells.
+//! - [`y1_k1_full_size_report`] (`#[ignore]`, a measurement): the same key
+//!   generator at 128 MiB per cell (`GLUON_Y1_MIB` to change it), which must
+//!   equal [`K1`] to its printed precision, ±0.051 points, and the real `GB1`
+//!   table size (8 KiB blocks, every value inline, no filter bits) printed
+//!   alongside.
 
 mod g1_util;
 
@@ -51,7 +47,7 @@ const TOL_RANDOM: f64 = 4.0;
 enum KShape {
     Random16,
     Sequential16,
-    /// Shape 3 with this many ids per entity (K1's table).
+    /// Shape 3 with this many ids per entity.
     Tenant30(u64),
 }
 
@@ -64,8 +60,8 @@ impl KShape {
     }
 }
 
-/// P3's K1 table (`P3.md`, "K1: key-only pages"): value length, shape, the
-/// `GB1`-style share and the `C` = 0 share, in percent.
+/// Expected shares at 128 MiB per cell: value length, shape, the `GB1`-style
+/// share and the `C` = 0 share, in percent.
 const K1: [(usize, KShape, f64, f64); 27] = [
     (16, KShape::Random16, 78.9, 57.0),
     (16, KShape::Sequential16, 90.9, 71.9),
@@ -96,9 +92,7 @@ const K1: [(usize, KShape, f64, f64); 27] = [
     (8000, KShape::Tenant30(2), 97.6, 98.0),
 ];
 
-/// P3's `make_keys` (`gluon-lab/src/bin/p3.rs`): `n` distinct keys, sorted.
-/// Shape 3 takes its ids per entity from the shape (P3 derived it from `n`
-/// as `ceil(n / 16,000)`, which gives K1's counts at 128 MiB).
+/// `n` distinct keys, sorted. Shape 3 takes its ids per entity from the shape.
 fn make_keys(shape: KShape, n: usize, seed: u64) -> Vec<Vec<u8>> {
     let mut rng = SimRng::new(seed);
     let mut keys: Vec<Vec<u8>> = match shape {
@@ -143,7 +137,7 @@ fn make_keys(shape: KShape, n: usize, seed: u64) -> Vec<Vec<u8>> {
     keys
 }
 
-/// P3's `fill_value`.
+/// Fills `buf` with the `len`-byte value of entry `i`.
 fn fill_value(buf: &mut Vec<u8>, len: usize, i: u64) {
     buf.clear();
     let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -156,7 +150,7 @@ fn fill_value(buf: &mut Vec<u8>, len: usize, i: u64) {
     buf.truncate(len);
 }
 
-/// Pages of a G1 build of `keys` with `len`-byte values (`stand_in` replaces
+/// Pages of a build of `keys` with `len`-byte values (`stand_in` replaces
 /// the value length when set): `(key_pages, group_pages, large_pages)`.
 fn build_pages(keys: &[Vec<u8>], len: usize, c: BuilderConfig) -> (u64, u64, u64) {
     let mut b = GroupBuilder::new(c, ID).expect("new");
@@ -213,7 +207,7 @@ fn y1_k1_shares_small_cells() {
             TOL_SHAPED
         };
         println!(
-            "Y1 {len:>5} B {shape:?}: GB1-style {gb1:.1}% (K1 {k1_gb1}), C=0 {c0:.1}% (K1 {k1_c0}), {per_page:.1} entries per key page"
+            "{len:>5} B {shape:?}: GB1-style {gb1:.1}% (expected {k1_gb1}), C=0 {c0:.1}% (expected {k1_c0}), {per_page:.1} entries per key page"
         );
         if (gb1 - k1_gb1).abs() > tol || (c0 - k1_c0).abs() > tol {
             bad.push(format!(
@@ -221,10 +215,10 @@ fn y1_k1_shares_small_cells() {
             ));
         }
     }
-    assert!(bad.is_empty(), "Y1 cells off K1:\n{}", bad.join("\n"));
+    assert!(bad.is_empty(), "cells off table K1:\n{}", bad.join("\n"));
 }
 
-/// M0's real `GB1` table bytes for the cell (8 KiB blocks, values inline,
+/// The real `GB1` table bytes for the cell (8 KiB blocks, values inline,
 /// filter at its minimum of one block), on `SimFs`.
 fn gb1_table_bytes(keys: &[Vec<u8>], len: usize) -> u64 {
     use gluon_storage::fs::{Fs, SimFs};
@@ -247,11 +241,11 @@ fn gb1_table_bytes(keys: &[Vec<u8>], len: usize) -> u64 {
 }
 
 #[test]
-#[ignore = "measurement (Y1): 128 MiB cells; run by hand on a RAM disk"]
+#[ignore = "measurement: 128 MiB cells; run by hand on a RAM disk"]
 fn y1_k1_full_size_report() {
     let mib = env_count("GLUON_Y1_MIB", 128);
     println!(
-        "| value B | shape | entries | GB1-style | K1 | C=0 | K1 | entries / key page | M0 GB1 table B / useful B |"
+        "| value B | shape | entries | GB1-style | expected | C=0 | expected | entries / key page | GB1 table B / useful B |"
     );
     println!("|---:|---|---:|---:|---:|---:|---:|---:|---:|");
     let mut bad = Vec::new();
@@ -264,9 +258,8 @@ fn y1_k1_full_size_report() {
         println!(
             "| {len} | {shape:?} | {n} | {gb1:.2}% | {k1_gb1}% | {c0:.2}% | {k1_c0}% | {per_page:.1} | {m0:.3} |"
         );
-        // K1's printed precision. 0.051, not 0.05: P3.md prints 88.8% for
-        // 64 B sequential16 at C = 0, where P3-raw.txt has 134,217,760 /
-        // 151,060,480 = 88.850%.
+        // The table's printed precision. 0.051, not 0.05: 64 B sequential16 at
+        // C = 0 is 134,217,760 / 151,060,480 = 88.850%, listed as 88.8%.
         if mib == 128 && ((gb1 - k1_gb1).abs() > 0.051 || (c0 - k1_c0).abs() > 0.051) {
             bad.push(format!(
                 "{len} B {shape:?}: {gb1:.2}/{c0:.2} vs {k1_gb1}/{k1_c0}"
@@ -275,7 +268,7 @@ fn y1_k1_full_size_report() {
     }
     assert!(
         bad.is_empty(),
-        "Y1 at 128 MiB differs from K1:\n{}",
+        "shares at 128 MiB differ from the expected ones:\n{}",
         bad.join("\n")
     );
 }

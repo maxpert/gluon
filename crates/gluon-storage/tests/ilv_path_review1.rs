@@ -1,12 +1,11 @@
-//! Slices IL5-IL8, review round 1 (design 06 revision 7, §I.3.2, §I.4.3):
-//! red tests for the review's findings on the ILV read paths.
+//! Scans of interleaved (ILV) tables around carried pages (a value page that
+//! holds the start of a later key page's values), and value-page hashes.
 //!
-//! - **Finding 1 (major), the span cap and the first group's carried
-//!   page.** Ruling: the carried page counts toward a span read's 64
-//!   pages. A span read is whole groups, so when a group's own length and
-//!   its carried page pass 64 pages together, the span holds the group
-//!   from its key page and the carried page is read apart (one page,
-//!   counted by `table2::ilv_carried_reads_apart`, §I.3.2).
+//! - **The span cap and the first group's carried page.** The carried page
+//!   counts toward a span read's 64 pages. A span read is whole groups, so when
+//!   a group's own length and its carried page pass 64 pages together, the span
+//!   holds the group from its key page and the carried page is read apart (one
+//!   page, counted by `table2::ilv_carried_reads_apart`).
 //!   - Fixture A (`max_back` 16): K0 p0 one 5,000 B value (pages 1-2,
 //!     page 2 partial at 904); K1-K15 p3-p17 inline values only; K16 p18
 //!     four 65,000 B values: base 2, head 904, 64 covered pages, 63 own
@@ -14,33 +13,33 @@
 //!   - Fixture B (`max_back` 4): the same shape with 3 inline groups: K4
 //!     p6, base 2, 63 own pages (p7-p69).
 //!   - Tests: `table_iter_seek_reads_the_carried_page_apart` (fixture A,
-//!     `Table2::iter`, a seek into K16: one 64-page read and page 2 alone;
-//!     today `[(2, 80)]`), `table_iter_full_scans_cap_every_read` (fixture
-//!     A, `Table2::iter` forward and reverse), `db_uncached_scans_cap_every_read`
-//!     (fixtures A and B through an uncached `Db`: full forward and
-//!     reverse scans and a seek into the big group; fixture B's seek reads
-//!     `[(2, 68)]` today), and `uncached_iterator_charge_within_runs_plus_items`
-//!     (fixture A: after a seek into K16, forward and in reverse, the
-//!     uncached `DbIter`'s metadata charge is at most a runs iterator's on
-//!     the same entries plus §I.4.3's per-iterator items, 5,192 B).
-//!   - The expected reads follow slice 041's adaptive rule as
+//!     `Table2::iter`, a seek into K16: one 64-page read and page 2 alone),
+//!     `table_iter_full_scans_cap_every_read` (fixture A, `Table2::iter`
+//!     forward and reverse), `db_uncached_scans_cap_every_read` (fixtures A and
+//!     B through an uncached `Db`: full forward and reverse scans and a seek
+//!     into the big group), and
+//!     `uncached_iterator_charge_within_runs_plus_items` (fixture A: after a
+//!     seek into K16, forward and in reverse, the uncached `DbIter`'s metadata
+//!     charge is at most a runs iterator's on the same entries plus the
+//!     per-iterator ILV items, 5,192 B).
+//!   - The expected reads follow the adaptive read-ahead rule as
 //!     `tests/ilv_scan_reads.rs` does, with the carried page counted:
 //!     [`fwd_steps`] and [`rev_steps`]. A step whose span would pass 64
 //!     pages only through its first group's carried page is two reads, in
 //!     either order: the group from its key page, and the carried page.
-//! - **Finding 2 (minor), the reverse memo's generation.**
+//! - **The reverse scan's memo of page hashes.**
 //!   `reverse_uncached_scan_hashes_once_per_buffer`
-//!   (`named::uncached_rehash_rev`; also run with `IlvStaleMemo` planted
-//!   by `tests/ilv_read_canary.rs`).
-//! - **Finding 3 (minor), I8 on the cached gather path.**
+//!   (`named::uncached_rehash_rev`; also run with `IlvStaleMemo` planted by
+//!   `tests/ilv_read_canary.rs`).
+//! - **Rule I8 (`verify::Rule`) on cached pages.**
 //!   `cached_gather_finds_i8_on_every_scan`: the disagreement fixture
 //!   (`named::disagreement`'s: K2's `rhash[0]` for page 2 changed and K2
 //!   resealed) scanned twice through one shared `PageCache` with
-//!   `Table2::iter_cached`, forward and (a fresh cache) in reverse: the
-//!   second scan finds the key pages and page 2 cached, and must still be
-//!   `Corruption` (§I.3.2: "A different hash is a memo miss; the page is
-//!   then hashed and fails (I8)").
-//! - **Finding 4 (minor), `move_key_page` reads the carried page twice.**
+//!   `Table2::iter_cached`, forward and (a fresh cache) in reverse: the second
+//!   scan finds the key pages and page 2 cached, and must still be
+//!   `Corruption`: a hash that differs from the memo's is a miss, so the page
+//!   is hashed again and fails.
+//! - **A carried page is read once across a shell's page boundary.**
 //!   `shell_boundary_carried_page_read_once`: a shell (no block cache)
 //!   whose index level 0 page boundary falls at group A, whose 600 B value
 //!   lies wholly in carried page `c` (the last own page of the group
@@ -51,12 +50,6 @@
 //!   of `c` plus B's own page (every byte lent from B's key slot was
 //!   hashed) and at most 3. A planted fault flips a byte of `c` in every
 //!   read of it after the first: no wrong value is lent.
-//!
-//! Ambiguity (written down, not decided here): §I.3.2 says a carried page
-//! the walk cannot see "is read apart: one extra one-page read, counted",
-//! per span start; it does not say that a second group naming the same
-//! page may not read it again. The brief's rule ("`c` is read from the
-//! file once across A and B") is what finding 4 pins.
 //!
 //! Run: `cargo test -p gluon-storage --release --test ilv_path_review1`.
 
@@ -80,10 +73,10 @@ use gluon_storage::table2::{PageCache, Table2, ilv_carried_reads_apart};
 use gluon_storage::{Db, DbIter, IterOptions};
 use ilv_path_util::*;
 
-/// A span read's page cap (§I.3.2, slice 041), the carried page included.
+/// A span read's page cap, the carried page included.
 const CAP: u32 = 64;
 
-/// §I.4.3's per-iterator ILV items: the memo (2 × 32 B), the hole mask
+/// The per-iterator ILV items: the memo (2 × 32 B), the hole mask
 /// (8 B), the seek key (up to 1,024 B) and the carried-page buffer (4 KiB).
 const ITEMS: u64 = 2 * 32 + 8 + 1024 + 4096;
 
@@ -153,7 +146,7 @@ fn fx_a_runs() -> Fx {
     )
 }
 
-// ───────────────────────────── expected reads (the ruling) ─────────────────────────────
+// ───────────────────────────── expected reads ─────────────────────────────
 
 /// The reads one span load makes, in any order.
 type Step = Vec<(u32, u32)>;
@@ -171,7 +164,7 @@ fn step_of(fx: &Fx, lo: usize, hi: usize) -> Step {
     }
 }
 
-/// A forward scan from group `from` to the end: slice 041's reads (the
+/// A forward scan from group `from` to the end: the read-ahead rule's reads (the
 /// first one group, each next twice as many when `adaptive`, else as many
 /// as fit), a group joining a read only while the span from the read's
 /// first carried page stays within [`CAP`] pages.
@@ -195,10 +188,9 @@ fn fwd_steps(fx: &Fx, from: usize, adaptive: bool) -> Vec<Step> {
     out
 }
 
-/// A reverse scan from group `from` down (slice 048b R4: each read one
-/// ascending block that ends at the group needed), sized as forward; a
-/// lower group joins only while the span from its carried page stays
-/// within [`CAP`] pages.
+/// A reverse scan from group `from` down (each read one ascending block that
+/// ends at the group needed), sized as forward; a lower group joins only while
+/// the span from its carried page stays within [`CAP`] pages.
 fn rev_steps(fx: &Fx, from: usize, adaptive: bool) -> Vec<Step> {
     let first = if adaptive { 1 } else { usize::MAX };
     let (mut o, mut size, mut out) = (from, first, Vec::new());
@@ -264,7 +256,7 @@ fn apart_in(steps: &[Step]) -> u64 {
     steps.iter().filter(|s| s.len() == 2).count() as u64
 }
 
-// ───────────────────────────── finding 1: the span cap ─────────────────────────────
+// ───────────────────────────── the span cap ─────────────────────────────
 
 /// Walks a `Table2` iterator to its end (`reverse`: by `prev`), each entry
 /// against the model; the entries seen.
@@ -295,7 +287,7 @@ fn walk_table(
 
 /// Fixture A through a direct `Table2` iterator: a seek to K16's first
 /// key reads K16 from its key page (64 pages) and its carried page 2
-/// apart, counted. Today: one read `[(2, 80)]`.
+/// apart, counted.
 #[test]
 fn table_iter_seek_reads_the_carried_page_apart() {
     let what = "fixture A, Table2::iter seek into K16";
@@ -400,8 +392,7 @@ fn db_scan(fx: &Fx, seek: Option<&[u8]>, reverse: bool, steps: &[Step], what: &s
 /// Fixtures A and B through an uncached `Db` (adaptive reads): a seek
 /// into the big group, a full forward scan and a full reverse scan. Each
 /// read within 64 pages; the big group read from its key page with its
-/// carried page 2 apart, counted. Fixture B's seek reads `[(2, 68)]`
-/// today.
+/// carried page 2 apart, counted.
 #[test]
 fn db_uncached_scans_cap_every_read() {
     for (fx, inline) in [(fx_b(), 3usize), (fx_a(), 15)] {
@@ -447,7 +438,7 @@ fn db_uncached_scans_cap_every_read() {
 }
 
 /// The metadata charge of an uncached `DbIter` over `fx` right after
-/// `pos` positioned it (048a P3's reading, as `tests/ilv_scan_reads.rs`).
+/// `pos` positioned it (as `tests/ilv_scan_reads.rs`).
 fn charge_uncached(fx: &Fx, key: &[u8], pos: impl FnOnce(&mut DbIter<'_>)) -> u64 {
     let (db, _log) = fx.open(|o| o.block_cache_bytes = 0);
     let before = db.memory_usage().metadata.live;
@@ -474,10 +465,10 @@ fn charge_uncached(fx: &Fx, key: &[u8], pos: impl FnOnce(&mut DbIter<'_>)) -> u6
     after.saturating_sub(before)
 }
 
-/// §I.4.3: fixture A's uncached user iterator, positioned in K16 (a
+/// Fixture A's uncached user iterator, positioned in K16 (a
 /// forward seek and a reverse `seek_for_prev`), holds at most what a runs
 /// iterator holds on the same entries plus the per-iterator ILV items
-/// (5,192 B). Today its span is 80 pages.
+/// (5,192 B).
 #[test]
 fn uncached_iterator_charge_within_runs_plus_items() {
     let ilv = fx_a();
@@ -502,21 +493,21 @@ fn uncached_iterator_charge_within_runs_plus_items() {
         assert!(
             ilv_c <= runs_c + ITEMS,
             "fixture A, uncached {dir} to {}: an ILV iterator holds {ilv_c} B, a runs one \
-             {runs_c} B: more than §I.4.3's per-iterator items ({ITEMS} B) apart (a span past \
+             {runs_c} B: more than the per-iterator ILV items ({ITEMS} B) apart (a span past \
              64 pages?)",
             show(key)
         );
     }
 }
 
-// ───────────────────────────── finding 2: the reverse memo ─────────────────────────────
+// ───────────────────────────── the reverse memo ─────────────────────────────
 
 #[test]
 fn reverse_uncached_scan_hashes_once_per_buffer() {
     ilv_path_util::named::uncached_rehash_rev();
 }
 
-// ───────────────────────────── finding 3: I8 through a cache ─────────────────────────────
+// ───────────────────────────── I8 through a cache ─────────────────────────────
 
 /// `named::disagreement`'s store: the boundary fixture with K2's
 /// `rhash[0]` (page 2) changed and K2 resealed.
@@ -562,7 +553,7 @@ fn cached_scan(
     }
 }
 
-/// I8 (§I.3.2) through a cache: the disagreement fixture scanned twice
+/// I8 through a cache: the disagreement fixture scanned twice
 /// through one `PageCache` (`Table2::iter_cached`), forward, then with a
 /// fresh cache in reverse. The first scan reads and admits the pages; the
 /// second finds K2's key page and page 2 cached, and its memo of page 2
@@ -590,7 +581,7 @@ fn cached_gather_finds_i8_on_every_scan() {
     }
 }
 
-// ───────────────────────────── finding 4: a shell boundary ─────────────────────────────
+// ───────────────────────────── a shell boundary ─────────────────────────────
 
 /// What a [`FlipFs`] does: once armed, every read of table `table` that
 /// covers byte `at` of page `page` after the first such read has that
@@ -911,7 +902,7 @@ fn shell_window(fx: &Fx, b: usize, c: u32, flip: bool) -> Window {
     }
 }
 
-/// Finding 4 (§I.3.2, L1, L2): see the module doc.
+/// A carried page at a shell's index page boundary: see the module doc.
 #[test]
 fn shell_boundary_carried_page_read_once() {
     let (fx, b) = fx_shell_boundary();

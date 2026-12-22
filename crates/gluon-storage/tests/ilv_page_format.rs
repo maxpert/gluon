@@ -1,5 +1,5 @@
-//! Slice IL1 (design 06 revision 7, §I.2.3 and §I.8): the ILV key-page
-//! format, read by both parsers at every SIMD level, and its goldens.
+//! The key-page format of interleaved (ILV) tables, read by both parsers at
+//! every SIMD level, and its goldens.
 //!
 //! **Goldens.** Each case is one key page of an ILV table written by the
 //! independent encoder of `tests/ilv_page_util` (no engine code), in four
@@ -36,9 +36,8 @@
 //! `covered_page(j)` is the page map of I4 and `covered_hash(j)` the XXH3-64
 //! of covered page `j`, `None` from `covered` on.
 //!
-//! A sanity test (green at the red commit) checks the encoder's shared
-//! bytes: the same entries written as a runs table's page are accepted by
-//! today's parsers and read back.
+//! A sanity test checks the encoder's shared bytes: the same entries written as
+//! a runs table's page are accepted by the parsers and read back.
 
 mod ilv_page_util;
 
@@ -276,8 +275,8 @@ fn render(c: &Case) -> String {
     out
 }
 
-/// The encoder's bytes equal the frozen files. Green at the red commit:
-/// it pins the test's encoder, so the goldens cannot drift with the code.
+/// The encoder's bytes equal the checked-in files. This pins the test's
+/// encoder, so the goldens cannot drift with the code.
 #[test]
 fn goldens_match_the_frozen_files() {
     let bless = std::env::var("GLUON_BLESS").is_ok_and(|v| v == "1");
@@ -299,8 +298,8 @@ fn goldens_match_the_frozen_files() {
     }
 }
 
-/// The cases have the shapes §I.8 lists, read from the raw bytes (green at
-/// the red commit: it checks the encoder against the case table).
+/// The cases have the shapes the table in the module docs lists, read from the
+/// raw bytes (it checks the encoder against the case table).
 #[test]
 fn golden_cases_have_the_listed_shapes() {
     for c in &CASES {
@@ -419,10 +418,9 @@ fn check_entries(what: &str, s: &PageSpec, page: &PageBuf, got: &[PageEntry]) {
                     "{what}: entry {i}: inline bytes"
                 );
             }
-            // §I.2.3 places entry i's bytes at `head + rend[i−1]` of the
-            // covered pages. Review round 1 ruling: `ValueLoc::Run` is
-            // `rend[i−1]..rend[i]` (`0..rend[0]` for entry 0) on every page,
-            // ILV or not; `head` is not added (readers add it).
+            // Entry i's bytes lie at `head + rend[i−1]` of the covered pages,
+            // but `ValueLoc::Run` is `rend[i−1]..rend[i]` (`0..rend[0]` for
+            // entry 0) on every page, ILV or not: readers add `head`.
             (V::Run(v), ValueLoc::Run { start, end }) => {
                 assert_eq!(
                     (end - start) as usize,
@@ -531,11 +529,10 @@ fn runs_pages_have_no_ilv_range() {
     }
 }
 
-/// Encoder sanity (green at the red commit): the golden entries written as
-/// a runs table's page (no `FLAG_ILV`, no head, `rhash` by run pages) are
-/// accepted by today's parsers at every level under `ilv: false`, and read
-/// back. This checks every byte the encoder shares with the ILV pages
-/// against the code as it stands.
+/// Encoder sanity: the golden entries written as a runs table's page (no
+/// `FLAG_ILV`, no head, `rhash` by run pages) are accepted by the parsers at
+/// every level under `ilv: false`, and read back. This checks every byte the
+/// encoder shares with the ILV pages.
 #[test]
 fn encoder_sanity_runs_pages_are_accepted_today() {
     for c in &CASES {

@@ -1,21 +1,20 @@
-//! Slice 044a, Contents 3 (implementer's tests, ruling 5): **the prefetch
-//! hints of a cached `Db::get`, per point, exactly.**
+//! **The prefetch hints of a cached `Db::get`, per point, exactly.**
 //!
 //! `pipeline::testing::prefetches()` counts, per thread and per point, the
 //! hints the v2 point path issues (debug builds; `None` in release, where
 //! these tests check nothing). One hint per 64 bytes from a span's first
 //! byte:
 //!
-//! - **P0:** before the first filter probe, one line per filter plane of
+//! - **Filter:** before the first filter probe, one line per filter plane of
 //!   every candidate table (here both L0 tables, which cover the same
 //!   range).
-//! - **P2:** on a key-page hit, `min(64 × front, burst_cap)` bytes, with
+//! - **Key page:** on a key-page hit, `min(64 × front, burst_cap)` bytes, with
 //!   `front` from the key page's level 0 entry (`Table2::fence_get`).
-//! - **P3:** the value's first `min(len, 512)` bytes: inline in the key
+//! - **Value:** the value's first `min(len, 512)` bytes: inline in the key
 //!   page, a run value in its first run page.
 //!
 //! A memtable hit issues none. With `GLUON_PREFETCH=0` every count stays
-//! 0; with `GLUON_BURST_CAP=3584` P2 follows the cap
+//! 0; with `GLUON_BURST_CAP=3584` the key-page hint follows the cap
 //! ([`prefetch_off_and_burst_cap_children`] runs the same checks in child
 //! processes).
 //!
@@ -182,7 +181,7 @@ fn cached_get_prefetches_p0_p2_p3_exactly() {
             let a = testing::prefetches().unwrap();
             assert_eq!(db.get(&k2).unwrap(), None);
             let d = delta(a, testing::prefetches().unwrap());
-            assert_eq!(d, x, "absent {}: P0 only", String::from_utf8_lossy(&k2));
+            assert_eq!(d, x, "{}: filter hints only", String::from_utf8_lossy(&k2));
             absent += 1;
         }
     }

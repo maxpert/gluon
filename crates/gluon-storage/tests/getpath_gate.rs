@@ -1,4 +1,4 @@
-//! Slice 047, acceptance 4 (**gate**, item G: the lean gate fast path).
+//! **The I/O gate's lean fast path**: counts, sampling and weights.
 //!
 //! - **Counts** ([`counts_1_thread`], [`counts_8_threads`],
 //!   [`engine_counts_and_steady`]): per-class `ops` and `bytes` equal what
@@ -9,7 +9,7 @@
 //!   thread's foreground reads exactly 1 in `FG_SAMPLE` (8) with no
 //!   background op in flight, and every read while one is in flight;
 //!   Startup and ProbeMin sample every read. Observed through
-//!   `ClassStats::samples` (the hook this red commit adds).
+//!   `ClassStats::samples`.
 //! - **Weights** ([`a_weighted_sample_stands_for_its_reads`]): a
 //!   controller fed every 8th read with weight 8 runs the same rounds as
 //!   one fed every read (`W`, `Xmax`, `T_bdp`, `T` and the modes within
@@ -18,53 +18,48 @@
 //!   same `IoRound` trace and stats (`SimFs` with a jittered device,
 //!   `Background::Manual`), each run on a fresh thread.
 //!
-//! # Review 1 rulings (R1-R3)
+//! # Weights, the admission guard and batched ops
 //!
-//! Observed through two hooks this commit adds: `ClassStats::weight` (the
-//! sum of the samples' weights) and `IoStats::user_ops` (the user ops
-//! `Controller::on_ops` has counted).
+//! Observed through two hooks: `ClassStats::weight` (the sum of the samples'
+//! weights) and `IoStats::user_ops` (the user ops `Controller::on_ops` has
+//! counted).
 //!
-//! - **R1** ([`two_gates_in_turn`]): two gates in Steady read in strict
+//! - **Two gates** ([`two_gates_in_turn`]): two gates in Steady read in strict
 //!   alternation on one thread each get samples and rounds, and each
 //!   gate's weights sum to its own reads (the countdown is the gate's).
-//! - **R2** ([`overlapping_reads_carry_their_countdown`]): reads of which 1
-//!   in 4 overlaps a background op; the weights sum to the reads exactly.
-//! - **R3, weights** ([`weights_sum_to_reads_1_thread`],
+//! - **Overlapping reads** ([`overlapping_reads_carry_their_countdown`]): reads
+//!   of which 1 in 4 overlaps a background op; the weights sum to the reads
+//!   exactly.
+//! - **Weights** ([`weights_sum_to_reads_1_thread`],
 //!   [`weights_sum_to_reads_1_thread_with_background`],
 //!   [`weights_sum_to_reads_8_threads`],
-//!   [`weights_sum_to_reads_8_threads_with_background`]): Σ foreground
-//!   sample weights == foreground reads completed. Each run ends with one
-//!   read per thread while a background op is held in flight (always
-//!   sampled), so every countdown has handed its reads to a sample.
-//! - **R3, the fast-path admission guard**
-//!   ([`no_overtaking_a_foreground_waiter`],
-//!   [`no_overtaking_a_promoted_background_waiter`]): with a foreground
-//!   waiter present, or a promoted background waiter while stalled, a new
-//!   foreground read does not enter the file system ahead of it.
-//! - **R3, `op_done`** ([`op_done_flushes_at_a_sample_and_at_thread_exit`]):
+//!   [`weights_sum_to_reads_8_threads_with_background`]): Σ foreground sample
+//!   weights == foreground reads completed. Each run ends with one read per
+//!   thread while a background op is held in flight (always sampled), so every
+//!   countdown has handed its reads to a sample.
+//! - **The fast-path admission guard** ([`no_overtaking_a_foreground_waiter`],
+//!   [`no_overtaking_a_promoted_background_waiter`]): with a foreground waiter
+//!   present, or a promoted background waiter while stalled, a new foreground
+//!   read does not enter the file system ahead of it.
+//! - **`op_done`** ([`op_done_flushes_at_a_sample_and_at_thread_exit`]):
 //!   batched user ops reach the controller at the thread's next sample and
 //!   after its exit.
 //!
-//! # Readings the spec left open
+//! # Notes
 //!
-//! - **The weight's interface.** The slice names "a `Sample` weight";
-//!   adding a field to `Sample` would break the struct literals of the
-//!   frozen slice 046 tests (`aio_review1.rs`, `aio_util/gclimb.rs`,
-//!   `aio_util/des.rs`), so the weight is an argument:
-//!   `Controller::on_complete_weighted(&Sample, weight)`.
-//! - **Which samples weigh 8.** Settled by review 1: a sample weighs the
-//!   foreground reads since the previous sample of its countdown, plus
-//!   itself; an always-sampled read carries the reads counted before it.
-//! - **The countdown is the gate's** (review 1), so two stores used in turn
-//!   on one thread no longer share it. Each replay still runs on a fresh
-//!   thread.
+//! - **The weight's interface.** The weight is an argument, not a field of
+//!   `Sample`: `Controller::on_complete_weighted(&Sample, weight)`.
+//! - **What a sample weighs.** The foreground reads since the previous sample
+//!   of its countdown, plus itself; an always-sampled read carries the reads
+//!   counted before it.
+//! - **The countdown is the gate's**, so two stores used in turn on one thread
+//!   do not share it. Each replay runs on a fresh thread.
 //! - **Static mode** is "not Steady", so the literal rule samples every
 //!   read there; nothing here depends on it.
-//! - **`op_done` batching** is observed through `IoStats::user_ops`. "At
-//!   thread exit" is read as: a thread's batch is not lost when it exits;
-//!   it reaches the controller by the gate's next sample. The test checks
-//!   it after such a sample, so a flush straight to the controller at exit
-//!   passes too.
+//! - **`op_done` batching** is observed through `IoStats::user_ops`. A thread's
+//!   batch is not lost when it exits; it reaches the controller by the gate's
+//!   next sample. The test checks it after such a sample, so a flush straight
+//!   to the controller at exit passes too.
 //! - **The admission guard's test** freezes a grant's clock read (the
 //!   scripted clock blocks on one marked thread), holding the gate's lock
 //!   with one waiter left. A read that rightly does not overtake blocks on

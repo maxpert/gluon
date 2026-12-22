@@ -1,17 +1,16 @@
-//! Slice 042, acceptance 1: every page-level hostile case of slice 034
-//! (`g1_hostile.rs`), through the verification path the engine reads with
-//! (`validate_key_page`, `KeyPageView::parse_with_kernels`,
-//! `KeyPageView::verify_run_page`) at every SIMD level this CPU supports.
+//! Every page-level hostile case of `g1_hostile.rs`, through the verification
+//! path the engine reads with (`validate_key_page`,
+//! `KeyPageView::parse_with_kernels`, `KeyPageView::verify_run_page`) at every
+//! SIMD level this CPU supports.
 //!
-//! `g1_hostile.rs` judges its cases through G1's scalar parser
-//! (`parse_key_page`) only. Slice 035 ported part of them to the view at
-//! every level (`g2_verdicts.rs`); this file ports every one whose verdict
-//! is the page's own, each with the same bases and the same broken field
-//! as its `g1_hostile.rs` test (named in each section). Each case goes
-//! through `g42_util::judge_key`: the frozen reference verifier, G1 and
-//! the engine at every level must agree, rejections must be
-//! `Error::Corruption` and never a panic, and the case must be rejected
-//! (its control accepted).
+//! `g1_hostile.rs` judges its cases through the scalar parser
+//! (`parse_key_page`) only, and `g2_verdicts.rs` runs part of them on the view
+//! at every level; this file covers every one whose verdict is the page's own,
+//! each with the same bases and the same broken field as its `g1_hostile.rs`
+//! test (named in each section). Each case goes through `g42_util::judge_key`:
+//! the reference verifier, `parse_key_page` and the engine at every level must
+//! agree, rejections must be `Error::Corruption` and never a panic, and the
+//! case must be rejected (its control accepted).
 //!
 //! Not here, because the verifier does not decide them:
 //! - large directories and segments, `check` (`read_large`):
@@ -32,7 +31,7 @@
 //!   `seq_w` 2, 4 and 8 where 1 holds the span, one unclaimed key- or
 //!   value-heap byte): `g2_verdicts.rs`
 //!   (`canonical_constructions_same_verdict`) runs them at every level.
-//! - `mutated_pages_with_valid_checksums_never_panic`: G1's fuzz;
+//! - `mutated_pages_with_valid_checksums_never_panic`: a fuzz test of the parser;
 //!   `g42_differential.rs` mutates pages at every level against the
 //!   reference.
 
@@ -158,7 +157,7 @@ fn oe(key: &[u8], seq: Seq) -> OEntry {
     }
 }
 
-/// `es` encoded by G1's oracle as key page 0 of a one-page table.
+/// `es` encoded by `g1_util`'s oracle as key page 0 of a one-page table.
 fn one_page(name: &str, es: &[OEntry]) -> PageCase {
     let (page, run) = encode_key_page(es, false, 0, ID.object_id, seed_of(&ID));
     assert!(run.is_empty(), "{name}: test bug: a run");
@@ -785,7 +784,7 @@ fn every_single_byte_flip_is_corruption() {
 
 /// Run page `j` of `c` must be `Corruption` at every level (and the key
 /// page accepted): `judge_key` compares each run page's verdict with the
-/// reference's and G1's.
+/// reference's and `parse_key_page`'s.
 #[track_caller]
 fn reject_run_page(c: &PageCase, j: usize, what: &str) {
     accept(c, what);

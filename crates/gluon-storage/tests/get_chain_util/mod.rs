@@ -1,16 +1,16 @@
-//! Shared helpers for the slice 024 tests (`tests/get_chain_*.rs`): a
-//! shorter dependent-miss chain on a cached get.
+//! Shared helpers for `tests/get_chain_*.rs`: the chain of dependent cache
+//! misses on a cached get.
 //!
 //! - [`CountFs`]: an `Fs` wrapper that counts block reads, so a test can
 //!   tell a cache hit (no read) from a miss, and can refuse reads.
 //! - [`blocks`]: a table's data blocks, parsed from its footer and index
-//!   independently of the engine (m0-plan §P3).
+//!   independently of the engine.
 //! - [`handle_reads`], [`fence_searches`], [`prefetches`]: the debug-only
 //!   thread-local counters, `None` in release builds.
 //! - [`run_child`]: re-runs one test of the current test binary in a child
 //!   process with a given environment. `GLUON_PREFETCH` and `GLUON_SIMD` are
 //!   read once per process, so their modes are compared across processes.
-//! - [`seeds`] and [`TempDir`] (`$TMPDIR/gluon-024-<name>-<random>`).
+//! - [`seeds`] and [`TempDir`] (`$TMPDIR/gluon-get-chain-<name>-<random>`).
 
 #![allow(dead_code)]
 
@@ -25,7 +25,7 @@ use gluon_storage::fence::debug_search_count;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, WritableFile};
 use gluon_storage::testing;
 
-/// The 16-byte trailer after every block payload (m0-plan §P3).
+/// The 16-byte trailer after every block payload.
 pub const TRAILER: u64 = 16;
 
 // ---------------------------------------------------------------------------
@@ -322,7 +322,7 @@ pub fn seeds(var: &str, default: u64) -> Vec<u64> {
     (0..n).collect()
 }
 
-/// A fresh directory `$TMPDIR/gluon-024-<name>-<random>`, removed again on
+/// A fresh directory `$TMPDIR/gluon-get-chain-<name>-<random>`, removed again on
 /// drop unless the thread is panicking. The random part only keeps
 /// concurrent runs apart; no result depends on it.
 #[derive(Debug)]
@@ -331,7 +331,7 @@ pub struct TempDir(pub PathBuf);
 impl TempDir {
     pub fn new(name: &str) -> TempDir {
         let r = RandomState::new().hash_one((std::process::id(), name));
-        let p = std::env::temp_dir().join(format!("gluon-024-{name}-{r:016x}"));
+        let p = std::env::temp_dir().join(format!("gluon-get-chain-{name}-{r:016x}"));
         if p.exists() {
             std::fs::remove_dir_all(&p).unwrap();
         }

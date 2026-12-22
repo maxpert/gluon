@@ -1,16 +1,14 @@
-//! Slice 055 (ruling 5 on the red tests): the workload of
-//! `g4_util::key_pages_against_a_run_stream`, with the two choices that
-//! the S3-FIFO block cache makes matter. Used by `g4_priority.rs` and
-//! `g4_share.rs` only.
+//! The workload of `g4_util::key_pages_against_a_run_stream`, with the two
+//! choices that the S3-FIFO block cache makes matter. Used by `g4_priority.rs`
+//! and `g4_share.rs` only.
 //!
 //! - [`Stream::EveryKey`] gets every key of the `t` region in order, as
 //!   `g4_util` does. A run value is 1,500 B, so a run page holds parts of
 //!   about 2.7 consecutive values and is read by about 2.7 consecutive
 //!   `get`s: once a miss, then hits. Under S3-FIFO (promotion out of the
 //!   small queue at frequency > 0) nearly every run page of this stream
-//!   moves to the main queue, so it churns main: replayed through the
-//!   tool's `s3fifo-1` model with the ghost charge, it evicts every
-//!   `Normal` key page loaded before it, as CLOCK did.
+//!   moves to the main queue, so it churns main and evicts every `Normal` key
+//!   page loaded before it, as CLOCK would.
 //! - [`Stream::OneHit`] gets a key of the `t` region only when none of the
 //!   run pages its value lies on was read before: every run page it reads
 //!   is read once (a miss, then an insert, never a hit). The keys' `t` key
@@ -21,12 +19,10 @@
 //!   `g4_util` does; [`Probe::Reversed`] in reverse order. A probe's own
 //!   misses insert key pages, and at a share below 100 each such insert
 //!   past the share demotes the oldest protected page, which (in order) is
-//!   one the probe has yet to read. Where a demoted page goes is the
-//!   implementer's choice (slice 055 §2.2; ruling 5 drops CLOCK's
-//!   reference bit), and with it whether a forward probe's misses evict
-//!   the pages they demote before the probe reaches them. In reverse, the
-//!   protected pages (the newest) are read before any miss: the probe
-//!   counts what the stream left.
+//!   one the probe has yet to read. Where a demoted page goes is the cache's
+//!   choice, and with it whether a forward probe's misses evict the pages they
+//!   demote before the probe reaches them. In reverse, the protected pages (the
+//!   newest) are read before any miss: the probe counts what the stream left.
 
 #![allow(dead_code)]
 

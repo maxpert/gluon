@@ -1,6 +1,5 @@
-//! Slice 032, the read-only open: red tests 3 (a full disk with no
-//! reserve) and 6 (read-only refusals), the replay bound of a read-only
-//! open, and canaries for the zero-mutation check.
+//! The read-only open: a full disk with no reserve, refused writes, the replay
+//! bound, and canaries for the zero-mutation check.
 //!
 //! The zero-mutation check ([`Untouched`]) turns on counted directory
 //! creation, then compares the mutating-op count, every file's bytes and
@@ -52,9 +51,9 @@ fn ro_session<T>(fs: &SimFs, o: &Options, f: impl FnOnce(&Db) -> T) -> T {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3
+// A full disk
 
-/// Red test 3: a full disk and `reserve_bytes = 0`. A read-write open
+/// A full disk and `reserve_bytes = 0`. A read-write open
 /// fails with `NoSpace` and leaves the file list as it was; a read-only
 /// open then succeeds, serves every acknowledged key, and performs zero
 /// mutating ops.
@@ -76,7 +75,7 @@ fn full_disk_without_a_reserve() {
     assert_eq!(
         after, before,
         "the failed open must delete and move nothing, and remove the partial files it \
-         created itself, such as the .seal (ruling 4): file list before and after"
+         created itself, such as the .seal: file list before and after"
     );
 
     ro_session(&fs, &o, |db| {
@@ -93,9 +92,9 @@ fn full_disk_without_a_reserve() {
     });
 }
 
-/// Test 3, read-only half, on a store whose disk filled while it ran (a
-/// failed write in the WAL tail): every acknowledged key, whatever the
-/// reserve setting.
+/// The read-only half, on a store whose disk filled while it ran (a failed
+/// write in the WAL tail): every acknowledged key, whatever the reserve
+/// setting.
 #[test]
 fn read_only_open_serves_a_store_that_ran_out_of_space() {
     for reserve in [0, R] {
@@ -115,7 +114,7 @@ fn read_only_open_serves_a_store_that_ran_out_of_space() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 6
+// What a read-only store refuses
 
 fn read_only_err(what: &str, r: Result<impl std::fmt::Debug, Error>) {
     assert!(
@@ -124,12 +123,11 @@ fn read_only_err(what: &str, r: Result<impl std::fmt::Debug, Error>) {
     );
 }
 
-/// Red test 6: on a read-only store, `write`, `put`, `delete`, `flush`,
+/// On a read-only store, `write`, `put`, `delete`, `flush`,
 /// `compact_all` and `sync_wal` return `ReadOnly`; `get`, iterators
 /// (`scan`, `multi_get`), snapshots and `close` work; the store lock still
 /// excludes a read-write open. Nothing is written, whatever is called
-/// (`compact` and `run_background_once` included, whose result the spec
-/// leaves open).
+/// (`compact` and `run_background_once` included, whose result is not checked).
 #[test]
 fn read_only_refuses_writes_and_serves_reads() {
     let o = opts(R);
@@ -191,7 +189,7 @@ fn read_only_refuses_writes_and_serves_reads() {
     check_acked(&db, &m, None).unwrap();
 }
 
-/// Red test 6: a missing store is an error, never "create": no directory,
+/// A missing store is an error, never "create": no directory,
 /// an empty directory, or one with only an empty `wal/`. Nothing is
 /// created.
 #[test]
@@ -228,7 +226,7 @@ fn read_only_open_of_a_missing_store_is_an_error() {
 }
 
 /// Read-only options whose replay bound, the memtables share plus the
-/// metadata share's unused bytes (`memtables_headroom`, ruling 3), is at
+/// metadata share's unused bytes (`memtables_headroom`), is at
 /// most `memtables share + 16 MiB`: the block cache takes every byte of the
 /// budget but the memtables share, the background reserve and the 16 MiB
 /// metadata floor. Returns the options and that upper bound.
@@ -272,7 +270,7 @@ fn wal_only_store(n: u64) -> (SimFs, u64) {
     (fs, wal)
 }
 
-/// Read-only lifetime (ruling 3): the replay must fit what a read-write
+/// The replay of a read-only open must fit what a read-write
 /// replay may hold before it flushes, the memtables share plus the
 /// metadata share's unused bytes, or open fails with `InvalidArgument`
 /// naming `memtable_bytes` (a read-only open cannot flush). A WAL of about
@@ -303,7 +301,7 @@ fn read_only_replay_over_the_memtables_headroom_is_invalid_argument() {
     }
 }
 
-/// Ruling 3, the other side: a replay well within the headroom (about
+/// The other side: a replay well within the headroom (about
 /// 4.4 MiB of entries, a 4 MiB segment held at a time) opens read-only
 /// under the same options, writing nothing, although it is far over the
 /// memtables share alone (192 KiB).
@@ -327,7 +325,7 @@ fn read_only_replay_within_the_memtables_headroom_opens() {
 }
 
 // ---------------------------------------------------------------------------
-// Ruling 5: a read-only open never creates LOCK (StdFs)
+// A read-only open never creates LOCK (StdFs)
 
 /// Every file under `root` with its bytes, by `std::fs`.
 fn std_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
@@ -350,7 +348,7 @@ fn std_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-/// Ruling 5: on `StdFs`, a read-only open of a store whose `LOCK` file is
+/// On `StdFs`, a read-only open of a store whose `LOCK` file is
 /// missing fails with `InvalidArgument` (it opens `LOCK` without creating
 /// it) and creates nothing.
 #[test]
@@ -434,7 +432,8 @@ fn canary_zero_mutation_check_catches_planted_writes() {
     assert!(r.is_ok(), "reads alone flagged: {:?}", r.err().map(|e| e.1));
 }
 
-/// Canary for test 3's file-list check: a planted file is seen.
+/// Canary for the file-list check of `full_disk_without_a_reserve`: a planted
+/// file is seen.
 #[test]
 fn canary_file_list_check_sees_a_new_file() {
     let (fs, _) = store(&opts(0));

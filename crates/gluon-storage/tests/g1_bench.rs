@@ -1,7 +1,7 @@
-//! Slice 034 (G1), acceptance 9: speed. A targeted microbenchmark, `GB2`
-//! against `GB1`, interleaved A/B. It reports and sets no bound (G2 makes
-//! the kernels fast). `#[ignore]`: run it by hand, release, on a RAM
-//! disk, with nothing else heavy running:
+//! Speed of the `GB2` group builder and parser: a targeted microbenchmark,
+//! `GB2` against `GB1`, interleaved A/B. It reports and sets no bound.
+//! `#[ignore]`: run it by hand, release, on a RAM disk, with nothing else heavy
+//! running:
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release \
@@ -13,7 +13,7 @@
 //! (default 200,000), `C` = 512 (`O` = 0, the other writer numbers at their
 //! defaults):
 //! - *build*: `GB2`, `GroupBuilder::add` for every entry and `finish`;
-//!   `GB1`, M0's `BlockBuilder` cut the way `TableBuilder` cuts a block
+//!   `GB1`, the `BlockBuilder`, cut the way `TableBuilder` cuts a block
 //!   (4,096-byte target here, a page, and at most `BLOCK_MAX_ENTRIES`), with
 //!   `finish` per block.
 //! - *parse*: `GB2`, `parse_key_page` of every key page plus

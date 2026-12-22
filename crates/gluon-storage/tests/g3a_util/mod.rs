@@ -1,10 +1,9 @@
-//! Shared support for slice 038's tests (`tests/g3a_*.rs`): table v2 as a
-//! library. It builds on G1's test support (`tests/g1_util`: the model, the
-//! key shapes, the spec oracle for the group and large regions) and G2's
-//! (`tests/g2_util`: SIMD levels, corpora, `no_panic`), each included by the
-//! test file as `mod g1_util; mod g2_util;`, unchanged.
+//! Shared support for `tests/g3a_*.rs`: table v2 as a library. It builds on
+//! `tests/g1_util` (the model, the key shapes, the test oracle for the group
+//! and large regions) and `tests/g2_util` (SIMD levels, corpora, `no_panic`),
+//! each included by the test file as `mod g1_util; mod g2_util;`.
 //!
-//! # The API under test (slice 038)
+//! # The API under test
 //!
 //! ```text
 //! gluon_storage::table2
@@ -33,9 +32,9 @@
 //!
 //! # The reference writer ([`reference`])
 //!
-//! Written from the spec, independent of the implementation: G1's oracle
-//! (`oracle_region`) for the group and large regions, then `GF2` filter
-//! pages, index pages (partitioned by G1's close-rule oracle) and the
+//! Written from the format description, independent of the engine: `g1_util`'s
+//! oracle (`oracle_region`) for the group and large regions, then `GF2` filter
+//! pages, index pages (partitioned by `g1_util`'s close-rule oracle) and the
 //! footer, each encoded here byte by byte. Every table the builder writes
 //! must equal it; hostile tables are made by mutating its parts and
 //! resealing.
@@ -87,9 +86,9 @@ pub fn g3a_seeds(default: u64) -> Vec<u64> {
 
 /// Table options with the given writer numbers and 10 bits per key.
 ///
-/// The density is pinned at 10,000, not the default (11,000 since slice
-/// 051): the goldens of `g3a_golden.rs` record `filter_millibits=10000`
-/// and pin the format, not the default.
+/// The density is pinned at 10,000, not the default of 11,000: the goldens of
+/// `g3a_golden.rs` record `filter_millibits=10000` and pin the format, not the
+/// default.
 pub fn topts(c: BuilderConfig) -> Table2Options {
     Table2Options {
         groups: c,
@@ -97,12 +96,12 @@ pub fn topts(c: BuilderConfig) -> Table2Options {
     }
 }
 
-/// `(C, O)` with §1.4's other defaults (tie 75, `S` = 128, `R` = 2).
+/// `(C, O)` with the other defaults (tie 75, `S` = 128, `R` = 2).
 pub fn topts_co(c: usize, o: usize) -> Table2Options {
     topts(cfg_co(c, o))
 }
 
-/// `(C, O)` pairs of acceptance 1: `C` in {0, 512, 2048}, `O` in {0, `C`}.
+/// The tested `(C, O)` pairs: `C` in {0, 512, 2048}, `O` in {0, `C`}.
 pub const CO_PAIRS: [(usize, usize); 5] = [(0, 0), (512, 0), (512, 512), (2048, 0), (2048, 2048)];
 
 /// The model's kind of a table entry's value class.
@@ -237,7 +236,7 @@ pub fn expected_fence_seek(t: &Table2, key: &[u8]) -> Option<u32> {
 pub fn miss_keys(model: &Model, rng: &mut SimRng, n: usize) -> Vec<Vec<u8>> {
     let keys: Vec<&Vec<u8>> = model.0.keys().collect();
     let mut out = vec![Vec::new(), vec![0xFF; 1024], b"\x00".to_vec()];
-    // An entry-free table (slice 049a) has no key to derive a miss from:
+    // An entry-free table has no key to derive a miss from:
     // only the fixed misses above.
     let n = if keys.is_empty() { 0 } else { n };
     for _ in 0..n {
@@ -391,15 +390,14 @@ pub fn check_table(t: &Table2, model: &Model, c: &BuilderConfig, ctx: &str, rng:
     }
 }
 
-/// Point reads on their own (slice 038 review, ruling 1), on a table no
-/// scan has touched: for every model key at the latest snapshot, at its
-/// second newest and its oldest version's seq (when it has more than one)
-/// and just below its oldest, `get` + `read_value` through one cache and
-/// `get_value` through another; then absent keys near the model's. Each
-/// answer must be `Corruption` or exactly the model's. A wrong answer
-/// returns at once as `InvalidArgument("wrong answer: ..")`, which
-/// `assert_hostile` reports; otherwise the first `Corruption` (after every
-/// read was checked), or `Ok`.
+/// Point reads on their own, on a table no scan has touched: for every model
+/// key at the latest snapshot, at its second newest and its oldest version's
+/// seq (when it has more than one) and just below its oldest, `get` +
+/// `read_value` through one cache and `get_value` through another; then absent
+/// keys near the model's. Each answer must be `Corruption` or exactly the
+/// model's. A wrong answer returns at once as `InvalidArgument("wrong answer:
+/// ..")`, which `assert_hostile` reports; otherwise the first `Corruption`
+/// (after every read was checked), or `Ok`.
 pub fn point_reads_against_model(t: &Table2, model: &Model) -> Result<(), Error> {
     use std::cmp::Reverse;
     type Ans<'a> = Option<(Seq, Kind, &'a [u8])>;
@@ -602,7 +600,7 @@ impl Reads {
     }
 }
 
-/// An `Fs` that counts reads (acceptance 5: open is exactly 2 reads).
+/// An `Fs` that counts reads (open is exactly 2 reads).
 #[derive(Debug, Clone)]
 pub struct CountFs {
     pub inner: Arc<dyn Fs>,

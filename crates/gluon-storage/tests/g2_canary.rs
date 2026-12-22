@@ -1,10 +1,9 @@
-//! Slice 035 (G2), acceptance 5, page-level half: the K2 and K3 canaries.
-//! The kernel canaries (K1, K4, K10 to K13, K15) are in
+//! Canaries of the page seek and the point search: each planted bug must make
+//! its named test fail. The kernel canaries are in
 //! `gluon-simd/tests/g2_canary.rs`.
 //!
-//! Compiled only with the cfg `gluon_canary`, as G1's `g1_canary.rs`; the
-//! implementer wires the two variants into `page::canary::Canary` (a
-//! planted bug applies to the planting thread only):
+//! Compiled only with the cfg `gluon_canary`, as `g1_canary.rs` (a planted bug
+//! applies to the planting thread only):
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
@@ -13,8 +12,8 @@
 //!
 //! | Planted bug | Named test |
 //! |---|---|
-//! | K2's seek skips the binary search by full key in the tie run | `g2_search::k2_seek_equals_lower_bound` |
-//! | K3 stops at the end of the group its tie run starts in | `g2_search::k3_find_and_get_equal_linear_scan` |
+//! | The page seek skips the binary search by full key in the tie run | `g2_search::k2_seek_equals_lower_bound` |
+//! | The point search stops at the end of the group its tie run starts in | `g2_search::k3_find_and_get_equal_linear_scan` |
 
 #![cfg(gluon_canary)]
 

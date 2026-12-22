@@ -1,9 +1,8 @@
-//! Slice 042, acceptance 4: the page-verification microbenchmark, A/B.
-//! `#[ignore]`: run by hand, release, on a
-//! RAM disk, nothing else heavy running.
+//! The page-verification microbenchmark, A/B. `#[ignore]`: run by hand,
+//! release, on a RAM disk, nothing else heavy running.
 //!
-//! The file uses only APIs that exist at `main` `434e670` (with
-//! `tests/g42_bench_util/` copied beside it), so the same file builds the
+//! The file uses only APIs that an older commit also has, so with
+//! `tests/g42_bench_util/` copied beside it the same file builds the
 //! A side there; the two binaries are run alternately, pass by pass, and
 //! judged by the per-pass ratios B / A.
 //!

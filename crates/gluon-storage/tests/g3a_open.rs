@@ -1,11 +1,11 @@
-//! Slice 038 (G3a), acceptance 5, and the filter rules of the slice:
+//! Opening a table, reads through a warm cache, and the filter pages:
 //!
 //! - `Table2::open` is exactly two reads through `Fs` (the footer page,
 //!   then `[filter_first, footer)`), for tables with one and many key
 //!   pages, filter pages and index levels; a file whose length is not
 //!   `pages × 4096` is refused before any read.
-//! - A cache hit runs no checksum and no K4: `table2::page_checks` does not
-//!   move, and no read is made; `KeyPageView::trusted` answers as the
+//! - A cache hit runs no checksum and no page validation: `table2::page_checks`
+//!   does not move, and no read is made; `KeyPageView::trusted` answers as the
 //!   verified view.
 //! - `GF2`: the written plane's bits equal `GF1`'s for the same keys;
 //!   readers accept tables written in 1, 2 and 4 planes.
@@ -168,7 +168,7 @@ fn a_cache_hit_runs_no_checksum_and_no_read() {
                 "{name}: level {}: cold gets verify pages",
                 k.level()
             );
-            // Hot: no checksum, no K4, no read (large extents aside: they
+            // Hot: no checksum, no page validation, no read (large extents aside: they
             // are not cached, so only keys without one are read here).
             let hot: Vec<&Vec<u8>> = keys
                 .iter()

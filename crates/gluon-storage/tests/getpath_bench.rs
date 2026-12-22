@@ -1,6 +1,6 @@
-//! Slice 047, "Speed proof" 1: the targeted microbenchmark of the get
-//! path (`#[ignore]`; not a red test). **Builds against `52377eb`'s API**,
-//! so the same file builds A (`52377eb`) and B (the slice head).
+//! A targeted microbenchmark of the get path (`#[ignore]`). It uses only APIs
+//! that an older commit also has, so the same file builds A (a baseline commit)
+//! and B (this tree).
 //!
 //! Store: `GLUON_GETPATH_BENCH_KEYS` (default 1,000,000) keys of 16 B with
 //! 100 B values, loaded once (cell `load`) through `StdFs::uncached()`
@@ -11,7 +11,7 @@
 //! `1,4,8`), uniform random gets of present keys, a fresh open per reader
 //! count, warmed by as many gets as the timed pass (another seed):
 //!
-//! - **`miss_cpu`** (the judge of every item): `Db` over [`MemReadFs`]:
+//! - **`miss_cpu`** (the CPU cost of a miss): `Db` over [`MemReadFs`]:
 //!   `StdFs` for everything, table reads served from an in-memory copy of
 //!   each table file (no syscall), `io_clock` forwarded so the adaptive
 //!   gate runs. An 8 MiB cache.
@@ -24,7 +24,7 @@
 //!   one get of every key.
 //!
 //! ```sh
-//! # A: 52377eb with this file copied in; B: this branch. Each built once.
+//! # A: a baseline commit with this file copied in; B: this tree. Each built once.
 //! A=...; B=...   # the test binaries, from `--no-run`
 //! GLUON_GETPATH_BENCH_CELLS=load $B --ignored --nocapture --exact getpath_bench_cells
 //! for pass in 1 2 3 4 5; do

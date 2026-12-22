@@ -1,6 +1,5 @@
-//! Slice 040 (G3c), acceptance 1: the engine on table v2 against a
-//! `BTreeMap` model, at `C` (`Options::inline_value_max`) in {0, 512,
-//! 2048}.
+//! The engine on table v2 against a `BTreeMap` model, at `C`
+//! (`Options::inline_value_max`) in {0, 512, 2048}.
 //!
 //! Each seed runs a random workload on `SimFs` (`Background::Inline`, small
 //! memtables and tables so that flushes and compactions run often and the
@@ -23,8 +22,7 @@
 //! one; `GLUON_G3C_OPS` steps per seed (default 1,200). Every failure
 //! names `C`, the seed and the step.
 //!
-//! This file sets `Options::inline_value_max`, which is added
-//! for slice 040; until then it does not compile (red).
+//! This file sets `Options::inline_value_max` itself.
 
 mod g3c_util;
 
@@ -274,8 +272,8 @@ fn differential_at_c_2048() {
     }
 }
 
-/// Under `Options::legacy_runs()` (the defaults of slice 040) `C` is 512
-/// and `O` is 0; a store opened with them writes tables that record them.
+/// Under `Options::legacy_runs()` `C` is 512 and `O` is 0; a store opened with
+/// them writes tables that record them.
 #[test]
 fn legacy_options_write_c_512_and_o_0() {
     let o = Options::legacy_runs();

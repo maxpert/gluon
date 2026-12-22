@@ -1,20 +1,17 @@
-//! Slice 044a, acceptance 1 (the `get` rows) and Contents 1: **exact reads,
-//! pages and verifications of a cold `get`** (design 04 §3.5's device
-//! table), at `g` = 0, 1 and 4, each for groups whose run is `g` + 1 and
-//! `g` + 2 pages.
+//! **Exact reads, pages and verifications of a cold `get`**, at `g` = 0, 1 and
+//! 4, each for groups whose run is `g` + 1 and `g` + 2 pages.
 //!
 //! **Table level** (`Table2::get_value_gap` through `g5_util::G5Cache`, the
 //! reads from `g3d_util::LogFs` over `SimFs`). Exact runs come from
 //! `BuilderConfig::run_cap_pages` (`R`) and `small_value_max` (`S`):
 //! `g5_util::small_runs(R)` holds groups whose run is exactly `R` pages.
-//! One test per row of the slice's table, each asserting the row's numbers
-//! literally, plus [`every_cold_get_follows_the_rule`] (every key of every
-//! fixture against `g5_util::expect_get`). Every check also asserts:
-//! `page_checks` grows by exactly the pages admitted (1 plus the needed run
-//! pages on a cold row), the pages admitted are exactly the key page and
-//! the needed run pages (each once, the key page `Protected` when its group
-//! has a run, else `Normal`, run pages `Normal`), and the cache holds
-//! exactly what it held plus those.
+//! One test per case, each asserting the case's numbers literally, plus
+//! [`every_cold_get_follows_the_rule`] (every key of every fixture against
+//! `g5_util::expect_get`). Every check also asserts: `page_checks` grows by
+//! exactly the pages admitted (1 plus the needed run pages on a cold row), the
+//! pages admitted are exactly the key page and the needed run pages (each once,
+//! the key page `Protected` when its group has a run, else `Normal`, run pages
+//! `Normal`), and the cache holds exactly what it held plus those.
 //!
 //! **Engine level** (`Db::get` over `LogFs`, the store's one L0 table of
 //! mixed groups, `g4_util::Store`, its runs from `Geometry`):
@@ -209,7 +206,7 @@ fn cold_key_page_with_every_run_page_cached_reads_one_page() {
     }
 }
 
-/// Ruling 2: a short-run miss with some run pages cached reads from the
+/// A short-run miss with some run pages cached reads from the
 /// key page up to the last run page not cached.
 #[test]
 fn a_short_run_miss_reads_up_to_the_last_run_page_not_cached() {
@@ -648,8 +645,7 @@ fn the_writer_run_cap_is_g_plus_1() {
     );
 }
 
-/// At the default the writer writes exactly what `g` = 1 writes (`R` = 2,
-/// as on `main`).
+/// At the default the writer writes exactly what `g` = 1 writes (`R` = 2).
 #[test]
 fn the_default_gap_writes_the_groups_gap_1_writes() {
     let d = written_with(small_opts(), "default");

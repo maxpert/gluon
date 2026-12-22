@@ -1,16 +1,14 @@
-//! Slice 040 (G3c), review round 1: tests for the rulings
-//! on the review's findings.
+//! Merges, corrupt run pages in a compaction, duplicate detection in `lost/`,
+//! and the charge of a cached page.
 //!
-//! - **M1: a merge holds at most one table per level.**
-//!   [`a_scan_and_a_whole_level_compaction_hold_one_table_per_level`]
-//!   samples `memory_usage().metadata.live` from an `Fs` read hook
-//!   ([`SampleFs`]) on every read of a table file, during (a) one full
-//!   `scan(b"", None, usize::MAX)` and (b) one `compact_all` step that
-//!   merges every L0 table with every table of L1. The store is the
-//!   `table_cache_metadata.rs` shape (1,000-byte keys, 1 MiB tables, the
-//!   metadata share at its 16 MiB floor), on `SimFs`, with about three
-//!   times the share in table metadata. The bound (our choice, as the
-//!   ruling asks):
+//! - **A merge holds at most one table per level.**
+//!   [`a_scan_and_a_whole_level_compaction_hold_one_table_per_level`] samples
+//!   `memory_usage().metadata.live` from an `Fs` read hook ([`SampleFs`]) on
+//!   every read of a table file, during (a) one full `scan(b"", None,
+//!   usize::MAX)` and (b) one `compact_all` step that merges every L0 table
+//!   with every table of L1. The store is the `table_cache_metadata.rs` shape
+//!   (1,000-byte keys, 1 MiB tables, the metadata share at its 16 MiB floor),
+//!   on `SimFs`, with about three times the share in table metadata. The bound:
 //!
 //!   ```text
 //!   live <= limit + Σ m(t) over L0's tables + 2 × max m(t) per level ≥ 1 the merge reads
@@ -27,17 +25,17 @@
 //!   before the old one drops). Two per level is the slack for that
 //!   hand-off; a merge that keeps every table it passed exceeds the bound
 //!   by tens of MiB here.
-//! - **M5: compaction rejects a corrupt run page.**
-//!   [`compaction_rejects_a_corrupt_run_page_and_installs_nothing`]: one
-//!   byte of a run page of an L0 table flipped (on a process-crash image,
-//!   as `g3c_cache.rs` does); `compact_all` is `Corruption` naming the
-//!   input table (`{n:016x}`), which `bad_tables()` then lists, alone, at
-//!   level 0 (slice 059b: the store isolates it and is not poisoned, so a
-//!   write after the failure succeeds and reads back); the manifest still
-//!   names only the input, no table file on disk holds the flipped bytes,
-//!   and after a reopen the key whose value is on that page still reads as
-//!   `Corruption` while the others read their values.
-//! - **L2: `lost/`'s compare masks exactly the identity bytes.** Through
+//! - **Compaction rejects a corrupt run page.**
+//!   [`compaction_rejects_a_corrupt_run_page_and_installs_nothing`]: one byte
+//!   of a run page of an L0 table flipped (on a process-crash image, as
+//!   `g3c_cache.rs` does); `compact_all` is `Corruption` naming the input table
+//!   (`{n:016x}`), which `bad_tables()` then lists, alone, at level 0 (the
+//!   store isolates it and is not poisoned, so a write after the failure
+//!   succeeds and reads back); the manifest still names only the input, no
+//!   table file on disk holds the flipped bytes, and after a reopen the key
+//!   whose value is on that page still reads as `Corruption` while the others
+//!   read their values.
+//! - **`lost/`'s compare masks exactly the identity bytes.** Through
 //!   the public behaviour (the mask is private to `db.rs`): an
 //!   unreferenced table whose bytes, the masked ones left out, equal a
 //!   file in `lost/` is deleted at open; one that differs is moved into
@@ -49,11 +47,10 @@
 //!   not masked. A torn orphan (whole pages, but its last page is not a
 //!   footer) gets no footer mask: a flip at `0x10..0x20` of its last page
 //!   is a difference.
-//! - **L4: each cached page charges exactly** `PAGE_CHARGE +
-//!   ENTRY_OVERHEAD` (what one cached page holds: since slice 045 its
-//!   `Arc<CachedPage>` and its separate 4 KiB-aligned frame; and the entry
-//!   overhead), so `cache_usage() == cache_entries() × that`, over many
-//!   pages and after each `get`.
+//! - **Each cached page charges exactly** `PAGE_CHARGE + ENTRY_OVERHEAD` (what
+//!   one cached page holds: its `Arc<CachedPage>` and its separate 4
+//!   KiB-aligned frame; and the entry overhead), so `cache_usage() ==
+//!   cache_entries() × that`, over many pages and after each `get`.
 
 mod g3c_util;
 
@@ -199,11 +196,11 @@ impl Fs for SampleFs {
 }
 
 // ===========================================================================
-// M1: a merge holds at most one table per level
+// A merge holds at most one table per level
 
 const METADATA_FLOOR: u64 = 16 * MIB;
 const BIG_KEY_LEN: usize = 1000;
-/// The M1 store's budget: the smallest `Options::memory_budget` allows.
+/// The budget of the store under test: the smallest `Options::memory_budget` allows.
 const M1_BUDGET: u64 = 256 * MIB;
 
 /// Key `id`: `m`, 15 digits, then `.` up to 1,000 bytes. Ordered by `id`.
@@ -238,10 +235,9 @@ fn m1_opts(mode: Background, budget: u64, cache: u64) -> Options {
     o
 }
 
-/// The options of the store under test: the smallest budget (256 MiB),
-/// the metadata share at its 16 MiB floor, the decoder pool (slice CC,
-/// C7, m5: taken from the metadata share) and the block cache the rest
-/// (as `table_cache_metadata.rs`).
+/// The options of the store under test: the smallest budget (256 MiB), the
+/// metadata share at its 16 MiB floor, the decoder pool (taken from the
+/// metadata share) and the block cache the rest (as `table_cache_metadata.rs`).
 fn m1_small_share() -> Options {
     let probe = m1_opts(Background::Inline, 1 << 50, 0);
     let pool = gluon_storage::budget::decoder_pool_bytes(&probe);
@@ -269,7 +265,7 @@ fn meta_live(db: &Db) -> u64 {
 #[test]
 fn a_scan_and_a_whole_level_compaction_hold_one_table_per_level() {
     let n = env_usize("GLUON_G3C_M1_MIB", 48) as u64 * MIB / BIG_KEY_LEN as u64;
-    let ctx = format!("M1, {n} keys of {BIG_KEY_LEN} B");
+    let ctx = format!("one table per level, {n} keys of {BIG_KEY_LEN} B");
     let sim = SimFs::new();
     let fs: Arc<dyn Fs> = Arc::new(sim.clone());
 
@@ -449,7 +445,7 @@ fn a_scan_and_a_whole_level_compaction_hold_one_table_per_level() {
 }
 
 // ===========================================================================
-// M5: compaction rejects a corrupt run page
+// Compaction rejects a corrupt run page
 
 fn m5_key(i: u32) -> Vec<u8> {
     format!("r{i:04}").into_bytes()
@@ -499,7 +495,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
     assert_eq!(before.len(), 1, "fixture: one table");
     let (level, input) = (before[0].0, before[0].1.clone());
     assert_eq!(level, 0, "fixture: the table is in L0");
-    let t = &assert_store_v2(&fs, "M5 fixture")[0].table;
+    let t = &assert_store_v2(&fs, "corrupt run page fixture")[0].table;
 
     // The first run page of a group with a run, and the keys whose value
     // it holds.
@@ -554,7 +550,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
         matches!(r, Err(Error::Corruption(_))),
         "{ctx}: compact_all over a corrupt run page returned {r:?}, not Corruption"
     );
-    // Slice 059b: the input is isolated, not the store poisoned.
+    // The input is isolated, not the store poisoned.
     let msg = r.unwrap_err().to_string();
     assert!(
         msg.contains(&format!("{:016x}", input.number)),
@@ -634,7 +630,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
 }
 
 // ===========================================================================
-// L2: lost/'s compare masks exactly the identity bytes
+// lost/'s compare masks exactly the identity bytes
 
 fn l2_opts() -> Options {
     let mut o = Options::legacy_runs();
@@ -659,17 +655,17 @@ fn l2_base() -> (SimFs, u64, Vec<u8>) {
         db.close().unwrap();
     }
     let fs: Arc<dyn Fs> = Arc::new(sim.clone());
-    let ts = assert_store_v2(&fs, "L2 fixture");
-    assert_eq!(ts.len(), 1, "L2 fixture: one table");
+    let ts = assert_store_v2(&fs, "lost/ fixture");
+    assert_eq!(ts.len(), 1, "lost/ fixture: one table");
     let t = &ts[0];
     assert_eq!(
         t.table.group(0).map(|g| g.page),
         Some(0),
-        "L2 fixture: page 0 is a key page"
+        "lost/ fixture: page 0 is a key page"
     );
     assert!(
         t.table.footer().key_pages >= 3,
-        "L2 fixture: several key pages"
+        "lost/ fixture: several key pages"
     );
     let bytes = fs.read_all(&table_path(t.meta.number)).unwrap();
     assert!(bytes.len() as u64 >= 6 * PAGE && (bytes.len() as u64).is_multiple_of(PAGE));
@@ -822,7 +818,7 @@ fn a_torn_orphan_whose_last_page_is_not_a_footer_gets_no_footer_mask() {
 }
 
 // ===========================================================================
-// L4: each cached page charges exactly its allocation plus the overhead
+// Each cached page charges exactly its allocation plus the overhead
 
 fn l4_key(i: u32) -> Vec<u8> {
     format!("c{i:04}").into_bytes()
@@ -839,7 +835,7 @@ fn l4_value(i: u32) -> Vec<u8> {
 
 #[test]
 fn each_cached_page_charges_its_allocation_plus_the_entry_overhead() {
-    // Slice 045: the page bytes are a separate frame, so the per-entry
+    // The page bytes are a separate frame, so the per-entry
     // charge is the public `PAGE_CHARGE` (the `Arc<CachedPage>` and its
     // frame) plus the entry overhead, exactly.
     let per = PAGE_CHARGE + ENTRY_OVERHEAD;

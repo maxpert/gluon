@@ -1,19 +1,18 @@
-//! The golden inputs of design 04 §1.9, as slice 034 fixed them in
-//! `tests/g1_golden.rs` (private there, so copied here verbatim). The copy
-//! cannot drift: [`g1_input_line`] reads each case's `input entries=N
-//! xxh3=H` line from the checked-in G1 golden file, and `g3a_golden`
-//! asserts the copy hashes to it.
+//! The golden inputs of `tests/g1_golden.rs` (private there, so copied here
+//! verbatim). The copy cannot drift: [`g1_input_line`] reads each case's `input
+//! entries=N xxh3=H` line from the checked-in page-level golden file, and
+//! `g3a_golden` asserts the copy hashes to it.
 //!
-//! Plus G-keyonly-forged (slice 038): the G-keyonly input and one more
+//! Plus G-keyonly-forged: the G-keyonly input and one more
 //! entry whose value holds a complete key page image, correctly checksummed
 //! under the golden identity for the logical page that the value's bytes
-//! land on (design 04 §1.9's last hostile case, as a whole table).
+//! land on.
 
 use std::path::PathBuf;
 
 use super::*;
 
-/// The golden object identity (G1's).
+/// The golden object identity.
 pub const GOLDEN_ID: ObjectIdentity = ObjectIdentity {
     store_uuid: *b"golden-gb2-uuid!",
     origin_shard: 3,
@@ -172,7 +171,7 @@ pub fn cap_input() -> Model {
 /// entries.
 pub const HUGE_LEN: usize = 33 * 1024 * 1024 + 1;
 
-/// G-large's input (§1.9): a value of 65,537 bytes and one of 33 MiB + 1,
+/// G-large's input: a value of 65,537 bytes and one of 33 MiB + 1,
 /// between two small values.
 pub fn large_input() -> Model {
     let mut g = Mix(0x6B2_0006);
@@ -184,11 +183,11 @@ pub fn large_input() -> Model {
     m
 }
 
-/// Slice 060: G-seq0's input (G1's `g1_golden.rs` copy, verbatim). 700 unique keys of 18 to 57 bytes, every seq
-/// 0 (a bottom table written with no snapshot held), values of 1 to 300
-/// bytes (runs at `C` = 0), every ninth value empty (inline, no heap
-/// bytes), and two values of more than 65,536 bytes (large: the page that
-/// holds their references keeps its `vend` column).
+/// G-seq0's input (copied from `g1_golden.rs`). 700 unique keys of 18 to 57
+/// bytes, every seq 0 (a bottom table written with no snapshot held), values of
+/// 1 to 300 bytes (runs at `C` = 0), every ninth value empty (inline, no heap
+/// bytes), and two values of more than 65,536 bytes (large: the page that holds
+/// their references keeps its `vend` column).
 pub fn seq0_input() -> Model {
     let mut g = Mix(0x6B2_0060);
     let mut m = Model::default();
@@ -207,11 +206,11 @@ pub fn seq0_input() -> Model {
     m
 }
 
-/// Slice 060: G-seq0-held's input (G1's copy, verbatim). 320 keys under a held snapshot: about
-/// a third hold 1 to 3 versions kept above the snapshot, with seqs above
-/// 2^32 (pages holding them have `seq_w` 8), a tenth of those tombstones;
-/// then each key's newest version at or below the snapshot, zeroed (seq
-/// 0); every eleventh key was created after the snapshot (held versions
+/// G-seq0-held's input (copied from `g1_golden.rs`). 320 keys under a held
+/// snapshot: about a third hold 1 to 3 versions kept above the snapshot, with
+/// seqs above 2^32 (pages holding them have `seq_w` 8), a tenth of those
+/// tombstones; then each key's newest version at or below the snapshot, zeroed
+/// (seq 0); every eleventh key was created after the snapshot (held versions
 /// only, nothing zeroed). Values of 0 to 200 bytes.
 pub fn seq0_held_input() -> Model {
     let mut g = Mix(0x6B2_0061);
@@ -247,7 +246,7 @@ pub fn seq0_held_input() -> Model {
 }
 
 /// XXH3-64 (seed 0) of the input stream: per entry, key length, key, seq,
-/// kind, value length, value, all little-endian (G1's `input_hash`).
+/// kind, value length, value, all little-endian (as `g1_golden.rs`'s `input_hash`).
 pub fn input_hash(m: &Model) -> u64 {
     let mut b = Vec::new();
     for e in m.entries() {
@@ -261,28 +260,28 @@ pub fn input_hash(m: &Model) -> u64 {
     xxh3(&b, 0)
 }
 
-/// `tests/golden/gb2/<name>.txt`, G1's checked-in page-level golden file.
+/// `tests/golden/gb2/<name>.txt`, the checked-in page-level golden file.
 pub fn g1_golden_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden/gb2")
         .join(format!("{name}.txt"))
 }
 
-/// The `input entries=N xxh3=H` line of G1's golden file `name`.
+/// The `input entries=N xxh3=H` line of the page-level golden file `name`.
 pub fn g1_input_line(name: &str) -> String {
     let text = std::fs::read_to_string(g1_golden_path(name))
-        .unwrap_or_else(|e| panic!("G1 golden file {name}: {e}"));
+        .unwrap_or_else(|e| panic!("page-level golden file {name}: {e}"));
     text.lines()
         .find(|l| l.starts_with("input "))
-        .unwrap_or_else(|| panic!("G1 golden file {name}: no input line"))
+        .unwrap_or_else(|| panic!("page-level golden file {name}: no input line"))
         .to_string()
 }
 
-/// The page hashes of G1's golden file `name`: `(logical page, XXH3-64
+/// The page hashes of the page-level golden file `name`: `(logical page, XXH3-64
 /// seed 0)` of every group and large region page.
 pub fn g1_page_hashes(name: &str) -> Vec<(u32, u64)> {
     let text = std::fs::read_to_string(g1_golden_path(name))
-        .unwrap_or_else(|e| panic!("G1 golden file {name}: {e}"));
+        .unwrap_or_else(|e| panic!("page-level golden file {name}: {e}"));
     text.lines()
         .filter(|l| !l.starts_with('#') && l.as_bytes().first().is_some_and(u8::is_ascii_digit))
         .map(|l| {
@@ -304,7 +303,7 @@ pub const FORGED_LEN: usize = 3 * PAGE_SIZE;
 
 /// Where G-keyonly-forged's value lands: `(key page p, run page j, offset
 /// of run page j inside the value)`; the forged image is logical page `p +
-/// 1 + j`. From G1's oracle, which places entries by length only.
+/// 1 + j`. From the test oracle, which places entries by length only.
 pub fn forged_place(m: &Model, c: &BuilderConfig) -> (u32, u32, usize) {
     let r = oracle_region(m, c, GOLDEN_ID);
     let i = r

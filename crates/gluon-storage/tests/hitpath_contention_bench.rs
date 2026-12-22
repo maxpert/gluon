@@ -1,13 +1,11 @@
-//! Hit-path contention diagnosis (`#[ignore]`; a measurement, not a red
-//! test): ns per cached `Db::get` at 1, 2, 4 and 6 threads, and the same
-//! accesses through each inner layer alone, so the layer whose cost per op
-//! rises with threads is named.
+//! Hit-path contention diagnosis (`#[ignore]`; a measurement): ns per cached
+//! `Db::get` at 1, 2, 4 and 6 threads, and the same accesses through each inner
+//! layer alone, so the layer whose cost per op rises with threads is named.
 //!
-//! The store is the h2h cached cell's shape: 1M keys of 16 bytes (as
-//! `gluon-bench` makes them), 100-byte values, fully compacted
-//! (`compact_all`), reopened with a 256 MiB block cache (`StdFs::uncached`,
-//! background threads, entry cache off) and warmed by one `get` of every
-//! key, so every timed `get` is a block cache hit with no I/O.
+//! The store: 1M keys of 16 bytes (as `gluon-bench` makes them), 100-byte
+//! values, fully compacted (`compact_all`), reopened with a 256 MiB block cache
+//! (`StdFs::uncached`, background threads, entry cache off) and warmed by one
+//! `get` of every key, so every timed `get` is a block cache hit with no I/O.
 //!
 //! Each thread has its own key sequence (uniform, or YCSB's scrambled Zipf
 //! with theta 0.99, as `gluon-bench --dist zipf` draws it). The page-cache
@@ -71,9 +69,8 @@ const ROW: &str = "hitpath row:";
 const KEY_SIZE: usize = 16;
 const VALUE_SIZE: usize = 100;
 const CACHE: u64 = 256 << 20;
-/// The budget `gluon-bench` derived for this cache in the h2h cached cell,
-/// before slice CC; [`options`] adds the decoder pool (C7, m5: taken from
-/// the metadata share), as `gluon-bench`'s `default_budget` now does.
+/// The budget `gluon-bench` derives for this cache without the decoder pool;
+/// [`options`] adds the pool (taken from the metadata share).
 const BUDGET: u64 = 501_094_576;
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {

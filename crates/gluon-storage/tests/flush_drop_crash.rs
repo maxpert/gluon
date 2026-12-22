@@ -1,5 +1,5 @@
-//! Slice 022, acceptance 3: power loss mid-flush, with a snapshot live and
-//! hot overwrites, under durability rule 3.
+//! Power loss mid-flush, with a snapshot live and hot overwrites: the synced
+//! data and the order of syncs must survive every cut.
 //!
 //! # The model
 //!
@@ -50,21 +50,20 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
 //!
-//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`; slice 031),
+//! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`),
 //! all off by default, honoured:
 //!
 //! - `tears`: zero extension on power loss, partial process writes and
-//!   counted `create_dir_all` (G5, G6, G9);
+//!   counted `create_dir_all`;
 //! - `open-cut`: a reopen may be cut anywhere in the open, crashed and
 //!   retried (`audit_util::cut_opens`); a reopen after a cut open no
 //!   longer counts as after process crashes only;
 //! - `reorder`, `stale`, `torn-sector`: device models on every `SimFs` of
-//!   the run (G3, G4, G14);
+//!   the run.
 //!
-//! Slice 033 (WAL v2): the slice 031 tolerance of WAL v1 tail refusals
-//! (ruling 1) is gone. Every reopen is paranoid, as the store's default,
-//! and a refusal of a torn or stale unsynced WAL tail fails the seed: the
-//! v2 synced-length watermark tells such a tail from damage by proof.
+//! Every reopen is paranoid, as the store's default, and a refusal of a torn or
+//! stale unsynced WAL tail fails the seed: the log's synced-length watermark
+//! tells such a tail from damage by proof.
 //!
 //! Not honoured: `evict`: no sync fails in this suite, so a process image
 //! never holds a lost write to evict (its firing counter stays 0).
@@ -251,7 +250,7 @@ struct Run {
     trail: Vec<String>,
     c: Counters,
     first_violation: Option<String>,
-    /// Slice 031: the opt-in knobs.
+    /// The opt-in knobs.
     knobs: audit_util::Knobs,
 }
 
@@ -324,7 +323,7 @@ impl Run {
     /// Opens the store (after a crash: its image) and checks it against the
     /// model; then flushes what was replayed and starts a session.
     fn open_and_check(&mut self, only_process_crashes: bool) {
-        // Slice 031 (`open-cut`): the open may be cut anywhere and crashed
+        // `open-cut`: the open may be cut anywhere and crashed
         // (perhaps by a power loss) before it is retried.
         let o = options(self.seed);
         let mut img = self.sim.clone();
@@ -338,7 +337,7 @@ impl Run {
             self.raw = Arc::new(self.sim.clone());
         }
         let only_process_crashes = only_process_crashes && cuts == 0;
-        // Slice 033: paranoid, with no WAL v1 tail tolerance.
+        // Paranoid: an unsynced WAL tail must never be refused.
         let db = Db::open(
             self.fs.clone(),
             dir(),
@@ -842,7 +841,7 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
         }
     }
     eprintln!("{} seeds: {total:?}", seeds.len(),);
-    // Slice 031 (review L5): what the new knobs changed.
+    // How often each knob changed something.
     eprintln!(
         "flush_drop_crash: knob firings: {}",
         audit_util::knob_firings()
@@ -881,25 +880,26 @@ fn power_loss_mid_flush_with_a_snapshot_and_hot_overwrites() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049d §4.8: range deletes (new functions only; the cases live in
-// `rdel_e2e_util::crash_cases`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
-// `GLUON_CRASH_SEED=n`.
+// Range deletes (the cases live in `rdel_e2e_util::crash_cases`). Seeds:
+// `GLUON_CRASH_SEEDS` (default 20), `GLUON_CRASH_SEED=n`.
 
-/// Slice 049d §4.8 `flush_drop_crash`: a snapshot live across a range delete; pruning at flush and at compaction.
+/// A snapshot live across a range delete; pruning at flush and at compaction.
 #[test]
 fn range_deletes_snapshot_across_range_delete() {
     rdel_e2e_util::crash_cases::snapshot_across_range_delete();
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049e §5.7: compaction GC (new functions only; the cases live in
+// Garbage collection by range deletes in compactions (the cases live in
 // `rdel_gc_util/crash_cases.rs`). Seeds: `GLUON_CRASH_SEEDS` (default 20),
 // `GLUON_CRASH_SEED=n`.
 
 #[path = "rdel_gc_util/crash_cases.rs"]
 mod rdel_gc_crash;
 
-/// Slice 049e §5.7 `flush_drop_crash`: a snapshot across a range delete keeps its versions through GC; released, a cut lands inside the compaction that drops them.
+/// A snapshot across a range delete keeps its versions through a
+/// garbage-collecting compaction; once it is released, a cut lands inside the
+/// compaction that drops them.
 #[test]
 fn range_deletes_gc_snapshot_then_release_gc() {
     rdel_gc_crash::snapshot_then_release_gc();

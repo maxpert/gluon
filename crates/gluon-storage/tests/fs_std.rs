@@ -1,9 +1,9 @@
-//! Slice 005 (engine), criterion 4: a `StdFs` round trip in a temporary
-//! directory under the target dir (`CARGO_TARGET_TMPDIR`).
+//! A `StdFs` round trip in a temporary directory under the target dir
+//! (`CARGO_TARGET_TMPDIR`).
 //!
 //! `StdFs` buffers appends in user space until `sync`, so these tests call
-//! `sync_wal` (or write with `sync = true`) before dropping the store: the
-//! spec does not say whether dropping a `Db` syncs anything.
+//! `sync_wal` (or write with `sync = true`) before dropping the store: dropping
+//! a `Db` is not documented to sync anything.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -66,8 +66,8 @@ fn value(i: u32) -> Vec<u8> {
     v
 }
 
-/// Every check the criterion asks for: each key by `get` and by
-/// `multi_get`, a full scan, and a bounded scan with a limit.
+/// Checks each key by `get` and by `multi_get`, a full scan, and a bounded scan
+/// with a limit.
 fn check_all(db: &Db, m: &BTreeMap<Vec<u8>, Vec<u8>>, ctx: &str) {
     for i in (0..KEYS).step_by(7) {
         let k = key(i);

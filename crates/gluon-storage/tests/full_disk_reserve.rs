@@ -1,8 +1,8 @@
-//! Slice 032, the reserve file: red tests 2 (a full disk with a reserve),
-//! 4 (the compaction ENOSPC loop), 7 (the reserve crash sweep) and 8
-//! (`RESERVE` is never touched by recovery), and the file's write protocol
-//! ("written in full, zeros, in chunks of at most 1 MiB, synced, then
-//! `sync_dir(dir)`", as the last step of the open).
+//! The reserve file: opening a full disk with a reserve, a compaction that
+//! keeps running out of space, the reserve crash sweep, a `RESERVE` that
+//! recovery never touches, and the file's write protocol ("written in full,
+//! zeros, in chunks of at most 1 MiB, synced, then `sync_dir(dir)`", as the
+//! last step of the open).
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default as each test says),
 //! `GLUON_AUDIT_SEED=n` replays one. A failure names its seed.
@@ -19,8 +19,8 @@ use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::{Db, Error, Options};
 
 /// A store with acknowledged data and a reserve, whose disk then filled
-/// while it ran: test 1's state. Returns the file system (store not
-/// closed), the acked model and the failed write.
+/// while it ran. Returns the file system (store not closed), the acked model
+/// and the failed write.
 fn ran_out_of_space(o: &Options) -> (SimFs, Db, Model, (Vec<u8>, Vec<u8>)) {
     let fs = SimFs::new();
     let db = open(&fs, o.clone()).unwrap();
@@ -35,7 +35,7 @@ fn ran_out_of_space(o: &Options) -> (SimFs, Db, Model, (Vec<u8>, Vec<u8>)) {
     (fs, db, m, failed)
 }
 
-/// Test 2's checks on an open over the full disk: it succeeds, reports
+/// Checks an open over the full disk: it succeeds, reports
 /// `reserve_released`, and serves every acknowledged key; then, after
 /// freeing space and reopening, `RESERVE` is back and writes succeed.
 fn reopen_full_then_free(
@@ -76,7 +76,7 @@ fn reopen_full_then_free(
         .unwrap_or_else(|e| panic!("{ctx}: close after writing again: {e}"));
 }
 
-/// Red test 2: after test 1, close and reopen on the same full disk.
+/// Close, then reopen on the same full disk.
 #[test]
 fn full_disk_with_a_reserve_reopens_after_close() {
     let o = opts(R);
@@ -85,8 +85,8 @@ fn full_disk_with_a_reserve_reopens_after_close() {
     reopen_full_then_free(&fs, &o, &m, &failed, "after close");
 }
 
-/// Red test 2, after a power loss or a process crash instead of a close
-/// (several images).
+/// The same after a power loss or a process crash instead of a close (several
+/// images).
 #[test]
 fn full_disk_with_a_reserve_reopens_after_a_crash() {
     let o = opts(R);
@@ -108,7 +108,7 @@ fn full_disk_with_a_reserve_reopens_after_a_crash() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: the compaction ENOSPC loop
+// The compaction ENOSPC loop
 
 fn compaction_opts() -> Options {
     let mut o = opts(R);
@@ -117,7 +117,7 @@ fn compaction_opts() -> Options {
     o
 }
 
-/// Red test 4: a compaction output hits ENOSPC and the store poisons with
+/// A compaction output hits ENOSPC and the store poisons with
 /// `NoSpace`. Reopened with the reserve, the open succeeds; the compaction
 /// then completes or poisons with `NoSpace` again; either way every acked
 /// key is readable after the next power loss and open (a read-write open,
@@ -201,7 +201,7 @@ fn compaction_enospc_loop() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 7: the reserve crash sweep
+// The reserve crash sweep
 
 /// A reserve over several 1 MiB chunks.
 const BIG_R: u64 = (2 << 20) + 4096;
@@ -221,11 +221,10 @@ fn end_image(img: &SimFs, end: &str, rng: &mut SimRng) -> SimFs {
 /// Cuts power at every mutating op of an open of `base` (measured on a
 /// fork), ends each cut in each crash kind, and checks that the next open
 /// succeeds, every acked key is there, and `RESERVE` is absent or exactly
-/// `reserve_bytes`, or (review round 2, L2) a partial one the open kept
-/// with `reserve_missing`, and agrees with the report
-/// ([`reserve_matches_report`]), after the open and after one more power
-/// loss and open. `full` says whether the disk is full (so the reserve may
-/// stay missing).
+/// `reserve_bytes`, or a partial one the open kept with `reserve_missing`, and
+/// agrees with the report ([`reserve_matches_report`]), after the open and
+/// after one more power loss and open. `full` says whether the disk is full (so
+/// the reserve may stay missing).
 fn sweep(base: &SimFs, o: &Options, m: &Model, full: bool, test: &str) {
     let r = reserve_of(o);
     let total = open_ops(base, |f| open(f, o.clone()).is_ok());
@@ -264,9 +263,9 @@ fn sweep(base: &SimFs, o: &Options, m: &Model, full: bool, test: &str) {
     });
 }
 
-/// Red test 7, creation: a store without `RESERVE` is opened with a
-/// reserve of three chunks; power is cut at every mutating op of that open
-/// (reserve creation is its last step).
+/// Creation: a store without `RESERVE` is opened with a reserve of three
+/// chunks; power is cut at every mutating op of that open (reserve creation is
+/// its last step).
 #[test]
 fn reserve_crash_sweep_over_creation() {
     let fs = SimFs::new();
@@ -278,7 +277,7 @@ fn reserve_crash_sweep_over_creation() {
     sweep(&fs, &o, &m, false, "reserve_crash_sweep_over_creation");
 }
 
-/// Red test 7, release and rerun: a store with `RESERVE` on a full disk;
+/// Release and rerun: a store with `RESERVE` on a full disk;
 /// power is cut at every mutating op of the open that releases it and
 /// reruns.
 #[test]
@@ -307,14 +306,13 @@ fn reserve_crash_sweep_over_release_and_rerun() {
     );
 }
 
-/// Red test 7, release and rerun, with a reserve over several 1 MiB chunks
-/// (review round 2, L2): the open on the full disk releases `RESERVE`,
-/// reruns, then writes the reserve in place and runs out of space. A cut
-/// after one or two of its chunks were handed to the OS can leave a
-/// partial `RESERVE` that the next open, on the still full disk, cannot
-/// grow: it keeps it and reports `reserve_missing`, which the sweep's
-/// check accepts ([`reserve_matches_report`]: absent, full size, or partial
-/// with `reserve_missing`).
+/// Release and rerun, with a reserve over several 1 MiB chunks:
+/// the open on the full disk releases `RESERVE`, reruns, then writes the
+/// reserve in place and runs out of space. A cut after one or two of its chunks
+/// were handed to the OS can leave a partial `RESERVE` that the next open, on
+/// the still full disk, cannot grow: it keeps it and reports `reserve_missing`,
+/// which the sweep's check accepts ([`reserve_matches_report`]: absent, full
+/// size, or partial with `reserve_missing`).
 #[test]
 fn reserve_crash_sweep_over_release_and_rerun_multi_chunk() {
     let o = opts(BIG_R);
@@ -341,9 +339,9 @@ fn reserve_crash_sweep_over_release_and_rerun_multi_chunk() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 8: RESERVE is never touched by recovery
+// RESERVE is never touched by recovery
 
-/// Red test 8: across reopens, crash images (power loss and process crash,
+/// Across reopens, crash images (power loss and process crash,
 /// cut at random points of a workload with flushes and compactions) and
 /// recoveries, `RESERVE` is never moved to `lost/`, never reported (in
 /// `lost_files` or the recovery report), and stays exactly
@@ -432,7 +430,7 @@ fn names_under(fs: &SimFs, d: &Path) -> Vec<String> {
     fs.list(d).unwrap_or_default()
 }
 
-/// Test 8: a read-write open of a store whose `RESERVE` is the right size
+/// A read-write open of a store whose `RESERVE` is the right size
 /// does not touch it: no create, write, rename or remove of it.
 #[test]
 fn reopen_leaves_a_full_size_reserve_alone() {
@@ -549,7 +547,7 @@ fn reserve_is_written_in_chunks_synced_then_dir_synced_last() {
     }
 }
 
-/// Canary for test 7's check: a partial `RESERVE` is caught, an absent or
+/// Canary for the crash sweep's check: a partial `RESERVE` is caught, an absent or
 /// full one passes.
 #[test]
 fn canary_partial_reserve_is_caught() {
@@ -577,9 +575,9 @@ fn canary_partial_reserve_is_caught() {
 }
 
 // ---------------------------------------------------------------------------
-// Ruling 2: StorageFull from the fsync itself is not "out of space"
+// StorageFull from the fsync itself is not "out of space"
 
-/// Ruling 2: on the open path every `sync()` follows a `flush()`, so a
+/// On the open path every `sync()` follows a `flush()`, so a
 /// `StorageFull` from the sync itself (delayed allocation, NFS) comes from
 /// the fsync. It is not retried in-process and does not release the
 /// reserve: the open fails with `NoSpace`, and `RESERVE` is still there,
@@ -609,7 +607,7 @@ fn storage_full_from_an_fsync_in_open_fails_and_keeps_the_reserve() {
     drop(r);
     reserve_is_full_size(&fs, R)
         .unwrap_or_else(|e| panic!("a StorageFull fsync must not release the reserve: {e}"));
-    // After a power loss (the ruling's restart), the store opens and keeps
+    // After a power loss (the restart), the store opens and keeps
     // every acknowledged write.
     let img = fs.crash(CrashKind::PowerLoss, &mut SimRng::new(2));
     let db = open(&img, o).unwrap_or_else(|e| panic!("open after the restart: {e:?}"));
@@ -617,7 +615,7 @@ fn storage_full_from_an_fsync_in_open_fails_and_keeps_the_reserve() {
 }
 
 // ---------------------------------------------------------------------------
-// Ruling 6: reserve_bytes = Some(0) with an existing RESERVE
+// reserve_bytes = Some(0) with an existing RESERVE
 
 /// A closed store with acknowledged data and a planted `RESERVE` of `R`
 /// zeros, durable (planted by hand, so the test does not depend on the
@@ -636,7 +634,7 @@ fn store_with_planted_reserve() -> (SimFs, Model) {
     (fs, m)
 }
 
-/// Ruling 6: a read-write open with `reserve_bytes = Some(0)` removes an
+/// A read-write open with `reserve_bytes = Some(0)` removes an
 /// existing `RESERVE`, then syncs `dir`, so the removal is durable.
 #[test]
 fn disabled_reserve_is_removed_by_a_read_write_open() {
@@ -668,7 +666,7 @@ fn disabled_reserve_is_removed_by_a_read_write_open() {
     }
 }
 
-/// Ruling 6: a read-only open with `reserve_bytes = Some(0)` leaves an
+/// A read-only open with `reserve_bytes = Some(0)` leaves an
 /// existing `RESERVE` alone (and writes nothing at all).
 #[test]
 fn disabled_reserve_is_left_alone_by_a_read_only_open() {

@@ -1,8 +1,7 @@
-//! Slice 044a, acceptance 4 (allocation bounds, `get`): **whole-group and
-//! coalesced reads keep `get_alloc_*`'s bounds**: a hit allocates exactly
-//! 1 (the value); a miss allocates the value and at most 2 per page it
-//! admits (the page buffer and the cache entry), however many pages the
-//! read moved, so a read-through page costs no allocation of its own.
+//! **Whole-group and coalesced reads keep `get_alloc_*`'s bounds**: a hit
+//! allocates exactly 1 (the value); a miss allocates the value and at most 2
+//! per page it admits (the page buffer and the cache entry), however many pages
+//! the read moved, so a read-through page costs no allocation of its own.
 //!
 //! This binary installs a global allocator that forwards to `System` and
 //! counts the allocations (`alloc`, `alloc_zeroed`, `realloc`) of the

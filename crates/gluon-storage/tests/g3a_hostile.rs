@@ -1,6 +1,4 @@
-//! Slice 038 (G3a), acceptance 3: hostile tables, every checksum
-//! recomputed, each an error and never a panic (design 04 §1.8, §1.9;
-//! design 03 §1.6, §1.8).
+//! Hostile tables, every checksum recomputed, each an error and never a panic.
 //!
 //! - **Footer** ([`parse_footer`], one rule broken per case): magic,
 //!   version, flags, identity, tiling, window fields, filter fields, index
@@ -17,14 +15,13 @@
 //!   `n_blocks`, `slots`, unused slots, layout, hash, reserved bytes, a
 //!   footer whose planes disagree with the pages); a flipped byte in every
 //!   page, a truncated file.
-//! - **One broken rule per case** (review rulings 2(a) to 2(e)): key pages
-//!   swapped within a level 0 page; groups and their separators swapped
-//!   across a level 0 page boundary; a middle `CONT_NEXT` cleared; an
-//!   upper separator lowered; a footer `largest` that disagrees with level
+//! - **One broken rule per case**: key pages swapped within a level 0 page;
+//!   groups and their separators swapped across a level 0 page boundary; a
+//!   middle `CONT_NEXT` cleared; an upper separator lowered; a footer `largest`
+//!   that disagrees with level
 //!   0.
 //! - Every whole-table case is read against its model, point reads first
-//!   and on their own (review ruling 1): each answer `Corruption` or the
-//!   model's, then the scan.
+//!   and on their own: each answer `Corruption` or the model's, then the scan.
 //! - The named tests of two canaries (`named::*`).
 
 mod fmta_util;
@@ -97,7 +94,7 @@ fn no_raw(_: &mut PageBuf, _: &Footer) {}
 /// Encodes the base footer with `edit` (struct fields, page count) and
 /// `raw` (bytes, before the seal), seals it at the last page, and requires
 /// `parse_footer` to say `Corruption`, or for a newer build's footer
-/// `UnsupportedVersion` (slice FMT-A).
+/// `UnsupportedVersion`.
 fn footer_rejects(base: &RefTable, name: &str, edit: Edit, raw: Raw) {
     let mut f = base.footer.clone();
     let mut pages = base.n_pages();
@@ -914,7 +911,7 @@ fn a_flipped_byte_anywhere_is_corruption_3() {
     a_flipped_byte_anywhere_is_corruption(3);
 }
 
-// ─────────────── review rulings: one broken rule per case ───────────────
+// ─────────────── one broken rule per case ───────────────
 //
 // Each case below breaks exactly one rule and keeps every other check
 // satisfied, so only the check for that rule stands between the table and
@@ -980,11 +977,11 @@ fn deep_inline() -> (Model, RefTable) {
     (m, t)
 }
 
-/// Ruling 2(a): two key pages named by one level 0 page swapped, each
-/// restamped and resealed. Their `run` and `front` agree with the level 0
-/// entries that now name them, so only the rule "a key page's last entry
-/// is its level 0 separator" (`table2.rs`, `check_against_level0`) stops a
-/// `get` from searching the wrong page (mutant M12).
+/// Two key pages named by one level 0 page swapped, each restamped and
+/// resealed. Their `run` and `front` agree with the level 0 entries that now
+/// name them, so only the rule "a key page's last entry is its level 0
+/// separator" (`table2.rs`, `check_against_level0`) stops a `get` from
+/// searching the wrong page.
 #[test]
 fn hostile_key_pages_swapped_within_a_level0_page() {
     let (m, base) = base_inline();
@@ -1015,11 +1012,11 @@ fn hostile_key_pages_swapped_within_a_level0_page() {
     );
 }
 
-/// Ruling 2(b): the last key page named by level 0 page `j` and the first
+/// The last key page named by level 0 page `j` and the first
 /// named by page `j + 1` swapped, together with their level 0 entries, so
 /// that every key page matches its own separator and every index page is
 /// in order by itself (separators above level 0 follow). Only the order
-/// across level 0's pages (`check_level_links` on level 0, mutant M14)
+/// across level 0's pages (`check_level_links` on level 0)
 /// catches it; without it the fence routes a `get` to the wrong page.
 #[test]
 fn hostile_groups_swapped_across_a_level0_page_boundary() {
@@ -1084,10 +1081,9 @@ fn base_versions() -> (Model, RefTable) {
     (m, t)
 }
 
-/// Ruling 2(c): a middle key page's `CONT_NEXT` cleared and the page
-/// resealed; the next page keeps `CONT_PREV`. Every page is valid by
-/// itself; only the iterator's check that `CONT_PREV` equals the previous
-/// page's `CONT_NEXT` (mutant M5) catches it.
+/// A middle key page's `CONT_NEXT` cleared and the page resealed; the next page
+/// keeps `CONT_PREV`. Every page is valid by itself; only the iterator's check
+/// that `CONT_PREV` equals the previous page's `CONT_NEXT` catches it.
 #[test]
 fn hostile_cont_next_cleared_on_a_middle_key_page() {
     let (m, base) = base_versions();
@@ -1109,11 +1105,10 @@ fn hostile_cont_next_cleared_on_a_middle_key_page() {
     );
 }
 
-/// Ruling 2(d): a separator of a level 1 page lowered to its child's
-/// next-to-last entry and the page resealed: still in order on its page
-/// and across pages, but not its child's last entry (mutant M10: the
-/// separator check of `load_index`). Descent then routes that child's last
-/// entry to the next child.
+/// A separator of a level 1 page lowered to its child's next-to-last entry and
+/// the page resealed: still in order on its page and across pages, but not its
+/// child's last entry (the separator check of `load_index`). Descent then
+/// routes that child's last entry to the next child.
 #[test]
 fn hostile_upper_separator_changed() {
     let (base, _) = named::deep_index_table();
@@ -1146,9 +1141,9 @@ fn hostile_upper_separator_changed() {
     );
 }
 
-/// Ruling 2(e): the footer's `largest` is the second largest key, with
+/// The footer's `largest` is the second largest key, with
 /// `tcp_len` its common prefix with `smallest`: a valid footer by itself
-/// that disagrees with index level 0's last key (mutant M11).
+/// that disagrees with index level 0's last key.
 #[test]
 fn hostile_footer_largest_disagrees_with_level0() {
     let (m, base) = base_mixed();

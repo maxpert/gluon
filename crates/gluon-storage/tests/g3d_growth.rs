@@ -1,14 +1,12 @@
-//! Slice 041, acceptance 2: the read size grows 1, 2, 4, ... groups up to
-//! 64 pages, a seek resets it, and `Direct` reads are 64 pages from the
-//! first read.
+//! The read size grows 1, 2, 4, ... groups up to 64 pages, a seek resets it,
+//! and `Direct` reads are 64 pages from the first read.
 //!
-//! The expected reads come from [`g3d_util::ReadAhead`], the rule of the
-//! slice file (Contents 1) written as a model: each miss reads from the
-//! group it needs, whole groups, at most the current size in groups and at
-//! most 64 pages (one group longer than that is read whole); the size
-//! starts at 1 and doubles after each read; a seek outside the current
-//! span resets it to 1; a seek inside the span reads nothing and does not
-//! reset it. Fixtures, at `C` = 512:
+//! The expected reads come from [`g3d_util::ReadAhead`], the read-ahead rule
+//! written as a model: each miss reads from the group it needs, whole groups,
+//! at most the current size in groups and at most 64 pages (one group longer
+//! than that is read whole); the size starts at 1 and doubles after each read;
+//! a seek outside the current span resets it to 1; a seek inside the span reads
+//! nothing and does not reset it. Fixtures, at `C` = 512:
 //!
 //! - `e-inline`: 12,000 keys of 16 bytes, 100-byte values: about 350
 //!   one-page groups, so a full scan reads 1, 2, 4, 8, 16, 32, then 64
@@ -22,15 +20,11 @@
 //! Through `Table2::iter_cached` on a cold cache, through `Table2::iter`
 //! (`Direct`: 64 pages from the first read), and through the engine: a
 //! full `Db::scan` on a cold cache, and a compaction's reads of its inputs
-//! (`Direct`). Ruling R1: an engine scan sizes its first read from its
-//! limit ([`g3d_util::hint_groups`]); a full scan (`limit = usize::MAX`)
-//! reads 64 pages from the first read, then 64-page spans. User scans of a store with no block cache follow the
-//! adaptive rule too (ruling 6; tested in
-//! `g3d_short_scan.rs`); only compaction keeps 64-page reads.
-//!
-//! On `main`, every cached read is 64 pages from the first: the cached and
-//! user-scan tests fail. The `Direct` tests pass on `main` (the rule keeps
-//! today's behaviour there); they guard it.
+//! (`Direct`). An engine scan sizes its first read from its limit
+//! ([`g3d_util::hint_groups`]); a full scan (`limit = usize::MAX`) reads 64
+//! pages from the first read, then 64-page spans. User scans of a store with no
+//! block cache follow the adaptive rule too (tested in `g3d_short_scan.rs`);
+//! only compaction keeps 64-page reads.
 
 mod g1_util;
 mod g2_util;
@@ -275,8 +269,8 @@ fn a_seek_outside_the_span_resets_the_read_size() {
 }
 
 /// `Direct` (the table-level uncached `Table2::iter`): 64-page reads from
-/// the first, on a full scan and after a seek. Holds on `main`. (User
-/// scans of a store with no block cache are adaptive, ruling 6:
+/// the first, on a full scan and after a seek. (User scans of a store with no
+/// block cache are adaptive:
 /// `g3d_short_scan::a_short_engine_scan_without_a_block_cache_reads_by_the_limit_hint`.)
 #[test]
 fn direct_reads_are_64_pages_from_the_first_read() {
@@ -337,7 +331,7 @@ fn put_all(db: &Db, m: &Model, keep: impl Fn(usize) -> bool) {
 }
 
 /// A full `Db::scan(b"", None, usize::MAX)` on a cold cache reads its
-/// table by the rule with the limit's hint (ruling R1): an unbounded limit
+/// table by the rule with the limit's hint: an unbounded limit
 /// asks for every group, so the first read is already 64 pages (63 for
 /// `e-runs`' three-page groups), and every read after it too.
 #[test]
@@ -380,7 +374,7 @@ fn a_full_engine_scan_reads_64_pages_from_the_first_read() {
         );
         if reads != ra.reads {
             failures.push(format!(
-                "{name}: a full cold engine scan (limit usize::MAX, ruling R1): read sizes \
+                "{name}: a full cold engine scan (limit usize::MAX): read sizes \
                  {:?}\n    the rule {:?}",
                 reads.iter().map(|r| r.1).collect::<Vec<_>>(),
                 ra.sizes()
@@ -392,7 +386,6 @@ fn a_full_engine_scan_reads_64_pages_from_the_first_read() {
 }
 
 /// Compaction's inputs are read `Direct`: 64 pages from the first read.
-/// Holds on `main`.
 #[test]
 fn compaction_reads_its_inputs_in_64_page_spans_from_the_first_read() {
     let m = e_inline();

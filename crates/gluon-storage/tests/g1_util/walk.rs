@@ -1,28 +1,27 @@
-//! A table walk built only from G1's page-level API (`gluon_storage::page`),
-//! shaped like the lab reader's `Reader::open`, `scan`, `group_at` and `get`
-//! (`crates/gluon-lab/src/groups/reader.rs`), so that one set of bytes can
-//! be judged by both (slice 034, acceptance 2).
+//! A table walk built only from the engine's page-level API
+//! (`gluon_storage::page`), shaped like the lab crate's `Reader::open`, `scan`,
+//! `group_at` and `get` (`crates/gluon-lab/src/groups/reader.rs`), so that one
+//! set of bytes can be judged by both.
 //!
 //! Shared by `gluon-storage/tests/g1_*.rs` (as `g1_util::walk`) and by
 //! `gluon-lab/tests/g1_parity.rs` (through `#[path]`). It depends on
 //! `gluon_storage` only.
 //!
-//! What is G1's and what is this file's:
-//! - Every page-level rule is G1's: [`parse_key_page`] (header, canonical
+//! What is the engine's and what is this file's:
+//! - Every page-level rule is the engine's: [`parse_key_page`] (header, canonical
 //!   form, kinds and columns, `page_no`, `page_no + run_pages <
 //!   group_pages`, large bounds), [`KeyPage::verify_run_page`],
 //!   [`read_large`], and the rules between key pages and refs
 //!   ([`KeyPage::check_first`], [`KeyPage::check_last`],
 //!   [`KeyPage::check_after`], [`KeyPage::check_ref`]).
-//! - [`Meta`] stands in for the footer, as the lab's `TableMeta` does. The
-//!   checks in [`check_meta`] are the lab's `check_meta` (footer rules are
-//!   G3's to own; they are here only so that the walk judges the lab's
-//!   meta cases the way the lab does).
+//! - [`Meta`] stands in for the footer, as the lab crate's `TableMeta` does.
+//!   The checks in [`check_meta`] are the lab crate's `check_meta`, so that
+//!   both judge the same hostile metadata the same way.
 //! - The walk itself (from logical page 0, next key page at `p + 1 +
 //!   run_pages`, exactly `key_pages` key pages ending at `group_pages`)
 //!   and the frame class it gives every page of the group region (key page
-//!   or run page; a run page is never parsed) are G3/G4 mechanics, written
-//!   here the way the lab writes them.
+//!   or run page; a run page is never parsed) are written here the way the lab
+//!   crate writes them.
 
 #![allow(dead_code)]
 
@@ -35,7 +34,7 @@ use gluon_storage::page::{
 };
 use gluon_storage::{Error, Result};
 
-/// What the footer would carry (the lab's `TableMeta`, with the full object
+/// What the footer would carry (the lab crate's `TableMeta`, with the full object
 /// identity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Meta {
@@ -73,7 +72,7 @@ fn corrupt(msg: impl Into<String>) -> Error {
     Error::Corruption(format!("g1 walk: {}", msg.into()))
 }
 
-/// The lab's `check_meta`: `1 ≤ key_pages ≤ group_pages ≤ 65 × key_pages`
+/// The lab crate's `check_meta`: `1 ≤ key_pages ≤ group_pages ≤ 65 × key_pages`
 /// and `pages.len() = group_pages + large_pages`.
 pub fn check_meta(pages: usize, meta: &Meta) -> Result<()> {
     let kp = u64::from(meta.key_pages);
@@ -101,9 +100,9 @@ pub struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    /// The lab's `Reader::open`: check `meta`, then walk the key pages from
-    /// logical page 0, parsing each (G1) and checking the rules between
-    /// consecutive key pages (G1).
+    /// The lab crate's `Reader::open`: check `meta`, then walk the key pages
+    /// from logical page 0, parsing each and checking the rules between
+    /// consecutive key pages.
     pub fn open(pages: &'a [PageBuf], meta: Meta) -> Result<Walk<'a>> {
         check_meta(pages.len(), &meta)?;
         let ctx = meta.context();
@@ -117,11 +116,11 @@ impl<'a> Walk<'a> {
                 return Err(corrupt("the walk finds more key pages than key_pages"));
             }
             let kp = parse_key_page(&pages[p as usize], p as u32, &ctx)?;
-            // G1's parser checks `p + run_pages < group_pages`; the walk
+            // The page parser checks `p + run_pages < group_pages`; the walk
             // relies on it and rechecks without trusting it.
             if p + u64::from(kp.run_pages()) >= group_pages {
                 return Err(corrupt(format!(
-                    "key page at {p}: run passes group_pages (G1's parser accepted it)"
+                    "key page at {p}: run passes group_pages (the parser accepted it)"
                 )));
             }
             match &prev {
@@ -182,11 +181,11 @@ impl<'a> Walk<'a> {
                 ValueLoc::None => Vec::new(),
                 ValueLoc::Inline { start, end } => page
                     .get(start..end)
-                    .ok_or_else(|| corrupt("inline value outside the page (G1 accepted it)"))?
+                    .ok_or_else(|| corrupt("inline value outside the parsed page"))?
                     .to_vec(),
                 ValueLoc::Run { start, end } => run
                     .get(start as usize..end as usize)
-                    .ok_or_else(|| corrupt("run value outside the run (G1 accepted it)"))?
+                    .ok_or_else(|| corrupt("run value outside the run (the parser accepted it)"))?
                     .to_vec(),
                 ValueLoc::Large(r) => read_large(&r, large_region, &self.ctx)?,
             };
@@ -211,7 +210,7 @@ impl<'a> Walk<'a> {
         Ok((kp, g))
     }
 
-    /// The lab's `group_at`: the group named by an index or fence entry.
+    /// The lab crate's `group_at`: the group named by an index or fence entry.
     pub fn group_at(&self, r: &GroupRef) -> Result<Vec<Entry>> {
         self.load_at(r).map(|(_, g)| g)
     }
@@ -235,7 +234,7 @@ impl<'a> Walk<'a> {
         Ok(out)
     }
 
-    /// The lab's `get`: the newest version of `key` at `snapshot`,
+    /// The lab crate's `get`: the newest version of `key` at `snapshot`,
     /// tombstones included, through `refs`, following `CONT_NEXT` to the
     /// key page at `p + 1 + run_pages`.
     pub fn get(&self, refs: &[GroupRef], key: &[u8], snapshot: Seq) -> Result<Option<Entry>> {
@@ -272,7 +271,7 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The lab's `read_all`: open, scan, every group through `refs`, and a get
+/// The lab crate's `read_all`: open, scan, every group through `refs`, and a get
 /// of each of the first 64 entries at the latest snapshot.
 pub fn read_all(pages: &[PageBuf], meta: Meta, refs: &[GroupRef]) -> Result<()> {
     let w = Walk::open(pages, meta)?;

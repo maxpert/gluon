@@ -1,15 +1,14 @@
-//! Slice 043, acceptance 1: **typed lookups**. A lookup states the class
-//! it expects (`Key` for a key page, whether of the `Data` or the `Key`
-//! class of design 04 §2.3; `Run` for a run page); a cached page of the
-//! other sort is `Corruption` (§1.8), never a panic and never bytes read
-//! as the wrong kind.
+//! **Typed lookups.** A lookup states the class it expects (`Key` for a key
+//! page, whether of the `Data` or the `Key` class; `Run` for a run page); a
+//! cached page of the other sort is `Corruption`, never a panic and never bytes
+//! read as the wrong kind.
 //!
 //! A forged-page test at the cache level: a `Table2Cache` that answers
 //! honestly except for the forged lookups, over an engine-built table
 //! (one L0 table, `C` = 512, values of 100 B, 700 B and 1,500 B, some
-//! straddling two run pages, and tombstones). It extends slice 038's
-//! ruling 5 (`g3a_review.rs`: a `Key` page for a `Run` lookup on
-//! `get_value`, `get` + `read_value` and the cached iterator) with:
+//! straddling two run pages, and tombstones). `g3a_review.rs` tests a `Key`
+//! page for a `Run` lookup on `get_value`, `get` + `read_value` and the cached
+//! iterator; here:
 //!
 //! - **a `Run` page for a `Key` lookup** (both classes of key page: groups
 //!   with runs and groups of inline values only), on `get`, `get_value`,
@@ -23,14 +22,11 @@
 //! The pages forged are real pages of the same table, verified by it when
 //! an honest cache was filled (so only the class is wrong).
 //!
-//! **Guards on `main`:** `Table2` checks the class of every hit (slice 038
-//! ruling 5, `run_hit`, and the key page's layout). They pin it while the
-//! insert and lookup paths change. The engine's own cache (`cache::Pages`)
-//! keys every page by `page << 1 | class`, so it can return a page of the
-//! wrong class only if a wrong-class page was inserted; no public hook
-//! inserts into a store's cache, so that is not tested at the engine level
-//! (the smallest hook: a `#[doc(hidden)]` `Db` method that inserts a given
-//! page under a given `(table, page, class)` key).
+//! `Table2` checks the class of every hit (`run_hit`, and the key page's
+//! layout). The engine's own cache (`cache::Pages`) keys every page by `page <<
+//! 1 | class`, so it can return a page of the wrong class only if a wrong-class
+//! page was inserted; no public hook inserts into a store's cache, so that is
+//! not tested at the engine level.
 
 mod g3c_util;
 mod g3d_util;

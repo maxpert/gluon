@@ -1,9 +1,10 @@
-//! Slice IL2 (design 06 revision 7, §I.2.4 and §I.2.5): the get map's
-//! record and page codec, golden map pages, golden ILV tables that open,
-//! level 0's offsets column and its charge, and the runs table unchanged.
+//! The get map of interleaved (ILV) tables: its record and page codec, golden
+//! map pages, golden ILV tables that open, level 0's offsets column and its
+//! charge, and the runs table unchanged. Rule names (M1, P3, ...) are those of
+//! `verify::Rule`; the format is FORMAT.md section 5.10.
 //!
-//! - **Records** (§I.2.4): each shape (`0x00`, `0xFF`, `n` = 1, `n` = 254)
-//!   encodes to the spec's bytes and decodes back with its length; a cut
+//! - **Records**: each shape (`0x00`, `0xFF`, `n` = 1, `n` = 254)
+//!   encodes to the format's bytes and decodes back with its length; a cut
 //!   record is `Corruption`; a `Listed` record of 0 or 255 pairs is
 //!   `InvalidArgument` to encode.
 //! - **Golden map pages** (`tests/golden/gtb2/ilv-map-pages.txt`): a full
@@ -22,28 +23,26 @@
 //!   records) as per-page hashes. Each opens at every SIMD level with the
 //!   footer it was written with, `context().ilv` set, and level 0's
 //!   offsets equal to the records' positions.
-//! - **Offsets** (§I.2.5) are relative to the map section's start: the
+//! - **Offsets** are relative to the map section's start: the
 //!   same table with five filter pages in place of one has the same.
-//! - **Charge** (§I.2.5, §I.4.3): an ILV twin of a builder-written runs
-//!   table (same pages but `FLAG_ILV`, one filter page traded for a map
-//!   page) has `resident_bytes` exactly 4 B per key page above the runs
-//!   table's (the offsets column, by capacity; the map page is resident in
-//!   place of the filter page), and `implied_bytes` the same 4 B more.
+//! - **Charge**: an ILV twin of a builder-written runs table (same pages but
+//!   `FLAG_ILV`, one filter page traded for a map page) has `resident_bytes`
+//!   exactly 4 B per key page above the runs table's (the offsets column, by
+//!   capacity; the map page is resident in place of the filter page), and
+//!   `implied_bytes` the same 4 B more.
 //! - **Runs tables** keep a zero `0xF4`, flag bit 1 clear, `ilv_map_pages`
 //!   0, `context().ilv` clear and no offsets; the builder's bytes still
-//!   equal slice 038's reference writer's.
-//! - **Range tombstones on an ILV table** (review round 1, finding 1):
-//!   §I.2.4 puts the section between the filter and the map, so its first
-//!   page is `index_first − ilv_map_pages − rd_pages` (P3). The assembler
-//!   writes a section there (one page, and three pages; one map page and
-//!   two). Opened Full at every level, `range_dels()` is the fragments
-//!   written. In a store (the table at L1 by a hand-written manifest edit,
-//!   over an L2 table of keys `k0000..k0199` that its fragments cover in
-//!   part): loaded Full, loaded as a shell (each shell load reads the
-//!   section in one read of exactly its pages, and no load reads a map
-//!   page), and promoted from a shell, each reads the table's list
-//!   (`range_del_stats`) and every key of the L2 table as the fragments
-//!   say.
+//!   equal the reference writer's.
+//! - **Range tombstones on an ILV table**: the section lies between the filter
+//!   and the map, so its first page is `index_first − ilv_map_pages − rd_pages`
+//!   (P3). The assembler writes a section there (one page, and three pages; one
+//!   map page and two). Opened Full at every level, `range_dels()` is the
+//!   fragments written. In a store (the table at L1 by a hand-written manifest
+//!   edit, over an L2 table of keys `k0000..k0199` that its fragments cover in
+//!   part): loaded Full, loaded as a shell (each shell load reads the section
+//!   in one read of exactly its pages, and no load reads a map page), and
+//!   promoted from a shell, each reads the table's list (`range_del_stats`) and
+//!   every key of the L2 table as the fragments say.
 //!
 //! Run: `cargo test -p gluon-storage --release --test ilv_map_format`.
 
@@ -150,7 +149,7 @@ fn each_record_shape_encodes_to_the_spec_bytes_and_back() {
             assert_eq!(len, want.len(), "{name}: decoded length");
         }
     }
-    // The largest record is 510 B (§I.2.4).
+    // The largest record is 510 B.
     assert_eq!(shapes()[5].1.bytes().len(), 510);
 }
 
@@ -633,7 +632,7 @@ fn a_runs_table_is_unchanged() {
     assert_eq!(t.footer().ilv_map_pages, 0);
     assert!(!t.context().ilv);
     assert_eq!(t.ilv_map_offset(0), None);
-    // A checked-in golden of slice 038 opens as a runs table.
+    // A checked-in golden of a runs table (`g3a_golden.rs`) opens as a runs table.
     use g3a_util::inputs::GOLDEN_ID;
     let path = golden_path("g-mixed.gtb");
     let bytes = std::fs::read(&path).expect("g-mixed.gtb");
@@ -658,7 +657,7 @@ fn a_runs_table_is_unchanged() {
 
 // ───────────────────────────── the fixtures ─────────────────────────────
 
-/// The assembled tables' key pages pass IL1's parsers (both, every SIMD
+/// The assembled tables' key pages pass the page parsers (both, every SIMD
 /// level) under the context their footer gives, and every `rhash` entry
 /// hashes a real page of the stream: the fixtures are valid ILV tables,
 /// so a failing open is the footer or the map.
@@ -707,7 +706,7 @@ fn the_assembled_key_pages_pass_the_il1_parsers() {
     }
 }
 
-// ───────────────────── range tombstones (review round 1) ─────────────────────
+// ───────────────────── range tombstones ─────────────────────
 
 /// The ILV tables with a section: the golden table and the two-map-page
 /// table, each with a one-page and a three-page section.
@@ -741,7 +740,7 @@ fn rd_tables() -> Vec<(String, Built)> {
     out
 }
 
-/// §I.2.4, P3: a Full open of an ILV table with range tombstones finds the
+/// P3: a Full open of an ILV table with range tombstones finds the
 /// section at `index_first − ilv_map_pages − rd_pages`, before the map,
 /// and reads the fragments written; the map's offsets are unchanged by it.
 #[test]
@@ -794,8 +793,8 @@ fn range_tombstones_move_the_map_not_its_offsets() {
     assert!(a.range_dels().is_none(), "no section: no list");
 }
 
-/// Review round 1, finding 1, at the engine: an ILV table with range
-/// tombstones, loaded Full, applies its fragments.
+/// At the engine: an ILV table with range tombstones, loaded Full, applies its
+/// fragments.
 #[test]
 fn a_store_reads_an_ilv_tables_range_tombstones_loaded_full() {
     let s = ilv_rd_util::build(rd_frags(false));
@@ -811,9 +810,9 @@ fn a_store_reads_an_ilv_tables_range_tombstones_loaded_full() {
     db.close().expect("close");
 }
 
-/// Review round 1, finding 1, the shell's path (`Table2::read_section`):
-/// a shell reads the section in one read of exactly its pages, before the
-/// map (which it does not read), and applies its fragments.
+/// The shell's path (`Table2::read_section`): a shell reads the section in one
+/// read of exactly its pages, before the map (which it does not read), and
+/// applies its fragments.
 #[test]
 fn a_store_reads_an_ilv_tables_range_tombstones_as_a_shell() {
     let s = ilv_rd_util::build(rd_frags(false));
@@ -869,10 +868,10 @@ fn a_store_reads_an_ilv_tables_range_tombstones_as_a_shell() {
     db.close().expect("close");
 }
 
-/// Review round 1, finding 1, a promotion (`Table2::promoted`, the region
-/// read): a Full table demoted to a shell (no I/O) and promoted again
-/// reads its section and applies its fragments. (A read through the shell
-/// may promote it, so the promotion comes first.)
+/// A promotion (`Table2::promoted`, the region read): a Full table demoted to a
+/// shell (no I/O) and promoted again reads its section and applies its
+/// fragments. (A read through the shell may promote it, so the promotion comes
+/// first.)
 #[test]
 fn a_store_reads_an_ilv_tables_range_tombstones_after_a_promotion() {
     use gluon_storage::table_cache::TableForm;

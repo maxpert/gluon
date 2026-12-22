@@ -1,6 +1,6 @@
-//! Slices IL3 and IL4 (design 06 revision 7, §I.8): the planted-bug
-//! canaries. Each planted bug must make its named test fail; with nothing
-//! planted the named test must pass (so a red build fails here too).
+//! Canaries of the interleaved (ILV) layout. Each planted bug must make its
+//! named test fail; with nothing planted the named test must pass (so a build
+//! that is already broken fails here too).
 //!
 //! Compiled only with the cfg `gluon_canary` (`page::canary::{Canary,
 //! plant}`; a planted bug applies to the planting thread only):

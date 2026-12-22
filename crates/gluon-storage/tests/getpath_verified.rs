@@ -1,54 +1,52 @@
-//! Slice 047, acceptance 7 (**V: verify once per page's bytes**, allowed
-//! by the user's ruling of 2026-12-14).
+//! **A key page is verified in full once per page's bytes.** The table keeps,
+//! for each key page, the checksum of the bytes that last passed the full
+//! check; a later read of bytes with the same checksum runs an identity check
+//! only.
 //!
 //! - **Full check once** ([`the_first_read_runs_the_full_check_then_identity`],
 //!   [`a_scan_records_the_pages_its_gets_then_reread`]): the first read of a
-//!   key page runs the full check; later reads of the same bytes run K1
+//!   key page runs the full check; later reads of the same bytes run the checksum
 //!   and the header only. Observed through `table2::key_page_checks()`
-//!   (`full`, `identity`; the hook this red commit adds), on this thread.
-//!   A scan's verification records too (V: "on the get or the scan path").
+//!   (`full`, `identity`), on this thread. A scan's verification records too.
 //! - **Forged after a good read**
 //!   ([`a_forged_page_after_a_good_read_is_corruption`]): a checksum-valid
 //!   forgery swapped in after a good read is `Corruption` (its checksum is
 //!   not the recorded one), twice; with the bytes restored the key reads
-//!   right. A flipped bit after a good read is `Corruption` (K1):
+//!   right. A flipped bit after a good read is `Corruption` (the checksum):
 //!   [`a_flip_after_a_good_read_is_corruption`].
 //! - **Charge** ([`the_column_costs_8_bytes_per_key_page`]): the table's
-//!   `resident_bytes()` and the store's `metadata.live` are exactly their
-//!   values on `main` (`8ccb98f`, measured by this red commit) plus 8 B per
-//!   key page; `metadata.live` also gains 16 B per table, the column's
-//!   handle in `Level0`, charged through `TABLE_OVERHEAD` (ruling Q2), and
-//!   the growth of `TABLE_OVERHEAD` itself: slice 049a's 96 B, IL2's
-//!   32 B, slice CB's 48 B (the footer codec fields) and slice OPT1's
-//!   16 B (the dictionary handle, `OnceLock<Box<TableDicts>>`). A
-//!   table reloaded after eviction starts unrecorded
-//!   ([`a_table_reloaded_after_eviction_starts_unrecorded`], at table
-//!   level: a second `Table2::open` of the file).
-//! - **Canaries** (`getpath_canary.rs`): recording at K1, before the full
+//!   `resident_bytes()` and the store's `metadata.live` are exactly the pinned
+//!   base figures plus 8 B per key page; `metadata.live` also gains 16 B per
+//!   table, the column's handle in `Level0`, charged through `TABLE_OVERHEAD`,
+//!   and the size of the handle structs beyond the base figure
+//!   ([`TABLE_OVERHEAD_GROWTH`]). A table reloaded after eviction starts
+//!   unrecorded ([`a_table_reloaded_after_eviction_starts_unrecorded`], at
+//!   table level: a second `Table2::open` of the file).
+//! - **Canaries** (`getpath_canary.rs`): recording after the checksum, before the full
 //!   check (`forged_pages_fail_every_time`), and trusting the trailer
-//!   without computing K1 (`a_flip_after_a_good_read_is_corruption`).
+//!   without computing it (`a_flip_after_a_good_read_is_corruption`).
 //!
-//! # Readings the spec left open
+//! # Notes
 //!
 //! - `key_page_checks()` counts key pages only (index and run pages are
 //!   verified as before and not split); both kinds still count in
-//!   `page_checks()`, so the slice 038/044/045 tests that count one
-//!   verification per page read keep their numbers.
+//!   `page_checks()`, so the tests that count one verification per page read
+//!   keep their numbers.
 //! - The split is asserted on single-page reads (an inline store). Key
 //!   pages read with their run (whole-group reads) are checked for their
 //!   answers only.
 //!
-//! # Exact-charge tests V's 8 B per key page moves (ruling 7)
+//! # Other tests the 8 B per key page moves
 //!
 //! None hard-codes a table's resident bytes. These compare the metadata
 //! charge with `Table2::resident_bytes()` (so they move with it, provided
-//! the column is counted in `Level0::memory_bytes` as the slice says):
-//! `g3c_budget` (`check_metadata`), `memory_budget_accounting`
-//! (`metadata_matches`), `g3c_review` (each table's `m(t)`), `g3a_review`
+//! the column is counted in `Level0::memory_bytes`): `g3c_budget`
+//! (`check_metadata`), `memory_budget_accounting` (`metadata_matches`),
+//! `g3c_review` (each table's `m(t)`), `g3a_review`
 //! (`resident_bytes_covers_what_open_keeps`: at most twice what `open`
-//! allocated). `table_cache_metadata` and `memory_budget_*` measure
-//! totals with the same store before asserting ratios. Only this file's
-//! golden numbers pin the 8 B.
+//! allocated). `table_cache_metadata` and `memory_budget_*` measure totals with
+//! the same store before asserting ratios. Only this file's golden numbers pin
+//! the 8 B.
 //!
 //! Run: `cargo test -p gluon-storage --release --test getpath_verified`.
 
@@ -191,55 +189,47 @@ fn forged_pages_fail_every_time() {
     named::forged_pages_fail_every_time();
 }
 
-/// `Table2::resident_bytes()` of [`v_store`]'s table on `main` (`8ccb98f`).
+/// `Table2::resident_bytes()` of [`v_store`]'s table without the verified
+/// column: the base figure.
 const MAIN_RESIDENT_BYTES: u64 = 12_153;
-/// `memory_usage().metadata.live` of [`v_store`] opened with the cache
-/// off, its table loaded, on `main` (`8ccb98f`).
+/// `memory_usage().metadata.live` of [`v_store`] opened with the cache off, its
+/// table loaded, without the verified column: the base figure.
 const MAIN_METADATA_LIVE: u64 = 17_308;
 /// The column's handle in `Level0` (a `Box<[AtomicU64]>`, 16 B), charged
-/// once per table through `TABLE_OVERHEAD` (ruling Q2): in
-/// `metadata.live`, not in `resident_bytes()`.
+/// once per table through `TABLE_OVERHEAD`: in `metadata.live`, not in
+/// `resident_bytes()`.
 const COLUMN_HANDLE: u64 = 16;
-/// Slice 049a grew `TABLE_OVERHEAD` (accepted by ruling): the
-/// spec's `Footer::rd: Option<FooterRd>`, `Table2::range_dels` and
-/// `TableMeta::rd` moved `size_of::<LoadedTable>()` from 656 B to 712 B
-/// and `size_of::<TableHandle>()` from 160 B to 200 B, so `TABLE_OVERHEAD`
-/// went from 1,048 B on `main` to 1,144 B. `TABLE_OVERHEAD` is crate
-/// private, so the growth is stated here by its two parts and added to
-/// `main`'s figure: `metadata.live` is `main`'s plus this plus the column.
+/// `TABLE_OVERHEAD` is crate private, so its growth beyond the base figure is
+/// stated here by its parts. The first: the footer's and the manifest's
+/// range-tombstone fields (`Footer::rd`, `Table2::range_dels`, `TableMeta::rd`)
+/// take `size_of::<LoadedTable>()` from 656 B to 712 B and
+/// `size_of::<TableHandle>()` from 160 B to 200 B.
 const LOADED_TABLE_GROWTH: u64 = 712 - 656;
 const TABLE_HANDLE_GROWTH: u64 = 200 - 160;
-/// Slice IL2 (design 06 §I.2.5):
-/// `size_of::<LoadedTable>()` grows by the footer's
-/// `ilv_map_pages: u32` (`Footer` goes from 56 B of fields under 8 B to
-/// 60, padded to 64: +8 B, measured at the red commit) and by level 0's
-/// offsets column, one `Vec<u32>` handle like its other columns (+24 B;
-/// empty, so 0 B of capacity, on this runs table). `TableHandle` does not
-/// change (no `TableMeta` field).
+/// The interleaved layout's part of `size_of::<LoadedTable>()`: the footer's
+/// `ilv_map_pages: u32` (`Footer` goes from 56 B of fields under 8 B to 60,
+/// padded to 64: +8 B) and level 0's offsets column, one `Vec<u32>` handle like
+/// its other columns (+24 B; empty, so 0 B of capacity, on this runs table).
+/// `TableHandle` does not change.
 const IL2_LOADED_TABLE_GROWTH: u64 = 8 + 24;
-/// Slice CB (footer codec fields; by ruling): `Footer` gains
-/// `codec: FooterCodec` (`dicts: Vec<DictEntry>` 24 B, `packed_raw_bytes`
-/// 8 B, `dict_first` and `dict_pages` 4 B each, `codec_mask` 1 B: 41 B,
-/// padded to 48), so `size_of::<LoadedTable>()` grows by 48 B (measured:
-/// `metadata.live` 18,188 B against 18,140 B before this figure).
+/// The footer's codec fields: `codec: FooterCodec` (`dicts: Vec<DictEntry>` 24
+/// B, `packed_raw_bytes` 8 B, `dict_first` and `dict_pages` 4 B each,
+/// `codec_mask` 1 B: 41 B, padded to 48), so `size_of::<LoadedTable>()` grows
+/// by 48 B.
 const CB_LOADED_TABLE_GROWTH: u64 = 48;
-/// Slice OPT1 (CD review speed item 2; by ruling): the
-/// table's dictionary handle moves into `LoadedTable` as an
-/// `OnceLock<Box<TableDicts>>` (the `Box` pointer and the `OnceLock`'s
-/// state, padded: 16 B), so `size_of::<LoadedTable>()` grows by 16 B
-/// (measured at the OPT1 implementation: `metadata.live` 18,204 B against
-/// 18,188 B before this figure).
+/// The table's dictionary handle in `LoadedTable`, an
+/// `OnceLock<Box<TableDicts>>` (the `Box` pointer and the `OnceLock`'s state,
+/// padded: 16 B).
 const OPT1_LOADED_TABLE_GROWTH: u64 = 16;
 const TABLE_OVERHEAD_GROWTH: u64 = LOADED_TABLE_GROWTH
     + TABLE_HANDLE_GROWTH
     + IL2_LOADED_TABLE_GROWTH
     + CB_LOADED_TABLE_GROWTH
     + OPT1_LOADED_TABLE_GROWTH;
-/// The filter pages of [`v_store`]'s table on `main` (`8ccb98f`), at the
-/// default density then (10,000 millibits per key), inside both figures
-/// above. Slice 051 raised the default to 11,000; the store is built by a
-/// flush, which takes the default, so the figures are compared without
-/// the filter pages: this test is about the column, not the filter.
+/// The filter pages inside both base figures, at 10,000 millibits per key. The
+/// store is built by a flush, which takes the default density, so the figures
+/// are compared without the filter pages: this test is about the column, not
+/// the filter.
 const MAIN_FILTER_BYTES: u64 = 4096;
 
 /// The resident filter pages of [`v_store`]'s table.
@@ -253,15 +243,15 @@ fn the_column_costs_8_bytes_per_key_page() {
     let s = v_store();
     let kp = u64::from(s.live.table.footer().key_pages);
     assert_eq!(kp, u64::from(s.geo.groups()), "test bug: key pages");
-    // The filter's pages, at whatever density the default is, in place of
-    // main's (slice 051).
+    // The filter's pages, at whatever density the default is, in place of the
+    // base figure's.
     let fb = filter_bytes(&s);
     let r = s.live.table.resident_bytes() - fb + MAIN_FILTER_BYTES;
     assert_eq!(
         r,
         MAIN_RESIDENT_BYTES + 8 * kp,
-        "resident_bytes: main's {MAIN_RESIDENT_BYTES} B plus 8 B for each of {kp} key pages \
-         (got {r}, {} B more than main)",
+        "resident_bytes: the base {MAIN_RESIDENT_BYTES} B plus 8 B for each of {kp} key pages \
+         (got {r}, {} B more than the base)",
         r as i64 - MAIN_RESIDENT_BYTES as i64
     );
     let (db, _swap) = s.open(cache_off(), "charge");
@@ -269,10 +259,10 @@ fn the_column_costs_8_bytes_per_key_page() {
     assert_eq!(
         m,
         MAIN_METADATA_LIVE + TABLE_OVERHEAD_GROWTH + 8 * kp + COLUMN_HANDLE,
-        "metadata.live: main's {MAIN_METADATA_LIVE} B plus {TABLE_OVERHEAD_GROWTH} B of \
-         TABLE_OVERHEAD growth (slices 049a, IL2, CB's footer codec fields, 48 B, and OPT1's \
+        "metadata.live: the base {MAIN_METADATA_LIVE} B plus {TABLE_OVERHEAD_GROWTH} B of \
+         TABLE_OVERHEAD growth (range-tombstone fields, get map, footer codec fields, 48 B, and the \
          dictionary handle, 16 B) plus 8 B for each of {kp} key pages plus \
-         {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than main)",
+         {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than the base)",
         m as i64 - MAIN_METADATA_LIVE as i64
     );
     db.close().unwrap();

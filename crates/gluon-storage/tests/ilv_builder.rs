@@ -1,13 +1,12 @@
-//! Slice IL3 (design 06 revision 7, §I.2.2, §I.4.1, §I.4.3, §I.6, §I.8):
-//! the ILV builder's eager `max_back` close and memory (B1), its page
-//! buffer's exact capacity, the entry-free table (P2), and the option
-//! `value_layout` with its validation.
+//! The builder of interleaved (ILV) tables: its eager `max_back` close and
+//! memory, its page buffer's exact capacity, the entry-free table, and the
+//! option `value_layout` with its validation.
 //!
-//! The B1 tests observe the eager close at the sink (a sink that records
-//! every `append_pages` call): a builder that keeps the partial page open
-//! (the POC's lazy close) holds every page behind it, which the bounds
-//! here do not allow at any `max_back` tested. Bodies in
-//! `tests/ilv_util/named.rs` (the canaries plant bugs under them).
+//! The memory tests observe the eager close at the sink (a sink that records
+//! every `append_pages` call): a builder that keeps the partial page open (a
+//! lazy close) holds every page behind it, which the bounds here do not allow
+//! at any `max_back` tested. Bodies in `tests/ilv_util/named.rs` (the canaries
+//! plant bugs under them).
 
 mod g1_util;
 mod g2_util;
@@ -26,7 +25,7 @@ use gluon_storage::table2::{MemSink, Table2Builder, Table2Options};
 use gluon_storage::{Db, Error, Options};
 use ilv_util::named;
 
-// ───────────────────────────── B1 ─────────────────────────────
+// ───────────────────────────── the eager close and memory ─────────────────────────────
 
 #[test]
 fn adversarial_memory_max_back_1() {
@@ -58,7 +57,7 @@ fn page_buffer_capacity_max_back_16() {
     named::capacity(16);
 }
 
-// ───────────────────────────── P2 ─────────────────────────────
+// ───────────────────────────── the entry-free table ─────────────────────────────
 
 fn tombstones_only(layout: ValueLayout) -> Vec<gluon_storage::page::PageBuf> {
     let mut l = FragListBuilder::with_capacity(2, 3, 12);
@@ -76,9 +75,8 @@ fn tombstones_only(layout: ValueLayout) -> Vec<gluon_storage::page::PageBuf> {
     b.finish().expect("an entry-free table").0.pages
 }
 
-/// §I.4.1 step 8: a table of range tombstones only, built under
-/// `Interleaved`, has no `ILV_TABLE`, `ilv_map_pages` 0 and the bytes of
-/// the one built under `Runs`.
+/// A table of range tombstones only, built under `Interleaved`, has no
+/// `ILV_TABLE`, `ilv_map_pages` 0 and the bytes of the one built under `Runs`.
 #[test]
 fn entry_free_table_is_the_runs_table() {
     let runs = tombstones_only(ValueLayout::Runs);
@@ -106,7 +104,7 @@ fn cfg(layout: ValueLayout) -> BuilderConfig {
     }
 }
 
-/// §I.6: `max_back` 1..=16 (the format bound `ILV_BACK_MAX`); outside it
+/// `max_back` 1..=16 (the format bound `ILV_BACK_MAX`); outside it
 /// the builder refuses with `InvalidArgument`; the default is `Runs`.
 #[test]
 fn builder_config_checks_max_back() {
@@ -134,7 +132,7 @@ fn builder_config_checks_max_back() {
     }
 }
 
-/// §I.6: an `Options::value_layout` with a `max_back` outside 1..=16 is
+/// An `Options::value_layout` with a `max_back` outside 1..=16 is
 /// `InvalidArgument` at open, naming the field; nothing is clamped.
 #[test]
 fn options_value_layout_is_checked_at_open() {

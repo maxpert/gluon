@@ -1,7 +1,6 @@
-//! Slice 039 (G3b) acceptance 2, and the engine's identity: a roll (slice
-//! 036) writes `Identity` first and keeps the uuid; recovery through a roll
-//! keeps every table's nonce; a store's uuid and its tables' nonces come
-//! from `Fs::nonce` and never change.
+//! The engine's identity: a manifest roll writes `Identity` first and keeps the
+//! uuid; recovery through a roll keeps every table's nonce; a store's uuid and
+//! its tables' nonces come from `Fs::nonce` and never change.
 //!
 //! - `ManifestWriter::roll` directly: the new manifest's record 0 starts
 //!   with the same `Identity`, its tables carry their nonces, uuids and

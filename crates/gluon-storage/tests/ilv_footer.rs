@@ -1,5 +1,5 @@
-//! Slice IL2 (design 06 revision 7, §I.2.5): footer flag bit 1
-//! `ILV_TABLE`, `ilv_map_pages` at `0xF4`, and `parse_footer`'s rules P1-P5,
+//! The footer of an interleaved table: flag bit 1 `ILV_TABLE`, `ilv_map_pages`
+//! at `0xF4`, and `parse_footer`'s rules P1-P5 (named as in `verify::Rule`),
 //! one hostile footer per clause, each `Corruption` and never a panic.
 //!
 //! The footers are the golden ILV table's (`ilv_map_util::golden`: 4 key
@@ -12,28 +12,25 @@
 //!   `key_pages` (P2's upper bound); an ILV footer with `HAS_RANGE_DELS`
 //!   whose tiling counts both sections; `group_pages` = 65 × `key_pages`;
 //!   `run_value_bytes` filling every value page.
-//! - **P1:** bits 2, 3 and 31, on an ILV and on a runs footer; the error
-//!   text says "above bit 1" (§I.2.5: the POC's said "above bit 0").
+//! - **P1:** bits 2, 3 and 31, on an ILV and on a runs footer; the error text
+//!   says "above bit 1".
 //! - **P2:** the bit with `ilv_map_pages` 0 (tiled either way); the bit
 //!   with `key_pages + 1`; the field without the bit (tiled either way); an
 //!   entry-free footer with the bit, the field, or both.
-//! - **P3:** `index_first` one page past the tiled position (the POC's
-//!   slack rule), `key_pages` pages past it (the POC's limit), one page
-//!   before it; `ilv_map_pages` 2 tiled for 1; the range-tombstone section
-//!   or the map missing from the sum; `index_root`; the object's pages; and
-//!   through `Table2::open`, a table with a page between its map and its
-//!   index.
+//! - **P3:** `index_first` one page past the tiled position, `key_pages` pages
+//!   past it, one page before it; `ilv_map_pages` 2 tiled for 1; the
+//!   range-tombstone section or the map missing from the sum; `index_root`; the
+//!   object's pages; and through `Table2::open`, a table with a page between
+//!   its map and its index.
 //! - **P4** on an ILV footer: `group_pages` > 65 × `key_pages`,
 //!   `large_first` ≠ `group_pages`, `run_value_bytes` past the value pages
 //!   or 0 with value pages, `inline_max` 2,049.
 //! - **P5 and F10:** `0xE8..0xF4` and `0xF8..0x100` non-zero (with and
 //!   without `HAS_RANGE_DELS`), and `0xC4..0xE8` non-zero without
-//!   `HAS_RANGE_DELS` on an ILV footer as on a runs one. Since slice CB
-//!   (design 06 §3.3) `0xE8` (`dict_first`), `0xEC` (`dict_pages`) and
-//!   `0xF8..0x100` (`packed_raw_bytes`) are codec fields: on this codec-0
-//!   footer a non-zero byte there breaks F10 (`codec_mask` = 0 implies
-//!   them 0), not P5; `0xF2..0xF4` are still reserved (P5). Relabelled in
-//!   slice CC (CB review minor 6); the rejects are unchanged.
+//!   `HAS_RANGE_DELS` on an ILV footer as on a runs one. `0xE8` (`dict_first`),
+//!   `0xEC` (`dict_pages`) and `0xF8..0x100` (`packed_raw_bytes`) are codec
+//!   fields: on this codec-0 footer a non-zero byte there breaks F10
+//!   (`codec_mask` = 0 implies them 0), not P5; `0xF2..0xF4` are reserved (P5).
 //! - **Every byte:** each footer byte changed and resealed is `Ok` or
 //!   `Corruption`; changed and not resealed, `Corruption`. Seeded
 //!   multi-byte edits likewise.
@@ -215,7 +212,7 @@ fn p4_bounds_at_their_limits_parse_on_an_ilv_footer() {
 
 // ───────────────────────────── P1 ─────────────────────────────
 
-/// Slice FMT-A: a flag above bit 1 is a newer build's.
+/// A flag above bit 1 is a newer build's.
 #[test]
 fn p1_no_flag_bit_above_bit_1() {
     for bit in [2u32, 3, 8, 31] {
@@ -272,7 +269,7 @@ fn p2_the_field_is_0_without_the_bit() {
     reject(&f, "P2: 0xF7 non-zero without ILV_TABLE");
 }
 
-/// An entry-free footer (range tombstones only, slice 049a): 2 section
+/// An entry-free footer (range tombstones only): 2 section
 /// pages, then the footer.
 fn entry_free() -> F {
     let t = golden();
@@ -342,7 +339,7 @@ fn p2_an_entry_free_footer_never_has_the_bit_or_the_field() {
 
 #[test]
 fn p3_the_tiling_is_an_equality() {
-    // The POC's slack rule accepted index_first up to key_pages pages late.
+    // `index_first` up to `key_pages` pages late.
     for late in [1i64, 2, 4] {
         let mut f = F::golden();
         f.shift_index(late);
@@ -394,7 +391,7 @@ fn p3_a_table_with_a_page_between_its_map_and_its_index_does_not_open() {
     let last = pages.len() - 1;
     pages[last] = f.sealed();
     assert_eq!(pages.len() as u32, f.pages);
-    open_corrupt(&pages, "P3: the POC's slack, through Table2::open");
+    open_corrupt(&pages, "P3: a gap page, through Table2::open");
 }
 
 // ───────────────────────────── P4 ─────────────────────────────

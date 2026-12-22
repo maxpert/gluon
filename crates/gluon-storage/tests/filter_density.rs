@@ -1,9 +1,8 @@
-//! Slice 051, acceptance 5 and its canary (B1): the default filter
-//! density is 11,000 millibits per key (11 bits), up from 10,000.
+//! The default filter density is 11,000 millibits per key (11 bits).
 //!
-//! The density is stored per table (`F_FILTER_MILLIBITS`), so this is no
-//! format change: tables written before keep theirs, and goldens built
-//! with an explicit density are unchanged.
+//! The density is stored per table (`F_FILTER_MILLIBITS`), so changing the
+//! default is no format change: tables written at 10 bits keep theirs, and
+//! goldens built with an explicit density are unchanged.
 //!
 //! - **Unit.** 200K keys' `key_hash`, a filter at the default density
 //!   (`Table2Options::default()`, what a flush or a compaction writes
@@ -19,7 +18,7 @@
 //! ones are the absent probes, so every probe falls inside the tables'
 //! key range and is decided by a filter.
 //!
-//! # Canary (acceptance 8)
+//! # Canary
 //!
 //! Built with `RUSTFLAGS='--cfg gluon_canary'` (in a target directory of
 //! its own), `entry_cache::Canary::Density10Bits` planted (the default
@@ -75,11 +74,11 @@ fn bytes_at_11_bits(n: u64) -> u64 {
 fn the_default_filter_density_is_11_bits_per_key() {
     assert_eq!(
         DEFAULT_FILTER_MILLIBITS_PER_KEY, 11_000,
-        "table v2's default (slice 051, B1)"
+        "table v2's default is 11 bits per key"
     );
     assert_eq!(
         DEFAULT_MILLIBITS_PER_KEY, 11_000,
-        "GF1's default (slice 051, B1)"
+        "GF1's default is 11 bits per key"
     );
     assert_eq!(
         Table2Options::default().filter_millibits_per_key,
@@ -87,7 +86,7 @@ fn the_default_filter_density_is_11_bits_per_key() {
     );
 }
 
-/// Acceptance 5, unit: false positives at the default density.
+/// False positives at the default density.
 #[test]
 fn false_positives_at_the_default_density_are_at_most_0_90_percent() {
     let mb = Table2Options::default().filter_millibits_per_key;
@@ -117,9 +116,8 @@ fn false_positives_at_the_default_density_are_at_most_0_90_percent() {
     );
 }
 
-/// Acceptance 5, unit: a default table's `GF2` filter pages are at most the
-/// 11-bit size rounded up to whole pages (each page holds 126 blocks of
-/// 32 bytes in one plane).
+/// A default table's `GF2` filter pages are at most the 11-bit size rounded up
+/// to whole pages (each page holds 126 blocks of 32 bytes in one plane).
 #[test]
 fn a_default_tables_filter_is_at_most_11_bits_per_key_plus_page_overhead() {
     let opts = Table2Options::default();
@@ -155,8 +153,8 @@ fn a_default_tables_filter_is_at_most_11_bits_per_key_plus_page_overhead() {
     );
 }
 
-/// Acceptance 5, engine: absent gets read at most 0.009 table pages each
-/// with no cache in front of the tables.
+/// Absent gets read at most 0.009 table pages each with no cache in front of
+/// the tables.
 #[test]
 fn absent_gets_read_at_most_0_009_times_per_get() {
     let fs = HookFs::over(&SimFs::new());

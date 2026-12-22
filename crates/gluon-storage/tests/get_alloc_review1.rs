@@ -1,9 +1,9 @@
-//! Slice 020 review 1: test gaps L1 and L2.
+//! Block reads of `multi_get`, and keys that no table's range covers.
 //!
-//! - **L1.** `multi_get` sorts each table's probes by block, so the keys of
+//! - `multi_get` sorts each table's probes by block, so the keys of
 //!   one block are searched after one block read even when the request
-//!   interleaves blocks (guardrail G3).
-//! - **L2.** A key in the gap between two L1 tables, or below an L0
+//!   interleaves blocks.
+//! - A key in the gap between two L1 tables, or below an L0
 //!   table's smallest key, never reaches a table: the bounds checks skip
 //!   the table before its filter is probed. The keys used here pass the
 //!   skipped table's filter (a false positive), so a read that ignored the
@@ -12,11 +12,9 @@
 //! Every store runs with the block cache off, so each block read is a file
 //! read. Same counting allocator as `get_alloc_counts`.
 //!
-//! Slice 040 re-baseline: block reads are counted as `Fs` reads (they were
-//! counted as allocations of block size, which depend on how a format reads
-//! its pages); the tables are opened as table v2 and a "block" is a key
-//! page (index level 0); the values are [`VLEN`] = 501 bytes (was 1,001), so
-//! they are inline at the default `C` = 512 and a key's read is one page.
+//! Block reads are counted as `Fs` reads; a "block" is a key page (index level
+//! 0); the values are [`VLEN`] = 501 bytes, so they are inline at the default
+//! `C` = 512 and a key's read is one page.
 
 mod g3c_util;
 
@@ -187,7 +185,7 @@ fn false_positive_after(t: &Table2, base: &[u8]) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// L1: multi_get groups interleaved keys by block
+// multi_get groups interleaved keys by block
 
 #[test]
 fn multi_get_interleaved_blocks_reads_each_block_once() {
@@ -229,7 +227,7 @@ fn multi_get_interleaved_blocks_reads_each_block_once() {
 }
 
 // ---------------------------------------------------------------------------
-// L2: gap keys skip the table without probing it
+// Gap keys skip the table without probing it
 
 /// A key between two adjacent L1 tables that the upper table's filter
 /// passes. Neither `get` nor `multi_get` may read a block for it.

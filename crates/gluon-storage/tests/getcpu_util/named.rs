@@ -1,5 +1,5 @@
-//! Slice 045: tests named by the canaries (`tests/getcpu_canary.rs`) and
-//! run by the acceptance files. Each panics on failure.
+//! Tests named by the canaries (`tests/getcpu_canary.rs`) and run by the
+//! `getcpu_*` test files. Each panics on failure.
 //!
 //! | Canary | Named tests |
 //! |---|---|
@@ -26,8 +26,8 @@ use crate::g5_util::{
 // AdmitBeforeVerify
 
 /// A key page read alone (an inline-only table: every group's run is 0)
-/// with a bad byte, unresealed (K1) or resealed (a tag, the rules past
-/// K1): every `get` of a key on it is `Corruption`, twice, and the page is
+/// with a bad byte, unresealed (the checksum) or resealed (a tag, the rules past
+/// it): every `get` of a key on it is `Corruption`, twice, and the page is
 /// never resident; nothing is admitted.
 pub fn a_bad_key_page_read_alone_is_never_resident() {
     let base = inline_only();
@@ -212,7 +212,7 @@ pub fn engine_gets_through_evicted_frames_match_the_model() {
 // ---------------------------------------------------------------------------
 // TagPassSkipsLastLane
 
-/// The `n`s acceptance 4 names.
+/// The entry counts the tag pass is tested at.
 pub const TAG_NS: [usize; 5] = [1, 15, 16, 17, 256];
 
 /// Keys for one tag-pass case: `n` keys around length `len` in one of

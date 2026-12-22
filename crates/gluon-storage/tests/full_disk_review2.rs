@@ -1,31 +1,29 @@
-//! Slice 032, review round 2 follow-up: tests for the four low findings.
+//! Full-disk and failed-open cases around renames: the reserve's, the one onto
+//! `CURRENT` and those into `lost/`.
 //!
-//! - L1 (harness): an open that cannot rename `RESERVE.tmp` over a shorter
+//! - An open that cannot rename `RESERVE.tmp` over a shorter
 //!   `RESERVE` for lack of space succeeds with `reserve_missing`, keeping
 //!   the old one; `audit_util::reserve_tolerance` accepts that fault as its
-//!   case (b), and only on a reserve file.
-//! - L2 (harness): `full_disk_util::reserve_matches_report` accepts a
-//!   partial `RESERVE` the open kept and reported missing, and nothing else
-//!   partial. (The sweep that found it, with a reserve over several chunks,
-//!   is `full_disk_reserve.rs`'s
+//!   case (b), a missing reserve, and only on a reserve file.
+//! - `full_disk_util::reserve_matches_report` accepts a partial `RESERVE` the
+//!   open kept and reported missing, and nothing else partial. (The sweep for
+//!   it, with a reserve over several chunks, is `full_disk_reserve.rs`'s
 //!   `reserve_crash_sweep_over_release_and_rerun_multi_chunk`.)
-//! - L3 (red): a rename onto `CURRENT` that fails before taking effect does
+//! - A rename onto `CURRENT` that fails before taking effect does
 //!   not commit the attempt. The attempt's files (the replay's L0 table,
 //!   its manifest) are removed, not left behind for the rerun to move to
 //!   `lost/`: with `StorageFull` (released and rerun) and with EIO (the
-//!   open fails). The rename that completes and then fails is review round
-//!   1's finding 2, `full_disk_review1.rs`, unchanged.
-//! - L4 (red): a failed rename into `lost/` after earlier ones of the same
+//!   open fails). The rename that completes and then fails is tested in
+//!   `full_disk_review1.rs`.
+//! - A failed rename into `lost/` after earlier ones of the same
 //!   call succeeded still records the names already moved, so the report
 //!   of the rerun names every file the open set aside: for stray tables
 //!   and for damaged WAL segments.
-//! - Damaged WAL segments are never deleted (ruling on review
-//!   round 2: a pre-existing medium finding, fixed here). An open that
-//!   installs its manifest and then fails, or loses power, before it has
-//!   set the damaged segments aside must not leave them to the next open
-//!   as off-chain garbage: at every point each damaged segment's bytes are
-//!   in `wal/` or `lost/`, and after the next open they are in `lost/`
-//!   exactly once.
+//! - Damaged WAL segments are never deleted. An open that installs its manifest
+//!   and then fails, or loses power, before it has set the damaged segments
+//!   aside must not leave them to the next open as off-chain garbage: at every
+//!   point each damaged segment's bytes are in `wal/` or `lost/`, and after the
+//!   next open they are in `lost/` exactly once.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default as each test says),
 //! `GLUON_AUDIT_SEED=n` replays one. A failure names its seed.
@@ -70,19 +68,18 @@ fn lost_names(fs: &SimFs) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// L1: StorageFull on the rename of RESERVE.tmp over RESERVE
+// StorageFull on the rename of RESERVE.tmp over RESERVE
 
 /// The short reserve's size.
 const OLD: u64 = R / 2;
 
-/// Review round 2, L1: a durable `RESERVE` of `OLD` zeros, an open with
-/// `reserve_bytes = R`, and `StorageFull` on the rename of `RESERVE.tmp`
-/// over `RESERVE` (the disk has space; only that rename fails). The open
-/// succeeds with `reserve_missing` and not `reserve_released`; the old
-/// reserve is held, in the running image and after a power loss; no
+/// A durable `RESERVE` of `OLD` zeros, an open with `reserve_bytes = R`, and
+/// `StorageFull` on the rename of `RESERVE.tmp` over `RESERVE` (the disk has
+/// space; only that rename fails). The open succeeds with `reserve_missing` and
+/// not `reserve_released`; the old reserve is held, in the running image and
+/// after a power loss; no
 /// `RESERVE.tmp` is left; and the crash harnesses' tolerance check
 /// (`audit_util::reserve_tolerance`) takes the fault as case (b), missing.
-/// Green on the engine of `4218792`; it guards the harness.
 #[test]
 fn a_storage_full_rename_of_reserve_tmp_keeps_the_old_reserve() {
     let fs = SimFs::new();
@@ -181,7 +178,7 @@ fn a_storage_full_rename_of_reserve_tmp_keeps_the_old_reserve() {
     );
 }
 
-/// Review round 2, L1, the rule alone: case (b) takes a `StorageFull`
+/// The tolerance rule alone: case (b) takes a `StorageFull`
 /// rename only when it fired on a reserve file (`RESERVE` or
 /// `RESERVE.tmp`) and the report says `reserve_missing` and not
 /// `reserve_released`; never an EIO rename.
@@ -269,12 +266,12 @@ fn reserve_tolerance_takes_a_rename_as_missing_only_on_a_reserve_file() {
 }
 
 // ---------------------------------------------------------------------------
-// L2: the RESERVE check accepts a partial file reported missing
+// The RESERVE check accepts a partial file reported missing
 
-/// Review round 2, L2, canary for [`reserve_agrees`] (the check behind
-/// `reserve_matches_report`): absent passes only with `reserve_missing`;
-/// full size only without it; a partial, non-empty file only with it; an
-/// empty file, a longer one or a non-zero byte never.
+/// Canary for [`reserve_agrees`] (the check behind `reserve_matches_report`):
+/// absent passes only with `reserve_missing`; full size only without it; a
+/// partial, non-empty file only with it; an empty file, a longer one or a
+/// non-zero byte never.
 #[test]
 fn canary_the_reserve_check_takes_a_partial_file_only_when_reported_missing() {
     let fs = SimFs::new();
@@ -319,7 +316,7 @@ fn canary_the_reserve_check_takes_a_partial_file_only_when_reported_missing() {
 }
 
 // ---------------------------------------------------------------------------
-// L3: a rename onto CURRENT that fails before taking effect
+// A rename onto CURRENT that fails before taking effect
 
 /// The first session's options: 8 MiB memtables, two sealed, 1 MiB WAL
 /// segments, `Manual` so nothing flushes (as `tests/memory_budget_replay.rs`).
@@ -402,7 +399,7 @@ struct Split {
 
 impl Split {
     /// The files the first attempt created (in creation order), a table
-    /// (slice RPR-1: created as `build-{n}.gtb`) under its final name.
+    /// (created as `build-{n}.gtb`) under its final name.
     fn created(&self) -> Vec<PathBuf> {
         self.first
             .iter()
@@ -504,15 +501,14 @@ fn first_attempt_files_left(split: &Split) -> Vec<String> {
     left
 }
 
-/// Review round 2, L3 (a): the rename onto `CURRENT` returns `StorageFull`
-/// without renaming, in an open whose replay flushes the WAL into an L0
-/// table. `CURRENT` still names the old manifest, so the attempt did not
-/// commit: the open removes the files it created (its L0 table, its
-/// manifest), releases `RESERVE` and reruns. It succeeds with
-/// `reserve_released`; no table or manifest of the first attempt is left
-/// in `dir` or moved to `lost/` (by the recorded calls: each is removed,
-/// none renamed); `lost/` holds nothing; and every acknowledged write is
-/// there, after the open and after a power loss.
+/// The rename onto `CURRENT` returns `StorageFull` without renaming, in an open
+/// whose replay flushes the WAL into an L0 table. `CURRENT` still names the old
+/// manifest, so the attempt did not commit: the open removes the files it
+/// created (its L0 table, its manifest), releases `RESERVE` and reruns. It
+/// succeeds with `reserve_released`; no table or manifest of the first attempt
+/// is left in `dir` or moved to `lost/` (by the recorded calls: each is
+/// removed, none renamed); `lost/` holds nothing; and every acknowledged write
+/// is there, after the open and after a power loss.
 #[test]
 fn a_storage_full_rename_onto_current_that_did_not_take_effect_leaves_no_files() {
     let (fs, m) = store_with_a_long_log();
@@ -563,14 +559,13 @@ fn a_storage_full_rename_onto_current_that_did_not_take_effect_leaves_no_files()
     assert!(lost_names(&img).is_empty(), "lost/ after a power loss");
 }
 
-/// Review round 2, L3 (c): the same, with EIO: the rename onto `CURRENT`
-/// fails before taking effect, and the open fails with it. The attempt did
-/// not commit, so it removes every file it created and did not rename away
-/// (its L0 table, its manifest, `CURRENT.tmp`, its new WAL segment):
-/// none of them is on the file system after the open. `CURRENT` still
-/// names the old manifest, `RESERVE` is whole, and the next open, in the
-/// same boot and after a power loss, succeeds with every acknowledged
-/// write and nothing in `lost/`.
+/// The same with EIO: the rename onto `CURRENT` fails before taking effect, and
+/// the open fails with it. The attempt did not commit, so it removes every file
+/// it created and did not rename away (its L0 table, its manifest,
+/// `CURRENT.tmp`, its new WAL segment): none of them is on the file system
+/// after the open. `CURRENT` still names the old manifest, `RESERVE` is whole,
+/// and the next open, in the same boot and after a power loss, succeeds with
+/// every acknowledged write and nothing in `lost/`.
 #[test]
 fn an_eio_rename_onto_current_that_did_not_take_effect_removes_the_attempts_files() {
     let (fs, m) = store_with_a_long_log();
@@ -613,7 +608,7 @@ fn an_eio_rename_onto_current_that_did_not_take_effect_removes_the_attempts_file
 }
 
 // ---------------------------------------------------------------------------
-// L4: a failed move into lost/ records the names already moved
+// A failed move into lost/ records the names already moved
 
 /// Arms `StorageFull` on the `nth` (1-based) rename into `lost/` on `fs`.
 fn fail_nth_rename_into_lost(fs: &SimFs, nth: u64) {
@@ -641,13 +636,13 @@ fn exactly_once(names: &[String], want: &BTreeSet<String>) -> Result<(), String>
     Ok(())
 }
 
-/// Review round 2, L4, stray tables: two unreferenced tables (different
-/// bytes, so neither is a duplicate of the other) and `StorageFull` on the
-/// second rename into `lost/`, after the manifest commit. The first stray
-/// is in `lost/` by then; the open releases `RESERVE` and reruns, which
-/// moves the second. The open succeeds with `reserve_released`, and
-/// `RecoveryReport::lost_files` and `Db::lost_files` name both strays (as
-/// they are named in `lost/`), exactly once each.
+/// Stray tables: two unreferenced tables (different bytes, so neither is a
+/// duplicate of the other) and `StorageFull` on the second rename into `lost/`,
+/// after the manifest commit. The first stray is in `lost/` by then; the open
+/// releases `RESERVE` and reruns, which moves the second. The open succeeds
+/// with `reserve_released`, and `RecoveryReport::lost_files` and
+/// `Db::lost_files` name both strays (as they are named in `lost/`), exactly
+/// once each.
 #[test]
 fn a_rerun_after_a_failed_move_into_lost_reports_every_stray_moved() {
     let o = opts(R);
@@ -693,9 +688,8 @@ fn a_rerun_after_a_failed_move_into_lost_reports_every_stray_moved() {
 /// `wal_segment_bytes = 0` rolls the WAL before every write, writing no
 /// manifest edit), after a power loss, with a bit of each of their headers
 /// flipped. With `paranoid_checks` off, an open recovers the records of the
-/// segments below them and moves the two damaged ones to `lost/` (slice
-/// 030, ruling 7). Returns the image, the model it recovers, and the
-/// damaged segments' names and bytes.
+/// segments below them and moves the two damaged ones to `lost/`. Returns the
+/// image, the model it recovers, and the damaged segments' names and bytes.
 fn two_damaged_segments() -> (SimFs, Model, Vec<(String, Vec<u8>)>) {
     let fs = SimFs::new();
     let db = open(&fs, opts(R)).unwrap();
@@ -731,19 +725,18 @@ fn two_damaged_segments() -> (SimFs, Model, Vec<(String, Vec<u8>)>) {
     (img, m, damaged)
 }
 
-/// Review round 2, L4, damaged WAL segments: two segments with damaged
-/// headers (ruling 7, `paranoid_checks` off) and `StorageFull` on the
-/// second rename into `lost/`. The open releases `RESERVE` and reruns, and
-/// succeeds with `reserve_released`; `lost/` holds both segments byte for
-/// byte, and `damaged_wal`, `lost_files` and `Db::lost_files` name both,
-/// exactly once each, as an open without the fault does.
+/// Damaged WAL segments: two segments with damaged headers (`paranoid_checks`
+/// off) and `StorageFull` on the second rename into `lost/`. The open releases
+/// `RESERVE` and reruns, and succeeds with `reserve_released`; `lost/` holds
+/// both segments byte for byte, and `damaged_wal`, `lost_files` and
+/// `Db::lost_files` name both, exactly once each, as an open without the fault
+/// does.
 ///
-/// Recording the name already moved is not enough here: on `4218792` the
-/// rerun also deletes the second damaged segment, which the first attempt
-/// left in `wal/`. The first attempt's manifest is installed with its new
-/// segment, whose header is valid and above the damaged one, so the rerun
-/// takes the new segment for the tail and the damaged one for an
-/// off-chain segment (garbage), not a damaged one (ruling 7).
+/// Recording the name already moved is not enough here. The first attempt's
+/// manifest is installed with its new segment, whose header is valid and above
+/// the damaged one that is still in `wal/`. A rerun that took the new segment
+/// for the tail would take the damaged one for an off-chain segment, which is
+/// garbage, and delete it.
 #[test]
 fn a_rerun_after_a_failed_move_into_lost_reports_every_damaged_segment() {
     let (fs, m, damaged) = two_damaged_segments();
@@ -797,7 +790,7 @@ fn a_rerun_after_a_failed_move_into_lost_reports_every_damaged_segment() {
 }
 
 // ---------------------------------------------------------------------------
-// Damaged WAL segments are never deleted (ruling on review round 2)
+// Damaged WAL segments are never deleted
 
 /// The names of the files directly in `d` on `fs` that hold exactly
 /// `bytes`.
@@ -813,10 +806,10 @@ fn holders(fs: &SimFs, d: &Path, bytes: &[u8]) -> Vec<String> {
 }
 
 /// Arms one EIO on the first `Rename` or `Remove` of a damaged segment's
-/// original path in `wal/`, whichever the open makes first: today's open
-/// renames it into `lost/`, the fixed one removes it once its copy is in
-/// `lost/`; both after the manifest commit. The fault on the other op stays
-/// armed but never fires (a shared flag) until `clear_faults`.
+/// original path in `wal/`, whichever the open makes first: an open may rename
+/// it into `lost/`, or remove it once its copy is in `lost/`; both come after
+/// the manifest commit. The fault on the other op stays armed but never fires
+/// (a shared flag) until `clear_faults`.
 fn fail_first_move_or_removal(fs: &SimFs, damaged: &[(String, Vec<u8>)]) {
     let wal = dir().join("wal");
     let paths: Arc<Vec<PathBuf>> = Arc::new(damaged.iter().map(|(n, _)| wal.join(n)).collect());
@@ -832,13 +825,13 @@ fn fail_first_move_or_removal(fs: &SimFs, damaged: &[(String, Vec<u8>)]) {
     }
 }
 
-/// Ruling on review round 2, no rerun: two damaged segments (ruling 7,
-/// `paranoid_checks` off) and EIO on the open's first rename or removal of
-/// one of them, after its manifest commit (`CURRENT` changed), so the open
-/// fails. The next plain open, in the same boot, succeeds; each damaged
-/// segment's exact bytes are in `lost/`, in exactly one file; that file is
-/// named exactly once in the next open's `damaged_wal` (and so once in its
-/// `lost_files`); and `wal/` no longer holds them.
+/// No rerun: two damaged segments (with `paranoid_checks` off) and EIO on the
+/// open's first rename or removal of one of them, after its manifest commit
+/// (`CURRENT` changed), so the open fails. The next plain open, in the same
+/// boot, succeeds; each damaged segment's exact bytes are in `lost/`, in
+/// exactly one file; that file is named exactly once in the next open's
+/// `damaged_wal` (and so once in its `lost_files`); and `wal/` no longer holds
+/// them.
 #[test]
 fn damaged_segments_survive_an_open_that_fails_after_its_commit() {
     let (fs, m, damaged) = two_damaged_segments();
@@ -922,14 +915,13 @@ fn end_image(img: &SimFs, end: &str, rng: &mut SimRng) -> SimFs {
     }
 }
 
-/// Ruling on review round 2, crash sweep: power is cut at every mutating op
-/// of an open that finds two damaged segments (`paranoid_checks` off), and
-/// each cut is ended in each crash kind (power loss, process crash, process
-/// crash then power loss), for 2 seeds (`GLUON_AUDIT_SEEDS`). After each
-/// cut, every damaged segment's exact bytes are in a file in `wal/` or in
-/// `lost/`. The next open succeeds and holds every acknowledged write, and
-/// then each damaged segment's bytes are in `lost/`, in exactly one file.
-/// Every failing cut is listed.
+/// Crash sweep: power is cut at every mutating op of an open that finds two
+/// damaged segments (`paranoid_checks` off), and each cut is ended in each
+/// crash kind (power loss, process crash, process crash then power loss), for 2
+/// seeds (`GLUON_AUDIT_SEEDS`). After each cut, every damaged segment's exact
+/// bytes are in a file in `wal/` or in `lost/`. The next open succeeds and
+/// holds every acknowledged write, and then each damaged segment's bytes are in
+/// `lost/`, in exactly one file. Every failing cut is listed.
 #[test]
 fn damaged_segments_survive_a_power_cut_anywhere_in_the_open() {
     let (fs, m, damaged) = two_damaged_segments();

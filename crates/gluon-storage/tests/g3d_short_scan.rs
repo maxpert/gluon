@@ -1,12 +1,12 @@
-//! Slice 041, acceptance 1: pages, reads, verifications and cache inserts
-//! of a short scan (a seek plus 100 entries) on a cold cache.
+//! Pages, reads, verifications and cache inserts of a short scan (a seek plus
+//! 100 entries) on a cold cache.
 //!
 //! **Table level** (`Table2::iter_cached` through a `CountCache` that logs
 //! every insert, over `g3a_util::CountFs`, which logs every read), on three
 //! fixed tables at `C` = 512:
 //!
 //! - `e-inline`: 6,000 keys of 16 bytes with 100-byte values (the YCSB E
-//!   shape of the 1M head-to-head): groups of one key page;
+//!   shape): groups of one key page;
 //! - `dense`: 4,000 keys of 8 bytes with 8-byte values: about 100 or more
 //!   entries per key page, so 100 entries span one or two groups;
 //! - `e-runs`: 4,000 keys of 16 bytes, every fourth value 700 bytes (a run
@@ -19,7 +19,7 @@
 //!
 //! - the entries equal the model's;
 //! - **reads**: exactly the reads of the read-ahead rule
-//!   ([`g3d_util::ReadAhead`], written from the slice file: 1 group, then
+//!   ([`g3d_util::ReadAhead`], the rule written as a model: 1 group, then
 //!   2, 4, ... up to 64 pages) for those loads;
 //! - **verifications** (`table2::page_checks`, one per page verified):
 //!   exactly the pages of the groups reached;
@@ -29,13 +29,11 @@
 //! fixture's geometry by the rule; a change there means the fixture or the
 //! builder changed, not the iterator).
 //!
-//! **The acceptance's "at most one group beyond"** for pages read holds by
-//! the rule only when the entries span at most two groups (the `dense`
-//! fixture, where it is asserted as written). With 100 entries over four
-//! or more groups, the doubling rule of Contents 1 reads up to three
-//! groups beyond (1 + 2 + 4 = 7 groups for 4 reached): the slice text
-//! conflicts with itself there, and this test follows Contents 1 (see the
-//! report). Verifications and inserts never go beyond the groups reached.
+//! **How far a read goes past the entries.** Pages read lie at most one group
+//! beyond the entries when these span at most two groups (asserted on the
+//! `dense` fixture). With 100 entries over four or more groups, the doubling
+//! rule reads up to three groups beyond (1 + 2 + 4 = 7 groups for 4 reached).
+//! Verifications and inserts never go beyond the groups reached.
 //!
 //! **Engine level** (`Db::scan` with limit 100 on a cold 8 MiB cache, one
 //! table): a user scan's merge steps its source once past the 100th entry
@@ -44,10 +42,10 @@
 //! test accepts either: reads equal the rule's for one of the two, and
 //! the cache holds (and the scan verified) exactly the pages of one of the
 //! two. The same scans on a store with no block cache
-//! (`block_cache_bytes = 0`, ruling 6) read by the same rule
-//! and cache nothing: only compaction keeps 64-page reads.
+//! (`block_cache_bytes = 0`) read by the same rule and cache nothing: only
+//! compaction keeps 64-page reads.
 //!
-//! **Ruling R1:** an engine scan's first read per table is sized from its
+//! **The limit's hint:** an engine scan's first read per table is sized from its
 //! limit ([`g3d_util::hint_groups`]: `ceil(100 * key_pages / entries) + 1`
 //! groups, at most 64 pages), then doubles; the engine expectations use
 //! [`g3d_util::ReadAhead::hinted`]. In the engine's tables (written by a
@@ -55,10 +53,10 @@
 //! pages and 12 pages), which holds every scan here: each makes one read.
 //! The table-level expectations (no hint: 1, 2, 4, ...) are unchanged.
 //!
-//! On `main` every short scan reads 64 pages (or to the end of the
-//! table), verifies and inserts every group read: these fail. On the
-//! unhinted adaptive read-ahead (`0b4045e`) the table-level tests pass and
-//! the engine tests fail: their first read is one group.
+//! With a fixed 64-page read-ahead every short scan reads 64 pages (or to the
+//! end of the table), verifies and inserts every group read, and these fail.
+//! With an adaptive read-ahead that ignores the scan's limit the table-level
+//! tests pass and the engine tests fail: their first read is one group.
 
 mod g1_util;
 mod g2_util;
@@ -125,7 +123,8 @@ fn starts(n: usize, g7: usize, g7_last: usize) -> Vec<usize> {
 /// 238..=271); `dense`: about 200 entries per group; `e-runs`: groups of a
 /// key page and two run pages. A scan over four groups reads 1 + 2 + 4 = 7
 /// pages of one-page groups and 3 + 6 + 12 = 21 pages of three-page ones.
-/// `main` reads 64 pages (63 for `e-runs`, whole groups), or to the end.
+/// A fixed 64-page read-ahead reads 64 pages (63 for `e-runs`, whole groups),
+/// or to the end.
 const PINNED: &[(&str, usize, u64, u64, u64, u64)] = &[
     ("e-inline", 0, 2, 3, 3, 3),
     ("e-inline", 238, 2, 3, 3, 3),
@@ -272,8 +271,8 @@ fn short_scan(f: &Opened, name: &str, p: usize) -> (Counts, Counts, Option<Strin
     (got_counts, want, detail)
 }
 
-/// Acceptance 1, table level: exact reads, pages, verifications and
-/// inserts per short scan, on each fixture.
+/// Table level: exact reads, pages, verifications and inserts per short scan,
+/// on each fixture.
 #[test]
 fn a_short_cold_scan_reads_verifies_and_caches_what_it_reaches() {
     let mut computed = Vec::new();
@@ -318,9 +317,8 @@ fn a_short_cold_scan_reads_verifies_and_caches_what_it_reaches() {
     );
 }
 
-/// Acceptance 1 as written, where it agrees with the doubling rule: on the
-/// `dense` fixture (100 entries over at most two groups), every page read
-/// is in the groups that hold the entries or the one group after them.
+/// On the `dense` fixture (100 entries over at most two groups), every page
+/// read is in the groups that hold the entries or the one group after them.
 #[test]
 fn a_dense_short_scan_reads_at_most_one_group_beyond_its_entries() {
     let m = dense();
@@ -389,8 +387,8 @@ fn engine_store(m: &Model) -> SimFs {
     sim
 }
 
-/// Acceptance 1, engine level: `Db::scan(key, None, 100)` on a cold cache
-/// reads by the rule with the limit's hint (ruling R1: the first read is
+/// Engine level: `Db::scan(key, None, 100)` on a cold cache
+/// reads by the rule with the limit's hint (the first read is
 /// `hint_groups(entries, key_pages, 100)` groups, then doubling), and
 /// verifies and caches only the groups it reaches (with or without the
 /// merge's one peek past the 100th entry).
@@ -399,14 +397,13 @@ fn a_short_cold_engine_scan_reads_verifies_and_caches_what_it_reaches() {
     engine_short_scans(8 << 20);
 }
 
-/// Ruling 6: a store with no block cache
-/// (`block_cache_bytes = 0`) also reads user scans adaptively (the
-/// limit's hint, ruling R1, then doubling), not 64 pages from the start;
+/// A store with no block cache (`block_cache_bytes = 0`) also reads user scans
+/// adaptively (the limit's hint, then doubling), not 64 pages from the start;
 /// only compaction keeps 64-page reads
 /// (`g3d_growth::compaction_reads_its_inputs_in_64_page_spans_from_the_first_read`).
-/// The same scans as above: the reads are the rule's, and nothing is
-/// cached. (Verifications are not asserted here: what the uncached path
-/// counts per run page is not settled.)
+/// The same scans as above: the reads are the rule's, and nothing is cached.
+/// (Verifications are not asserted here: what the uncached path counts per run
+/// page is not specified.)
 #[test]
 fn a_short_engine_scan_without_a_block_cache_reads_by_the_limit_hint() {
     engine_short_scans(0);
@@ -483,7 +480,7 @@ fn engine_short_scans(cache: u64) {
                 failures.push(format!(
                     "{ctx}: reads (first page, pages) {reads:?}, cache entries {entries}, \
                      verifications {verifications}; the rule (a first read of {hint} groups, \
-                     ruling R1), without and with the peek (reads, pages reached): {wants:?}"
+                     the limit's hint), without and with the peek (reads, pages reached): {wants:?}"
                 ));
             }
             db.close().unwrap();

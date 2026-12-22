@@ -1,9 +1,8 @@
-//! Slice 039 (G3b, store identity): shared helpers for `tests/g3b_*.rs`.
+//! Shared helpers for `tests/g3b_*.rs` (store identity).
 //!
-//! - A spec encoder and decoder of the manifest, written from the module
-//!   docs of `manifest.rs` (frame v1, tags 1 to 5) and design 03 §11.1
-//!   (tags 6 `Identity` and 7 `AddTable2`), without looking at the
-//!   implementation of the new tags.
+//! - An encoder and decoder of the manifest, written from its format
+//!   description (FORMAT.md section 3) without looking at the engine's
+//!   implementation.
 //! - File-system helpers over `SimFs`, a wrapper `Fs` that logs every
 //!   `Fs::nonce` it hands out, and a rewriter that edits the manifest of an
 //!   engine-built store in place (same number and nonce, valid checksums).
@@ -60,7 +59,7 @@ pub const IDENT: Identity = Identity {
 pub const OTHER_UUID: [u8; 16] = [0xEE; 16];
 
 // ---------------------------------------------------------------------------
-// Spec encoder
+// Test encoder
 
 pub fn xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
@@ -101,7 +100,7 @@ pub enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(u64),
-    /// Tag 4, M0's `AddTable`: `size` in bytes, no nonce.
+    /// Tag 4, the oldest `AddTable`: `size` in bytes, no nonce.
     Add4(u8, TableMeta),
     Remove(u8, u64),
     /// Tag 6.
@@ -246,7 +245,7 @@ pub fn manifest_name(n: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Spec decoder
+// Test decoder
 
 struct Rd<'a> {
     b: &'a [u8],
@@ -665,7 +664,7 @@ pub fn ident_of(edits: &[Vec<Tag>]) -> Identity {
     }
 }
 
-/// `M0` form of a manifest: the `Identity` dropped and every table added
+/// The oldest form of a manifest: the `Identity` dropped and every table added
 /// with tag 4.
 pub fn to_m0(edits: &mut [Vec<Tag>]) {
     for e in edits.iter_mut() {

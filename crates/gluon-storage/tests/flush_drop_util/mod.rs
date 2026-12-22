@@ -1,7 +1,7 @@
-//! Shared helpers for the slice 022 tests (`tests/flush_drop_*.rs`): a
-//! flush drops the versions that a newer one shadows for every reader.
+//! Shared helpers for `tests/flush_drop_*.rs`: a flush drops the versions that
+//! a newer one shadows for every reader.
 //!
-//! # The rule (slice 022, requirement 1)
+//! # The rule
 //!
 //! With `oldest` the oldest seq any reader can still read at (the oldest
 //! live snapshot, or `visible`), per user key, newest first:
@@ -14,11 +14,10 @@
 //! [`expected`] computes the rule over a memtable's versions. Every version
 //! is either required or must be absent.
 //!
-//! **Ruling (slice 022 red tests).** A tombstone shadowed by a
-//! newer version at or below `oldest` is dropped, as compaction drops it.
-//! Acceptance 2's "tombstones are never dropped by a flush" means only the
-//! newest version at or below `oldest`: a flush has no `bottom` exception.
-//! The tests are strict both ways.
+//! A tombstone shadowed by a newer version at or below `oldest` is dropped, as
+//! compaction drops it. Only the newest version at or below `oldest` is
+//! protected: a flush has no `bottom` exception. The tests are strict both
+//! ways.
 //!
 //! # The model
 //!
@@ -158,7 +157,7 @@ pub struct Expected {
     pub dropped: Vec<V>,
 }
 
-/// The rule of requirement 1 over `versions` (table order), at `oldest`.
+/// The rule above over `versions` (table order), at `oldest`.
 pub fn expected(versions: &[V], oldest: Seq) -> Expected {
     let mut e = Expected::default();
     let mut cur: Option<&[u8]> = None;
@@ -174,7 +173,7 @@ pub fn expected(versions: &[V], oldest: Seq) -> Expected {
             seen_old = true;
             e.required.push(v.clone());
         } else {
-            // Shadowed for every reader, a tombstone too (the ruling).
+            // Shadowed for every reader, a tombstone too.
             e.dropped.push(v.clone());
         }
     }
@@ -287,9 +286,8 @@ pub fn table_path(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("{number:016x}.gtb"))
 }
 
-/// Every entry of table `number`, in order, read through `fs` directly.
-/// Slice 040 re-baseline: the table is opened as a table v2, under the
-/// identity the manifest records for it.
+/// Every entry of table `number`, in order, read through `fs` directly. The
+/// table is opened under the identity the manifest records for it.
 pub fn table_entries(fs: &Arc<dyn Fs>, dir: &Path, number: u64) -> Vec<V> {
     let path = table_path(dir, number);
     let m = manifest(fs, dir)

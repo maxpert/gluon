@@ -1,24 +1,23 @@
-//! Slice 034 (G1), acceptance 4: hostile pages (design 04 §1.8, §1.9).
+//! Hostile key pages, run pages and large-value directories.
 //!
-//! Every §1.9 hostile case that concerns a page, the canonical-form ones
-//! included, each breaking one rule with every checksum and hash recomputed
-//! (unless the hash is what the case tests). Each must give
-//! `Error::Corruption`, never a panic, and parsing any key page of a case
-//! must allocate at most [`PARSE_ALLOC_MAX`] bytes (bounded memory; a
-//! counting allocator below measures it per thread). The cases are read
-//! through the walk of `g1_util/walk.rs` (open, scan, every group through
-//! its ref, gets), whose page-level steps are all G1's.
+//! Each case breaks one rule of the page format with every checksum and hash
+//! recomputed (unless the hash is what the case tests). Each must give
+//! `Error::Corruption`, never a panic, and parsing any key page of a case must
+//! allocate at most [`PARSE_ALLOC_MAX`] bytes (bounded memory; a counting
+//! allocator below measures it per thread). The cases are read through the walk
+//! of `g1_util/walk.rs` (open, scan, every group through its ref, gets), whose
+//! page-level steps are all the engine's.
 //!
-//! Ported from the lab's `groups_hostile.rs` and `groups_review.rs`, plus
-//! the §1.9 cases the lab had none for: a non-zero `kinds` byte in an
+//! Most cases have a twin in the lab crate's `groups_hostile.rs` and
+//! `groups_review.rs`. The rest are here only: a non-zero `kinds` byte in an
 //! unused lane, a `check` computed over the padded directory page, the
-//! remaining section offsets, the header's flags one by one, and a wrong
-//! object identity.
+//! remaining section offsets, the header's flags one by one, and a wrong object
+//! identity.
 //!
-//! Not here (G3's, per the slice): the footer cases and the index level 0
-//! cases (overlapping children, a last child short of `group_pages`, 1- and
-//! 3-byte level 0 values). The lab stand-ins for those (`TableMeta`,
-//! `GroupRef`) are judged in `gluon-lab/tests/g1_parity.rs`.
+//! Not here: the footer cases and the index level 0 cases (overlapping
+//! children, a last child short of `group_pages`, 1- and 3-byte level 0
+//! values). `gluon-lab/tests/g1_parity.rs` judges the walk's stand-ins for
+//! those (`Meta`, `GroupRef`).
 //!
 //! Bounded time is not measured: tests use no wall clock. Every loop in the
 //! parser is bounded by `n ≤ 256`, `run_pages ≤ 64` and the page size; the
@@ -176,7 +175,7 @@ impl Case {
                 panic_text(e.as_ref())
             ),
             Ok(Ok(())) => panic!("fixed case \"{what}\": accepted"),
-            // Slice FMT-A: a case that sets an unknown layout, codec or flag
+            // A case that sets an unknown layout, codec or flag
             // is a newer build's page, not a corrupt one. Only the group
             // region holds key pages.
             Ok(Err(e)) => {
@@ -527,7 +526,7 @@ impl Spec {
 }
 
 /// Encodes an inline-only key page from `spec` at logical page `page_no`,
-/// sealed for `ID`, following §1.3 with the overrides.
+/// sealed for `ID`, in the key page format with the overrides.
 fn encode_at(spec: &Spec, page_no: u32) -> PageBuf {
     let es = &spec.entries;
     let n = es.len();
@@ -647,7 +646,7 @@ fn one_page_case(b: &PageBuf, spec: &Spec) -> Case {
     }
 }
 
-/// The natural encoding equals G1's page and reads back; the broken one is
+/// The natural encoding equals the builder's page and reads back; the broken one is
 /// refused as [`Case::expect_corrupt`] wants.
 #[track_caller]
 fn expect_rule(base: &Spec, broken: &PageBuf, rule: &str) {
@@ -660,7 +659,7 @@ fn expect_rule(base: &Spec, broken: &PageBuf, rule: &str) {
         "{rule}: test bug: the base needs one page"
     );
     if let Some(d) = diff_page(&r.pages[0], &natural, true) {
-        panic!("{rule}: G1's page differs from the natural encoding: {d}");
+        panic!("{rule}: the builder's page differs from the natural encoding: {d}");
     }
     control(&one_page_case(&natural, base), rule);
     one_page_case(broken, base).expect_corrupt(rule);
@@ -998,7 +997,7 @@ fn large_directory_and_segments() {
     c.pages[dir][0] ^= 1;
     reseal_id(&mut c.pages[dir]);
     c.expect_corrupt("directory entry changed");
-    // §1.9: a large directory with a non-zero unused entry.
+    // A large directory with a non-zero unused entry.
     let mut c = base.clone();
     c.pages[dir][8 * 2] = 1;
     reseal_id(&mut c.pages[dir]);
@@ -1011,7 +1010,7 @@ fn large_directory_and_segments() {
 
 #[test]
 fn large_check_over_the_padded_directory_page_is_wrong() {
-    // §1.9: `check` computed over the padded directory page (its 4,072-byte
+    // `check` computed over the padded directory page (its 4,072-byte
     // payload) instead of the serialised entries.
     let base = t_large();
     let dir = base.meta.group_pages as usize;
@@ -1195,8 +1194,8 @@ fn get_requires_the_next_ref_after_cont_next() {
 fn a_run_page_is_never_parsed_as_a_key_page() {
     // A user value that is a complete key page image, correctly checksummed
     // for (ID, page 1), stored as the group's first run value so that it
-    // fills run page 0, logical page 1. The walk's frame class (key page or
-    // run page) must refuse it; the frame class itself is G4's (§2.3).
+    // fills run page 0, logical page 1. The walk's frame class (key page or run
+    // page) must refuse it.
     let mut inner = Model::default();
     inner.put(b"zz", 77, Kind::Value, b"forged value");
     let co = cfg_co(1024, 0);
@@ -1442,16 +1441,15 @@ fn mutated_pages_with_valid_checksums_never_panic() {
     }
 }
 
-// ───────────────────────────── one rule each, at page level (review round 1) ─────────────────────────────
+// ───────────────────────────── one rule each, at page level ─────────────────────────────
 //
-// Each case below is a key page with a valid checksum that breaks exactly
-// one rule of §1.8 and keeps every other rule true, so it is rejected by
-// the rule it names. `Error::Corruption` carries only a message, so the
-// error type cannot tell rules apart; instead each case was shown to pass
-// with the parser as it is and to fail with that one rule disabled (the
-// review's mutants, named in each comment). Where a nearby case above is
-// rejected by an earlier rule (the walk's ref, the group position, or the
-// large `check`), the case here reads the page itself.
+// Each case below is a key page with a valid checksum that breaks exactly one
+// rule of the key page format and keeps every other rule true, so it is
+// rejected by the rule it names. `Error::Corruption` carries only a message, so
+// the error type cannot tell rules apart: a parser without that one rule must
+// fail the case. Where a nearby case above is rejected by an earlier rule (the
+// walk's ref, the group position, or the large `check`), the case here reads
+// the page itself.
 
 /// The context of a one-page table at `(C, O)` = (1,024, 0) with no large
 /// region.
@@ -1479,7 +1477,7 @@ fn oe(key: &[u8], seq: Seq) -> OEntry {
     }
 }
 
-/// `es` encoded by the spec oracle as key page `page_no` of `ID`, sealed.
+/// `es` encoded by the test oracle as key page `page_no` of `ID`, sealed.
 fn encode_entries(es: &[OEntry], cont_next: bool, page_no: u32) -> PageBuf {
     encode_key_page(es, cont_next, page_no, ID.object_id, seed_of(&ID)).0
 }
@@ -1519,9 +1517,9 @@ fn want_corrupt<T: std::fmt::Debug>(got: &Result<T, Error>, what: &str) {
 
 #[test]
 fn n_of_257_on_an_otherwise_consistent_page() {
-    // P02 (n ≤ 256 not checked) panics in the entry loop. Keys "k000" ..:
-    // cp_len 1, three head bytes each, no suffix; 257 entries fit the
-    // payload (17 groups end at 0x900).
+    // A parser that does not check n ≤ 256 panics in the entry loop. Keys
+    // "k000" ..: cp_len 1, three head bytes each, no suffix; 257 entries fit
+    // the payload (17 blocks end at 0x900).
     let keys = |n: usize| -> Vec<OEntry> {
         (0..n)
             .map(|i| oe(format!("k{i:03}").as_bytes(), 5))
@@ -1536,7 +1534,7 @@ fn n_of_257_on_an_otherwise_consistent_page() {
 
 #[test]
 fn key_of_1025_bytes_with_cp_len_0() {
-    // P18 (the per-key 1,024-byte bound). cp_len is 0, so only the key's
+    // The per-key 1,024-byte bound. cp_len is 0, so only the key's
     // own length breaks a rule.
     let ctx = one_page_ctx();
     let ok = [oe(&[b'a'; 1024], 5), oe(b"b", 5)];
@@ -1551,7 +1549,7 @@ fn key_of_1025_bytes_with_cp_len_0() {
 
 #[test]
 fn seq_max_above_max_seq_at_page_level() {
-    // P08. `canonical_seq_base_and_max_are_entry_seqs` has this page too, but
+    // `canonical_seq_base_and_max_are_entry_seqs` has this page too, but
     // its walk also rejects it through the ref's last seq; here the page is
     // parsed alone. Seqs top - 2 ..= top: seq_base, seq_max and the deltas
     // are all consistent.
@@ -1576,7 +1574,7 @@ fn seq_max_above_max_seq_at_page_level() {
 
 #[test]
 fn same_key_on_entry_0_must_equal_cont_prev() {
-    // P21. Entry 0's SAME_KEY bit and the header's CONT_PREV, each set
+    // Entry 0's SAME_KEY bit and the header's CONT_PREV, each set
     // without the other.
     let ctx = one_page_ctx();
     let es = [oe(b"alpha", 7), oe(b"bravo", 8)];
@@ -1596,7 +1594,7 @@ fn same_key_on_entry_0_must_equal_cont_prev() {
 
 #[test]
 fn equal_key_and_seq_twice_in_a_page() {
-    // P22: internal order needs a strictly falling seq within a key.
+    // Internal order needs a strictly falling seq within a key.
     let ctx = one_page_ctx();
     let mut es = [oe(b"alpha", 7), oe(b"alpha", 6)];
     es[1].same_key = true;
@@ -1609,7 +1607,7 @@ fn equal_key_and_seq_twice_in_a_page() {
 
 #[test]
 fn same_key_on_a_different_key() {
-    // P23: SAME_KEY on an entry whose key is greater than the previous one.
+    // SAME_KEY on an entry whose key is greater than the previous one.
     let ctx = one_page_ctx();
     let mut es = [oe(b"alpha", 7), oe(b"bravo", 6)];
     parse_bounded(&encode_entries(&es, false, 0), 0, &ctx, "control").expect("control");
@@ -1634,7 +1632,7 @@ fn vend_case(base: &Case, at: usize, v: u16, what: &str) {
 
 #[test]
 fn large_slot_past_the_value_heap() {
-    // P24 (vend ≤ vheap_len) panics slicing the reference. t_large: vend =
+    // Without a vend ≤ vheap_len check, slicing the reference panics. t_large: vend =
     // [10, 26], vheap_len 26; [11, 27] gives "a" an 11-byte inline value and
     // "b" a 16-byte slot that ends one byte past the value heap.
     let base = t_large();
@@ -1654,7 +1652,7 @@ fn large_slot_past_the_value_heap() {
 
 #[test]
 fn tombstone_with_a_one_byte_slot() {
-    // P29. "a" inline "xyz", "b" a tombstone: vend = [3, 3] becomes [2, 3].
+    // "a" inline "xyz", "b" a tombstone: vend = [3, 3] becomes [2, 3].
     let mut m = Model::default();
     m.put(b"a", 5, Kind::Value, b"xyz");
     m.put(b"b", 6, Kind::Tombstone, &[]);
@@ -1665,7 +1663,7 @@ fn tombstone_with_a_one_byte_slot() {
 
 #[test]
 fn run_value_with_a_one_byte_slot() {
-    // P30. "a" inline 100 B, "b" a 1,500 B RunValue: vend = [100, 100]
+    // "a" inline 100 B, "b" a 1,500 B RunValue: vend = [100, 100]
     // becomes [99, 100].
     let mut rng = SimRng::new(9);
     let mut m = Model::default();
@@ -1678,7 +1676,7 @@ fn run_value_with_a_one_byte_slot() {
 
 #[test]
 fn large_slot_of_17_bytes() {
-    // P32 (a large slot is exactly 16 bytes). "a" large, "b" inline 10 B:
+    // A large slot is exactly 16 bytes. "a" large, "b" inline 10 B:
     // vend = [16, 26] becomes [17, 26]; the slot's first 16 bytes are still
     // the real reference.
     let mut rng = SimRng::new(3);
@@ -1694,7 +1692,7 @@ fn large_slot_of_17_bytes() {
 
 #[test]
 fn run_pages_one_more_than_ceil_on_a_group_that_is_not_last() {
-    // P48. In `run_pages_out_of_range_or_disagreeing_with_rend` the group
+    // In `run_pages_out_of_range_or_disagreeing_with_rend` the group
     // is the region's last, so the group-position rule rejects run_pages =
     // 3 first. Here the context has room for a third run page.
     let base = t_mix();
@@ -1746,7 +1744,7 @@ fn large_len_case(len: u32, what: &str) -> (Result<(), Error>, Result<(), Error>
 
 #[test]
 fn large_len_65536_is_rejected_by_the_parser() {
-    // P49. `large_reference_fields` has this case through the walk, where
+    // `large_reference_fields` has this case through the walk, where
     // read_large's `check` also rejects it; the parser must reject it
     // itself (the extent of a 65,536-byte value would fit the region).
     let (parsed, read) = large_len_case(65_537, "len 65,537");
@@ -1760,7 +1758,7 @@ fn large_len_65536_is_rejected_by_the_parser() {
 
 #[test]
 fn large_extent_one_page_past_the_region() {
-    // P50 (the extent bound) panics in read_large. len = 65,537 + 4,096: a
+    // Without the extent bound, read_large panics. len = 65,537 + 4,096: a
     // directory page, 16 pages of segment 0, 2 of segment 1 = 19 pages in a
     // large region of 18.
     let (parsed, _) = large_len_case(65_537 + 4096, "extent of 19 pages");
@@ -1779,7 +1777,7 @@ fn two_pages(p0: &[OEntry], p1: &[OEntry]) -> (KeyPage, KeyPage) {
 
 #[test]
 fn check_after_rejects_a_rising_seq_of_one_key_across_pages() {
-    // P52. Page 0 ends with (k, 7) and CONT_NEXT; page 1 starts with (k, 8)
+    // Page 0 ends with (k, 7) and CONT_NEXT; page 1 starts with (k, 8)
     // and CONT_PREV. Each page is consistent alone.
     let p0 = [oe(b"a", 9), oe(b"k", 7)];
     let mut p1 = [oe(b"k", 6), oe(b"z", 1)];
@@ -1796,7 +1794,7 @@ fn check_after_rejects_a_rising_seq_of_one_key_across_pages() {
 
 #[test]
 fn check_after_rejects_cont_prev_joining_different_keys() {
-    // P67. Page 0 ends with k and CONT_NEXT; page 1 starts with m, SAME_KEY
+    // Page 0 ends with k and CONT_NEXT; page 1 starts with m, SAME_KEY
     // and CONT_PREV agreeing: in order, but the continuation joins two keys.
     let p0 = [oe(b"a", 9), oe(b"k", 7)];
     let mut p1 = [oe(b"m", 8), oe(b"z", 1)];
@@ -1807,7 +1805,7 @@ fn check_after_rejects_cont_prev_joining_different_keys() {
 
 #[test]
 fn check_first_rejects_cont_prev_on_a_consistent_page() {
-    // P65. `key_page_trailer` sets CONT_PREV alone, which the parser rejects
+    // `key_page_trailer` sets CONT_PREV alone, which the parser rejects
     // first (entry 0's SAME_KEY disagrees). Here entry 0 has SAME_KEY, so
     // the page parses and only key page 0's rule rejects it.
     let ctx = one_page_ctx();

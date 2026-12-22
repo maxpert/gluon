@@ -1,30 +1,28 @@
-//! Slice 040 (G3c), acceptance 5: the memory budget on table v2.
+//! The memory budget on table v2.
 //!
 //! - **Resident bytes are charged.** With every table loaded and nothing
 //!   running (`Background::Inline`, between calls), the metadata share's
 //!   live bytes are at least the sum of every live table's
 //!   `Table2::resident_bytes()` (the table opened on its own, outside the
 //!   engine) and at most [`TABLE_SLACK`] plus the footer's two keys more
-//!   per table, for what the slice leaves open (the table and handle
-//!   structs, the footer). Checked after flushes, after a compaction that
-//!   removes tables, after a reopen, and with no table (0).
+//!   per table, for the rest (the table and handle structs, the footer).
+//!   Checked after flushes, after a compaction that removes tables, after a
+//!   reopen, and with no table (0).
 //! - **A builder's charge is visible and released.** A flush, and a
 //!   compaction, of tables holding 70,000-byte values run on a second
 //!   thread through an `Fs` that stops every append to a table file until
 //!   the test thread has sampled `Db::memory_usage()`. Some sampled
-//!   `background.live` is above 0; after the call returns, it is 0. (Until
-//!   slice MEM-2 the largest had to cover the new table's large region,
-//!   which the builder held in RAM; `tests/mem2_*.rs` now require that it
-//!   does not.)
+//!   `background.live` is above 0; after the call returns, it is 0.
+//!   (`tests/mem2_*.rs` check that the builder does not hold the large region
+//!   in RAM.)
 //! - **Ledger invariants**, at every sample and every quiet point: each
 //!   share's live bytes within its limit (metadata may pass only with
 //!   `over` set), the block cache's live bytes equal `cache_usage()`, and
 //!   the limits of the five shares (memtables, block cache, background,
-//!   decoder pool, metadata) sum to the budget. The decoder pool (slice
-//!   CC, C7) is a share of its own, taken from the metadata share's
-//!   remainder at every open, codec or not.
+//!   decoder pool, metadata) sum to the budget. The decoder pool is a share of
+//!   its own, taken from the metadata share's remainder at every open, codec or
+//!   not.
 //!
-//! Before 040 every test fails at the v2 check (`assert_store_v2`).
 
 mod g3c_util;
 
@@ -105,7 +103,7 @@ fn check_ledger(u: &MemoryUsage, db: &Db, quiet: bool, ctx: &str) {
 }
 
 /// The I/O controller's state, charged to metadata at open while
-/// `adaptive_io` is on (slice 046, ruling 9).
+/// `adaptive_io` is on.
 fn control_charge(o: &Options) -> u64 {
     if o.adaptive_io {
         CONTROL_CHARGE as u64
@@ -114,7 +112,7 @@ fn control_charge(o: &Options) -> u64 {
     }
 }
 
-/// Slice 058: the page cache's packed staging slots (`StagingSlots`,
+/// The page cache's packed staging slots (`StagingSlots`,
 /// `SLOTS` x `SLOT_BYTES`), charged to metadata at open while the cache
 /// has a frame arena: `block_cache_bytes > 0` and `wire_frames`.
 fn staging_charge(o: &Options) -> u64 {
@@ -178,11 +176,11 @@ fn every_open_tables_resident_bytes_are_charged() {
 }
 
 /// With `adaptive_io` on, metadata also holds the controller's state
-/// (`CONTROL_CHARGE`, slice 046 ruling 9); with it off, only tables.
+/// (`CONTROL_CHARGE`); with it off, only tables.
 fn charged_with(adaptive: bool) {
     let mut o = opts();
     o.adaptive_io = adaptive;
-    // Slice 058: plus the page cache's staging slots.
+    // Plus the page cache's staging slots.
     let control = control_charge(&o) + staging_charge(&o);
     let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
     let mut m = Model::new();

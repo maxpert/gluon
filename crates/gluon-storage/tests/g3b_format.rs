@@ -1,9 +1,8 @@
-//! Slice 039 (G3b): the
-//! bytes of manifest tags 6 `Identity` and 7 `AddTable2` (design 03 §11.1),
-//! through `manifest::ManifestWriter` and `manifest::recover`.
+//! The bytes of the manifest's `Identity` (tag 6) and `AddTable2` (tag 7)
+//! edits, through `manifest::ManifestWriter` and `manifest::recover`.
 //!
 //! - Golden: a fixed snapshot and edits, written with a fixed nonce, equal
-//!   the spec encoding (`tests/g3b_util`) byte for byte, and the file's
+//!   the independent encoder's (`tests/g3b_util`) byte for byte, and the file's
 //!   XXH3 is pinned.
 //! - Round trips: the identity and every table's nonce, uuid, shard and
 //!   page count, at their extremes; keys of `FF` bytes and of the maximum
@@ -17,7 +16,7 @@
 //!   every truncation and byte flip of a tag 6/7 manifest, are an `Err`
 //!   (or a torn tail), never a panic.
 //!
-//! Decisions the spec left open, made here (see the red report):
+//! Also checked:
 //! - `size` is recorded as `ceil(size / 4096)` pages and recovered as
 //!   `pages * 4096`; a size above `u32::MAX` pages is `InvalidArgument`.
 //! - `store_uuid` is two draws: the first in bytes 0..8, the second in
@@ -102,7 +101,7 @@ fn golden_edits() -> Vec<Vec<Tag>> {
     ]
 }
 
-/// The snapshot as the spec encodes it: `Identity`, `LogNumber`,
+/// The snapshot as the test encoder writes it: `Identity`, `LogNumber`,
 /// `NextFile`, `LastSeq`, then `AddTable2` by `(level, number)`.
 fn snapshot_tags(v: &VersionState) -> Vec<Tag> {
     let mut t = vec![
@@ -153,9 +152,9 @@ fn metas(v: &VersionState) -> Vec<(usize, TableMeta)> {
 // ---------------------------------------------------------------------------
 // Golden bytes
 
-/// Pins the spec encoding of the golden data itself (passes before the
-/// implementation exists): tag 6 is 33 bytes, tag 7's fixed part is in the
-/// order of design 03 §11.1, and the fingerprints are stable.
+/// Pins the encoding of the golden data itself (without the engine's writer):
+/// tag 6 is 33 bytes, tag 7's fixed part is in the order FORMAT.md section 3.3
+/// gives, and the fingerprints are stable.
 #[test]
 fn spec_encoding_of_tags_6_and_7() {
     let id = golden_identity();
@@ -197,11 +196,11 @@ fn spec_encoding_of_tags_6_and_7() {
     assert_eq!(
         fingerprints,
         [GOLDEN_FILE_XXH3, GOLDEN_SNAPSHOT_XXH3],
-        "spec encoding fingerprints (file, snapshot payload) changed: {fingerprints:#018x?}"
+        "encoding fingerprints (file, snapshot payload) changed: {fingerprints:#018x?}"
     );
 }
 
-/// The writer's bytes with the nonce fixed: the spec encoding exactly
+/// The writer's bytes with the nonce fixed: the test encoder's exactly
 /// (Identity first in record 0, tables as tag 7), and the pinned XXH3.
 #[test]
 fn writer_golden_bytes() {
@@ -225,12 +224,12 @@ fn writer_golden_bytes() {
     let want = manifest_with_nonce(GOLDEN_NUMBER, GOLDEN_NONCE, &edits);
     assert!(
         file == want.bytes,
-        "the writer's file differs from the spec encoding of the golden data"
+        "the writer's file differs from the test encoding of the golden data"
     );
     assert_eq!(xxh3(&file, 0), GOLDEN_FILE_XXH3, "golden file fingerprint");
 }
 
-/// The spec-built golden manifest recovers to its identity and tables.
+/// The golden manifest built by the test encoder recovers to its identity and tables.
 #[test]
 fn reader_reads_the_golden_manifest() {
     let mut edits = vec![snapshot_tags(&golden_snapshot())];
@@ -330,7 +329,7 @@ fn tag_7_fields_round_trip() {
 }
 
 /// Sizes go to whole pages: a multiple of 4096 round trips exactly, a size
-/// inside a page rounds up (decision: `ceil`), and a size above `u32::MAX`
+/// inside a page rounds up (`ceil`), and a size above `u32::MAX`
 /// pages is `InvalidArgument`, in `create` and in `append`, with nothing
 /// written.
 #[test]
@@ -559,11 +558,11 @@ fn recover_no_panic(
 }
 
 /// The first tag byte of `payload` that no format version has used (above
-/// 8, or 0), if the spec decoder reaches one before any other fault.
+/// 8, or 0), if the test decoder reaches one before any other fault.
 fn unknown_tag(payload: &[u8]) -> Option<u64> {
     let e = decode_payload(payload).err()?;
     let tag: u64 = e.strip_prefix("unknown tag ")?.parse().unwrap();
-    assert_ne!(tag, 8, "fixture: the spec decoder does not know tag 8");
+    assert_ne!(tag, 8, "fixture: the test decoder does not know tag 8");
     Some(tag)
 }
 
@@ -571,8 +570,8 @@ fn unknown_tag(payload: &[u8]) -> Option<u64> {
 /// snapshot's first tag and in a later record, mid-file and final. The cut
 /// tag takes its missing bytes from the tags after it, and what is left of
 /// those parses as further tags. Where that reaches a tag no version has
-/// used, the record reads as a newer build's (`UnsupportedVersion`, slice
-/// FMT-A); every other cut is `Corruption`.
+/// used, the record reads as a newer build's (`UnsupportedVersion`); every
+/// other cut is `Corruption`.
 #[test]
 fn truncated_tags_6_and_7_are_corruption() {
     let ident = ident_bytes(&IDENT, 0);
@@ -665,9 +664,9 @@ fn malformed_tag_7_keys_are_corruption() {
     }
 }
 
-/// A spec-built manifest with tags 6 and 7, truncated at every offset and
-/// with every byte flipped: recovery returns (no panic); before the final
-/// record the result is `Corruption`, and it is never a version with
+/// A manifest built by the test encoder with tags 6 and 7, truncated at every
+/// offset and with every byte flipped: recovery returns (no panic); before the
+/// final record the result is `Corruption`, and it is never a version with
 /// another identity.
 #[test]
 fn every_cut_and_flip_of_a_tag_6_7_manifest_is_handled() {
@@ -708,15 +707,15 @@ fn recovery_of_a_hostile_manifest_writes_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 049a §4.6: tag 8 (`AddTable3`, design 05 §2.4) golden bytes.
+// Golden bytes of tag 8 (`AddTable3`).
 // ---------------------------------------------------------------------------
 
 /// The tag 8 golden manifest's number.
 const GOLDEN_TAG8_NUMBER: u64 = 0x51;
 /// XXH3-64 (seed 0) of the tag 8 golden manifest file: the golden snapshot,
-/// then one edit with a tag 7 record and tag 8 records with `bound_flags`
-/// 0, 1 (entry-free) and 2. Pinned at the red commit from the spec encoder
-/// (`tag8_spec_encoding` checks it without the writer).
+/// then one edit with a tag 7 record and tag 8 records with `bound_flags` 0, 1
+/// (entry-free) and 2. Computed from the test encoder (`tag8_spec_encoding`
+/// checks it without the writer).
 const GOLDEN_TAG8_FILE_XXH3: u64 = 0xa6f7_7f99_1b36_ed75;
 
 /// The tag 8 golden edit's tables, in edit order, with their levels: a
@@ -772,7 +771,7 @@ fn tag8_golden_tables() -> Vec<(u8, TableMeta)> {
     vec![(0, t40), (1, t41), (0, t42), (2, t43)]
 }
 
-/// The tag 8 golden edit as the spec encodes it.
+/// The tag 8 golden edit as the test encoder writes it.
 fn tag8_golden_edit() -> Vec<Tag> {
     let mut e: Vec<Tag> = tag8_golden_tables()
         .into_iter()
@@ -783,13 +782,13 @@ fn tag8_golden_edit() -> Vec<Tag> {
     e
 }
 
-/// The tag 8 golden manifest, from the spec encoder.
+/// The tag 8 golden manifest, from the test encoder.
 fn tag8_golden_spec() -> Vec<u8> {
     let edits = vec![snapshot_tags(&golden_snapshot()), tag8_golden_edit()];
     manifest_with_nonce(GOLDEN_TAG8_NUMBER, GOLDEN_NONCE, &edits).bytes
 }
 
-/// Pins the spec encoding of the tag 8 golden data (no writer involved):
+/// Pins the encoding of the tag 8 golden data (no writer involved):
 /// tag 8's layout field by field, tag 7 for the table without `rd`
 /// (byte-identical to `payload`'s tag 7), and the file's XXH3.
 #[test]
@@ -821,10 +820,9 @@ fn tag8_spec_encoding() {
     );
 }
 
-/// Slice 049a §4.6 (`tag8_golden_bytes`): the writer, with the nonce
-/// fixed, writes the golden snapshot and the tag 8 edit byte-equal to the
-/// spec encoding, whose XXH3 is pinned; `recover` returns every record
-/// equal, `rd` included.
+/// The writer, with the nonce fixed, writes the golden snapshot and the tag 8
+/// edit byte-equal to the test encoder, whose XXH3 is pinned; `recover` returns
+/// every record equal, `rd` included.
 #[test]
 fn tag8_golden_bytes() {
     let fs = new_fs();
@@ -844,7 +842,7 @@ fn tag8_golden_bytes() {
         .unwrap();
     assert!(
         file == tag8_golden_spec(),
-        "the writer's file differs from the spec encoding of the tag 8 golden data"
+        "the writer's file differs from the test encoding of the tag 8 golden data"
     );
     assert_eq!(
         xxh3(&file, 0),

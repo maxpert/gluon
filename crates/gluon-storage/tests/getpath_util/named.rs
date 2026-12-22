@@ -1,5 +1,5 @@
-//! Slice 047: tests named by the canaries (`tests/getpath_canary.rs`) and
-//! run by the acceptance files. Each panics on failure.
+//! Tests named by the canaries (`tests/getpath_canary.rs`) and run by the
+//! `getpath_*` test files. Each panics on failure.
 //!
 //! | Canary | Named tests |
 //! |---|---|
@@ -148,9 +148,9 @@ fn check_at(db: &Db, m: &Versions, snap: &Snapshot, seq: Seq, k: &[u8], ctx: &st
 fn check_db(db: &Db, m: &Versions, snaps: &[(Snapshot, Seq)], absent: &[Vec<u8>], ctx: &str) {
     let latest = m.latest();
     // First the keys with several versions at every snapshot, oldest
-    // first (ruling Q3): the first read of their key pages is a snapshot
+    // first: the first read of their key pages is a snapshot
     // read, which the full check serves (later reads of the same bytes
-    // take V's identity path, or the cache).
+    // take the identity check, or the cache).
     for (snap, seq) in snaps {
         for (k, vs) in m.0.iter() {
             if vs.len() >= 2 {
@@ -229,21 +229,20 @@ fn diff_opts(cache: u64) -> Options {
     o
 }
 
-/// The cache sizes acceptance 1 names: off, 8 pages, on (8 MiB).
+/// The cache sizes the tests run at: off, 8 pages, on (8 MiB).
 pub const CACHES: [(&str, u64); 3] = [
     ("cache off", 0),
     ("cache of 8 pages", 8 * PAGE_COST),
     ("cache on", 8 << 20),
 ];
 
-/// **Acceptance 1 (engine).** For each cache size of [`CACHES`]: a store
-/// written from seed `seed` (keys of [`db_keys`], several versions of some,
-/// tombstones, inline, run and large values) is read against a model with
-/// an empty memtable (everything flushed), a full one (writes not
-/// flushed), and sealed ones (`Manual`: sealed, not yet flushed), at the
-/// latest seq and at snapshots taken between writes (every seq of the hot
-/// keys' versions); absent keys between, before and after; `multi_get`
-/// and a full scan.
+/// For each cache size of [`CACHES`]: a store written from seed `seed` (keys of
+/// [`db_keys`], several versions of some, tombstones, inline, run and large
+/// values) is read against a model with an empty memtable (everything flushed),
+/// a full one (writes not flushed), and sealed ones (`Manual`: sealed, not yet
+/// flushed), at the latest seq and at snapshots taken between writes (every seq
+/// of the hot keys' versions); absent keys between, before and after;
+/// `multi_get` and a full scan.
 pub fn db_matches_the_model(seed: u64) {
     for (cname, cache) in CACHES {
         let ctx = format!("seed {seed}, {cname}");
@@ -346,10 +345,10 @@ pub fn race_value(i: u64) -> Vec<u8> {
     value(&race_key(i), i, 24 + (i % 40) as usize)
 }
 
-/// **M, acceptance 5.** One writer puts `puts` new keys, with a memtable
-/// switch (`flush`, `Inline`) every 100 puts, so every 100th put lands in
-/// an empty memtable; after each put it reads its key back (a get started
-/// after the put's acknowledgement). Eight readers run meanwhile:
+/// One writer puts `puts` new keys, with a memtable switch (`flush`, `Inline`)
+/// every 100 puts, so every 100th put lands in an empty memtable; after each
+/// put it reads its key back (a get started after the put's acknowledgement).
+/// Eight readers run meanwhile:
 ///
 /// - each `get` of a key acknowledged before it started sees it;
 /// - each snapshot sees exactly the keys whose seqs it covers: with seq
@@ -508,14 +507,13 @@ pub fn a_key_inserted_twice_is_charged_once() {
     }
 }
 
-/// **C (engine).** Eight threads `get` keys of 24 key pages of an
-/// inline store through a cache of 8 pages, in lockstep rounds: in even
-/// rounds all eight `get` the same key at once (so they miss, read and
-/// admit the same page together), in odd rounds each its own. After each
-/// round, with every thread waiting at a barrier (the cache quiescent),
-/// the charge is exactly the resident pages' (`g4_util::assert_charge`):
-/// a duplicate admitted by a racing miss is caught before eviction heals
-/// it (ruling Q4). Every answer is right. Failures are recorded and
+/// Eight threads `get` keys of 24 key pages of an inline store through a cache
+/// of 8 pages, in lockstep rounds: in even rounds all eight `get` the same key
+/// at once (so they miss, read and admit the same page together), in odd rounds
+/// each its own. After each round, with every thread waiting at a barrier (the
+/// cache quiescent), the charge is exactly the resident pages'
+/// (`g4_util::assert_charge`): a duplicate admitted by a racing miss is caught
+/// before eviction heals it. Every answer is right. Failures are recorded and
 /// reported after the threads finish, so none waits on a barrier forever.
 pub fn concurrent_cold_gets_keep_the_charge_exact() {
     const ROUNDS: u64 = 600;
@@ -623,11 +621,11 @@ pub fn v_store() -> PathStore {
     PathStore::build("getpath inline", &inline_spec(1_500), 0x0047_5107)
 }
 
-/// **V canary `VerifiedRecordedAtK1`.** Each checksum-valid forgery
+/// **Canary `VerifiedRecordedAtK1`.** Each checksum-valid forgery
 /// ([`FORGES`]) and a resealed tag flip, in place before the store reads
 /// the page, with the cache off: three `get`s of a key on it are each
 /// `Corruption` (the first read must not record the page as verified at
-/// K1), a good key on another page reads right, and the bad page still
+/// the checksum), a good key on another page reads right, and the bad page still
 /// fails.
 pub fn forged_pages_fail_every_time() {
     let s = v_store();
@@ -648,10 +646,10 @@ pub fn forged_pages_fail_every_time() {
     }
 }
 
-/// **V canary `VerifiedTrustsTrailer`.** After a good read of a key page
+/// **Canary `VerifiedTrustsTrailer`.** After a good read of a key page
 /// (cache off), one bit of it flips on disk, unresealed, in the value
 /// heap, the key heap, a tag, the header and the checksum: each `get` of
-/// a key on it is `Corruption` (K1 runs on every read), twice; with the
+/// a key on it is `Corruption` (the checksum runs on every read), twice; with the
 /// bytes restored, the key reads right again.
 pub fn a_flip_after_a_good_read_is_corruption() {
     let s = v_store();

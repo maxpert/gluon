@@ -1,14 +1,12 @@
-//! Slice 032, tests the implementer added beside the red tests: decisions
-//! the spec left open, pinned.
+//! Edge cases of a full disk: which errors count as out of space, and what each
+//! one does to `RESERVE`.
 //!
-//! - Only a `StorageFull` from a create, an append, a hand-over (ruling 2),
-//!   a rename or a directory creation (review round 1, finding 4) is "out
-//!   of space": one from an fsync, a read, a file open or a list is not
-//!   retried, and `RESERVE` stays.
-//! - Review round 1, finding 5: a `StorageFull` from the fsync of a new or
-//!   grown `RESERVE` leaves it missing (removed, its directory synced) and
-//!   the open succeeds; any other fsync error of it fails the open, as does
-//!   a failure to remove it.
+//! - Only a `StorageFull` from a create, an append, a hand-over, a rename or a
+//!   directory creation is "out of space": one from an fsync, a read, a file
+//!   open or a list is not retried, and `RESERVE` stays.
+//! - A `StorageFull` from the fsync of a new or grown `RESERVE` leaves it
+//!   missing (removed, its directory synced) and the open succeeds; any other
+//!   fsync error of it fails the open, as does a failure to remove it.
 //! - A read-only open lists the files a read-write open would delete or
 //!   move to `lost/` in `RecoveryReport::unreferenced`, and leaves them.
 //! - A read-only open in `Background::Threads` mode starts no worker and
@@ -38,10 +36,10 @@ fn store_with_reserve(o: &Options) -> (SimFs, Model) {
     (fs, m)
 }
 
-/// A `StorageFull` that is not out of space (a read's, a file open's, a
-/// list's, a directory fsync's) fails the open with `NoSpace`; it does not
-/// release the reserve. (Review round 1, finding 4: a rename's is out of
-/// space, see `storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns`.)
+/// A `StorageFull` that is not out of space (a read's, a file open's, a list's,
+/// a directory fsync's) fails the open with `NoSpace`; it does not release the
+/// reserve. (A rename's is out of space, see
+/// `storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns`.)
 #[test]
 fn storage_full_from_a_read_an_open_a_list_or_a_sync_dir_is_not_retried() {
     let o = opts(R);
@@ -90,12 +88,12 @@ fn store_with_reserve_and_stray(o: &Options) -> (SimFs, Model) {
     (fs, m)
 }
 
-/// Review round 1, finding 4: a `StorageFull` from a rename or a directory
-/// creation in a read-write open is out of space, as one from a create, an
-/// append or a hand-over is: the open releases `RESERVE`, reruns once,
-/// succeeds and reports `reserve_released`. Each rename the open makes
-/// (the seal's onto the tail, the manifest's onto `CURRENT`, the stray's
-/// into `lost/`) and its creation of `lost/` are failed in turn.
+/// A `StorageFull` from a rename or a directory creation in a read-write open
+/// is out of space, as one from a create, an append or a hand-over is: the open
+/// releases `RESERVE`, reruns once, succeeds and reports `reserve_released`.
+/// Each rename the open makes (the seal's onto the tail, the manifest's onto
+/// `CURRENT`, the stray's into `lost/`) and its creation of `lost/` are failed
+/// in turn.
 #[test]
 fn storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns() {
     type Pred = fn(&Path) -> bool;
@@ -150,10 +148,10 @@ fn storage_full_from_a_rename_or_a_create_dir_in_open_releases_and_reruns() {
     });
 }
 
-/// Review round 1, ruling 3: a `StorageFull` from a
-/// `create_dir` in step 1 of the open (the store directory or `wal/`,
-/// before the store lock) is not retried. The open fails with `NoSpace`,
-/// and `RESERVE` is never touched: no call names it, and it is still whole.
+/// A `StorageFull` from a `create_dir` in step 1 of the open (the store
+/// directory or `wal/`, before the store lock) is not retried. The open fails
+/// with `NoSpace`, and `RESERVE` is never touched: no call names it, and it is
+/// still whole.
 #[test]
 fn storage_full_from_a_create_dir_before_the_lock_is_not_retried() {
     let o = opts(R);
@@ -348,11 +346,9 @@ fn a_worker_flush_out_of_space_makes_close_return_no_space() {
     );
 }
 
-/// Slice 030's rule that a fault anywhere in an open fails it, for the
-/// files already in `lost/`: an error opening one while the open looks
-/// for a duplicate of a table it moves there (F6) fails the open; it is
-/// not taken for "no match" (found by the `all,full` crash harness, seed
-/// 262).
+/// A fault anywhere in an open fails it, also for the files already in `lost/`:
+/// an error opening one while the open looks for a duplicate of a table it
+/// moves there fails the open; it is not taken for "no match".
 #[test]
 fn an_error_opening_a_file_in_lost_fails_the_open() {
     let o = opts(0);
@@ -421,7 +417,7 @@ fn a_fault_in_the_cleanup_of_a_failed_attempt_fails_the_open() {
     assert!(r.is_err(), "the open swallowed the cleanup's fault");
     drop(r);
     fs.clear_faults();
-    // Slice 030: after a failed fsync, only a power loss.
+    // After a failed fsync, only a power loss.
     let img = fs.crash(
         gluon_storage::fs::CrashKind::PowerLoss,
         &mut gluon_storage::fs::SimRng::new(7),
@@ -432,7 +428,7 @@ fn a_fault_in_the_cleanup_of_a_failed_attempt_fails_the_open() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 1, finding 5: a StorageFull fsync of a new or grown RESERVE
+// A StorageFull fsync of a new or grown RESERVE
 
 /// A closed store with acknowledged writes and no reserve, written with
 /// `reserve_bytes = 0`; with `planted`, a durable `RESERVE` of that many
@@ -503,16 +499,15 @@ fn power_loss_then_whole(fs: &SimFs, m: &Model, seed: u64, ctx: &str) {
     );
 }
 
-/// Review round 1, finding 5: when the fsync of a new or grown reserve
-/// fails with `StorageFull` (delayed allocation, NFS), the open succeeds
-/// without it: the file whose fsync failed is removed and its directory
-/// synced after the removal, and the report says `reserve_missing`, not
-/// `reserve_released`. For a new reserve, no reserve file is left at all.
+/// When the fsync of a new or grown reserve fails with `StorageFull` (delayed
+/// allocation, NFS), the open succeeds without it: the file whose fsync failed
+/// is removed and its directory synced after the removal, and the report says
+/// `reserve_missing`, not `reserve_released`. For a new reserve, no reserve
+/// file is left at all.
 ///
-/// For a grown one (a shorter `RESERVE` was there; rulings 1
-/// and 2), the fsync that fails is `RESERVE.tmp`'s, which is removed, and
-/// the old, shorter `RESERVE` survives ([`old_reserve_held`]), after the
-/// open and after a power loss.
+/// For a grown one (a shorter `RESERVE` was there), the fsync that fails is
+/// `RESERVE.tmp`'s, which is removed, and the old, shorter `RESERVE` survives
+/// ([`old_reserve_held`]), after the open and after a power loss.
 #[test]
 fn a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing() {
     let test = "a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing";
@@ -565,7 +560,7 @@ fn a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing() {
                     assert_eq!(
                         bad,
                         reserve_tmp_path(),
-                        "{what}: growing must write and sync RESERVE.tmp (ruling 1)"
+                        "{what}: growing must write and sync RESERVE.tmp"
                     );
                     assert_eq!(
                         left,
@@ -597,8 +592,8 @@ fn a_storage_full_fsync_of_a_new_or_grown_reserve_leaves_it_missing() {
     );
 }
 
-/// Review round 1, finding 5: any other fsync error of a new or grown
-/// reserve (EIO here) still fails the open.
+/// Any other fsync error of a new or grown reserve (EIO here) still fails the
+/// open.
 #[test]
 fn an_eio_fsync_of_a_new_or_grown_reserve_fails_the_open() {
     let test = "an_eio_fsync_of_a_new_or_grown_reserve_fails_the_open";
@@ -621,14 +616,14 @@ fn an_eio_fsync_of_a_new_or_grown_reserve_fails_the_open() {
                 r.as_ref().map(|db| db.recovery_report())
             );
             drop(r);
-            // Slice 030: after a failed fsync, only a power loss.
+            // After a failed fsync, only a power loss.
             power_loss_then_whole(&fs, &m, 3, what);
         },
     );
 }
 
-/// Review round 1, finding 5: if removing the reserve whose fsync failed
-/// with `StorageFull` fails too, the open fails.
+/// If removing the reserve whose fsync failed with `StorageFull` fails too, the
+/// open fails.
 #[test]
 fn a_failed_removal_of_a_reserve_whose_fsync_ran_out_of_space_fails_the_open() {
     let (fs, m) = store_for_reserve_sync(None);

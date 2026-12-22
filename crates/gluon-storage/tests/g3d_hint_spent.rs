@@ -1,18 +1,17 @@
-//! Slice 041, review rulings L4 and L1: an engine scan source's reads once
-//! its limit's hint is spent, and the hand-over of the read state from one
-//! table of a level to the next.
+//! An engine scan source's reads once its limit's hint is spent, and the
+//! hand-over of the read state from one table of a level to the next.
 //!
 //! The rule in force ([`g3d_util::source_reads`], see `g3d_util`'s module
 //! docs): each engine scan source counts `yielded`, every entry its table
 //! iterators returned (shadowed versions and tombstones included), across
 //! a level's tables. While `left = limit - yielded > 0` every read holds at
-//! most `hint_groups(entries, key_pages, left)` groups (ruling R1,
-//! amended). **Ruling L4:** once `left` is 0 and the source still reads,
-//! the hint is spent: that read is 1 group, and the reads after it double
-//! (1, 2, 4, ...) up to 64 pages, with no hint cap. A level hands its read
-//! size, its `yielded` and the spent hint from table to table (L1).
+//! most `hint_groups(entries, key_pages, left)` groups. Once `left` is 0 and
+//! the source still reads, the hint is spent: that read is 1 group, and the
+//! reads after it double (1, 2, 4, ...) up to 64 pages, with no hint cap. A
+//! level hands its read size, its `yielded` and the spent hint from table to
+//! table.
 //!
-//! - [`a_spent_hint_reads_double_past_dead_entries`] (L4): a store whose
+//! - [`a_spent_hint_reads_double_past_dead_entries`]: a store whose
 //!   bottom level (several 512 KiB tables) holds 50,500 keys, of which
 //!   the first 50,000 are deleted by an L0 table of 50,000 tombstones.
 //!   `scan(key(0), None, 100)` on a cold cache, with an 8 MiB block cache
@@ -20,9 +19,9 @@
 //!   yielded 50,000 dead entries. Each source's reads are the rule's
 //!   exactly (the L0 table: one table; the level: across its tables), and
 //!   their count is at most `9 + ceil(pages / 64) + tables` per source.
-//!   On `4cfab7c` every read after the hint is spent holds one group
-//!   (`hint_groups(_, _, 0)` = 1): one read per group.
-//! - [`a_level_hands_yielded_and_read_size_to_the_next_table`] (L1): a
+//!   Without the restart, every read after the hint is spent would hold one
+//!   group (`hint_groups(_, _, 0)` = 1): one read per group.
+//! - [`a_level_hands_yielded_and_read_size_to_the_next_table`]: a
 //!   level of 64 KiB tables, dense (8-byte values) then sparse (400-byte
 //!   values); a scan of 300 entries that starts in the last groups of a
 //!   table spans several. The reads on every table it touches are the
@@ -239,14 +238,14 @@ fn sizes(r: &FileReads, level: &[Info]) -> String {
         .join("\n           ")
 }
 
-// ───────────────────────────── L4 ─────────────────────────────
+// ───────────────────────────── a spent hint ─────────────────────────────
 
 /// Live keys after the dead ones.
 const DEAD: u64 = 50_000;
 const KEYS: u64 = 50_500;
 const VALUE: usize = 100;
 
-/// Ruling L4: a cold `scan(key(0), None, 100)` over 50,000 dead entries in
+/// A cold `scan(key(0), None, 100)` over 50,000 dead entries in
 /// each of two sources (an L0 table of tombstones; a level of several
 /// tables of the values they shadow) reads by the spent-hint rule: 1, 2,
 /// 4, ... groups up to 64 pages once each source has yielded 100 entries,
@@ -365,7 +364,7 @@ fn a_spent_hint_reads_double_past_dead_entries() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-// ───────────────────────────── L1 ─────────────────────────────
+// ───────────────────────────── the hand-over between tables ─────────────────────────────
 
 const DENSE: u64 = 8_000;
 const SPARSE: u64 = 2_000;
@@ -377,7 +376,7 @@ fn l1_value(i: u64) -> Vec<u8> {
     value(i, if i < DENSE { DENSE_VALUE } else { SPARSE_VALUE })
 }
 
-/// Ruling L1: a level hands its `yielded` and its read size from table to
+/// A level hands its `yielded` and its read size from table to
 /// table. Cold scans of 300 entries from the last groups of a table, over
 /// a level of 64 KiB tables (dense, then sparse), read exactly the rule's
 /// reads on every table they touch, with an 8 MiB block cache and with

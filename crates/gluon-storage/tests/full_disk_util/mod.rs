@@ -1,7 +1,7 @@
-//! Shared helpers for slice 032, a
-//! full disk never leaves the store unopenable: options, the acknowledged
-//! model, the `RESERVE` checks, the zero-mutation check of a read-only open,
-//! and [`RecFs`], an `Fs` that records every mutating call.
+//! Shared helpers for the tests that a full disk never leaves the store
+//! unopenable: options, the acknowledged model, the `RESERVE` checks, the
+//! zero-mutation check of a read-only open, and [`RecFs`], an `Fs` that records
+//! every mutating call.
 //!
 //! The full-disk scenario itself ([`fill_disk`], [`shrink_filler`],
 //! [`free_disk`]) lives in `tests/audit_util`, which the crash harnesses
@@ -38,7 +38,7 @@ pub fn reserve_path() -> PathBuf {
     dir().join(RESERVE_NAME)
 }
 
-/// The spec's default size of `RESERVE`: `2 × wal_segment_bytes + 2 ×
+/// The default size of `RESERVE`: `2 × wal_segment_bytes + 2 ×
 /// memtable_bytes`.
 pub fn default_reserve(o: &Options) -> u64 {
     2 * o.wal_segment_bytes + 2 * o.memtable_bytes as u64
@@ -195,8 +195,8 @@ pub fn reserve_is_full_size(fs: &SimFs, r: u64) -> Result<(), String> {
 
 /// `RESERVE` is either absent or exactly `r` zero bytes, never partial.
 /// Strict: it does not know the report. After an open, which may keep a
-/// partial `RESERVE` it reports missing (review round 2, L2), check with
-/// [`reserve_matches_report`] instead.
+/// partial `RESERVE` it reports missing, check with [`reserve_matches_report`]
+/// instead.
 pub fn reserve_absent_or_full(fs: &SimFs, r: u64) -> Result<(), String> {
     match reserve_bytes_on(fs) {
         None => Ok(()),
@@ -204,9 +204,8 @@ pub fn reserve_absent_or_full(fs: &SimFs, r: u64) -> Result<(), String> {
     }
 }
 
-/// The open's report agrees with the file (review round 2, L2): after a
-/// successful read-write open with `reserve_bytes = r > 0`, `RESERVE` is
-/// ([`reserve_agrees`]):
+/// The open's report agrees with the file: after a successful read-write open
+/// with `reserve_bytes = r > 0`, `RESERVE` is ([`reserve_agrees`]):
 ///
 /// - exactly `r` zero bytes, and the report does not say `reserve_missing`;
 /// - absent, and the report says `reserve_missing`; or
@@ -534,9 +533,8 @@ impl Fs for RecFs {
     fn lock(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         self.sim.lock(path)
     }
-    // Review round 1, finding 6: forwarded explicitly, so that a read-only
-    // open through this wrapper never falls back to `lock`, which may
-    // create the lock file.
+    // Forwarded explicitly, so that a read-only open through this wrapper never
+    // falls back to `lock`, which may create the lock file.
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn FileLock>> {
         self.sim.lock_existing(path)
     }
@@ -549,9 +547,8 @@ impl Fs for RecFs {
 /// inner file system.
 pub type RenameHook = dyn Fn(&dyn Fs, &Path, &Path) -> io::Result<()> + Send + Sync;
 
-/// An `Fs` that forwards every call to `inner`, `lock_existing` included
-/// (review round 1, finding 6), except that `rename` goes through `hook`
-/// when there is one.
+/// An `Fs` that forwards every call to `inner`, `lock_existing` included,
+/// except that `rename` goes through `hook` when there is one.
 #[derive(Clone)]
 pub struct Fwd {
     pub inner: Arc<dyn Fs>,
@@ -617,15 +614,13 @@ impl Fs for Fwd {
     }
 }
 
-/// `dir/RESERVE.tmp`, the file an open grows `RESERVE` through (review
-/// round 1, ruling 1).
+/// `dir/RESERVE.tmp`, the file an open grows `RESERVE` through.
 pub fn reserve_tmp_path() -> PathBuf {
     dir().join(RESERVE_TMP)
 }
 
-/// Review round 1, finding 8: the old reserve's bytes are still held, that
-/// is, `RESERVE` exists, is at least `old` bytes long, and holds only
-/// zeros.
+/// The old reserve's bytes are still held, that is, `RESERVE` exists, is at
+/// least `old` bytes long, and holds only zeros.
 pub fn old_reserve_held(fs: &SimFs, old: u64) -> Result<(), String> {
     match reserve_bytes_on(fs) {
         None => Err(format!(

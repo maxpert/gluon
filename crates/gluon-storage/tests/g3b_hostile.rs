@@ -1,8 +1,7 @@
-//! Slice 039 (G3b) acceptance 1 and 3: design 03 §11.1's hostile manifests,
-//! each with valid checksums, and the refusal of an M0 manifest (no
-//! `Identity`).
+//! Hostile manifests, each with valid checksums, and the refusal of a manifest
+//! of the oldest form (no `Identity`, tables as tag 4).
 //!
-//! - Through `manifest::recover`, on manifests built by the spec encoder
+//! - Through `manifest::recover`, on manifests built by the test encoder
 //!   (`tests/g3b_util`): a second `Identity` (same uuid, in record 0 and in
 //!   a later record), a changed uuid (and shard), a misplaced `Identity`, a
 //!   missing one (tag 4 or tag 7 tables), tag 4 after an `Identity`, and a
@@ -10,21 +9,20 @@
 //!   and recovery writes nothing. Each has a valid control that recovers.
 //! - Through `Db::open`, read-write and read-only, on stores the engine
 //!   built and whose manifest is then rewritten in place (same number and
-//!   nonce, valid checksums): the same cases, and the M0 form of the store
-//!   (acceptance 3). Each open is `Corruption` naming the rule and leaves
-//!   `CURRENT`, the manifests, the tables and the WAL as they were.
+//!   nonce, valid checksums): the same cases, and the oldest form of the store.
+//!   Each open is `Corruption` naming the rule and leaves `CURRENT`, the
+//!   manifests, the tables and the WAL as they were.
 //!
 //! "Naming the rule" is checked loosely, on the lower-cased message: an
 //! `Identity` case must mention "identity" (a changed uuid: "identity" or
 //! "uuid"), tag 4 "tag 4" or "addtable", and `NextFile` "nextfile" or
-//! "next_file". The slice fixes no wording.
+//! "next_file".
 //!
-//! Decisions the spec left open (see the red report):
+//! What the cases take as given:
 //! - "A changed uuid" inside one manifest can only be a second `Identity`
 //!   with another uuid; it is tested as such, in record 0 and later.
-//! - A falling `NextFile` is tested across records only (the net-of-edit
-//!   question inside one edit is left open, as for `LastSeq`); an equal
-//!   `NextFile` is valid.
+//! - A falling `NextFile` is tested across records only, not inside one edit;
+//!   an equal `NextFile` is valid.
 //! - Tag 6's `u32` at 0x14 must be zero.
 
 mod g3b_util;
@@ -113,8 +111,8 @@ fn valid_controls_recover() {
     assert_eq!(origin(&t[&0x20].1), (nonce_of(0x20), IDENT.store_uuid, 0));
 }
 
-/// A table inherited from another store (another uuid and shard, design 03
-/// §11.1) is not hostile: it recovers with its own origin.
+/// A table inherited from another store (another uuid and
+/// shard) is not hostile: it recovers with its own origin.
 #[test]
 fn table_from_another_store_is_accepted() {
     let mut t = table(0x20, 1, 0x55);
@@ -187,7 +185,7 @@ fn missing_identity_is_corruption() {
         IDENT_WORDS,
         "no Identity, tables as tag 7",
     );
-    // The M0 form: no Identity, tables as tag 4.
+    // The oldest form: no Identity, tables as tag 4.
     let m0: Vec<Tag> = snap_without_ident()
         .into_iter()
         .map(|t| match t {
@@ -195,16 +193,16 @@ fn missing_identity_is_corruption() {
             t => t,
         })
         .collect();
-    expect_hostile(std::slice::from_ref(&m0), IDENT_WORDS, "an M0 manifest");
+    expect_hostile(std::slice::from_ref(&m0), IDENT_WORDS, "no Identity edit");
     expect_hostile(
         &[m0, vec![Tag::LogNumber(4)]],
         IDENT_WORDS,
-        "an M0 manifest with an edit",
+        "a manifest without an identity with an edit",
     );
     expect_hostile(
         &[vec![Tag::LogNumber(0), Tag::NextFile(2), Tag::LastSeq(0)]],
         IDENT_WORDS,
-        "an empty M0 snapshot",
+        "an empty snapshot without an identity",
     );
 }
 
@@ -300,11 +298,11 @@ fn expect_open_refused(hostile: impl Fn(&mut Vec<Vec<Tag>>), words: &[&str], wha
     }
 }
 
-/// Acceptance 3: an M0 manifest (no `Identity`, tables as tag 4) is
+/// A manifest of the oldest form (no `Identity`, tables as tag 4) is
 /// refused with `Corruption`, read-write and read-only.
 #[test]
 fn open_refuses_an_m0_store() {
-    expect_open_refused(|e| to_m0(e), IDENT_WORDS, "an M0 manifest");
+    expect_open_refused(|e| to_m0(e), IDENT_WORDS, "a manifest without an identity");
 }
 
 /// The engine's own store opens, read-write and read-only, and its

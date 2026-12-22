@@ -1,5 +1,5 @@
-//! Slice IL1 (design 06 revision 7, §I.2.3 rules I1–I4, §I.8): hostile ILV
-//! key pages, and the differential of both parsers on random and mutated
+//! Hostile key pages of interleaved (ILV) tables, rules I1–I4 (named as in
+//! `verify::Rule`), and the differential of both parsers on random and mutated
 //! pages.
 //!
 //! **One hostile page per clause.** Each test pairs a valid page (its
@@ -502,7 +502,7 @@ fn header_only(flags: u16, n: u16, seq_w: u8, seq_max: u64, kheap_len: u16) -> P
     b
 }
 
-/// Review round 1: an ILV page whose header puts `rend` and the head past
+/// An ILV page whose header puts `rend` and the head past
 /// the page. `FLAG_ILV | HAS_RUN`, `n` = 256, `seq_w` = 8 (`seq_max` =
 /// 2^40 over `seq_base` 0), `rend_off` = 0x100, `rhash_off` = 0x200,
 /// `run_pages` = 1, sealed: every header rule a parser checks before the
@@ -816,8 +816,7 @@ fn mutate(rng: &mut SimRng, s: &PageSpec, e: &Encoded) -> (String, PageBuf) {
 /// On a page every parser accepted, both parsers and every level agree on
 /// the entries and the ILV range, and every run value is the `rend` step
 /// read from the page's bytes: `ValueLoc::Run` is `rend[i−1]..rend[i]`
-/// (`0..rend[0]` for entry 0), without `head` (review round 1 ruling:
-/// readers add `head`).
+/// (`0..rend[0]` for entry 0), without `head`, which readers add.
 fn agree(page: &PageBuf, p: u32, cx: &TableContext, what: &str) {
     let kp = parse_key_page(page, p, cx).unwrap();
     let covered = kp.ilv().map_or(0, |r| r.covered);
@@ -869,7 +868,8 @@ fn differential_random_and_mutated_pages() {
     const PAGES: usize = 8;
     const MUTATIONS: usize = 32;
     let seeds = il1_seeds(16);
-    // Pages with many entries and `seq_w` 8 (the review round 1 shape).
+    // Pages with many entries and `seq_w` 8 (as in
+    // `ilv_head_past_the_page_is_corruption`).
     let mut long_wide = 0usize;
     for &seed in &seeds {
         let mut rng = SimRng::new(0x11_D1FF ^ seed);

@@ -1,13 +1,12 @@
-//! Slice 042, acceptance 2: the verifier as it is on `main` at `434e670`
-//! (frozen in `g42_util/reference.rs`) against the public verification
-//! path, at every SIMD level this CPU supports, on built, random and
-//! mutated pages: the same accept or reject (every rejection
-//! `Error::Corruption`, never a panic), the same layout and the same
-//! collected keys.
+//! A reference copy of the page verifier (`g42_util/reference.rs`) against the
+//! public verification path, at every SIMD level this CPU supports, on built,
+//! random and mutated pages: the same accept or reject (every rejection
+//! `Error::Corruption`, never a panic), the same layout and the same collected
+//! keys.
 //!
 //! - **Key pages** through `validate_key_page` and
 //!   `KeyPageView::parse_with_kernels` (`g42_util::judge_key`): the layout
-//!   through every accessor of the view, each entry against G1's decode
+//!   through every accessor of the view, each entry against `parse_key_page`'s decode
 //!   and the reference's collected key, `wanted_pages`, and every run page
 //!   through `verify_run_page` (`rhash`).
 //! - **Index pages** at levels 0 to 2 through `page::index::descend` at
@@ -24,11 +23,10 @@
 //! stepped, a header field stepped, and run pages flipped, swapped or
 //! padded with `rhash` matching.
 //!
-//! `gluon-storage` has no `proptest` dev-dependency (`Cargo.toml` is
-//! outside the slice), so the random corpus is seeded `SimRng`, as every
-//! other page test here. Env: `GLUON_G42_SEEDS` (default per test) or
-//! `GLUON_G42_SEED` to replay one; `GLUON_G42_PAGES` (default 60) pages and
-//! `GLUON_G42_MUTATIONS` (default 100) mutations per page per seed.
+//! The random corpus is seeded `SimRng`, as every other page test here. Env:
+//! `GLUON_G42_SEEDS` (default per test) or `GLUON_G42_SEED` to replay one;
+//! `GLUON_G42_PAGES` (default 60) pages and `GLUON_G42_MUTATIONS` (default 100)
+//! mutations per page per seed.
 
 mod g1_util;
 mod g2_util;
@@ -434,7 +432,7 @@ fn judge_level0(pages: &[PageBuf], l0: &[u32], must_open: bool, what: &dyn Fn() 
                 "{}: level {lv}: the reference rejects level 0 page {p}, open accepts",
                 what()
             ),
-            // Slice FMT-A: `UnsupportedVersion` only if an index page is a
+            // `UnsupportedVersion` only if an index page is a
             // newer build's (open may meet another fault first).
             (_, Err(e)) => assert!(
                 matches!(e, Error::Corruption(_))

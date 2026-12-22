@@ -1,7 +1,6 @@
-//! Slice 045, acceptance 4 (**tag-pass differential**) and Contents 3:
-//! the per-key pass computes its tag hashes four entries at a time,
-//! interleaved, and each tag byte stays exactly `tag(key_hash(key))`
-//! (persisted hashes stay XXH3-64).
+//! **Tag-pass differential**: the per-key pass computes its tag hashes four
+//! entries at a time, interleaved, and each tag byte stays exactly
+//! `tag(key_hash(key))` (persisted hashes stay XXH3-64).
 //!
 //! - `tag_pass_matches_tag_of_key_hash`: `page::testing::tag_pass`
 //!   against `tag(key_hash(k))` per key at every key length `0..=1,024`,
@@ -17,7 +16,7 @@
 //!   back through `get_value_gap` (a guard: the batched pass accepts the
 //!   pages the writer builds).
 //!
-//! Run it under `GLUON_SIMD=scalar` as well (the acceptance asks for both):
+//! Run it under `GLUON_SIMD=scalar` as well:
 //!
 //! ```sh
 //! GLUON_SIMD=scalar cargo test -p gluon-storage --release --test getcpu_tags

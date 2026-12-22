@@ -1,27 +1,26 @@
-//! Slice 032, review round 1: tests for the accepted findings that need a
-//! file of their own (findings 4 and 5 are in `full_disk_impl.rs`).
+//! Full-disk and failed-open cases around the commit point, `lost/`, the lock
+//! file and growing the reserve. Related cases are in `full_disk_impl.rs`.
 //!
-//! - Finding 2, the commit point: a rename onto `CURRENT` that completes and
+//! - The commit point: a rename onto `CURRENT` that completes and
 //!   still returns an error (a non-idempotent rename retried over NFS
 //!   returns ENOENT) has installed the new manifest. The failed open must
 //!   not remove the files `CURRENT` now names.
-//! - Finding 3: a damaged WAL tail that an open copied into `lost/`
-//!   (`paranoid_checks` off) keeps that copy, byte for byte, when the open
-//!   then fails before its manifest commit.
-//! - Finding 6: a read-only open through a forwarding `Fs` creates no
+//! - A damaged WAL tail that an open copied into `lost/` (`paranoid_checks`
+//!   off) keeps that copy, byte for byte, when the open then fails before its
+//!   manifest commit.
+//! - A read-only open through a forwarding `Fs` creates no
 //!   `LOCK` (`StdFs`); through a wrapper that does not override
 //!   `lock_existing`, it fails with `Unsupported`, the default's error
-//!   (ruling 5), and changes nothing.
-//! - Finding 7: an open whose first attempt set a damaged tail aside in
+//!   and changes nothing.
+//! - An open whose first attempt set a damaged tail aside in
 //!   `lost/` and then ran out of space reports that tail, after its rerun,
 //!   in `damaged_wal` and `lost_files`.
-//! - Finding 8: a `RESERVE` shorter than `reserve_bytes` is never removed
+//! - A `RESERVE` shorter than `reserve_bytes` is never removed
 //!   before the larger one is fully in place. If growing it runs out of
 //!   space, the old one's bytes are still held and the open succeeds with
-//!   `reserve_missing`. Ruling 1: growing writes
-//!   `RESERVE.tmp`, syncs it, renames it over `RESERVE`, then syncs the
-//!   directory; a leftover `RESERVE.tmp` is removed by a read-write open
-//!   and left alone by a read-only one.
+//!   `reserve_missing`. Growing writes `RESERVE.tmp`, syncs it, renames it over
+//!   `RESERVE`, then syncs the directory; a leftover `RESERVE.tmp` is removed
+//!   by a read-write open and left alone by a read-only one.
 //!
 //! Seeds: `GLUON_AUDIT_SEEDS` (default as each test says),
 //! `GLUON_AUDIT_SEED=n` replays one. A failure names its seed.
@@ -58,7 +57,7 @@ fn no_paranoid(mut o: Options) -> Options {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 2: the commit point
+// The commit point
 
 /// The manifest `CURRENT` names on `fs`: its first line, `MANIFEST-<16
 /// hex>`.
@@ -68,9 +67,9 @@ fn current_manifest(fs: &SimFs) -> String {
     String::from_utf8(line.to_vec()).unwrap()
 }
 
-/// Review round 1, finding 2: the rename onto `CURRENT` is the commit
-/// point even when it returns an error after completing. A wrapper `Fs`
-/// performs that rename, then returns ENOENT, once.
+/// The rename onto `CURRENT` is the commit point even when it returns an error
+/// after completing. A wrapper `Fs` performs that rename, then returns ENOENT,
+/// once.
 ///
 /// - The open fails.
 /// - Nothing that existed when the rename completed is removed: the
@@ -157,14 +156,14 @@ fn a_rename_onto_current_that_completes_then_fails_keeps_what_current_names() {
 }
 
 // ---------------------------------------------------------------------------
-// Findings 3 and 7: a damaged WAL tail set aside in lost/
+// A damaged WAL tail set aside in lost/
 
 /// A store written with `o` whose WAL tail holds `n` synced records (keys
 /// `k000000`...), after a power loss, with one bit flipped in the middle
 /// of record `bad`. With `paranoid_checks` off, an open recovers the
-/// records before it and first copies the tail whole into `lost/`
-/// (slice 030, F3). Returns the image, the model of the records before the
-/// damage, and the damaged tail's bytes.
+/// records before it and first copies the tail whole into `lost/`. Returns the
+/// image, the model of the records before the damage, and the damaged tail's
+/// bytes.
 fn damaged_tail(o: &Options, n: u64, bad: usize) -> (SimFs, Model, Vec<u8>) {
     let fs = SimFs::new();
     let db = open(&fs, o.clone()).unwrap();
@@ -211,13 +210,13 @@ fn lost_names(fs: &SimFs) -> Vec<String> {
     fs.list(&dir().join("lost")).unwrap_or_default()
 }
 
-/// Review round 1, finding 3: the copy of a damaged tail in `lost/`
-/// survives an open that fails after making it and before its manifest
-/// commit: with EIO creating the seal, with EIO creating the new segment
-/// (after the seal rewrote the tail, so the copy is the only record of the
-/// bytes past the damage), and out of space creating the new segment with
-/// no reserve to release. The copy holds the damaged tail's bytes exactly,
-/// after the failed open, after a power loss, and after the next open.
+/// The copy of a damaged tail in `lost/` survives an open that fails after
+/// making it and before its manifest commit: with EIO creating the seal, with
+/// EIO creating the new segment (after the seal rewrote the tail, so the copy
+/// is the only record of the bytes past the damage), and out of space creating
+/// the new segment with no reserve to release. The copy holds the damaged
+/// tail's bytes exactly, after the failed open, after a power loss, and after
+/// the next open.
 #[test]
 fn a_lost_copy_of_a_damaged_tail_survives_a_failed_open() {
     type Pred = fn(&Path) -> bool;
@@ -296,12 +295,11 @@ fn a_lost_copy_of_a_damaged_tail_survives_a_failed_open() {
     });
 }
 
-/// Review round 1, finding 7: an open whose first attempt copies a damaged
-/// tail into `lost/` and seals it, then runs out of space (creating the
-/// manifest), releases `RESERVE` and reruns. The rerun finds the tail
-/// sealed, but the final report's `damaged_wal` and `lost_files` (and
-/// `Db::lost_files`) still name the copy the first attempt set aside, as an
-/// open without the fault reports it.
+/// An open whose first attempt copies a damaged tail into `lost/` and seals it,
+/// then runs out of space (creating the manifest), releases `RESERVE` and
+/// reruns. The rerun finds the tail sealed, but the final report's
+/// `damaged_wal` and `lost_files` (and `Db::lost_files`) still name the copy
+/// the first attempt set aside, as an open without the fault reports it.
 #[test]
 fn a_rerun_reports_the_damaged_tail_the_first_attempt_set_aside() {
     let (fs, m, damaged) = damaged_tail(&opts(R), 6, 2);
@@ -377,7 +375,7 @@ fn a_rerun_reports_the_damaged_tail_the_first_attempt_set_aside() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 8: a RESERVE of the wrong size
+// A RESERVE of the wrong size
 
 /// The short reserve's size.
 const OLD: u64 = R / 2;
@@ -414,14 +412,13 @@ fn no_stray_reserve_files(fs: &SimFs) -> Result<(), String> {
     }
 }
 
-/// Review round 1, finding 8 (growing, out of space): a `RESERVE` of `OLD`
-/// bytes, an open with `reserve_bytes = R`, and only `SLACK` bytes free:
-/// enough for the open's own writes, not for growing the reserve. The open
-/// succeeds with `reserve_missing` (not `reserve_released`), and the old
-/// reserve's bytes are still held ([`old_reserve_held`]: `RESERVE` is at
-/// least `OLD` zero bytes), in the running image and after a power loss;
-/// no partial file is left beside it. Once space is freed, the next open
-/// makes it exactly `R`.
+/// Growing, out of space: a `RESERVE` of `OLD` bytes, an open with
+/// `reserve_bytes = R`, and only `SLACK` bytes free: enough for the open's own
+/// writes, not for growing the reserve. The open succeeds with
+/// `reserve_missing` (not `reserve_released`), and the old reserve's bytes are
+/// still held ([`old_reserve_held`]: `RESERVE` is at least `OLD` zero bytes),
+/// in the running image and after a power loss; no partial file is left beside
+/// it. Once space is freed, the next open makes it exactly `R`.
 #[test]
 fn growing_a_short_reserve_out_of_space_keeps_the_old_one() {
     let (fs, m) = store_with_short_reserve();
@@ -453,7 +450,7 @@ fn growing_a_short_reserve_out_of_space_keeps_the_old_one() {
     );
     check_acked(&db, &m, None).unwrap();
     old_reserve_held(&fs, OLD).unwrap_or_else(|e| panic!("after the open: {e}"));
-    // Ruling 1: it grew through RESERVE.tmp, which it removed, then synced
+    // It grew through RESERVE.tmp, which it removed, then synced
     // the directory; RESERVE itself was never removed.
     let log = rec.take();
     let (tmp, res) = (reserve_tmp_path(), reserve_path());
@@ -495,12 +492,11 @@ fn growing_a_short_reserve_out_of_space_keeps_the_old_one() {
     check_acked(&db, &m, None).unwrap();
 }
 
-/// Review round 1, finding 8 (growing, crash sweep): with space to spare,
-/// power is cut at every mutating op of the open that grows a `RESERVE` of
-/// `OLD` bytes to `R`, and each cut is ended in each crash kind. At every
-/// cut the old reserve's bytes are still held ([`old_reserve_held`]); the
-/// next open succeeds, holds every acknowledged write and leaves `RESERVE`
-/// exactly `R` with nothing beside it.
+/// Growing, crash sweep: with space to spare, power is cut at every mutating op
+/// of the open that grows a `RESERVE` of `OLD` bytes to `R`, and each cut is
+/// ended in each crash kind. At every cut the old reserve's bytes are still
+/// held ([`old_reserve_held`]); the next open succeeds, holds every
+/// acknowledged write and leaves `RESERVE` exactly `R` with nothing beside it.
 #[test]
 fn growing_a_short_reserve_never_removes_it_first() {
     let (fs, m) = store_with_short_reserve();
@@ -533,11 +529,10 @@ fn growing_a_short_reserve_never_removes_it_first() {
     );
 }
 
-/// Review round 1, ruling 1, the protocol: with space to
-/// spare, an open that grows a `RESERVE` of `OLD` bytes to `R` writes
-/// `RESERVE.tmp` (all `R` bytes, zeros), syncs it, renames it over
-/// `RESERVE`, then syncs the directory; it never removes `RESERVE`, and
-/// nothing is left beside it.
+/// The growing protocol: with space to spare, an open that grows a `RESERVE` of
+/// `OLD` bytes to `R` writes `RESERVE.tmp` (all `R` bytes, zeros), syncs it,
+/// renames it over `RESERVE`, then syncs the directory; it never removes
+/// `RESERVE`, and nothing is left beside it.
 #[test]
 fn growing_a_reserve_writes_reserve_tmp_then_renames_it_over() {
     let (fs, m) = store_with_short_reserve();
@@ -579,11 +574,10 @@ fn growing_a_reserve_writes_reserve_tmp_then_renames_it_over() {
     check_acked(&db, &m, None).unwrap();
 }
 
-/// Review round 1, ruling 1: a leftover `RESERVE.tmp` (a
-/// crash leftover, of any length) is removed by a read-write open, durably,
-/// whatever `RESERVE` is (whole, short, missing, or disabled with
-/// `reserve_bytes = 0`); and a read-only open leaves it, and everything
-/// else, alone.
+/// A leftover `RESERVE.tmp` (a crash leftover, of any length) is removed by a
+/// read-write open, durably, whatever `RESERVE` is (whole, short, missing, or
+/// disabled with `reserve_bytes = 0`); and a read-only open leaves it, and
+/// everything else, alone.
 #[test]
 fn a_leftover_reserve_tmp_is_removed_by_a_read_write_open_and_left_by_a_read_only_one() {
     let mut cases = Vec::new();
@@ -649,13 +643,12 @@ fn a_leftover_reserve_tmp_is_removed_by_a_read_write_open_and_left_by_a_read_onl
 }
 
 // ---------------------------------------------------------------------------
-// Finding 6: a read-only open through a forwarding Fs creates no LOCK
+// A read-only open through a forwarding Fs creates no LOCK
 
-/// Review round 1, finding 6: on `StdFs`, a read-only open through a
-/// forwarding wrapper `Fs` ([`Fwd`], which forwards `lock_existing`
-/// explicitly) of a store whose `LOCK` file is missing fails with
-/// `InvalidArgument` and creates no `LOCK`; with `LOCK` there, it opens and
-/// reads.
+/// On `StdFs`, a read-only open through a forwarding wrapper `Fs` ([`Fwd`],
+/// which forwards `lock_existing` explicitly) of a store whose `LOCK` file is
+/// missing fails with `InvalidArgument` and creates no `LOCK`; with `LOCK`
+/// there, it opens and reads.
 #[test]
 fn a_read_only_open_through_a_forwarding_fs_creates_no_lock() {
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -701,8 +694,8 @@ fn a_read_only_open_through_a_forwarding_fs_creates_no_lock() {
 }
 
 /// A forwarding `Fs` that does not override `lock_existing`, so that it
-/// gets the trait's default (ruling 5: the default returns
-/// `Unsupported` and never calls `lock`).
+/// gets the trait's default (the default returns `Unsupported` and never calls
+/// `lock`).
 #[derive(Debug)]
 struct NoLockExisting(Arc<dyn Fs>);
 
@@ -773,11 +766,11 @@ fn std_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-/// Review round 1, ruling 5: `Fs::lock_existing` keeps a
-/// default, which returns `io::ErrorKind::Unsupported` and never calls
-/// `lock`. On `StdFs`, a read-only open through a wrapper that does not
-/// override it ([`NoLockExisting`]) fails with that error and changes
-/// nothing, whether `LOCK` is missing (it is not created) or there.
+/// `Fs::lock_existing` keeps a default, which returns
+/// `io::ErrorKind::Unsupported` and never calls `lock`. On `StdFs`, a read-only
+/// open through a wrapper that does not override it ([`NoLockExisting`]) fails
+/// with that error and changes nothing, whether `LOCK` is missing (it is not
+/// created) or there.
 #[test]
 fn a_read_only_open_through_a_wrapper_without_lock_existing_fails_and_creates_nothing() {
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
