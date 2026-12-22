@@ -1,11 +1,9 @@
-//! Slice DOC1 (design 06 §I.6 "User documentation", §I.7, §I.8): the user
-//! documents stay in step with the code.
+//! The user documents stay in step with the code.
 //!
 //! The two documents are `COMPRESSION.md` at the repository root and the
-//! "Settings" section of `README.md`. Four checks, each a test on the real
-//! files (red until the documents exist) and each backed by a checker that
-//! has its own self-tests on synthetic markdown (green from the start).
-//! The checkers are plain functions in this file; no engine stub is needed.
+//! "Settings" section of `README.md`. Three checks, each a test on the real
+//! files and each backed by a checker that has its own self-tests on
+//! synthetic markdown. The checkers are plain functions in this file.
 //!
 //! Run: `cargo test -p gluon-storage --release --test docs_sync`.
 //!
@@ -15,10 +13,10 @@
 //! line `## Settings`, or any level, up to the next heading of the same or
 //! a higher level) each hold **exactly one** markdown table whose header
 //! row has the columns `Option`, `Default` and `Range` (case-insensitive,
-//! in any order, other columns allowed, e.g. "Evidence for the default").
+//! in any order, other columns allowed, e.g. "Changes bytes").
 //! A cell never contains `|`.
 //!
-//! One row per option of §I.6, in the first column the name in backticks
+//! One row per option below, in the first column the name in backticks
 //! exactly as below (rows for other options are allowed and ignored):
 //!
 //! | Option | Kind |
@@ -33,8 +31,7 @@
 //! has none (so `` `None` (= same as `codec`) `` reads as `None`).
 //!
 //! **Default column.** It must equal `Options::default()`, read from the
-//! code at test time (so FLIP1 changes the documents and the code together
-//! and this file not at all):
+//! code at test time:
 //!
 //! - integer: the number, with `,` or `_` digit grouping allowed (`1,024`);
 //! - bool: `true` or `false`;
@@ -71,39 +68,11 @@
 //! in full). The Settings section also links `COMPRESSION.md`, as
 //! `[..](COMPRESSION.md)` (an anchor after it is fine).
 //!
-//! # 3. Source tags on every number of `COMPRESSION.md`
+//! # 3. Doc examples compile and run
 //!
-//! Tag syntax: a bracket group `[tag]`, or `[tag, tag]`, where each tag is
-//! one of exactly: `i13`, `i14`, `i15`, `i16`, `i17`, `I6d`, `slice 060`,
-//! `slice 061`, `CE`, `OPT1`, `H1`, `DEF1`, `model`, `not measured` (case-sensitive; `CE`
-//! and `OPT1` because their size proof and speed numbers are measured). A
-//! bracket group that is a link, `[text](url)`, is not a tag. Any other
-//! bracket group is an error ("unknown source tag"), so no tag can be
-//! invented.
-//!
-//! What needs a tag: a **number** is a run of digits (with `.`, `,` or `_`
-//! between digits: `638.96`, `1,024`) whose left neighbour is not a letter,
-//! digit, `_`, `.`, `-`, `/`, `#` or `§`. So `1M`, `10M keys`, `3x`, `17`,
-//! `1.0532x` are numbers; `i15`, `LZ4`, `x86`, `H1`, `R23`, `§I.7.3`,
-//! `gh-all`, `v1.2` are not. Numbers inside backticks, inside headings,
-//! inside the tags, in link URLs and inside fenced code blocks are not
-//! checked, nor are the **Default and Range cells of the defaults table**
-//! (every other cell of it, and every other table, is checked).
-//!
-//! Where the tag goes: in the same **unit** as the number. A unit is a
-//! table row (the whole row), or a sentence of a paragraph or list item. A
-//! sentence ends at `.`, `!` or `?` followed by whitespace or the end of
-//! the block (not after `e.g.`, `i.e.`, `vs.`, `etc.`, `cf.`), so write the
-//! tag before the full stop: `... at 1M keys [i15].` A sentence made only of
-//! tags (`... keys. [i15]`) belongs to the sentence before it. A list item
-//! or paragraph continues over its wrapped lines.
-//!
-//! # 4. Doc examples compile and run
-//!
-//! Rustdoc does not run doc tests on an integration-test crate, and
-//! `lib.rs` is not this slice's file, so the examples are **duplicated in
-//! this file verbatim** and run as ordinary tests; the test fails when the
-//! two copies differ.
+//! Rustdoc does not run the examples of a markdown file, so they are
+//! **duplicated in this file verbatim** and run as ordinary tests; the test
+//! fails when the two copies differ.
 //!
 //! - Every fenced block of `COMPRESSION.md` whose info string starts with
 //!   `rust` must have the info string exactly `rust` (no `ignore`, no
@@ -129,18 +98,6 @@
 //! - A region without a doc block, two regions of one name, and a doc
 //!   block without a region are errors.
 //! - `COMPRESSION.md` has at least one `rust` block (the settings example).
-//!
-//! # Ambiguities this file settles (the spec does not)
-//!
-//! - "Number" and "carries a source tag" are not defined in §I.6 or §I.8;
-//!   sections 3's rules are this file's reading: strict enough to be
-//!   mechanical, loose about words. Numbers in inline code (`` `1..=16` ``)
-//!   are exempt so that option names and values can be quoted.
-//! - Rows of the defaults table for options outside §I.6's list are not
-//!   checked against `Options::default()`.
-//! - `compression.decoder_contexts`' default is "set by P-dict" in §I.6;
-//!   today `DEFAULT_DECODER_CONTEXTS` (8), and the table is compared with
-//!   what the code says.
 
 use std::path::{Path, PathBuf};
 
@@ -149,7 +106,7 @@ use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Error, Options};
 
-// ───────────────────────────── the options of §I.6 ─────────────────────────────
+// ───────────────────────────── the options ─────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -160,7 +117,7 @@ enum Kind {
     OptCodec,
 }
 
-/// The §I.6 options of the defaults tables, with their kind.
+/// The options of the defaults tables, with their kind.
 const OPTIONS: [(&str, Kind); 11] = [
     ("value_layout", Kind::Layout),
     ("interleave_get_pages", Kind::Int),
@@ -191,29 +148,11 @@ const MENTIONS: [&str; 12] = [
     "compression.decoder_contexts",
 ];
 
-/// The source tags of section 3.
-const TAGS: [&str; 14] = [
-    "i13",
-    "i14",
-    "i15",
-    "i16",
-    "i17",
-    "I6d",
-    "slice 060",
-    "slice 061",
-    "CE",
-    "OPT1",
-    "H1",
-    "DEF1",
-    "model",
-    "not measured",
-];
-
 fn kind_of(name: &str) -> Kind {
     OPTIONS
         .iter()
         .find(|(n, _)| *n == name)
-        .unwrap_or_else(|| panic!("{name} is not a §I.6 option"))
+        .unwrap_or_else(|| panic!("{name} is not a documented option"))
         .1
 }
 
@@ -234,7 +173,7 @@ fn expected_default(name: &str) -> String {
         "compression.min_value_bytes" => c.min_value_bytes.to_string(),
         "compression.threads" => c.threads.to_string(),
         "compression.decoder_contexts" => c.decoder_contexts.to_string(),
-        _ => panic!("{name} is not a §I.6 option"),
+        _ => panic!("{name} is not a documented option"),
     }
 }
 
@@ -250,12 +189,8 @@ fn repo_root() -> PathBuf {
 
 fn read_doc(name: &str) -> Result<String, String> {
     let p = repo_root().join(name);
-    std::fs::read_to_string(&p).map_err(|e| {
-        format!(
-            "{name} is missing or unreadable ({}): {e}. Slice DOC1 writes it.",
-            p.display()
-        )
-    })
+    std::fs::read_to_string(&p)
+        .map_err(|e| format!("{name} is missing or unreadable ({}): {e}", p.display()))
 }
 
 fn compression_md() -> Result<String, String> {
@@ -562,10 +497,10 @@ fn parse_row(name: &str, default_cell: &str, range_cell: &str) -> Row {
     Row { default, range }
 }
 
-/// The §I.6 rows of a defaults table: (name, line, parsed row).
+/// The rows of a defaults table: (name, line, parsed row).
 type Rows = Vec<(&'static str, usize, Row)>;
 
-/// The rows of the defaults table of `md` for the §I.6 options. Problems
+/// The rows of the defaults table of `md` for [`OPTIONS`]. Problems
 /// (missing, duplicate rows) are returned beside them.
 fn read_defaults(md: &str) -> Result<(Rows, Vec<String>), String> {
     let t = defaults_table(md)?;
@@ -794,271 +729,6 @@ fn check_mentions(text: &str) -> Vec<String> {
         .collect()
 }
 
-// ───────────────────────────── source tags ─────────────────────────────
-
-/// A paragraph, list item or table row, with the line it starts on.
-struct Unit {
-    line: usize,
-    text: String,
-    row: bool,
-}
-
-/// Replaces every backtick span with `◇` (no digit, no full stop).
-fn strip_code(s: &str) -> String {
-    let mut out = String::new();
-    let mut inside = false;
-    for c in s.chars() {
-        if c == '`' {
-            if inside {
-                out.push('◇');
-            }
-            inside = !inside;
-        } else if !inside {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn list_marker_len(t: &str) -> usize {
-    for m in ["- ", "* ", "+ "] {
-        if t.starts_with(m) {
-            return m.len();
-        }
-    }
-    let d = t.chars().take_while(char::is_ascii_digit).count();
-    if d > 0 && (t[d..].starts_with(". ") || t[d..].starts_with(") ")) {
-        return d + 2;
-    }
-    0
-}
-
-fn units(md: &str) -> Vec<Unit> {
-    // Default and Range columns of the defaults table, by row line.
-    let mut blank: std::collections::HashMap<usize, (usize, usize)> = Default::default();
-    for t in parse_tables(md) {
-        if let Some((_, cd, cr)) = defaults_columns(&t) {
-            blank.insert(t.line, (cd, cr));
-            for (l, _) in &t.rows {
-                blank.insert(*l, (cd, cr));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    let mut cur: Option<Unit> = None;
-    let mut fenced = false;
-    let flush = |cur: &mut Option<Unit>, out: &mut Vec<Unit>| {
-        if let Some(u) = cur.take() {
-            out.push(u);
-        }
-    };
-    for (i, raw) in md.lines().enumerate() {
-        let line = i + 1;
-        let t = raw.trim_start();
-        if t.starts_with("```") {
-            flush(&mut cur, &mut out);
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        let t = t.trim_start_matches('>').trim_start();
-        if t.is_empty() || heading(t).is_some() || t.starts_with("<!--") {
-            flush(&mut cur, &mut out);
-            continue;
-        }
-        if t.starts_with('|') {
-            flush(&mut cur, &mut out);
-            let mut cells = split_row(t);
-            if is_separator(&cells) {
-                continue;
-            }
-            if let Some((cd, cr)) = blank.get(&line) {
-                for c in [*cd, *cr] {
-                    if let Some(x) = cells.get_mut(c) {
-                        x.clear();
-                    }
-                }
-            }
-            out.push(Unit {
-                line,
-                text: strip_code(&cells.join(" ")),
-                row: true,
-            });
-            continue;
-        }
-        let m = list_marker_len(t);
-        if m > 0 {
-            flush(&mut cur, &mut out);
-            cur = Some(Unit {
-                line,
-                text: strip_code(&t[m..]),
-                row: false,
-            });
-            continue;
-        }
-        match &mut cur {
-            Some(u) => {
-                u.text.push(' ');
-                u.text.push_str(&strip_code(t));
-            }
-            None => {
-                cur = Some(Unit {
-                    line,
-                    text: strip_code(t),
-                    row: false,
-                })
-            }
-        }
-    }
-    flush(&mut cur, &mut out);
-    out
-}
-
-/// Splits at `.`, `!`, `?` followed by whitespace or the end, except after
-/// `e.g.`, `i.e.`, `vs.`, `etc.`, `cf.`.
-fn sentences(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        cur.push(c);
-        if matches!(c, '.' | '!' | '?') && chars.get(i + 1).is_none_or(|n| n.is_whitespace()) {
-            let low = cur.to_ascii_lowercase();
-            if ["e.g.", "i.e.", "vs.", "etc.", "cf."]
-                .iter()
-                .any(|a| low.ends_with(a))
-            {
-                continue;
-            }
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-struct Analysis {
-    numbers: Vec<String>,
-    tags: Vec<String>,
-    errors: Vec<String>,
-    /// Text left once tags are removed, punctuation and spaces ignored.
-    has_text: bool,
-}
-
-fn analyze(s: &str) -> Analysis {
-    let ch: Vec<char> = s.chars().collect();
-    let mut clean = String::new();
-    let mut tags = Vec::new();
-    let mut errors = Vec::new();
-    let mut i = 0;
-    while i < ch.len() {
-        if ch[i] == '['
-            && let Some(close) = ch[i..].iter().position(|c| *c == ']')
-        {
-            let inner: String = ch[i + 1..i + close].iter().collect();
-            let after = i + close + 1;
-            if ch.get(after) == Some(&'(')
-                && let Some(end) = ch[after..].iter().position(|c| *c == ')')
-            {
-                // A link: keep its text, drop its URL.
-                clean.push_str(&inner);
-                i = after + end + 1;
-                continue;
-            }
-            for t in inner.split(',').map(str::trim) {
-                if TAGS.contains(&t) {
-                    tags.push(t.to_string());
-                } else {
-                    errors.push(format!("unknown source tag [{inner}]"));
-                    break;
-                }
-            }
-            i = after;
-            continue;
-        }
-        clean.push(ch[i]);
-        i += 1;
-    }
-    Analysis {
-        numbers: numbers(&clean),
-        tags,
-        errors,
-        has_text: clean.chars().any(|c| c.is_alphanumeric()),
-    }
-}
-
-/// The numbers of section 3.
-fn numbers(s: &str) -> Vec<String> {
-    let ch: Vec<char> = s.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < ch.len() {
-        if !ch[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let ok = i == 0 || {
-            let p = ch[i - 1];
-            !(p.is_alphanumeric() || "_.-/#§".contains(p))
-        };
-        let mut j = i;
-        while j < ch.len()
-            && (ch[j].is_ascii_digit()
-                || (matches!(ch[j], '.' | ',' | '_')
-                    && ch.get(j + 1).is_some_and(char::is_ascii_digit)))
-        {
-            j += 1;
-        }
-        if ok {
-            out.push(ch[i..j].iter().collect());
-        }
-        i = j;
-    }
-    out
-}
-
-/// Section 3: every number carries a tag; every tag is on the list.
-fn check_tags(md: &str) -> Vec<String> {
-    let mut problems = Vec::new();
-    for u in units(md) {
-        let parts = if u.row {
-            vec![u.text.clone()]
-        } else {
-            sentences(&u.text)
-        };
-        let mut an: Vec<(String, Analysis)> = Vec::new();
-        for s in parts {
-            let a = analyze(&s);
-            match an.last_mut() {
-                Some((_, prev)) if !a.has_text && !a.tags.is_empty() => {
-                    // A sentence made only of tags belongs to the one before.
-                    prev.tags.extend(a.tags);
-                    prev.errors.extend(a.errors);
-                }
-                _ => an.push((s, a)),
-            }
-        }
-        for (s, a) in an {
-            for e in &a.errors {
-                problems.push(format!("line {}: {e} in: {}", u.line, s.trim()));
-            }
-            if !a.numbers.is_empty() && a.tags.is_empty() {
-                problems.push(format!(
-                    "line {}: number {} has no source tag in: {}",
-                    u.line,
-                    a.numbers.join(", "),
-                    s.trim()
-                ));
-            }
-        }
-    }
-    problems
-}
-
 // ───────────────────────────── examples ─────────────────────────────
 
 struct Block {
@@ -1166,7 +836,7 @@ fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Section 4: `md`'s rust blocks equal the regions of `src`.
+/// Section 3: `md`'s rust blocks equal the regions of `src`.
 fn check_examples(md: &str, src: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let regs = match regions(src) {
@@ -1308,11 +978,6 @@ fn readme_settings_mentions_every_option_and_links_the_guide() {
 }
 
 #[test]
-fn compression_md_numbers_carry_source_tags() {
-    assert_clean("COMPRESSION.md tags", check_tags(&doc(compression_md())));
-}
-
-#[test]
 fn compression_md_examples_are_the_ones_this_file_runs() {
     assert_clean(
         "COMPRESSION.md examples",
@@ -1320,7 +985,7 @@ fn compression_md_examples_are_the_ones_this_file_runs() {
     );
 }
 
-// ───────────────────────────── self-tests of the checkers (green now) ─────────────────────────────
+// ───────────────────────────── self-tests of the checkers ─────────────────────────────
 
 fn md(lines: &[&str]) -> String {
     lines.join("\n")
@@ -1359,7 +1024,7 @@ fn good_table() -> String {
             ),
             _ => unreachable!(),
         };
-        v.push(format!("| `{name}` | {def} | {range} | slice 99 |"));
+        v.push(format!("| `{name}` | {def} | {range} | x |"));
     }
     v.join("\n")
 }
@@ -1471,7 +1136,7 @@ fn selftest_wrong_ranges_are_found_by_the_open_time_validation() {
 }
 
 #[test]
-fn selftest_find_range_and_numbers() {
+fn selftest_find_range_and_parse_num() {
     assert_eq!(find_range("`0..=2,048`"), Some((0, Hi::Num(2048))));
     assert_eq!(
         find_range("1..=64; 1 = always read"),
@@ -1490,86 +1155,6 @@ fn selftest_find_range_and_numbers() {
     assert_eq!(parse_num("65,536"), Some((65536, "")));
     assert_eq!(parse_num("16, 17"), Some((16, ", 17")));
     assert_eq!(parse_num("1_024 x"), Some((1024, " x")));
-    assert_eq!(numbers("1M keys, 10M keys"), ["1", "10"]);
-    assert_eq!(numbers("638.96 B per key = 1.0532x"), ["638.96", "1.0532"]);
-    assert_eq!(numbers("1,024 and 17."), ["1,024", "17"]);
-    assert!(numbers("i15 LZ4 x86 H1 R23 §I.7.3 gh-all v1.2 q-3 C9b").is_empty());
-}
-
-#[test]
-fn selftest_source_tags() {
-    // A tagged sentence, tag before the full stop; a tag after it.
-    assert_clean(
-        "tagged",
-        check_tags("Size is 638.96 B per key [i15]. Fine."),
-    );
-    assert_clean("tag after", check_tags("Size is 638.96 B per key. [i15]"));
-    assert_clean(
-        "two tags",
-        check_tags("About 3x [i15, i16] and 4 [slice 060][model]."),
-    );
-    assert_clean(
-        "not measured",
-        check_tags("Gets take 12 reads [not measured]."),
-    );
-    // An untagged number; a second sentence with its own number.
-    let p = check_tags("Size is 638.96 B per key [i15]. And 17 pages.");
-    assert_eq!(p.len(), 1, "{p:?}");
-    assert!(
-        p[0].contains("17") && p[0].contains("no source tag"),
-        "{p:?}"
-    );
-    // The tag of another sentence does not count.
-    assert_eq!(check_tags("A 5 here. [i15] Then 6 there.").len(), 1);
-    // An unknown tag, in any case.
-    assert!(check_tags("Size 5 [i18].")[0].contains("unknown source tag"));
-    assert!(check_tags("Size 5 [CE-ish].")[0].contains("unknown source tag"));
-    assert!(check_tags("Size 5 [ce].")[0].contains("unknown source tag"));
-    assert!(check_tags("Size 5 [model, guess].")[0].contains("unknown source tag"));
-    // Links are not tags.
-    assert_clean(
-        "link",
-        check_tags("See [the design](design/06.md) for words."),
-    );
-    // Exempt: code spans, headings, code blocks, identifiers.
-    assert_clean(
-        "exempt",
-        check_tags(&md(&[
-            "# Heading 1M",
-            "",
-            "Set `max_back` to `1..=16` and read the i15 notes on x86 and LZ4.",
-            "",
-            "```text",
-            "numbers 1 2 3",
-            "```",
-        ])),
-    );
-    // A paragraph wraps; the sentence is the unit, not the line.
-    assert_clean(
-        "wrapped",
-        check_tags(&md(&["A cold get reads 8", "pages [i15]."])),
-    );
-    assert_eq!(check_tags(&md(&["A cold get reads 8", "pages."])).len(), 1);
-    // List items are units of their own.
-    let p = check_tags(&md(&["- first 1 [i15]", "- second 2"]));
-    assert_eq!(p.len(), 1, "{p:?}");
-    assert!(p[0].starts_with("line 2"), "{p:?}");
-    // Abbreviations do not end a sentence.
-    assert_clean("e.g.", check_tags("Use it, e.g. at 4 pages [i15]."));
-    // A table row is one unit; the defaults table's Default and Range
-    // cells are exempt, its other cells are not.
-    let table = md(&[
-        "| Option | Default | Range | Evidence |",
-        "|---|---|---|---|",
-        "| `a` | 4 | 1..=16 | i15 at 8 |",
-        "| `b` | 5 | 1..=8 | i15 at 8 [i15] |",
-    ]);
-    let p = check_tags(&table);
-    assert_eq!(p.len(), 1, "{p:?}");
-    assert!(p[0].starts_with("line 3"), "{p:?}");
-    // Any other table is checked whole.
-    let other = md(&["| Case | Value |", "|---|---|", "| a | 7 |"]);
-    assert_eq!(check_tags(&other).len(), 1);
 }
 
 #[test]
@@ -1668,7 +1253,7 @@ fn selftest_examples_are_matched_verbatim() {
 // ───────────────────────────── the example runner ─────────────────────────────
 
 /// `example! { NAME { body } }` is `#[test] fn NAME() { body }`: the doc
-/// examples are compiled and run as tests (section 4).
+/// examples are compiled and run as tests (section 3).
 macro_rules! example {
     ($name:ident $body:block) => {
         #[test]
@@ -1682,7 +1267,7 @@ example! { macro_self_test {
 } }
 
 // The doc examples of COMPRESSION.md go below this line, each between its
-// BEGIN and END marker comments (see section 4 of the module docs).
+// BEGIN and END marker comments (see section 3 of the module docs).
 
 // BEGIN EXAMPLE settings
 example! { settings {

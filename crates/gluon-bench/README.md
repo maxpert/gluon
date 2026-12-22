@@ -1,7 +1,29 @@
 # gluon-bench
 
-The benchmark harness (`gluon-bench`, see `src/lib.rs`) and the soak tool
-(`gluon-soak`).
+Two command-line tools for testing the Gluon storage engine:
+
+- `gluon-bench` measures speed, and can run the same workloads on RocksDB.
+- `gluon-soak` runs a store for hours, or kills it hundreds of times, and
+  checks every read.
+
+## gluon-bench
+
+Load a store, then run a workload on it:
+
+```sh
+cargo build --release -p gluon-bench
+target/release/gluon-bench load --dir /path/to/bench --keys 1000000 --order random
+target/release/gluon-bench run ycsb-c --dir /path/to/bench --ops 1000000 --readers 4
+target/release/gluon-bench help                   # every workload and option
+```
+
+Results are printed as JSON lines and a table. `--out FILE` appends the JSON to
+a file, and `gluon-bench report FILE` prints it as tables.
+
+RocksDB is behind a cargo feature, because it takes minutes to build and needs a
+C++ compiler and libclang. Build with `--features rocksdb` and pass
+`--engine rocksdb`. [BENCHMARKS.md](../../BENCHMARKS.md) has the published results
+and the settings behind them.
 
 ## gluon-soak
 
@@ -11,9 +33,9 @@ below `--dir`, which must be missing or empty.
 
 ```sh
 cargo build --release -p gluon-bench --bin gluon-soak
-gluon-soak run  --dir /path/to/new/dir            # 4 hours
-gluon-soak kill --dir /path/to/new/dir            # 200 kills
-gluon-soak help                                   # every limit, with its default
+target/release/gluon-soak run  --dir /path/to/new/dir     # 4 hours
+target/release/gluon-soak kill --dir /path/to/new/dir     # 200 kills
+target/release/gluon-soak help                            # every limit, with its default
 ```
 
 Give it 8 GB of disk. It stops by itself (exit 3) above `--max-disk` or when
@@ -51,7 +73,7 @@ Exit 1, and a line `FAILED <check>: <detail>`. The store is kept.
 | `acknowledged write lost`, `damaged log` | `kill` only: a killed process lost what it had acknowledged. |
 | `hang`, `long write` | An operation took longer than `--hang` or `--max-wait`. |
 | `memory share`, `left behind`, `... growth`, `p99 of ...` | A leak, or a store that gets slower. |
-| `tool` | A bug of the tool, not a verdict on the store. |
+| `tool` | A bug in the tool, not in the store. |
 
 For all but the last two rows, keep the directory and run `gluon-fsck` on a
 copy of the store. `p99 of ...` compares latencies hours apart, so other work
@@ -59,4 +81,4 @@ on the machine can cause it. With a `--window` of minutes, `disk growth` can
 fire on a healthy store: the load leaves no old versions and no deleted keys,
 and both build up at first.
 
-Every check is shown to fire on a planted fault in `tests/soak.rs`.
+`tests/soak.rs` plants a fault for every check and tests that it is caught.

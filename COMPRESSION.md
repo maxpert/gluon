@@ -1,34 +1,34 @@
-# Value compression in Gluon
+# Compression and table layout
 
-Gluon compresses values with `simdlz`, its LZ4-class block codec. It is on by default. This guide says what is compressed, what each setting changes, what it costs, and how to turn it off.
+Gluon compresses values with `simdlz`, a fast block codec in the same class as LZ4. Compression is on by default. This guide explains what is compressed, what each setting does, what it costs, and how to change settings on an existing store.
 
-The defaults were chosen on real-world JSON values (GH Archive, the `gh-all` corpus) at 1M keys on one Apple M3 Pro with NEON and a RAM disk [i15]. Treat them as a starting point for other data and other devices.
+If you only want one answer: keep the defaults. Turn compression off if your values do not compress, or if read CPU matters more to you than disk space.
 
-Numbers carry a source tag:
-
-| Tag | What it is |
-|---|---|
-| `[CE]`, `[OPT1]` | Measured on the engine |
-| `[i13]` to `[i17]`, `[I6d]` | Measured on a prototype of the layout, not on the engine |
-| `[H1]` | Measured on the engine in the compressed head-to-head against RocksDB |
-| `[DEF1]` | Measured on the engine in the load comparison behind today's write defaults |
-| `[slice 060]`, `[slice 061]` | Measured when that engine change landed |
-| `[model]` | Calculated, not measured |
-| `[not measured]` | No measurement exists |
+- [What is compressed](#what-is-compressed)
+- [Table layout](#table-layout)
+- [Settings](#settings)
+- [Choosing settings](#choosing-settings)
+- [Size and speed](#size-and-speed)
+- [Memory](#memory)
+- [Statistics](#statistics)
+- [Changing settings on a store](#changing-settings-on-a-store)
+- [Turning compression off](#turning-compression-off)
+- [Limits](#limits)
 
 ## What is compressed
 
-- **Values only.** Keys, indexes and filters are stored as they are, and so are the WAL and the memtable.
-- **One value at a time.** A value is a candidate when it is longer than `compression.min_value_bytes` and at most `65_536` bytes. It is stored compressed only if that saves at least one eighth of its length. Otherwise it is stored raw. So small values are never compressed, and data that does not compress is not expanded.
-- **Flushes and compactions.** Both write compressed tables. A compaction decompresses the values it rewrites and compresses them again for the output table.
-- **One dictionary per table.** The writer trains a dictionary from the first part of each table's data. A table is written without one when its keys and values total less than about `4 MiB`, when that first part holds under `256 KiB` of candidate values, or when the dictionary would not save enough to pay for itself.
-- **The block cache holds pages as they are on disk.** A compressed value stays compressed in the block cache and is decompressed each time it is read. The cache therefore holds more keys per byte, and every cache hit on a compressed value pays one decode. The optional entry cache (`entry_cache_share`, off by default) holds values after decompression.
+- **Values only.** Keys, indexes, filters, the write-ahead log and the in-memory tables are not compressed.
+- **One value at a time.** A value is considered when it is longer than `compression.min_value_bytes` (512) and at most 65,536 bytes. It is stored compressed only if that saves at least one eighth of its length. Data that does not compress is stored as it is.
+- **In flushes and compactions.** A compaction decompresses the values it rewrites and compresses them again.
+- **With a dictionary per table.** The writer trains a dictionary on the first part of each table, which helps with values that resemble each other, such as JSON records. It skips the dictionary for tables with less than about 4 MiB of data or too few large values, and when the dictionary would not pay for itself.
 
-A read needs no compression setting. Each table records what a reader needs, so you can change any setting between opens, and one store can hold tables written under different settings.
+**Caching.** The block cache holds pages as they are on disk. Compressed values stay compressed there, so the cache holds more of them, but every read of one costs a decompression. The optional entry cache (`entry_cache_share`, off by default) holds decompressed values.
 
-## The layout in one picture
+**Reading needs no settings.** Each table records what a reader needs. You can change settings between opens, and one store can hold tables written with different settings.
 
-With `value_layout` set to `Interleaved`, a table is one sequence of `4 KiB` pages [i15]. Key pages hold keys and short values. Longer values are packed back to back, across page boundaries, into value pages that sit next to the key page that owns them.
+## Table layout
+
+A table is a file of 4 KiB pages. **Key pages** hold keys and short values. **Value pages** hold longer values. In the default layout, `Interleaved`, values are packed back to back into value pages next to the key page they belong to:
 
 ```text
 key page K0 | value page | value page | key page K1 | value page | key page K2 | ...
@@ -37,212 +37,204 @@ key page K0 | value page | value page | key page K1 | value page | key page K2 |
               hold the start of K1's                 page before K1
 ```
 
-Where a value goes depends on its **stored** length, which is the compressed length when it was compressed:
+Where a value goes depends on its stored length, which is the compressed length if it was compressed:
 
-- at most `inline_value_max` bytes: in the key page, so one page read returns it;
-- longer, up to `65_536` bytes raw: in the value pages;
-- above `65_536` bytes raw: in separate large-value pages, not compressed.
+| Value | Stored in |
+|---|---|
+| Up to `inline_value_max` bytes stored | The key page, so one page read returns it |
+| Longer, up to 65,536 bytes uncompressed | Value pages |
+| Above 65,536 bytes uncompressed | Separate pages for large values, never compressed |
 
-A value page that several key pages share is written once. `max_back` bounds how far before its key page a value may start.
+A small map in each table tells a point read which pages it needs, so that it can fetch the key page and the value in one read.
 
-A small map in each table says which pages a cold get needs, so that it can read the key page and the value in one read.
+The other layout, `Runs`, starts the values of each key page on a fresh page. That leaves more unused space.
 
-The `Runs` layout is the alternative: longer values are grouped in separate runs of pages after their key page.
-
-## The cost of a read, and why the defaults follow it
-
-On the test machine's RAM disk one device read cost about 4.04 µs plus 0.060 µs for each KiB moved [i15]. From those two constants, one extra read costs as much as moving about 17 extra pages [model]. So the defaults prefer one longer read over two short ones, and keep short values in the key page.
-
-These constants belong to one machine. On another device the break-even moves, and `interleave_get_pages` is the setting that follows it.
+[FORMAT.md](FORMAT.md) specifies both layouts byte by byte.
 
 ## Settings
 
-All settings are fields of `Options` (the `compression.` ones are fields of `Options::compression`). They are checked at open: a value out of range is an `InvalidArgument` error that names the field, and nothing is clamped. They are fixed while a store is open.
+All settings are fields of `Options`; those that start with `compression.` are fields of `Options::compression`. A value out of range makes the open fail with an `InvalidArgument` error that names the field. Settings cannot change while a store is open.
 
-"Changes bytes" means the setting changes what is written to disk. It applies to tables written from then on.
+"Changes files" means that the setting changes what is written to disk, for tables written from then on.
 
-| Option | Default | Range | Changes bytes | Evidence for the default |
-|---|---|---|---|---|
-| `value_layout` | `Interleaved { max_back: 4 }` | `Runs`, or `Interleaved` with `max_back` `1..=16` | Yes | `max_back` 4 is the only value run at 1M keys [i15] |
-| `interleave_get_pages` | 8 | `1..=64` | No | 8 chosen on a 20k-key store [i13] |
-| `inline_value_max` | 1,024 | `0..=2,048` | Yes | 1,024 in every interleaved run at 1M keys [i15, i16, i17] |
-| `old_version_inline_max` | 0 | `0..=inline_value_max` | Yes | No run had old versions [not measured] |
-| `lean_pages` | true | `bool` | Yes | About 9% more entries per page without the empty value column, on the runs layout [slice 060]; not measured on the interleaved layout |
-| `key_page_share` | 50 | `0..=100` | No | At 100, key pages can starve other pages in a small cache [slice 061] |
-| `compression.codec` | `Simdlz` | `None`, `Simdlz` | Yes | Size and speed below [CE] |
-| `compression.bottommost_codec` | `None` | `None`, `Some(codec)` | Yes | Only the same codec at every level was run [not measured] |
-| `compression.min_value_bytes` | 512 | `64..=65_536` | Yes | 512 is the only value run [CE] |
-| `compression.threads` | 4 | `1..=16` | No | With `l0_stop_trigger` at `20`, 4 threads loaded in 3.78 s and 2 in 4.77 s [DEF1] |
-| `compression.decoder_contexts` | 8 | `1..=64` | No | One context per reader in the 8-reader test [OPT1] |
+| Option | Default | Range | Changes files |
+|---|---|---|---|
+| `value_layout` | `Interleaved { max_back: 4 }` | `Runs`, or `Interleaved` with `max_back` `1..=16` | Yes |
+| `interleave_get_pages` | 8 | `1..=64` | No |
+| `inline_value_max` | 1,024 | `0..=2,048` | Yes |
+| `old_version_inline_max` | 0 | `0..=inline_value_max` | Yes |
+| `lean_pages` | true | `bool` | Yes |
+| `key_page_share` | 50 | `0..=100` | No |
+| `compression.codec` | `Simdlz` | `None`, `Simdlz` | Yes |
+| `compression.bottommost_codec` | `None` (same as `codec`) | `None`, `Some(codec)` | Yes |
+| `compression.min_value_bytes` | 512 | `64..=65_536` | Yes |
+| `compression.threads` | 4 | `1..=16` | No |
+| `compression.decoder_contexts` | 8 | `1..=64` | No |
 
-### `value_layout` and `max_back`
-
-`Interleaved` packs longer values into value pages with no gap between key pages' values. `Runs` starts each group's values on a fresh page, which leaves unused space at the end of each run. On the compressed runs prototype, page-end slack was 115.7 bytes per key, of which 82.0 was at the ends of runs [I6d]. The interleaved prototype was also ahead of the runs prototype, by 1.014 to 1.187 times in the median, on point reads, short scans and full scans [i16, i17]. On the engine with compression on, interleaved was ahead of runs (with `lean_pages` off and `inline_value_max` at `2,048`) in 19 of 24 cells, with a geometric mean of 1.042 and 15% smaller tables [H1].
-
-`max_back` is how many pages before its key page a value may start, `1..=16`. A larger value leaves less unused space and lets more key pages share a value page, so one damaged page can lose more values. The effect of values other than 4 on size and speed is [not measured].
-
-Use `Runs` if you need tables in the older layout. Changing the layout needs no migration.
-
-### `interleave_get_pages`
-
-The most pages a cold point get reads in its one read. A longer range is read as the key page first and then the value's pages. `1` always reads the key page first. On the prototype store with 20k keys, device reads per get were 1.122 with no combined read, 1.009 at 5, 0.976 at 8 and 0.975 at 16 [i13].
-
-Raise it if your device charges much more for a read than for the bytes in it. Lower it if bandwidth is the limit. At 1M keys only 8 has been run [not measured].
-
-### `inline_value_max`
-
-Values whose stored length is at most this stay in the key page. Raise it, up to `2,048`, to serve more point gets with one page. Lower it if you mostly scan keys without reading values, since a key-only scan still reads inline values. The effect of other limits on the engine is [not measured].
-
-### `old_version_inline_max`
-
-The same limit for versions of a key older than its newest. It only matters when snapshots keep old versions. At `0`, old versions go to the value pages and do not take room in key pages. Its effect is [not measured].
-
-### `lean_pages`
-
-Drops bytes that carry no information: sequence numbers no reader can tell apart at the bottom level, and an empty value column. Turn it off only if you need the previous page format. Readers handle both.
-
-### `key_page_share`
-
-The most of the block cache, in percent, that key pages may hold protected from eviction. It applies to tables in the `Runs` layout. Interleaved tables protect no key page, so on a store that holds only those it has no effect.
+The defaults were chosen on JSON records on one Apple M3 Pro with a RAM disk. Measure on your own data and hardware before you change a layout setting.
 
 ### `compression.codec` and `compression.bottommost_codec`
 
-`codec` is used by flushes and by compactions that have data below their output. `bottommost_codec` is used by a compaction with nothing below its output, and `None` means the same as `codec`. So `bottommost_codec = Some(Codec::None)` compresses the upper levels only, and `codec = Codec::None` with `bottommost_codec = Some(Codec::Simdlz)` compresses only the bottom level. Neither split has been timed [not measured].
+`codec` is used for flushes and for compactions that have older data below their output. `bottommost_codec` is used when there is nothing below, and `None` means "the same as `codec`". For example, `bottommost_codec = Some(Codec::None)` compresses only the upper levels.
 
 ### `compression.min_value_bytes`
 
-Only values longer than this are considered. Lower it if your values are shorter than the default and repetitive, so that a dictionary can help. Raise it to spend less write CPU and to skip the decode when reading short values. Values other than 512 are [not measured].
+Only values longer than this are compressed. Lower it if your values are short and repetitive. Raise it to spend less CPU on writes, and on reads of short values.
 
 ### `compression.threads`
 
-Encode worker threads, shared by flushes and compactions. They exist only with `background: Background::Threads`, which is the default. With `Background::Inline` and `Manual`, encoding runs on the thread doing the flush or compaction. The thread count changes no byte on disk, unless it makes the store open without dictionaries (see Memory). More threads can load faster and use more memory (see below). At the default `memory_budget`, the default of `4` is the most that keeps dictionaries, so raise `memory_budget` before you raise it.
+The number of threads that compress values, shared by flushes and compactions. They are used only with `Background::Threads`, the default. More threads load data faster and use more memory. At the default `memory_budget`, 4 is the most that leaves room for dictionaries, so raise the budget first.
 
 ### `compression.decoder_contexts`
 
-The number of decoders in the store's pool. A read of a compressed value borrows one for the length of one decode, and waits if none is free. A decoder that last served another table first copies that table's dictionary into itself, which costs about 1.0 to 1.3 µs [model]. Raise it if you have more concurrent readers than contexts, or reads spread over many tables. Lower it to save memory. `Db::decoder_pool_stats` counts rebinds and waits.
+The number of decoders in the store. A read borrows one for each compressed value, and waits if none is free. Set it to at least the number of threads that read at the same time. A decoder that last served another table must first copy in that table's dictionary, which takes an estimated 1.0 to 1.3 µs, so more contexts also help when reads are spread over many tables. `Db::decoder_pool_stats` counts the waits and the copies (`rebinds`).
 
-## Which settings for which workload
+### `value_layout` and `max_back`
 
-None of these has a benchmark for the workload named. They follow from what each setting does.
+`Interleaved` or `Runs`, as described in [Table layout](#table-layout). `max_back` is how many pages before its key page a value may start. A larger value leaves less unused space, but lets more key pages share a value page, so one damaged page can affect more values.
 
-| Workload | What to consider |
+### `inline_value_max`
+
+Values whose stored length is at most this are kept in the key page. Raise it to serve more point reads with one page. Lower it if you mostly scan keys without reading values, because such a scan still reads inline values.
+
+### `old_version_inline_max`
+
+The same limit for older versions of a key, which exist only while a snapshot needs them. At 0, old versions take no room in key pages.
+
+### `interleave_get_pages`
+
+The most pages that a point read fetches in its one combined read. If a value needs more, the key page is read first and the value after it. At 1, the key page is always read first. Raise it if your device charges much more for each read than for each byte. Lower it if bandwidth is the limit.
+
+### `lean_pages`
+
+Leaves out bytes that carry no information: sequence numbers that no reader can tell apart, and empty value columns. Readers handle both forms, so there is rarely a reason to turn it off.
+
+### `key_page_share`
+
+The most of the block cache, in percent, that key pages may hold protected from eviction. It applies only to tables in the `Runs` layout. At 100, key pages can crowd out all others in a small cache.
+
+## Choosing settings
+
+These suggestions follow from what each setting does. They are not benchmark results.
+
+| Workload | Suggestion |
 |---|---|
-| Point reads dominate | Keep the defaults. Set `compression.decoder_contexts` to at least the number of reader threads. If most reads hit the cache and decode time matters, compare with compression off |
-| Scans dominate | Keep `Interleaved`. A scan decodes each value it returns, so compare with compression off if CPU is the limit |
-| Small values | Values of at most `compression.min_value_bytes` are stored raw, so compression does nothing for them. Turning it off returns the encode memory |
-| Large values | Above `inline_value_max` stored bytes, a cold get reads value pages as well as the key page. Above `65_536` bytes raw, values are not compressed |
-| Memory-tight | Lower `compression.decoder_contexts` and `compression.threads`, or turn compression off |
+| Mostly point reads | Keep the defaults, with `compression.decoder_contexts` at least the number of reader threads. If most reads hit the cache, compare with compression off |
+| Mostly scans | Keep `Interleaved`. A scan decompresses every value it returns, so compare with compression off if CPU is the limit |
+| Small values | Values up to `compression.min_value_bytes` are never compressed. If all of yours are, turn compression off to free its memory |
+| Large values | Values above 65,536 bytes are not compressed. Compress them yourself if that is worth it |
+| Little memory | Lower `compression.decoder_contexts` and `compression.threads`, or turn compression off |
 
-## Measured size and speed
+## Size and speed
 
-### Against RocksDB
-
-Gluon was compared with RocksDB 11.8.1, with LZ4 on the upper levels and ZSTD on the bottom one, on `1M` records of `gh-all` [H1]. Gluon ran at its default value layout and codec, with the write defaults of the time: `l0_stop_trigger` `12` and `compression.threads` `2`.
-
-- Gluon was faster in 24 of 24 cells, by 1.18 to 8.5 times in the median ratio of ops/s [H1].
-- Its tables were 1.037 times the size of RocksDB's [H1].
-- Its load was slower, 6.0 s against 4.0 s [H1].
-- Load plus settle took 10.7 s for Gluon and 24.1 s for RocksDB [H1].
-
-The load was then measured again with today's defaults, `l0_stop_trigger` `20` and `compression.threads` `4`, on the same data. These are medians of 4 paired loads [DEF1].
-
-| | Gluon | RocksDB |
-|---|---|---|
-| Load, s [DEF1] | 3.78 | 3.51 |
-| Settle, s [DEF1] | 4.50 | 18.23 |
-| Load plus settle, s [DEF1] | 8.28 | 21.74 |
-
-Gluon's load is still slower, by about 8% [DEF1]. The read cells were not run again with these defaults.
-
-The conditions and every cell are in the [README](README.md#performance-vs-rocksdb), under the table marked "Compressed". Its other benchmark tables are for uncompressed stores.
+These figures come from one Apple M3 Pro laptop (NEON). They show what compression costs, and will differ on other data and machines. [BENCHMARKS.md](BENCHMARKS.md#compressed-json-1m-records) compares Gluon with RocksDB on compressed data.
 
 ### Size
 
-The engine stored the `gh-all` corpus at 1M keys, with 16-byte keys, the default settings and after `compact_all`, in 628.87 bytes per key [CE]. Today's write defaults gave the same table bytes [DEF1]. That counts table files only, not the WAL, the manifest or the reserve file. The reference RocksDB store, with LZ4 on the upper levels and ZSTD on the bottom one, took 606.69 bytes per key [i15]. So Gluon's tables were 1.037 times its size [CE].
+1M GitHub event records (JSON) with 16-byte keys take 628.87 bytes per key after a full compaction with the default settings. RocksDB with LZ4 on the upper levels and ZSTD on the last one takes 606.69 bytes per key, so Gluon's tables are 1.037 times as large.
 
 | Part of the table | Bytes per key |
-|---|---|
-| Key pages, with their inline values | 318.42 [CE] |
-| Value pages | 306.38 [CE] |
-| Get map | 0.39 [CE] |
-| Dictionaries | 0.66 [CE] |
-| Filter | 1.42 [CE] |
-| Index | 1.56 [CE] |
-| Footer | 0.04 [CE] |
+|---|---:|
+| Key pages, with their inline values | 318.42 |
+| Value pages | 306.38 |
+| Index | 1.56 |
+| Filter | 1.42 |
+| Dictionaries | 0.66 |
+| Map for point reads | 0.39 |
+| Footer | 0.04 |
 
-The size of the same data on an uncompressed Gluon store is [not measured].
+This counts table files only, not the log, the manifest or the reserve file.
 
 ### Write speed
 
-Test data: 20,000 keys with JSON-like values of 600 to 3,000 bytes, one in ten random, on an in-memory file system, runs layout [CE]. Throughput is in raw key and value bytes.
+Measured on 20,000 JSON-like values of 600 to 3,000 bytes, one in ten of them random, with the `Runs` layout. Except in the last row, the store is in memory.
 
 | Operation | Result |
 |---|---|
-| Flush, compression off | about 550 to 570 ns per value [CE] |
-| Flush, `Simdlz`, four flushes | 280 MB/s, 6.5 µs per value [CE] |
-| Flush, `Simdlz`, one flush of all the data | 469 MB/s [OPT1] |
-| Compaction, `Simdlz`, raw inputs | 450 MB/s [CE] |
-| Compaction, `Simdlz`, compressed inputs | 555 MB/s [CE] |
-| Compaction on real files with 1, 2 and 4 encode threads | 439, 657 and 763 MB/s [CE] |
+| Flush without compression | 550 to 570 ns per value |
+| Flush with compression, four small flushes | 6.5 µs per value (280 MB/s) |
+| Flush with compression, one large flush | 469 MB/s |
+| Compaction of uncompressed tables into compressed ones | 450 MB/s |
+| Compaction of compressed tables | 555 MB/s |
+| Compaction on real files with 1, 2 and 4 threads | 439, 657 and 763 MB/s |
 
-Training a dictionary took about 16.5 ms per table, so several flushes of a few MiB each, above the `4 MiB` a dictionary needs, are slower per byte than one large one [OPT1].
+Training a dictionary takes about 16.5 ms per table, which is why several small flushes are slower than one large one.
 
 ### Read speed
 
-These are reads of compressed values from stores held whole in the cache, so they show CPU cost, not device cost [OPT1]. Values are decoded with a dictionary.
+Point reads from a store that fits in the cache, so this is CPU cost only, in nanoseconds per read:
 
-| Point get of a compressed value [OPT1] | 1 reader | 4 readers | 8 readers |
-|---|---|---|---|
-| Interleaved layout, ns per get [OPT1] | 681 | 859 | 1,162 |
-| Runs layout, ns per get [OPT1] | 667 | 845 | 1,175 |
-| The same entries stored raw, earlier run, ns per get [OPT1] | 325 | 545 | 1,000 |
+| Values | 1 reader | 4 readers | 8 readers |
+|---|---:|---:|---:|
+| Compressed, `Interleaved` layout | 681 | 859 | 1,162 |
+| Compressed, `Runs` layout | 667 | 845 | 1,175 |
+| Uncompressed (measured in a separate run) | 325 | 545 | 1,000 |
 
-A scan of compressed values cost 1.82 to 2.00 times as much per entry as the same scan of raw values [OPT1]. Cold reads from a device with compression on, against an uncompressed store, are [not measured].
+A cached scan costs 1.82 to 2.00 times as much per entry with compressed values as with uncompressed ones.
 
 ## Memory
 
-Everything below is charged against `Options::memory_budget`.
+Compression memory is part of `Options::memory_budget`:
 
-| What | How much |
+| Use | Size |
 |---|---|
-| Decoder pool, charged at every open, also with compression off | `197_087` bytes per context, about 1.50 MiB at 8 contexts [model] |
-| Background reserve, compression off, `Interleaved` | about 14.9 MiB [model] |
-| Background reserve, compression on, `Interleaved`, 4 threads | about 37.1 MiB, for one flush and one compaction together [model] |
-| Each open table that has a dictionary | at most `64 KiB`, once a compressed value in it has been read [model] |
+| Decoders, also with compression off | 197,087 bytes each, about 1.50 MiB for 8 |
+| Flushes and compactions, compression off | about 14.9 MiB |
+| Flushes and compactions, compression on, 4 threads | about 37.1 MiB |
+| Each open table with a dictionary | at most 64 KiB, once a compressed value in it has been read |
 
-The background reserve with compression on grows with `compression.threads`: each job holds an encoder per thread and one more, and a window of values queued for each thread [model].
+**Raise the budget when you raise a share of it.** At the defaults, the 256 MiB budget has only about 1.4 MiB to spare. When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too. If the shares no longer fit:
 
-**Watch the budget when you enlarge the block cache.** With every other option at its default, the default `memory_budget` of `256 MiB` has about 1.4 MiB to spare [model]. At that budget, changing one setting at a time, dictionaries need a block cache of at most `9_865_180` bytes (the default is `8_388_608`), at most `4` encode threads (the default) and at most `15` decoder contexts. The open fails above a `21_268_568` byte block cache or `8` encode threads; every accepted number of decoder contexts opens. If the shares no longer fit, the store first opens **without dictionaries**: it still compresses, value by value, but the ratio is worse by an amount that is [not measured]. If they do not fit even then, the open fails with an error that names the budget needed. So when you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, and check `Db::compression_mode`: it returns `Dictionaries`, `NoDictionary` or `Off`. If you want a larger block cache and cannot raise the budget, lower `compression.threads`: each thread fewer frees about 2.5 MiB [model].
+1. The store opens **without dictionaries**. Values are still compressed, but less well.
+2. If that does not fit either, the open fails with an error that names the budget needed.
 
-## Reading `Db::stats`
+These are the limits at the default budget when you change one setting and leave the others at their defaults:
 
-`Db::stats` reads nothing from disk. It reports what the tables loaded right now hold, and what reads have done since the open.
+| Setting | Default | Most that keeps dictionaries | Most that opens |
+|---|---:|---:|---:|
+| `block_cache_bytes` | 8,388,608 | 9,865,180 | 21,268,568 |
+| `compression.threads` | 4 | 4 | 8 |
+| `compression.decoder_contexts` | 8 | 15 | 64 |
+
+`Db::compression_mode` tells you what you got: `Dictionaries`, `NoDictionary` or `Off`. If you need a larger block cache and cannot raise the budget, lower `compression.threads`. Each thread less frees about 2.5 MiB.
+
+## Statistics
+
+`Db::stats` reads nothing from disk. These fields concern layout and compression:
 
 | Field | Meaning |
 |---|---|
-| `levels[n].ilv_tables`, `runs_tables` | Tables of each layout on the level |
+| `levels[n].ilv_tables`, `runs_tables` | Tables in the `Interleaved` and `Runs` layouts |
 | `levels[n].key_pages`, `value_pages`, `map_pages`, `map_bytes` | Pages by kind |
-| `levels[n].packed_raw_bytes` | Raw length of all compressed values on the level |
-| `levels[n].tables_not_loaded` | Tables left out of the counts above |
-| `reads.cold_gets_map`, `cold_gets_key_page`, `cold_gets_fallback` | Cold gets on interleaved tables: one combined read, key page first, or no map |
-| `reads.get_pages_read` | Pages those gets read |
+| `levels[n].packed_raw_bytes` | Uncompressed length of all compressed values |
+| `levels[n].tables_not_loaded` | Tables that are left out of the counts above |
+| `reads.cold_gets_map`, `cold_gets_key_page`, `cold_gets_fallback` | Uncached point reads that used one combined read, that read the key page first, and that had no map |
+| `reads.get_pages_read` | Pages read by those point reads |
 
-For counts that need the data walked, run `Db::verify`. Its `table_reports` give, per table, `packed_values` (values stored compressed), `inline_values` and `out_of_line_values`. It reads the whole store.
+`Db::verify` reads the whole store and counts values per table in `table_reports`: `packed_values` (compressed), `inline_values` and `out_of_line_values`.
 
 ## Changing settings on a store
 
-Close the store and open it with the new options. Existing tables stay readable and keep their old form until a compaction rewrites them. New flushes and compactions use the new settings.
+Close the store and open it with the new options. New flushes and compactions use them. Existing tables stay readable, and are converted when a compaction rewrites them.
 
-To convert the whole store now, call `compact_all`. It rewrites every table when one of them has another layout (`Runs` or `Interleaved`) or another codec than the options ask for, also on a store that is already compacted. It needs the time and disk space of a full compaction.
+To convert the whole store at once, write something and then call `compact_all`:
 
-- **Tables that stay raw.** A table in which compression helped no value looks the same as one written with compression off. So with compression on, `compact_all` rewrites a store that holds such a table once more and moves it one level down. After that the store is one level deeper than its size needs, and later calls, also after a reopen, leave it alone. For the same reason, turning compression on does not convert raw tables in a store that is already deeper than its size needs: write a key first, as below.
-- **Other settings.** On a store that is already compacted, `compact_all` alone does not notice a changed page setting such as `inline_value_max`. First write something, for example a delete of a key you never use, and then call `compact_all`. That new write is merged down through every level, which rewrites every table. Do the same to compress a store that is already deeper than its size needs, and for a store whose data is already in the deepest level, which `compact_all` cannot move down to convert.
+```text
+db.delete(b"some-unused-key")?;
+db.compact_all()?;
+```
+
+The write matters because `compact_all` may otherwise leave a fully compacted store as it is. On its own it notices a changed layout (`Runs` or `Interleaved`) or codec, but not a change to a setting such as `inline_value_max`. Even for a layout or codec change, it can skip a store whose data already sits in a deeper level than its size needs. A new write is merged down through every level, which rewrites every table.
+
+A full compaction takes time, and needs enough free disk space for the new tables beside the old ones.
+
+If compression is on and a table holds no value that compresses, `compact_all` cannot tell it from a table written with compression off. It then rewrites the store once more, one level deeper, and leaves it alone after that.
 
 ## Turning compression off
 
-Set `compression.codec` to `Codec::None` and leave `compression.bottommost_codec` as `None`. The store then writes raw values. The decoder pool stays, because older compressed tables still have to be read. To convert existing data, call `compact_all`, as in the section above.
+Set `compression.codec` to `Codec::None` and leave `compression.bottommost_codec` as `None`. New tables then hold uncompressed values. The decoders stay in memory, because older tables may still need them.
 
-The example below writes a compressed store, then turns compression off and converts it. The delete before the second `compact_all` is not needed for a change of codec. It runs on the in-memory `SimFs`.
+This example writes a compressed store, turns compression off and converts the store. It uses `SimFs`, an in-memory file system.
 
 ```rust
 // example: settings
@@ -298,14 +290,10 @@ assert_eq!(db.get(&key(7)).unwrap(), Some(value(7).into_bytes()));
 db.close().unwrap();
 ```
 
-## Limits and known gaps
+## Limits
 
-- A value can be at most `64 MiB`. Values above `65_536` bytes are not compressed.
-- The on-disk format is frozen as described in [FORMAT.md](FORMAT.md), but no release has been made. Development builds from before the freeze may not read these tables.
-- The only codec is `Simdlz`. There is no stronger codec for the bottom level.
-- Only one corpus, `gh-all`, at 1M keys, on one machine with NEON, backs the size figure and the defaults [CE, i15]. Other corpora, 10M keys and x86 are [not measured]. The AVX2 code has run only under emulation, where its output matched the scalar code.
-- Reverse scans, a full scan through one iterator and a mixed point-and-scan workload have not been timed on the layout [not measured].
-- `old_version_inline_max` above `0`, `max_back` other than 4, and `interleave_get_pages` other than 8 at 1M keys are [not measured].
-- How often decoders rebind with many tables, and the cost of the first read of a table's dictionary, are [not measured].
-- `gluon-fsck --repair` writes tables with the default settings, so it compresses a store that was written with compression off. To get raw values back, open the repaired store with compression off and call `compact_all`. A program that calls `repair` itself chooses the settings with `RepairOptions::open`.
-- A damaged value page loses every value that touches it, which can belong to several key pages. A damaged compressed value is reported as a `Corruption` error.
+- `simdlz` is the only codec. There is no slower, stronger codec for the last level.
+- Values above 65,536 bytes are not compressed. The largest value Gluon accepts is 64 MiB.
+- A damaged value page affects every value stored in it, and these can belong to several key pages. Reading a damaged value returns a `Corruption` error.
+- `gluon-fsck --repair` writes tables with the default settings, so it compresses a store that was written without compression. To undo that, open the store with compression off and convert it as above. A program that calls `repair` itself can choose the settings through `RepairOptions::open`.
+- The size and speed figures come from one data set and one machine. Other data, larger stores and x86 processors have not been measured with compression on.

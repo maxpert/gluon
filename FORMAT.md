@@ -1,6 +1,10 @@
 # The Gluon store format
 
-This file specifies every byte Gluon writes to disk. A correct reader can be written from it alone. For what the settings do and which to choose, see [COMPRESSION.md](COMPRESSION.md).
+This document specifies every byte Gluon writes to disk. A correct reader can be written from it alone. For what the settings do and which to choose, see [COMPRESSION.md](COMPRESSION.md).
+
+Gluon has not made a release yet. The compatibility promise in [section 7](#7-what-is-frozen-and-compatibility) starts with version 1.0.0.
+
+A store is a directory. New writes go to the [write-ahead log](#4-the-write-ahead-log) and to an in-memory table. When that fills up, it is written out as an immutable [table](#5-tables), and later merged with others. The [manifest](#3-current-and-the-manifest) lists the live tables and says where the log starts.
 
 1. [Conventions](#1-conventions)
 2. [The store directory](#2-the-store-directory)
@@ -124,7 +128,7 @@ An **edit** is a list of fields that fills the payload exactly. It applies as a 
 | 1 | `LogNumber` | `u64`: the log floor. Segments below it hold nothing the tables do not. 0: none |
 | 2 | `NextFile` | `u64`: the next file number. 0: none, as when the field is absent |
 | 3 | `LastSeq` | `u64`: the last sequence number given to an operation below the log floor, or a later one |
-| 4 | — | An old table format. Never written; `Corruption` |
+| 4 | — | Reserved. Never written; `Corruption` |
 | 5 | `RemoveTable` | `u8` level, `u64` number |
 | 6 | `Identity` | `[16]` `store_uuid` (its first 8 bytes are the log's [store key](#41-segment-header)), `u32` `origin_shard`, `u32` 0, `u64` writer epoch (written as 0) |
 | 7 | `AddTable` | A table without range tombstones, below |
@@ -203,7 +207,7 @@ In segment `F`, the log floor, `prev`, `prev_end` and `first_seq` need not match
 
 **The number limit.** A header that verifies with the store's key and has a `prev` at or above `NUMBER_LIMIT` is `Corruption` wherever the segment is, on the chain or off it, with or without `paranoid_checks`. If the segment holds a record of a newer version, it is `UnsupportedVersion`. A `number` at or above the limit is never the one in the file name, so it makes the segment unusable like any other wrong number ([4.4](#44-reading-the-log)).
 
-A header with version 1 and a right checksum is from before 1.0 and is refused with `InvalidArgument`.
+A header with version 1 and a right checksum is a pre-release format and is refused with `InvalidArgument`.
 
 ### 4.2 Record
 
@@ -740,8 +744,8 @@ For example, suppose release 1.5 keeps key statistics in a file of its own, unde
 - The largest batch a write accepts: `max_batch_bytes`, up to the limit of [section 1](#1-conventions).
 - `max_back`, up to the fixed bound of 16.
 - Which values are packed: `compression.codec`, `bottommost_codec`, `min_value_bytes`, and the rule that packing must save one eighth.
-- Whether to train a dictionary, and how. Today's writer stores at most one per table.
-- Filter size: today 11 bits per key and one plane.
+- Whether to train a dictionary, and how. The current writer stores at most one per table.
+- Filter size. The current writer uses 11 bits per key and one plane.
 - `lean_pages`: whether to use sequence number 0 and `NO_VEND`.
 - Which tables to compact, and when, and the size of each level.
 - `RESERVE`'s size.

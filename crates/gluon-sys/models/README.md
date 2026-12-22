@@ -1,12 +1,16 @@
-# Interleaving models
+# Concurrency models
 
-[loom](https://docs.rs/loom) models of `gluon-sys` (slice TST-3). The crate is outside the main
-workspace, with a lock file of its own. A model includes the engine's source file by `#[path]` and
-gives it loom's atomics through `super::sync`, so it checks the code that ships, not a copy.
+[loom](https://docs.rs/loom) models of the lock-free code in `gluon-sys`. Loom runs a small
+program under every thread interleaving, to find bugs that ordinary tests hit only by luck.
+
+The models include the engine's own source file and swap in loom's atomics, so they check the code
+that ships, not a copy. This crate is outside the main workspace and has its own lock file.
+
+From the repository root:
 
 ```sh
 cargo test --manifest-path crates/gluon-sys/models/Cargo.toml --release \
   --test free_list -- --nocapture
 ```
 
-It prints the number of interleavings it ran.
+The output includes the number of interleavings that were run.
