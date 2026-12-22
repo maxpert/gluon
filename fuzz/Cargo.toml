@@ -40,3 +40,24 @@ path = "fuzz_targets/key_pages.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "footer"
+path = "fuzz_targets/footer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_pages"
+path = "fuzz_targets/index_pages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "get_map"
+path = "fuzz_targets/get_map.rs"
+test = false
+doc = false
+bench = false

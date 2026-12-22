@@ -8,6 +8,9 @@ and needs a nightly toolchain, not `cargo-fuzz`: `.cargo/config.toml` holds the 
 |---|---|---|
 | `packed` | a packed value's `raw_len`, block type and payload, with a dictionary slot | the block header (`comp_len`, check byte); optionally `raw_len` and the zero tail |
 | `key_pages` | a runs or interleaved key page and its table's context | the page trailer; optionally the tags, hints and `prefix16` |
+| `footer` | a table's footer page and its page count | the page trailer; optionally the identity, the section tiling and the reserved bytes |
+| `index_pages` | an index page, its level and the footer fields it is checked against | the page trailer; optionally the tags, hints and `prefix16` |
+| `get_map` | up to 8 get-map pages, the key page count and first page they are checked against, and an interleaved table to read with them | the page trailers; optionally each page's header |
 
 From this directory, with `$ram` a RAM disk (`the guidelines`):
 
@@ -15,7 +18,7 @@ From this directory, with `$ram` a RAM disk (`the guidelines`):
 export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp
 export ASAN_OPTIONS=detect_odr_violation=0:quarantine_size_mb=16
 ../scripts/heavy cargo +nightly build --release
-t=packed   # or key_pages
+t=packed   # or another target
 mkdir -p $ram/corpus/$t $ram/artifacts
 ../scripts/heavy $ram/target/aarch64-apple-darwin/release/$t $ram/corpus/$t \
   -max_total_time=180 -max_len=4090 -timeout=5 -rss_limit_mb=1024 -malloc_limit_mb=1 \

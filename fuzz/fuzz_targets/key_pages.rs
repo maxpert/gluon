@@ -11,18 +11,16 @@
 //! the searches agree with a naive scan of the entries.
 #![no_main]
 
-use std::sync::LazyLock;
-
-use gluon_fuzz::{SimRng, le16, tally, text, write_seeds};
-use gluon_simd::{Kernels, SimdLevel};
+use gluon_fuzz::table::KERNELS;
+use gluon_fuzz::{ID, SEED, SimRng, fix_keys, lane, le16, tally, text, write_seeds};
+use gluon_simd::SimdLevel;
 use gluon_storage::Error;
 use gluon_storage::compress::{Packed, ValueEncoder};
-use gluon_storage::key::{Kind, MAX_SEQ, key_hash, tag};
+use gluon_storage::key::{Kind, MAX_SEQ};
 use gluon_storage::page::testing::{Step, test_check, test_check_until};
 use gluon_storage::page::{
-    BuilderConfig, CodecContext, Cutoffs, GroupBuilder, KeyPage, KeyPageView, ObjectIdentity,
-    PAGE_SIZE, PageBuf, PageEntry, TableContext, ValueKind, ValueLayout, ValueLoc, parse_key_page,
-    validate_key_page,
+    BuilderConfig, CodecContext, Cutoffs, GroupBuilder, KeyPage, KeyPageView, PAGE_SIZE, PageBuf,
+    PageEntry, TableContext, ValueKind, ValueLayout, ValueLoc, parse_key_page, validate_key_page,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -37,20 +35,6 @@ const CODEC: u8 = 1 << 4;
 const LAST_GROUP: u8 = 1 << 5;
 
 const DICT_ID: u64 = 0x1122_3344_5566_7788;
-const ID: ObjectIdentity = ObjectIdentity {
-    store_uuid: *b"gluon-fuzz-uuid!",
-    origin_shard: 3,
-    object_id: 42,
-    nonce: 9,
-};
-
-static SEED: LazyLock<u64> = LazyLock::new(|| ID.seed());
-static KERNELS: LazyLock<Vec<&'static Kernels>> = LazyLock::new(|| {
-    SimdLevel::available()
-        .into_iter()
-        .map(|l| Kernels::for_level(l).unwrap())
-        .collect()
-});
 
 fn context(flags: u8, page_no: u32) -> TableContext {
     let (c, o) = CUTOFFS[usize::from(flags >> 2 & 3)];
@@ -73,46 +57,6 @@ fn context(flags: u8, page_no: u32) -> TableContext {
         ilv: flags & ILV != 0,
         codec,
     }
-}
-
-/// Entry `i`'s stored head and kinds byte.
-fn lane(b: &PageBuf, i: usize) -> ([u8; 4], u8, usize) {
-    let go = 0x80 + 128 * (i / 16);
-    let at = go + 4 * (i % 16);
-    (
-        [b[at], b[at + 1], b[at + 2], b[at + 3]],
-        b[go + 0x70 + i % 16],
-        go,
-    )
-}
-
-/// Rewrites every tag, the hints and `prefix16` from the keys as the columns give them, as far
-/// as they can be read.
-fn fix_keys(b: &mut PageBuf) -> Option<()> {
-    let n = le16(b, 0x04)?.clamp(1, 256);
-    let kheap = le16(b, 0x0E)?;
-    let cp = le16(b, 0x06)?;
-    let n = n.min((PAGE_SIZE - 0x80) / 128 * 16);
-    let p16 = cp.min(16);
-    let prefix = b.get(kheap..kheap + cp)?.to_vec();
-    b[0x30..0x40].fill(0);
-    b[0x30..0x30 + p16].copy_from_slice(&prefix[..p16]);
-    let mut start = cp;
-    for i in 0..n {
-        let (stored, kinds, go) = lane(b, i);
-        let end = le16(b, go + 0x50 + 2 * (i % 16))?;
-        let valid = 4usize.saturating_sub(usize::from(kinds >> 3 & 7));
-        let head = (u32::from_le_bytes(stored) ^ 0x8000_0000).to_be_bytes();
-        let mut key = prefix.clone();
-        key.extend_from_slice(&head[..valid]);
-        key.extend_from_slice(b.get(kheap + start..kheap + end)?);
-        b[go + 0x40 + i % 16] = tag(key_hash(&key));
-        if i % 16 == 15 || i == n - 1 {
-            b[0x40 + 4 * (i / 16)..][..4].copy_from_slice(&stored);
-        }
-        start = end;
-    }
-    Some(())
 }
 
 /// Feature `plant`: a copy of the key pass that trusts `kend`, on a page whose checksum, header
