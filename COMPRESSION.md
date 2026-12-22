@@ -303,7 +303,7 @@ db.close().unwrap();
 - A value can be at most `64 MiB`. Values above `65_536` bytes are not compressed.
 - The on-disk format is frozen as described in [FORMAT.md](FORMAT.md), but no release has been made. Development builds from before the freeze may not read these tables.
 - The only codec is `Simdlz`. There is no stronger codec for the bottom level.
-- Only one corpus, `gh-all`, at 1M keys, on one machine with NEON, backs the size figure and the defaults [CE, i15]. Other corpora, 10M keys and x86 are [not measured]. The AVX2 code has never run.
+- Only one corpus, `gh-all`, at 1M keys, on one machine with NEON, backs the size figure and the defaults [CE, i15]. Other corpora, 10M keys and x86 are [not measured]. The AVX2 code has run only under emulation, where its output matched the scalar code.
 - Reverse scans, a full scan through one iterator and a mixed point-and-scan workload have not been timed on the layout [not measured].
 - `old_version_inline_max` above `0`, `max_back` other than 4, and `interleave_get_pages` other than 8 at 1M keys are [not measured].
 - How often decoders rebind with many tables, and the cost of the first read of a table's dictionary, are [not measured].
