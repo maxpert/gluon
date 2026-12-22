@@ -566,7 +566,13 @@ impl Case<'_> {
             let r = db.compact_all();
             if !cut {
                 r.unwrap_or_else(|e| panic!("{ctx}: compact_all under a snapshot: {e}"));
-                at = rng.below(sim.mutating_ops() - before);
+                let ops = sim.mutating_ops() - before;
+                if ops == 0 {
+                    // The first cut came after the last edit: the store is
+                    // in one level, which `compact_all` leaves as it is.
+                    return;
+                }
+                at = rng.below(ops);
                 continue;
             }
             assert!(r.is_err(), "{ctx}: test bug: the second cut never came");
