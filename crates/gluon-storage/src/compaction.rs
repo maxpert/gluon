@@ -375,7 +375,8 @@ pub(crate) struct Output {
 
 impl Output {
     /// Creates table `number` in `dir` under its final name (the file must
-    /// not exist): a repair's, which writes no `build-` file.
+    /// not exist): a repair's, which writes no `build-` file. Its values are
+    /// encoded as `encode` says (`None`: codec 0).
     pub(crate) fn create(
         fs: &Arc<dyn Fs>,
         dir: &Path,
@@ -383,16 +384,16 @@ impl Output {
         origin: &Identity,
         opts: Table2Options,
         ledger: &Arc<Ledger>,
+        encode: Option<&Encode>,
     ) -> Result<Output> {
         let path = table_path(dir, number);
-        Output::create_at(fs, &path, number, origin, opts, ledger, None)
+        Output::create_at(fs, &path, number, origin, opts, ledger, encode)
     }
 
-    /// Slice CE (C9b, C9e): a flush's or a compaction's table, whose values
-    /// are encoded as `encode` says (`None`: codec 0, the bytes of
-    /// [`Output::create`]). Slice RPR-1: written under [`build_path`], for
-    /// [`place_tables`] to rename.
-    pub(crate) fn create_encoded(
+    /// [`Output::create`] of a flush's or a compaction's table, written under
+    /// [`build_path`] (slice RPR-1): the caller must rename it
+    /// ([`place_tables`]) before an edit lists it.
+    pub(crate) fn create_build(
         fs: &Arc<dyn Fs>,
         dir: &Path,
         number: u64,
@@ -1057,7 +1058,7 @@ impl Writer<'_, '_> {
 
     fn create(&self) -> Result<Output> {
         let n = alloc_shared(self.next_file)?;
-        Output::create_encoded(
+        Output::create_build(
             self.job.fs,
             self.job.dir,
             n,

@@ -2849,7 +2849,7 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
 /// hashes, the index entries) counts against the background share while
 /// it runs.
 fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<TableMeta> {
-    let mut b = Output::create_encoded(
+    let mut b = Output::create_build(
         out.fs,
         out.dir,
         n,
@@ -9032,7 +9032,7 @@ mod tests {
         };
         let write = |n: u64, odd: &[u8]| {
             let mut b =
-                Output::create(&fs, dir, n, &id, Table2Options::default(), &ledger).unwrap();
+                Output::create(&fs, dir, n, &id, Table2Options::default(), &ledger, None).unwrap();
             for i in 0..3000u32 {
                 let k = format!("key{i:06}").into_bytes();
                 let v: Vec<u8> = if i == 1500 {
@@ -9101,7 +9101,7 @@ mod tests {
         };
         let write = |n: u64| {
             let mut b =
-                Output::create(&fs, dir, n, &id, Table2Options::default(), &ledger).unwrap();
+                Output::create(&fs, dir, n, &id, Table2Options::default(), &ledger, None).unwrap();
             for i in 0..200u32 {
                 let k = format!("key{i:06}").into_bytes();
                 // Run values, and one large value.

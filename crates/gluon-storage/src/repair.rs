@@ -4519,7 +4519,7 @@ impl Sink<'_> {
             let out = if self.dry {
                 None
             } else {
-                Some(Output::create_encoded(
+                Some(Output::create(
                     self.fs,
                     self.dir,
                     number,
