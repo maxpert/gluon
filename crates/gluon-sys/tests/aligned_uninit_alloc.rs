@@ -1,13 +1,12 @@
-//! Slice 022, requirement 5: `AlignedBuf::copy_from` and
-//! `AlignedBuf::for_read` do not zero-fill, counted with a global
-//! allocator.
+//! `AlignedBuf::copy_from` and `AlignedBuf::for_read` do not zero-fill,
+//! counted with a global allocator.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, counts `alloc`, `alloc_zeroed` and
 //! `realloc` calls and logs the first sizes. Zeroing through the allocator
-//! (`alloc_zeroed`, which `AlignedBuf::zeroed` uses) is what the slice
-//! removes; a separate `memset` after `alloc` is not observable here, and
-//! review must catch it. The API is described in `aligned_uninit.rs`.
+//! (`alloc_zeroed`, which `AlignedBuf::zeroed` uses) must not happen; a
+//! separate `memset` after `alloc` is not observable here. The API is
+//! described in `aligned_uninit.rs`.
 //!
 //! Bounds pinned:
 //! - `copy_from(src, align)` with `src` non-empty: exactly one allocation,

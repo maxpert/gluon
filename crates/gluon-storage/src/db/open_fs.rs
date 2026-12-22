@@ -1,39 +1,36 @@
-//! The file system an open writes through (slice 032, a full disk).
+//! The file system an open writes through (a full disk).
 //!
 //! [`OpenFs`] wraps the store's [`Fs`] for the length of one open, in one
 //! of two modes:
 //!
 //! - **Tracking** (a read-write open). While the open runs:
 //!   - every file it creates is recorded, so that a failed open can remove
-//!     the partial files it created itself, and only those (ruling 4); a
-//!     created file renamed elsewhere leaves the record (the seal's
-//!     `.seal`, renamed over the tail, is the tail now), except a table's
-//!     `build-` file, which stays the attempt's under its final name (slice
-//!     RPR-1), and a rename onto
-//!     `CURRENT` commits the open: the new manifest is current, every file
-//!     created before it is referenced, and nothing is removed after it.
-//!     A rename that returns an error commits only if `CURRENT` then names
-//!     the new manifest (review round 2, L3): a rename can complete and
-//!     still fail (review round 1, finding 2: a non-idempotent rename
-//!     retried over NFS returns ENOENT), or fail before taking effect.
-//!     After a failed one `CURRENT` is read back: it commits if its first
-//!     line names the newest manifest the attempt created, or if the read
-//!     fails (the conservative choice: nothing is removed). Slice 031: the
-//!     read-back reads at most that name and a newline, into a buffer
-//!     charged to the background share of the attempt's ledger;
-//!   - every [`WritableFile::sync`] first calls [`WritableFile::flush`]
-//!     (ruling 2), so that a `StorageFull` from the sync itself comes from
-//!     the fsync (delayed allocation, NFS), not from handing bytes to the
-//!     OS. A `StorageFull` from a `create`, an `append`, a hand-over, a
-//!     `rename`, a `create_dir` or a `create_dir_all` (review round 1,
-//!     finding 4) means out of space; one from the fsync, [`Fs::sync_file`]
-//!     or [`Fs::sync_dir`] does not, and the open is not rerun after it, as
-//!     no in-process retry of a failed fsync is safe (slice 030,
-//!     fsyncgate). [`OpenFs::out_of_space`] tells the two apart. A
-//!     `StorageFull` from any other call (a read, a file open, a list) is
-//!     not out of space either: the open fails with it. (A `create_dir` of
-//!     step 1, before the store lock, is not retried: `Db::open` returns
-//!     its error before any attempt.)
+//!     the partial files it created itself, and only those; a created file
+//!     renamed elsewhere leaves the record (the seal's `.seal`, renamed over
+//!     the tail, is the tail now), except a table's `build-` file, which stays
+//!     the attempt's under its final name, and a rename onto `CURRENT` commits
+//!     the open: the new manifest is current, every file created before it is
+//!     referenced, and nothing is removed after it. A rename that returns an
+//!     error commits only if `CURRENT` then names the new manifest: a rename
+//!     can complete and still fail (a non-idempotent rename retried over NFS
+//!     returns ENOENT), or fail before taking effect. After a failed one
+//!     `CURRENT` is read back: it commits if its first line names the newest
+//!     manifest the attempt created, or if the read fails (the conservative
+//!     choice: nothing is removed). The read-back reads at most that name and
+//!     a newline, into a buffer charged to the background share of the
+//!     attempt's ledger;
+//!   - every [`WritableFile::sync`] first calls [`WritableFile::flush`], so
+//!     that a `StorageFull` from the sync itself comes from the fsync (delayed
+//!     allocation, NFS), not from handing bytes to the OS. A `StorageFull`
+//!     from a `create`, an `append`, a hand-over, a `rename`, a `create_dir`
+//!     or a `create_dir_all` means out of space; one from the fsync,
+//!     [`Fs::sync_file`] or [`Fs::sync_dir`] does not, and the open is not
+//!     rerun after it, as no in-process retry of a failed fsync is safe
+//!     (fsyncgate). [`OpenFs::out_of_space`] tells the two apart. A
+//!     `StorageFull` from any other call (a read, a file open, a list) is not
+//!     out of space either: the open fails with it. (A `create_dir` of step 1,
+//!     before the store lock, is not retried: `Db::open` returns its error
+//!     before any attempt.)
 //!
 //!   Once the open ends ([`OpenFs::finish`]) it passes every call straight
 //!   through and records nothing: the WAL and manifest writers the open
@@ -57,15 +54,14 @@ use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 struct Track {
     /// Files created and not since renamed away, in creation order.
     created: Vec<PathBuf>,
-    /// A rename onto `CURRENT` installed the attempt's manifest, or may have
-    /// (review round 1, finding 2; review round 2, L3).
+    /// A rename onto `CURRENT` installed the attempt's manifest, or may have.
     committed: bool,
     /// An fsync (`sync` after a successful `flush`, `sync_file`,
     /// `sync_dir`) failed with `StorageFull`.
     fsync_full: bool,
     /// A `create`, an `append`, a hand-over to the OS (`flush`, or the
     /// flush before a sync), a `rename` or a directory creation failed with
-    /// `StorageFull`: out of space (ruling 2; review round 1, finding 4).
+    /// `StorageFull`: out of space.
     out_of_space: bool,
 }
 
@@ -77,9 +73,9 @@ struct Shared {
     active: AtomicBool,
     deny: bool,
     track: Mutex<Track>,
-    /// The running attempt's ledger (slice 031): the `CURRENT` read-back
-    /// is charged to its background share. Set by [`OpenFs::restart`],
-    /// cleared by [`OpenFs::finish`].
+    /// The running attempt's ledger: the `CURRENT` read-back is charged to its
+    /// background share. Set by [`OpenFs::restart`], cleared by
+    /// [`OpenFs::finish`].
     ledger: Mutex<Option<Arc<Ledger>>>,
 }
 
@@ -190,25 +186,26 @@ impl OpenFs {
         std::mem::take(&mut t.created)
     }
 
-    /// Whether the attempt ran out of space (ruling 2): a `create`, an
-    /// `append`, a hand-over to the OS, a `rename` or a directory creation
-    /// failed with `StorageFull`, and no fsync did. Only then may the open release the reserve and rerun.
+    /// Whether the attempt ran out of space: a `create`, an `append`, a
+    /// hand-over to the OS, a `rename` or a directory creation failed with
+    /// `StorageFull`, and no fsync did. Only then may the open release the
+    /// reserve and rerun.
     pub(super) fn out_of_space(&self) -> bool {
         let t = self.shared.track();
         t.out_of_space && !t.fsync_full
     }
 
-    /// After a rename onto `CURRENT` that returned an error (review round
-    /// 2, L3): whether `CURRENT`'s first line names the newest manifest the
-    /// attempt created (`MANIFEST-<16 hex>`, its file name). If `CURRENT`
-    /// cannot be read, or the attempt created no manifest, the attempt counts
-    /// as committed, the conservative choice: nothing is removed. The open
-    /// fails with the rename's error either way.
+    /// After a rename onto `CURRENT` that returned an error: whether
+    /// `CURRENT`'s first line names the newest manifest the attempt created
+    /// (`MANIFEST-<16 hex>`, its file name). If `CURRENT` cannot be read, or
+    /// the attempt created no manifest, the attempt counts as committed, the
+    /// conservative choice: nothing is removed. The open fails with the
+    /// rename's error either way.
     ///
-    /// Slice 031 (the 032 lows): it reads at most the name and a newline,
-    /// which decides the first line as well as the whole file would (one
-    /// open and one read, as a whole-file read), into a buffer charged to
-    /// the background share of the attempt's ledger while it lives.
+    /// It reads at most the name and a newline, which decides the first line
+    /// as well as the whole file would (one open and one read, as a whole-file
+    /// read), into a buffer charged to the background share of the attempt's
+    /// ledger while it lives.
     fn current_names_new_manifest(&self) -> bool {
         let newest = self.shared.track().created.iter().rev().find_map(|p| {
             p.file_name()
@@ -272,8 +269,8 @@ impl WritableFile for OpenWritable {
         if !self.shared.active() {
             return self.inner.sync();
         }
-        // Ruling 2: hand the bytes over first, so that a `StorageFull`
-        // from the sync is the fsync's.
+        // Hand the bytes over first, so that a `StorageFull` from the sync is
+        // the fsync's.
         let r = self.inner.flush();
         self.shared.note_write(r)?;
         let r = self.inner.sync();
@@ -323,8 +320,8 @@ impl Fs for OpenFs {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.shared.denied("rename", from)?;
         let commit = self.shared.active() && to == self.shared.current;
-        // Slice RPR-1: recorded before the rename, which can complete and
-        // still fail. The number is new, so `to` is no older file.
+        // Recorded before the rename, which can complete and still fail. The
+        // number is new, so `to` is no older file.
         let build = self.shared.active()
             && from
                 .file_name()
@@ -334,12 +331,11 @@ impl Fs for OpenFs {
             self.shared.track().created.push(to.to_path_buf());
         }
         let r = self.inner.rename(from, to);
-        // Review round 2, L3: a rename that returned an error committed
-        // only if `CURRENT` now names the attempt's manifest (finding 2 of
-        // round 1: a rename can complete and still fail, as one retried over
-        // NFS returns ENOENT). One that failed before taking effect did not,
-        // and the attempt's files are removed. Nothing is read when the
-        // rename succeeds.
+        // A rename that returned an error committed only if `CURRENT` now
+        // names the attempt's manifest (a rename can complete and still fail,
+        // as one retried over NFS returns ENOENT). One that failed before
+        // taking effect did not, and the attempt's files are removed. Nothing
+        // is read when the rename succeeds.
         if commit && (r.is_ok() || self.current_names_new_manifest()) {
             self.shared.track().committed = true;
         }

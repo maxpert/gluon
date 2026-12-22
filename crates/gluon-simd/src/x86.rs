@@ -77,7 +77,7 @@ pub(crate) static AVX512: Kernels = Kernels {
     rank16_i32: avx512::rank16_i32,
     match16_u8: avx512::match16_u8,
     mismatch: avx512::mismatch,
-    // GB2 page kernels: the AVX2 ones (slice 035).
+    // GB2 page kernels: the AVX2 ones.
     xxh3_4088: crate::page::x86::avx2::xxh3_4088,
     xxh3_4096: crate::page::x86::avx2::xxh3_4096,
     validate_groups: crate::page::x86::avx2::validate_groups,
@@ -109,11 +109,10 @@ fn low_bits(n: usize) -> u32 {
 mod sse42 {
     use super::*;
 
-    /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. `pcmpgtq` is
-    /// signed, so both sides are biased by the top bit; the 2-bit masks of
-    /// the vectors make one 16-bit mask, cut to the low `n` lanes. Only the
-    /// `ceil(n / 2)` vectors that hold a lane below `n` are loaded (§5
-    /// bench ruling B2).
+    /// Unsigned `(lt, le)` over `heads[..n]`. `pcmpgtq` is signed, so both
+    /// sides are biased by the top bit; the 2-bit masks of the vectors make
+    /// one 16-bit mask, cut to the low `n` lanes. Only the `ceil(n / 2)`
+    /// vectors that hold a lane below `n` are loaded.
     #[target_feature(enable = "sse4.2,popcnt")]
     pub(super) unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
         let bias = _mm_set1_epi64x(BIAS);
@@ -132,8 +131,8 @@ mod sse42 {
         ((lt & valid).count_ones(), n - (gt & valid).count_ones())
     }
 
-    /// Slice 049b: how many of `seqs` are `> snapshot` (unsigned, biased as
-    /// in `rank16_u64`), two lanes per step, then a scalar tail of at most one.
+    /// How many of `seqs` are `> snapshot` (unsigned, biased as in
+    /// `rank16_u64`), two lanes per step, then a scalar tail of at most one.
     #[target_feature(enable = "sse4.2,popcnt")]
     pub(super) unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
         let bias = _mm_set1_epi64x(BIAS);
@@ -202,9 +201,9 @@ mod sse42 {
 mod avx2 {
     use super::*;
 
-    /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`, as the SSE4.2
-    /// kernel with 4-lane vectors (`vpcmpgtq` is signed too), loading only
-    /// the `ceil(n / 4)` that hold a lane below `n` (B2).
+    /// Unsigned `(lt, le)` over `heads[..n]`, as the SSE4.2 kernel with 4-lane
+    /// vectors (`vpcmpgtq` is signed too), loading only the `ceil(n / 4)` that
+    /// hold a lane below `n`.
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     pub(super) unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
         let bias = _mm256_set1_epi64x(BIAS);
@@ -223,8 +222,8 @@ mod avx2 {
         ((lt & valid).count_ones(), n - (gt & valid).count_ones())
     }
 
-    /// Slice 049b: how many of `seqs` are `> snapshot`, four lanes per
-    /// step (biased), then the SSE4.2 kernel on the tail of at most three.
+    /// How many of `seqs` are `> snapshot`, four lanes per step (biased), then
+    /// the SSE4.2 kernel on the tail of at most three.
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     pub(super) unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
         let bias = _mm256_set1_epi64x(BIAS);
@@ -291,8 +290,8 @@ mod avx2 {
 mod avx512 {
     use super::*;
 
-    /// Slice 049b: unsigned `(lt, le)` over `heads[..n]`: AVX-512 has
-    /// unsigned 64-bit compares into mask registers, two 8-lane vectors.
+    /// Unsigned `(lt, le)` over `heads[..n]`: AVX-512 has unsigned 64-bit
+    /// compares into mask registers, two 8-lane vectors.
     #[target_feature(
         enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512vbmi2,avx2,bmi1,bmi2,lzcnt,popcnt"
     )]
@@ -314,8 +313,8 @@ mod avx512 {
         ((lt & valid).count_ones(), (le & valid).count_ones())
     }
 
-    /// Slice 049b: how many of `seqs` are `> snapshot`, eight lanes per step
-    /// (unsigned mask compares), then the AVX2 kernel on the tail.
+    /// How many of `seqs` are `> snapshot`, eight lanes per step (unsigned
+    /// mask compares), then the AVX2 kernel on the tail.
     #[target_feature(
         enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512vbmi2,avx2,bmi1,bmi2,lzcnt,popcnt"
     )]

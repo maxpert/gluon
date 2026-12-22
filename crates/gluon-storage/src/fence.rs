@@ -1,4 +1,4 @@
-//! In-memory SIMD fence index over a table's index block (slice 017).
+//! In-memory SIMD fence index over a table's index block.
 //!
 //! Built at `Table::open` from the verified index entries (each data
 //! block's last internal key); no format change. It answers the two index
@@ -11,8 +11,7 @@
 //!
 //! # Design
 //!
-//! Slice 017, requirement 1, after the prototype's `FenceIndex`, with two
-//! heads:
+//! Two heads:
 //!
 //! - **Common prefix.** `cp` is the common prefix length of every index key
 //!   (that of the first and the last, as keys are sorted). A needle that
@@ -35,10 +34,10 @@
 //!   run longer than a node) gets a second tree of the same shape over its
 //!   own head column: bytes `rcp..rcp + 4`, where `rcp` is the run's own
 //!   common prefix (`>= cp + 4` unless keys end inside head A). This is
-//!   the "second head column" of the slice; taking it after the run's
-//!   prefix rather than at `cp + 4` is what separates shape-3 keys
-//!   (`tenantTTT:entityEEEEE:IIIIIIII`), whose bytes `cp + 4..cp + 8` are
-//!   the constant `ntit` for every key.
+//!   the second head column; taking it after the run's prefix rather than at
+//!   `cp + 4` is what separates shape-3 keys
+//!   (`tenantTTT:entityEEEEE:IIIIIIII`), whose bytes `cp + 4..cp + 8` are the
+//!   constant `ntit` for every key.
 //! - **Ties.** Entries whose heads equal the needle's are settled by a
 //!   binary search with full-key compares, by `mismatch` from the shared
 //!   prefix; a get then skips the needle's own versions with seqs above
@@ -415,11 +414,10 @@ fn settle<K: FenceKeys + ?Sized>(
 impl FenceIndex {
     /// Builds the index over `keys`.
     ///
-    /// Sizes every buffer exactly before it fills it (slice 049a, ruling
-    /// 8): the build allocates the bytes the index keeps
-    /// ([`memory_bytes`](Self::memory_bytes)) and one transient, the head-A
-    /// column (`4 n` bytes, no more than the index's leaf nodes), with no
-    /// growth and no shrink.
+    /// Sizes every buffer exactly before it fills it: the build allocates the
+    /// bytes the index keeps ([`memory_bytes`](Self::memory_bytes)) and one
+    /// transient, the head-A column (`4 n` bytes, no more than the index's
+    /// leaf nodes), with no growth and no shrink.
     pub fn build<K: FenceKeys + ?Sized>(keys: &K) -> FenceIndex {
         let n = keys.count();
         if n == 0 {
@@ -516,8 +514,8 @@ impl FenceIndex {
         self.n == 0
     }
 
-    /// Bytes of memory the index holds (slice 017, requirement 3): its
-    /// heap buffers, counted by length, which is deterministic.
+    /// Bytes of memory the index holds: its heap buffers, counted by length,
+    /// which is deterministic.
     pub fn memory_bytes(&self) -> usize {
         size_of::<Node>() * self.nodes.len()
             + size_of::<Level>() * self.levels.len()
@@ -805,8 +803,8 @@ mod tests {
         }
     }
 
-    /// The tree build before slice 049a's ruling 8 (level by level through
-    /// a copy of the heads), as the oracle for `push_tree`'s layout.
+    /// A plain tree build (level by level through a copy of the heads), as the
+    /// oracle for `push_tree`'s layout.
     fn reference_tree(heads: &[i32]) -> (Vec<[u8; 64]>, Vec<(usize, usize)>) {
         let (mut nodes, mut levels) = (Vec::new(), Vec::new());
         let mut cur = heads.to_vec();
@@ -829,9 +827,9 @@ mod tests {
         }
     }
 
-    /// Slice 049a, ruling 8: the exactly sized build lays out the same
-    /// nodes and levels as the reference, at every size up to four levels
-    /// deep, with `tree_shape` predicting both counts.
+    /// The exactly sized build lays out the same nodes and levels as the
+    /// reference, at every size up to four levels deep, with `tree_shape`
+    /// predicting both counts.
     #[test]
     fn exact_build_keeps_the_tree_layout() {
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;

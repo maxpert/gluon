@@ -1,7 +1,7 @@
-//! Spike P1: 4 KiB pages with SIMD in-page search.
+//! 4 KiB pages with SIMD in-page search.
 //!
-//! Pages follow the `GB2` data-page layout of design 03 §1.3 with the common
-//! trailer of §1.2. A lookup (§5.1, stages S4 and S8) is two steps:
+//! Pages follow the `GB2` data-page layout with the common trailer. A lookup
+//! is two steps:
 //!
 //! 1. [`PageSet::locate`]: the fence search over the first key of every page
 //!    ([`FenceIndex`]), which picks the page where the lookup starts;
@@ -14,9 +14,8 @@
 //! `Kernels::for_level(SimdLevel::Scalar)`; `gluon_simd::kernels()` honours
 //! `GLUON_SIMD`.
 //!
-//! The spike is correct but not durable: no overflow values (values of
-//! 2 KiB and up are out of scope), no filters, no checksum verification on
-//! read.
+//! This is correct but not durable: no overflow values (values of 2 KiB and up
+//! are out of scope), no filters, no checksum verification on read.
 
 mod builder;
 mod fence;
@@ -34,17 +33,17 @@ pub use lookup::PageSet;
 /// Bytes in a page (and in a frame).
 pub const PAGE_SIZE: usize = 4096;
 
-/// End of the payload: the 24-byte trailer starts here (design 03 §1.2).
+/// End of the payload: the 24-byte trailer starts here.
 pub const PAYLOAD_END: usize = 0xFE8;
 
-/// Most entries in one page (design 03 §1.3).
+/// Most entries in one page.
 pub const MAX_ENTRIES: usize = 256;
 
-/// Longest key, in bytes (design 03 §1.3, binding).
+/// Longest key, in bytes (binding).
 pub const MAX_KEY_LEN: usize = 1024;
 
-/// Longest inline value, in bytes (design 03 §1.3). Longer values would be
-/// overflow values, which the spike does not build.
+/// Longest inline value, in bytes. Longer values would be overflow values,
+/// which are not built here.
 pub const MAX_VALUE_LEN: usize = 2048;
 
 /// One 4 KiB page, aligned like a frame.
@@ -97,7 +96,7 @@ impl std::fmt::Debug for Page {
 /// The newest visible version of a key: what a point lookup returns.
 ///
 /// A tombstone is returned as a hit with `kind == Kind::Tombstone` and an
-/// empty value, as M0's `Table::get` does.
+/// empty value, as the engine's `Table::get` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Found<'a> {
     pub seq: Seq,

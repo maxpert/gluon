@@ -1,4 +1,3 @@
-//! Slice 060 §3 and §4.4:
 //! K17 (`value_rules`) on a page without a `vend` column.
 //!
 //! **The rule.** `ValueCheck::vend_off` = 0 means "no column, every `vend`
@@ -29,7 +28,7 @@ use gluon_simd::page::{
 };
 use gluon_simd::{Kernels, SimdLevel};
 
-/// The entry counts §4.4 names.
+/// The entry counts covered.
 pub const NS: [usize; 6] = [1, 15, 16, 17, 255, 256];
 
 /// Where the `rend` column goes (after the groups of 256 entries).
@@ -77,7 +76,7 @@ impl Rng {
     }
 }
 
-/// Offset of entry `i`'s `kinds` byte (design 04 §1.3).
+/// Offset of entry `i`'s `kinds` byte.
 pub fn kinds_at(i: usize) -> usize {
     0x80 + 128 * (i / 16) + 0x70 + i % 16
 }
@@ -98,8 +97,8 @@ pub fn levels() -> Vec<&'static Kernels> {
         .collect()
 }
 
-/// K17 from its documented rules, with `vend[i]` = 0 when `vend_off` is 0
-/// (slice 060). The parameter checks are the kernel's.
+/// K17 from its documented rules, with `vend[i]` = 0 when `vend_off` is 0. The
+/// parameter checks are the kernel's.
 pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let n = usize::from(p.n);
     if n == 0 || n > 256 || usize::from(p.vend_off) + 2 * n > page::PAYLOAD_END {
@@ -144,8 +143,7 @@ pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
             let r = rd32(page, usize::from(p.rend_off) + 4 * i);
             let step = r.wrapping_sub(rprev);
             ok &= rprev <= r && r <= 64 * PAGE_LEN as u32;
-            // Slice CB (C3, design 06 §3.1 and F5): a kind 5 step is in
-            // `2..=65,535`.
+            // A kind 5 step is in `2..=65,535`.
             ok &= match code {
                 4 => (1..=65_536).contains(&step),
                 5 => (2..=65_535).contains(&step),
@@ -163,8 +161,8 @@ pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 match code {
                     0 => vlen <= lim,
                     1 => vlen == 0,
-                    // Slice CB (C3): code 2 takes code 0's rule with F5's
-                    // floor of 2, code 5 takes code 4's.
+                    // Code 2 takes code 0's rule with a floor of 2, code 5
+                    // takes code 4's.
                     2 => (2..=lim).contains(&vlen),
                     3 => vlen == 16,
                     4 | 5 => vlen == 0 && step > u32::from(lim),
@@ -194,7 +192,7 @@ pub fn spec_value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
             4 | 5 => out.flags |= FLAG_HAS_RUN,
             _ => {}
         }
-        // Slice CB: a kind 5 entry is a run too (`code & 6 == 4`).
+        // A kind 5 entry is a run too (`code & 6 == 4`).
         out.all_run &= code & 6 == 4;
         vprev = v;
     }
@@ -210,8 +208,8 @@ pub struct Case {
     pub check: ValueCheck,
 }
 
-/// The roles §4.4 covers: key pages at several `(C, O)`, index level 0,
-/// index above level 0.
+/// The roles covered: key pages at several `(C, O)`, index level 0, index
+/// above level 0.
 pub fn roles() -> Vec<ValueRole> {
     vec![
         ValueRole::Key {
@@ -350,11 +348,10 @@ pub fn cases(seed: u64) -> Vec<Case> {
 
 /// The check `novend_kernels` runs (and the `NoVendKernelReadsHeader`
 /// canary must fail): for every seed and case, the scalar reference equals
-/// the spec oracle, and every level equals the scalar reference.
+/// the oracle, and every level equals the scalar reference.
 pub fn k17_without_a_column_matches_the_spec() {
-    // Test-bug guard first, over every case (green before the slice): the
-    // spec oracle on a page without a column equals today's scalar on its
-    // twin with a zero column.
+    // Test-bug guard first, over every case: the oracle on a page without a
+    // column equals the scalar on its twin with a zero column.
     for seed in seeds() {
         for c in cases(seed) {
             let (twin, with) = zero_column_twin(&c);

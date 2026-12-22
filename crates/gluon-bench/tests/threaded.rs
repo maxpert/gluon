@@ -1,5 +1,4 @@
-//! Slice 007, requirement 5 and acceptance criterion 5: red tests for the
-//! multi-threaded runner, reader scaling, and the profile seams of
+//! The multi-threaded runner, reader scaling, and the profile seams of
 //! `scripts/profile` (top frames by self time, lock waits).
 //!
 //! - Criterion 5: the threaded runner, at a tiny size under `StdFs` in a
@@ -43,7 +42,7 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 const ZIPF: Distribution = Distribution::Zipf { theta: 0.99 };
-/// Reader counts of criterion 5.
+/// Reader counts tested.
 const READERS: [usize; 3] = [1, 2, 4];
 
 // The runner shares one `Db` between threads.

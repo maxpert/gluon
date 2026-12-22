@@ -17,7 +17,7 @@
 //!   otherwise it is a miss, the page is read (one device read: checked
 //!   against the run's `query_read_ops`) and the policy decides whether to
 //!   keep it. Inserts in the trace are the engine's admissions under
-//!   today's policy; the other policies make their own.
+//!   the engine's own policy; the other policies make their own.
 //! - **Capacity.** Each shard holds `shard_capacity / (page_charge +
 //!   entry_overhead)` pages (every entry of the engine's page cache is
 //!   charged the same), on the same shard as in the engine.
@@ -29,18 +29,14 @@
 //!
 //! # Policies
 //!
-//! - `today`: the engine's own `BlockCache` (slice 055: S3-FIFO for
-//!   `Normal` pages, slice 043 and 050 classes beside it; CLOCK lists by
-//!   priority before), driven with the recorded gets and inserts in order;
-//!   every get's hit or miss and every insert's outcome are compared with
-//!   the record (the trace's validation). A trace recorded by a build
-//!   replays with 0 mismatches only through that build's policy: a trace
-//!   recorded before slice 055 replayed here mismatches where CLOCK and
-//!   S3-FIFO differ. The engine's ghost (about 16 bytes a key, charged
-//!   against its shard) takes data room the models below do not charge;
-//!   at the h2h shard the room it leaves still holds 121 pages. The
-//!   replay's cache is sized as the engine's (`BlockCache::sized_for`),
-//!   ghost and all.
+//! - `today`: the engine's own `BlockCache` (S3-FIFO for `Normal` pages, the
+//!   other classes beside it), driven with the recorded gets and inserts in
+//!   order; every get's hit or miss and every insert's outcome are compared
+//!   with the record (the trace's validation). A trace recorded by a build
+//!   replays with 0 mismatches only through that build's policy. The engine's
+//!   ghost (about 16 bytes a key, charged against its shard) takes data room
+//!   the models below do not charge; The replay's cache is sized as the
+//!   engine's (`BlockCache::sized_for`), ghost and all.
 //! - `lru`: least recently used.
 //! - `s3fifo`, `s3fifo-1`: S3-FIFO (Yang et al., SOSP 2023), the model
 //!   (the engine's `today` is `s3fifo-1` with its ghost charged, and stops
@@ -702,7 +698,7 @@ fn replay_lfu_oracle(r: &Refs, shards: usize, cap: usize) -> Misses {
     m
 }
 
-/// How today's replay compared with the record.
+/// How the `today` replay compared with the record.
 #[derive(Debug, Default)]
 struct TodayCheck {
     gets: u64,
@@ -740,8 +736,7 @@ fn ev_of(e: &TraceEvent) -> Ev {
 /// recorded, and compares the two records event by event.
 fn replay_today(events: &[Ev], head: &Head, key_page_share: u8, meta_page_share: u8) -> TodayCheck {
     // Sized for the engine's pages, as `BlockCache::for_pages` sizes the
-    // engine's (slice 055: its S3-FIFO ghost is allocated, and charged, at
-    // creation).
+    // engine's (its S3-FIFO ghost is allocated, and charged, at creation).
     let cache: BlockCache<(), Arc<()>> = BlockCache::sized_for(
         head.capacity,
         head.shards as usize,
@@ -841,7 +836,7 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         files: Vec::new(),
         device_rate: 243_000.0,
-        // Slice 061: follow the engine's default (50).
+        // Follow the engine's default (50).
         key_page_share: gluon_storage::Options::default().key_page_share,
         meta_page_share: 50,
         one_shard: false,
@@ -1173,9 +1168,9 @@ mod tests {
         }
     }
 
-    /// The recorder and the replay of today's policy agree on a run of
-    /// gets and inserts at mixed priorities over several shards, driven
-    /// the engine's way (get, and insert on a miss).
+    /// The recorder and the `today` replay agree on a run of gets and inserts
+    /// at mixed priorities over several shards, driven the engine's way (get,
+    /// and insert on a miss).
     #[test]
     fn today_replays_a_recorded_trace_exactly() {
         let charge = 4160;

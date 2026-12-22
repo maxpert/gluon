@@ -1,5 +1,5 @@
-//! Slice OPS-4: [`Db::checkpoint`](super::Db::checkpoint), a consistent copy
-//! of an open store.
+//! [`Db::checkpoint`](super::Db::checkpoint), a consistent copy of an open
+//! store.
 //!
 //! # The state it copies
 //!

@@ -1,20 +1,18 @@
-//! Compaction GC's cursors (slice 049e, design 05 §6.2 and §6.3).
+//! Compaction GC's cursors.
 //!
-//! - [`GcCursor`]: `gc(k)` of slice 049e §2, the newest sequence at or
-//!   below `oldest` of the fragment of `M` (the merged set before any
-//!   floor drop) that holds `k`, or 0. It moves with the compaction's merge
-//!   key, which only grows, and keeps the span it is in (a fragment, or the
-//!   gap before one): a key still inside the span is answered by one
-//!   compare; a key past it tries the next span (two more compares), then
-//!   locates the key by `FragList::locate` (the SIMD heads search).
-//! - [`Beneath`]: "nothing beneath" of §6.3, whether no table at a level
-//!   deeper than the output meets a fragment's range (extended bounds,
-//!   with their end kinds). One cursor per deeper level; the levels are
-//!   sorted and disjoint and the fragments come in key order, so each
-//!   cursor only moves forward.
-//! - [`run_covers`]: the input skip's test of §2.4 (design 05 §6.5),
-//!   whether a lower input lies inside one run of touching upper
-//!   fragments whose `gc` is above its sequences.
+//! - [`GcCursor`]: `gc(k)`, the newest sequence at or below `oldest` of the
+//!   fragment of `M` (the merged set before any floor drop) that holds `k`,
+//!   or 0. It moves with the compaction's merge key, which only grows, and
+//!   keeps the span it is in (a fragment, or the gap before one): a key still
+//!   inside the span is answered by one compare; a key past it tries the next
+//!   span (two more compares), then locates the key by `FragList::locate` (the
+//!   SIMD heads search).
+//! - [`Beneath`]: "nothing beneath": whether no table at a level deeper than
+//!   the output meets a fragment's range (extended bounds, with their end
+//!   kinds). One cursor per deeper level; the levels are sorted and disjoint
+//!   and the fragments come in key order, so each cursor only moves forward.
+//! - [`run_covers`]: the input skip's test: whether a lower input lies inside
+//!   one run of touching upper fragments whose `gc` is above its sequences.
 
 use std::sync::Arc;
 
@@ -133,19 +131,18 @@ impl<'a> GcCursor<'a> {
     }
 }
 
-/// Slice 049e §2.4 (design 05 §6.5): whether the table bounds `t` lie
-/// inside one run of touching fragments of `U`, the merge of `uppers`
-/// (each sorted and disjoint; they may overlap one another), whose every
-/// fragment has `gc > above`. `gc` of a fragment of `U` is the largest of
-/// the uppers' `gc` there (the merge unions the lists), so a key is in
-/// such a run exactly when some upper fragment holding it has `gc >
+/// Whether the table bounds `t` lie inside one run of touching fragments of
+/// `U`, the merge of `uppers` (each sorted and disjoint; they may overlap one
+/// another), whose every fragment has `gc > above`. `gc` of a fragment of `U`
+/// is the largest of the uppers' `gc` there (the merge unions the lists), so a
+/// key is in such a run exactly when some upper fragment holding it has `gc >
 /// above`; and a run of touching fragments is a gap-free union. The walk
 /// starts at `t.smallest` and moves to the furthest end of the qualifying
-/// fragments that hold the position, until it passes `t`'s end by its
-/// kind ([`TableBounds::ends_before`]: an inclusive `largest < end`, an
-/// exclusive `largest <= end`, an unbounded `t` only past an unbounded
-/// fragment). Each step moves strictly forward. `newest`: the
-/// `SkipIgnoresSnapshot` canary (a fragment's newest sequence, not `gc`).
+/// fragments that hold the position, until it passes `t`'s end by its kind
+/// ([`TableBounds::ends_before`]: an inclusive `largest < end`, an exclusive
+/// `largest <= end`, an unbounded `t` only past an unbounded fragment). Each
+/// step moves strictly forward. `newest`: the `SkipIgnoresSnapshot` canary (a
+/// fragment's newest sequence, not `gc`).
 pub(crate) fn run_covers(
     uppers: &[&FragList],
     oldest: Seq,
@@ -376,7 +373,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Speed proof (slice 049e §6; §12 red-test answer 4; gate §12.7)
+    // Benchmark
 
     /// The bench's keys: `k{i:015}`, 16 bytes, as `getpath_bench` and
     /// `rdel_bench` build them.
@@ -423,9 +420,8 @@ mod tests {
         best
     }
 
-    /// Slice 049e §6, cell `gc_cursor` (lib-level, B only; ignored by
-    /// default: it is a benchmark). Rows
-    /// `gc_bench row: label=.. pass=.. level=.. cell=.. ..`:
+    /// The benchmark cell `gc_cursor` (ignored by default). Rows `gc_bench
+    /// row: label=.. pass=.. level=.. cell=.. ..`:
     ///
     /// - `gc_cursor`: ns per user key for `GcCursor::gc` as the merge key
     ///   advances over `GLUON_GC_BENCH_KEYS` (default 1,048,576) ascending
@@ -434,9 +430,9 @@ mod tests {
     /// - `cover_seq`: `FragList::cover` on the same list and key stream
     ///   (the same pass, the same binary).
     /// - `cover_rand`: `FragList::cover` on the same list with the keys in
-    ///   a random order (P2's `cover` shape: no locality). Gate (§12.7):
-    ///   `gc_cursor` <= 1.10 x `cover` at the same fragment count, per user
-    ///   key; both references are reported, `cover_rand` being P2's.
+    ///   a random order (no locality). Target: `gc_cursor` <= 1.10 x `cover`
+    ///   at the same fragment count, per user key; both references are
+    ///   reported.
     /// - `beneath`: ns per fragment for `Beneath::nothing` over 4,096
     ///   sparse fragments, against 1, 16 and 256 deeper tables of one
     ///   level (disjoint, tiling the keys), all fragments asked in order.

@@ -1,7 +1,7 @@
-//! x86-64 kernels of the `GB2` page (slice 035): [`sse42`] (x86-64-v2) and
-//! [`avx2`] (x86-64-v3). The AVX-512 table reuses the AVX2 kernels. Each
-//! table entry is an `unsafe fn` with the level's `#[target_feature]`; its
-//! scalar reference and documented semantics are in [`super`].
+//! x86-64 kernels of the `GB2` page: [`sse42`] (x86-64-v2) and [`avx2`]
+//! (x86-64-v3). The AVX-512 table reuses the AVX2 kernels. Each table entry is
+//! an `unsafe fn` with the level's `#[target_feature]`; its scalar reference
+//! and documented semantics are in [`super`].
 //!
 //! Shared bodies: K4 and K11's leaf sum are 128-bit code (a group's
 //! columns are 16 lanes), written once under SSE4.2 and inlined into the
@@ -265,7 +265,7 @@ mod shared {
             // Rule 1. Codes and hc are 0..=7, so signed compares are exact.
             let code = _mm_and_si128(kinds, seven);
             let hc = _mm_and_si128(_mm_srli_epi16::<3>(kinds), seven);
-            // Codes 0 to 5 (slice CB: 2 and 5 are the packed kinds).
+            // Codes 0 to 5 (2 and 5 are the packed kinds).
             bad = _mm_or_si128(
                 bad,
                 _mm_cmpgt_epi8(code, _mm_set1_epi8(KIND_PACKED_RUN as i8)),
@@ -440,9 +440,9 @@ mod shared {
     }
 
     /// K17 ([`super::super::value_rules`]): the plain pass, which also
-    /// looks for a packed kind code; a page with one (slice CB: a codec-1
-    /// page) is run again by the packed pass. A codec-0 page costs the
-    /// plain pass and one byte shuffle per group.
+    /// looks for a packed kind code; a page with one (a codec-1 page) is run
+    /// again by the packed pass. A codec-0 page costs the plain pass and one
+    /// byte shuffle per group.
     #[inline]
     #[target_feature(enable = "sse4.2")]
     pub(super) fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
@@ -454,13 +454,12 @@ mod shared {
         }
     }
 
-    /// K17's one loop. `PACKED`: codes 2 and 5 are value classes (slice
-    /// CB, [`super::super::value_rules`]); otherwise they break rule 3 and
-    /// the loop is `main`'s, op for op
-    /// ([`super::super::value_rules_plain`]). `DETECT` (plain only): the
-    /// second result is whether a kinds byte of the groups read, live or
-    /// not, has code 2 or 5 (a superset of the live lanes, so `false`
-    /// means the plain summary is the packed one).
+    /// K17's one loop. `PACKED`: codes 2 and 5 are value classes
+    /// ([`super::super::value_rules`]); otherwise they break rule 3 and the
+    /// loop is the plain one ([`super::super::value_rules_plain`]). `DETECT`
+    /// (plain only): the second result is whether a kinds byte of the groups
+    /// read, live or not, has code 2 or 5 (a superset of the live lanes, so
+    /// `false` means the plain summary is the packed one).
     #[inline]
     #[target_feature(enable = "sse4.2")]
     pub(super) fn value_rules_k<const PACKED: bool, const DETECT: bool>(
@@ -471,7 +470,7 @@ mod shared {
             return (ValueSummary::FAIL, false);
         };
         let (c, o) = role_limits(p.role);
-        // Slice 060: a page without a `vend` column reads a zero block.
+        // A page without a `vend` column reads a zero block.
         let (vsrc, vend_off) = vend_source(page, p);
         let rend_off = usize::from(p.rend_off);
         let vheap_off = usize::from(p.vheap_off);
@@ -519,8 +518,8 @@ mod shared {
                 let is0 = _mm_cmpeq_epi16(code, zero);
                 let is1 = _mm_cmpeq_epi16(code, one);
                 let is3 = _mm_cmpeq_epi16(code, _mm_set1_epi16(3));
-                // The run values: code 4, and with `PACKED` code 5 (slice
-                // CB: `code & 6 == 4`).
+                // The run values: code 4, and with `PACKED` code 5 (`code & 6
+                // == 4`).
                 let isrun = if PACKED {
                     _mm_cmpeq_epi16(_mm_and_si128(code, _mm_set1_epi16(6)), _mm_set1_epi16(4))
                 } else {
@@ -554,10 +553,9 @@ mod shared {
                     let rr = [(r0, rp0), (r1, rp1)];
                     let mut sb = [zero; 2];
                     if PACKED {
-                        // Slice CB (F5): a kind 5 step is in `2..=65,535`:
-                        // a step at or under `max(lim, 1)` is bad, and so
-                        // is one above 65,535; a kind 4 step's bounds are
-                        // `lim` and 65,536.
+                        // A kind 5 step is in `2..=65,535`: a step at or under
+                        // `max(lim, 1)` is bad, and so is one above 65,535; a
+                        // kind 4 step's bounds are `lim` and 65,536.
                         let is5 = _mm_cmpeq_epi16(code, _mm_set1_epi16(5));
                         let floor = _mm_max_epu16(lim, _mm_and_si128(is5, one));
                         let lim32 = [
@@ -617,10 +615,10 @@ mod shared {
                 let rule3 = match p.role {
                     ValueRole::Key { .. } if PACKED => {
                         // `vlen` in `vmin..=vmax`: codes 0 and 2 (`code &
-                        // 5 == 0`) up to `lim`, code 2 from 2 (slice CB,
-                        // F5, F8); code 3 exactly 16; codes 1, 4 and 5
-                        // exactly 0. Codes 6 and 7 are unknown (codes are
-                        // 0..=7: the signed compare is exact).
+                        // 5 == 0`) up to `lim`, code 2 from 2; code 3 exactly
+                        // 16; codes 1, 4 and 5 exactly 0. Codes 6 and 7 are
+                        // unknown (codes are 0..=7: the signed compare is
+                        // exact).
                         let is2 = _mm_cmpeq_epi16(code, _mm_set1_epi16(2));
                         let inl = _mm_cmpeq_epi16(_mm_and_si128(code, _mm_set1_epi16(5)), zero);
                         let t16 = _mm_and_si128(is3, _mm_set1_epi16(LARGE_REF_LEN as i16));

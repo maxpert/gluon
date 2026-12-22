@@ -1,4 +1,4 @@
-//! The active buffer (design 03 §2.2): an append-only arena with an index.
+//! The active buffer: an append-only arena with an index.
 //!
 //! # Layout (in memory only; nothing here is persisted)
 //!
@@ -6,9 +6,7 @@
 //!   `{ seq u64, hash u64, key_len u16, value_len u16, kind u8, key, value }`
 //!   ([`HEADER`] = 21 bytes, then the bytes). `hash` is the key's XXH3-64
 //!   with `SEED_TABLE`, computed once at append; the index probes with it
-//!   and the seal derives page tags from it without hashing again. Design
-//!   03's `prev` link is left out: it serves snapshot reads, which P2 does
-//!   not have.
+//!   and the seal derives page tags from it without hashing again.
 //! - **Hash index.** Open addressing over groups of 16 slots. Each group
 //!   has 16 one-byte tags (0 = empty; otherwise the hash's top 7 bits with
 //!   the high bit set) probed with `match16_u8`, and 16 `u32` record
@@ -164,14 +162,14 @@ impl ActiveBuffer {
     }
 
     /// The record order a seal with `sort` uses, without building pages.
-    /// For the P2 benchmark's breakdown of seal time.
+    /// For the `p2` benchmark's breakdown of seal time.
     #[doc(hidden)]
     pub fn sort_order(&self, sort: SealSort) -> Vec<u32> {
         seal_order(self, sort)
     }
 
     /// The packed prefix column the prefix sorts sort, in arrival order.
-    /// For the P2 benchmark's column-sort comparison.
+    /// For the `p2` benchmark's column-sort comparison.
     #[doc(hidden)]
     pub fn prefix_column(&self) -> Vec<u64> {
         super::sort::prefix_column(self, &self.offsets()).0

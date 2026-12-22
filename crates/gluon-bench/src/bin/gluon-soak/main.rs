@@ -1,5 +1,5 @@
 //! `gluon-soak`: hours of mixed work on one store, or hundreds of `kill -9`,
-//! with every read checked (slice TST-4). See the crate's `README.md`.
+//! with every read checked. See the crate's `README.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

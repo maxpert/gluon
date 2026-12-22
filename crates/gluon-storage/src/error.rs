@@ -55,9 +55,9 @@ impl Error {
         Error::Corruption(msg.into())
     }
 
-    /// Slice OPS-2: a copy with the same variant, text and `io::ErrorKind`,
-    /// for an error that goes to one caller and is kept for another. An
-    /// `io::Error` that wraps another error keeps only its text.
+    /// A copy with the same variant, text and `io::ErrorKind`, for an error
+    /// that goes to one caller and is kept for another. An `io::Error` that
+    /// wraps another error keeps only its text.
     pub(crate) fn copy(&self) -> Error {
         let io = |e: &io::Error| match e.raw_os_error() {
             Some(code) => io::Error::from_raw_os_error(code),
@@ -86,9 +86,9 @@ impl Error {
         }
     }
 
-    /// Slice FMT-A: an [`Error::UnsupportedVersion`] raised where the file
-    /// is not known (it has an empty path) names `path`; every other error
-    /// is returned as it is.
+    /// An [`Error::UnsupportedVersion`] raised where the file is not known (it
+    /// has an empty path) names `path`; every other error is returned as it
+    /// is.
     pub(crate) fn in_file(self, path: impl FnOnce() -> PathBuf) -> Error {
         match self {
             Error::UnsupportedVersion {
@@ -107,10 +107,9 @@ impl Error {
     }
 }
 
-/// Slice FMT-A: a value this build does not know, read from bytes whose own
-/// checksums verify: a newer build wrote it. "Unknown" is a value no format
-/// version has used anywhere; a known value in the wrong place is damage
-/// (ruling 6).
+/// A value this build does not know, read from bytes whose own checksums
+/// verify: a newer build wrote it. "Unknown" is a value no format version has
+/// used anywhere; a known value in the wrong place is damage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unknown {
     /// The field.
@@ -196,8 +195,8 @@ impl From<io::Error> for Error {
 mod tests {
     use super::*;
 
-    /// Slice OPS-2: a copy has the original's text and variant, and an I/O
-    /// error's kind and OS code.
+    /// A copy has the original's text and variant, and an I/O error's kind and
+    /// OS code.
     #[test]
     fn a_copy_keeps_variant_text_and_kind() {
         let full = || io::Error::new(io::ErrorKind::StorageFull, "full");

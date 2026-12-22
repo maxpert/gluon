@@ -1,4 +1,4 @@
-//! Slice TST-3: the publish point of the engine and the seams around it.
+//! The publish point of the engine and the seams around it.
 //!
 //! [`Published`] is a type of its own, in a module of its own, so that no
 //! other code can reach the atomic with another ordering: a `Relaxed` there

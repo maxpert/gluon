@@ -1,6 +1,7 @@
-//! Table version 2: page groups, large region, `GF2` filter pages, index tree and footer (slice 038).
+//! Table version 2: page groups, large region, `GF2` filter pages, index tree
+//! and footer.
 //!
-//! # The object (design 03 §1.5, design 04 §1.6)
+//! # The object
 //!
 //! ```text
 //! [ group region: group 0 ... group G-1 ][ large region ][ window pages: none ]
@@ -12,26 +13,25 @@
 //! nothing in the object refers to it.
 //!
 //! - **Group region and large region:** the bytes of `page::GroupBuilder`
-//!   (slice 034) for the same entries, writer numbers and identity.
+//!   for the same entries, writer numbers and identity.
 //! - **Window pages (`GW1`):** reserved, never written. The footer's
 //!   `window_first`, `window_pages` and `window_keys` are 0, and the filter
-//!   section starts at `large_first + large_pages` (decision "G3 scope").
-//! - **Filter pages (`GF2`, design 03 §5.3, `page_type` 3):** the writer
-//!   emits one plane. `n_blocks = max(1, ceil(distinct_keys ×
-//!   millibits_per_key / 256,000))` and every bit equals `GF1`'s for the
-//!   same keys (`key_hash`, `SALT`, block `((h >> 32) × n_blocks) >> 32`).
-//!   With `P` planes, a page holds `S = 126 P` slots of `32 / P` bytes from
-//!   `0x20`; plane *p*'s slot holds words `p × 8/P .. (p + 1) × 8/P` of its
-//!   block, little-endian. Page *q* of plane *p* is logical page
-//!   `filter_first + p × filter_pages_per_plane + q`, with `first_block =
-//!   q S` and `slots = min(S, n_blocks − first_block)`. Header: `0x00`
-//!   layout 2, `0x01` hash 1, `0x02` planes, `0x03` plane, `0x04` n_blocks,
-//!   `0x08` first_block, `0x0C` slots; everything else up to `0xFE8` zero.
-//!   Readers accept 1, 2 and 4 planes.
+//!   section starts at `large_first + large_pages`.
+//! - **Filter pages (`GF2`, FORMAT.md §5.8, `page_type` 3):** the writer emits
+//!   one plane. `n_blocks = max(1, ceil(distinct_keys × millibits_per_key /
+//!   256,000))` and every bit equals `GF1`'s for the same keys (`key_hash`,
+//!   `SALT`, block `((h >> 32) × n_blocks) >> 32`). With `P` planes, a page
+//!   holds `S = 126 P` slots of `32 / P` bytes from `0x20`; plane *p*'s slot
+//!   holds words `p × 8/P .. (p + 1) × 8/P` of its block, little-endian. Page
+//!   *q* of plane *p* is logical page `filter_first + p ×
+//!   filter_pages_per_plane + q`, with `first_block = q S` and `slots = min(S,
+//!   n_blocks − first_block)`. Header: `0x00` layout 2, `0x01` hash 1, `0x02`
+//!   planes, `0x03` plane, `0x04` n_blocks, `0x08` first_block, `0x0C` slots;
+//!   everything else up to `0xFE8` zero. Readers accept 1, 2 and 4 planes.
 //! - **Index pages (`page_type` 2):** see [`crate::page::index`]. Level 0
 //!   has one entry per key page with the 2-byte value `[run, front]`.
-//! - **Footer (`page_type` 6, the last page):** design 03 §1.5 with design
-//!   04 §1.6's fields; see [`Footer`] for every offset.
+//! - **Footer (`page_type` 6, the last page):** FORMAT.md §5.2; see [`Footer`]
+//!   for every offset.
 //!
 //! # Writing
 //!
@@ -41,9 +41,9 @@
 //! filter hashes and the index entries are buffered and charged to the
 //! caller's [`BuildCharge`]; `finish` appends the large region, filter,
 //! index and footer, then calls [`PageSink::finish`]. A compaction's and a
-//! flush's large values are not buffered (slice MEM-2): the builder keeps a
-//! reference to each, and `finish` copies them from the input tables or the
-//! memtable, at most 1 MiB at a time.
+//! flush's large values are not buffered: the builder keeps a reference to
+//! each, and `finish` copies them from the input tables or the memtable, at
+//! most 1 MiB at a time.
 //!
 //! # Reading
 //!
@@ -51,7 +51,7 @@
 //! pages `[filter_first, footer)`. It verifies every page it reads, keeps
 //! the filter planes, and builds the resident index level 0 from the
 //! verification pass of its pages (each key as K4 stitches it, by K13),
-//! then the fence over it (the `FenceKeys` path of slice 017, SIMD).
+//! then the fence over it (the `FenceKeys` path, SIMD).
 //!
 //! A lookup is: the fence names a key page ([`GroupLoc`]); the key page is
 //! read and verified once (K1 and K4, and against its level 0 entry) and
@@ -62,49 +62,46 @@
 //! group's run, or a large extent). [`Table2::get_value`] returns the entry
 //! and copies its value in one pass over the key page.
 //!
-//! **The cold `get` (slice 044a, design 04 §3.2).** [`Table2::get_value_gap`]
-//! reads at the reader gap `g` (`crate::pipeline::point`): a key page that
-//! misses is read with its group's whole run when the run is at most
-//! `min(g + 1, 63)` pages (one read, up to the last run page not cached),
-//! else alone; a run value's missing pages are read in clusters at gap
-//! `g`, one read each. Each page the operation needs is verified once and
-//! admitted; every other page a read moved is read-through (not verified,
-//! not admitted, never charged). A cached key page gets P2, the value P3
-//! (design 04 §3.1). [`Table2::get`] needs no value and reads key pages
+//! **The cold `get`.** [`Table2::get_value_gap`] reads at the reader gap `g`
+//! (`crate::pipeline::point`): a key page that misses is read with its group's
+//! whole run when the run is at most `min(g + 1, 63)` pages (one read, up to
+//! the last run page not cached), else alone; a run value's missing pages are
+//! read in clusters at gap `g`, one read each. Each page the operation needs
+//! is verified once and admitted; every other page a read moved is
+//! read-through (not verified, not admitted, never charged). A cached key page
+//! gets P2, the value P3. [`Table2::get`] needs no value and reads key pages
 //! alone.
 //!
-//! **Shells (slice 050).** A table the engine holds as a shell keeps only
-//! its footer and its root index page (`Table2::read_tail` reads and
-//! verifies both in one 8 KiB read). A lookup on a shell probes the filter
-//! page its hash needs, then descends from the root, each index page
-//! through the cache (`MetaClass`, admitted `Meta`; a miss reads the one
-//! page and verifies it whole, at its expected level), checking the path:
-//! a child's last entry is its parent's separator, its first entry follows
-//! the separator before, the key page is where level 0's running sum puts
-//! it, and the key page agrees with its level 0 entry. A version chain that
-//! goes on past a level 0 page continues on the next one, checked against
-//! the page before. Pages a walk read are admitted only once it succeeds.
-//! A scan on a shell descends to its first key page and crosses level 0
-//! pages the same way; it never loads the region.
+//! **Shells.** A table the engine holds as a shell keeps only its footer and
+//! its root index page (`Table2::read_tail` reads and verifies both in one 8
+//! KiB read). A lookup on a shell probes the filter page its hash needs, then
+//! descends from the root, each index page through the cache (`MetaClass`,
+//! admitted `Meta`; a miss reads the one page and verifies it whole, at its
+//! expected level), checking the path: a child's last entry is its parent's
+//! separator, its first entry follows the separator before, the key page is
+//! where level 0's running sum puts it, and the key page agrees with its level
+//! 0 entry. A version chain that goes on past a level 0 page continues on the
+//! next one, checked against the page before. Pages a walk read are admitted
+//! only once it succeeds. A scan on a shell descends to its first key page and
+//! crosses level 0 pages the same way; it never loads the region.
 //!
 //! The iterator reads through a cache ([`Table2::iter_cached`]) or the
 //! file ([`Table2::iter`]); on a miss it reads ahead into one reused
 //! buffer: through a cache, adaptively (one group, then doubling up to
-//! [`READAHEAD_PAGES`] pages, slice 041), verifying and caching only the
-//! groups the scan reaches; from the file, [`READAHEAD_PAGES`] pages per
-//! read from the first.
+//! [`READAHEAD_PAGES`] pages), verifying and caching only the groups the scan
+//! reaches; from the file, [`READAHEAD_PAGES`] pages per read from the first.
 //!
-//! **Admission (slice 043, design 04 §2.4).** Every insert states a
-//! [`Priority`] ([`Table2Cache::insert_with`]): a key page a point read
-//! loaded whose group has run pages is `Protected` (a key page with none
-//! `Normal`), a key page a scan read `Normal` whatever its runs (slice
-//! 062), a run page a point read needed `Normal`, and a run page a scan
-//! read `Low` (a scan admits every run page of each group it reaches). A point miss verifies
-//! and admits only the key page and the run pages holding the value; the
-//! other pages of a whole-group read are read-through (slice 044a).
-//! Compaction and `fill_cache = false` read with no cache (`Bypass`).
+//! **Admission.** Every insert states a [`Priority`]
+//! ([`Table2Cache::insert_with`]): a key page a point read loaded whose group
+//! has run pages is `Protected` (a key page with none `Normal`), a key page a
+//! scan read `Normal` whatever its runs, a run page a point read needed
+//! `Normal`, and a run page a scan read `Low` (a scan admits every run page of
+//! each group it reaches). A point miss verifies and admits only the key page
+//! and the run pages holding the value; the other pages of a whole-group read
+//! are read-through. Compaction and `fill_cache = false` read with no cache
+//! (`Bypass`).
 //!
-//! # Choices the spec left open (slice 038)
+//! # Choices
 //!
 //! - `open` verifies the whole index tree once, top down: each level's
 //!   pages tile the level below (`aux` is the running sum of `n`), every
@@ -157,7 +154,7 @@ pub use crate::page::{
     ValueKind, ValueLoc,
 };
 
-/// `page_type` of a `GF2` filter page (design 03 §1.2).
+/// `page_type` of a `GF2` filter page.
 pub const PAGE_TYPE_FILTER: u8 = 3;
 /// `page_type` of a `GW1` window page: reserved, never written.
 pub const PAGE_TYPE_WINDOW: u8 = 4;
@@ -169,13 +166,13 @@ pub const FOOTER_MAGIC: [u8; 8] = *b"GLUONTB2";
 pub const TABLE_VERSION: u32 = 2;
 /// `GF2` slots per page per plane: a page holds `126 × planes` slots.
 pub const FILTER_SLOTS_PER_PLANE: u32 = 126;
-/// Filter density by default: 11 bits per key, as `GF1` (slice 051, B1:
-/// 10 bits gave 1.27% false positives). Stored per table
-/// (`F_FILTER_MILLIBITS`), so tables written before keep their density.
+/// Filter density by default: 11 bits per key, as `GF1` (10 bits gave 1.27%
+/// false positives). Stored per table (`F_FILTER_MILLIBITS`), so tables
+/// written before keep their density.
 pub const DEFAULT_FILTER_MILLIBITS_PER_KEY: u32 = 11_000;
 
-/// Writer options that change a table's bytes: the five writer numbers of
-/// design 04 §1.4 and the filter density.
+/// Writer options that change a table's bytes: the five writer numbers and the
+/// filter density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Table2Options {
     pub groups: BuilderConfig,
@@ -185,7 +182,7 @@ pub struct Table2Options {
 
 impl Default for Table2Options {
     fn default() -> Self {
-        // The `Density10Bits` canary (slice 051): the default before B1.
+        // The `Density10Bits` canary: a lower density than the default.
         let filter_millibits_per_key =
             if crate::entry_cache::planted(crate::entry_cache::Canary::Density10Bits) {
                 10_000
@@ -259,8 +256,8 @@ const T_CHECKSUM: usize = 0xFF8;
 /// End of a page's payload: the trailer starts here.
 const PAYLOAD_END: usize = 0xFE8;
 
-/// Writes the common trailer (design 03 §1.2) and the object-seeded
-/// checksum, by K1 at 4,088 bytes.
+/// Writes the common trailer and the object-seeded checksum, by K1 at 4,088
+/// bytes.
 fn seal(b: &mut PageBuf, object_id: u64, page_no: u32, page_type: u8, seed: u64, k: &Kernels) {
     put64(b, T_OBJECT_ID, object_id);
     put32(b, T_PAGE_NO, page_no);
@@ -316,7 +313,7 @@ fn check_trailer(
 
 // ───────────────────────────── footer ─────────────────────────────
 
-/// The decoded footer page (design 03 §1.5 and design 04 §1.6). Offsets:
+/// The decoded footer page. Offsets:
 ///
 /// ```text
 /// 0x00 [8] magic "GLUONTB2"   0x08 u32 version = 2   0x0C u32 flags = 0
@@ -377,27 +374,24 @@ pub struct Footer {
     pub old_inline_max: u16,
     pub smallest: Vec<u8>,
     pub largest: Vec<u8>,
-    /// Slice 049a (design 05 §2.2): `Some` exactly when flag bit 0
-    /// `HAS_RANGE_DELS` is set.
+    /// `Some` exactly when flag bit 0 `HAS_RANGE_DELS` is set.
     pub rd: Option<FooterRd>,
-    /// IL2 (design 06 §I.2.5): `ilv_map_pages`, the `u32` at `0xF4`: the
-    /// get map's pages. Non-zero exactly when flag bit 1 `ILV_TABLE` is set
-    /// (P2: with the bit, `1 <= ilv_map_pages <= key_pages`; without it,
-    /// 0), so a parsed footer's `ILV_TABLE` is `ilv_map_pages > 0`, and a
-    /// footer with 0 encodes byte-identical to a runs table's.
+    /// `ilv_map_pages`, the `u32` at `0xF4`: the get map's pages. Non-zero
+    /// exactly when flag bit 1 `ILV_TABLE` is set (P2: with the bit, `1 <=
+    /// ilv_map_pages <= key_pages`; without it, 0), so a parsed footer's
+    /// `ILV_TABLE` is `ilv_map_pages > 0`, and a footer with 0 encodes
+    /// byte-identical to a runs table's.
     pub ilv_map_pages: u32,
-    /// Slice CB (C5, design 06 §3.3): the codec fields and the dictionary
-    /// directory. All zero (`FooterCodec::default()`) on a table written
-    /// with codec 0 everywhere, whose footer is then byte-identical to
-    /// today's (F10).
+    /// The codec fields and the dictionary directory. All zero
+    /// (`FooterCodec::default()`) on a table written with codec 0 everywhere,
+    /// whose footer is then byte-identical to one written with no codec (F10).
     pub codec: FooterCodec,
 }
 
-/// Slice CB (C5, design 06 §3.3 with §I.8's amendment): the footer's codec
-/// fields. `0xE8` `dict_first`, `0xEC` `dict_pages`, `0xF0` `dict_count`
-/// (the directory's length), `0xF1` `codec_mask`, `0xF2..0xF4` zero (`0xF4`
-/// is IL2's `ilv_map_pages`), `0xF8` `packed_raw_bytes`, and from `0x900`
-/// the directory, `dict_count × { u64 dict_id, u32 first, u32 len }`.
+/// The footer's codec fields. `0xE8` `dict_first`, `0xEC` `dict_pages`, `0xF0`
+/// `dict_count` (the directory's length), `0xF1` `codec_mask`, `0xF2..0xF4`
+/// zero (`0xF4` is `ilv_map_pages`), `0xF8` `packed_raw_bytes`, and from
+/// `0x900` the directory, `dict_count × { u64 dict_id, u32 first, u32 len }`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FooterCodec {
     /// `group_pages + large_pages` when `dict_pages > 0`, else 0 (F12).
@@ -439,8 +433,7 @@ impl FooterCodec {
     }
 }
 
-/// Slice CB (C5, design 06 §3.3): one entry of the footer's dictionary
-/// directory.
+/// One entry of the footer's dictionary directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DictEntry {
     /// XXH3-64 of the dictionary's `len` bytes, seed `SEED_FILE` (F14).
@@ -451,22 +444,21 @@ pub struct DictEntry {
     pub len: u32,
 }
 
-/// Slice CC (IL9+IL10 minor 3): whether page `b`'s trailer names it page
-/// `page_no` of object `object_id` with type `page_type`, whatever its
-/// checksum says (repair tells a damaged key page from a value page,
-/// which has no trailer, by it).
+/// Whether page `b`'s trailer names it page `page_no` of object `object_id`
+/// with type `page_type`, whatever its checksum says (repair tells a damaged
+/// key page from a value page, which has no trailer, by it).
 pub(crate) fn trailer_names(b: &PageBuf, object_id: u64, page_no: u32, page_type: u8) -> bool {
     le64(b, T_OBJECT_ID) == object_id
         && le32(b, T_PAGE_NO) == page_no
         && b[T_PAGE_TYPE] == page_type
 }
 
-/// Slice CC (F14, design 06 §3.3): a dictionary's pages `buf` (whole pages
-/// from its first) against its directory entry `d`: the bytes from its
-/// `len` to its page boundary are zero, and XXH3-64(its `len` bytes,
-/// `SEED_FILE`) is its `dict_id`. On a failure, the failing page relative
-/// to the dictionary's first (the zero tail's page, or the first page for
-/// a hash mismatch, which names no page) and why.
+/// A dictionary's pages `buf` (whole pages from its first) against its
+/// directory entry `d`: the bytes from its `len` to its page boundary are
+/// zero, and XXH3-64(its `len` bytes, `SEED_FILE`) is its `dict_id`. On a
+/// failure, the failing page relative to the dictionary's first (the zero
+/// tail's page, or the first page for a hash mismatch, which names no page)
+/// and why.
 pub(crate) fn check_dict_bytes(
     buf: &[u8],
     d: &DictEntry,
@@ -489,7 +481,7 @@ pub(crate) fn check_dict_bytes(
     Ok(())
 }
 
-/// Slice 049a: the footer's range-tombstone fields, `0xC4..0xE8`.
+/// The footer's range-tombstone fields, `0xC4..0xE8`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FooterRd {
     pub pages: u32,
@@ -500,24 +492,22 @@ pub struct FooterRd {
     pub key_bytes: u64,
 }
 
-/// Slice 049a: `page_type` of a range-tombstone section page.
+/// `page_type` of a range-tombstone section page.
 pub const PAGE_TYPE_RANGE_DEL: u8 = 9;
 
-// ───────────────────────────── get map (IL2) ─────────────────────────────
+// ───────────────────────────── get map ─────────────────────────────
 
-/// IL2 (design 06 §I.2.4): `page_type` of a get-map page
-/// (`PAGE_TYPE_ILV_MAP`).
+/// `page_type` of a get-map page (`PAGE_TYPE_ILV_MAP`).
 pub const PAGE_TYPE_ILV_MAP: u8 = 10;
-/// IL2 (§I.2.4, M2): the most record bytes one map page holds: `used` is
-/// in `1..=4,064` (`0x008..0xFE8`).
+/// The most record bytes one map page holds: `used` is in `1..=4,064`
+/// (`0x008..0xFE8`).
 pub const ILV_MAP_USED_MAX: usize = 4064;
 
-/// IL2 (design 06 §I.2.4): one get-map record, one per key page, in
-/// key-page order.
+/// One get-map record, one per key page, in key-page order.
 ///
 /// ```text
 /// NoValue   n = 0x00                                     1 byte
-/// Unlisted  n = 0xFF (the reader falls back, §I.3.1)     1 byte
+/// Unlisted  n = 0xFF (the reader falls back)             1 byte
 /// Listed    n = 1..=254, then d (u8), then n x {tag u8, x u8}   2 + 2n bytes
 /// ```
 ///
@@ -595,8 +585,7 @@ const ILV_MAP_USED: usize = 0x000;
 const ILV_MAP_ZERO: usize = 0x004;
 const ILV_MAP_DATA: usize = 0x008;
 const _: () = assert!(ILV_MAP_DATA + ILV_MAP_USED_MAX == PAYLOAD_END);
-/// Design 06 §I.2.2 (`ILV_BACK_MAX`, `page::layout`'s): the format bound
-/// on a record's `d` (M5).
+/// `page::layout`'s `ILV_BACK_MAX`: the format bound on a record's `d` (M5).
 const ILV_BACK_MAX: u8 = 16;
 
 /// The length of the record at the start of `b` (`1` for `0x00` and
@@ -611,12 +600,11 @@ fn ilv_record_len(b: &[u8]) -> Option<usize> {
     (len <= b.len()).then_some(len)
 }
 
-/// IL2 (§I.2.4, §I.4.2): packs `records` (the records' bytes, back to
-/// back, in key-page order) into map pages, greedily: a record goes into
-/// the current page when it fits in its 4,064 bytes, else into a new page.
-/// Page `i` is logical page `first_page + i`, sealed under `identity`
-/// (`page_type` 10, codec 0). `InvalidArgument` when `records` does not
-/// split into whole records.
+/// Packs `records` (the records' bytes, back to back, in key-page order) into
+/// map pages, greedily: a record goes into the current page when it fits in
+/// its 4,064 bytes, else into a new page. Page `i` is logical page
+/// `first_page + i`, sealed under `identity` (`page_type` 10, codec 0).
+/// `InvalidArgument` when `records` does not split into whole records.
 pub fn encode_ilv_map(
     records: &[u8],
     first_page: u32,
@@ -661,12 +649,11 @@ pub fn encode_ilv_map(
     Ok(out)
 }
 
-/// IL2 (§I.2.4 M1-M4, §I.2.5): checks the map section `pages` (logical
-/// pages `first_page..`) of a table of `key_pages` key pages, sealed under
-/// `identity`, and returns each record's byte offset relative to the
-/// section's start (`page index × 4,096 + 8 + position in the page`), one
-/// per key page. `Corruption` on any failure, never a panic. M5 and M6
-/// (against level 0) are the open's.
+/// Checks the map section `pages` (logical pages `first_page..`) of a table of
+/// `key_pages` key pages, sealed under `identity`, and returns each record's
+/// byte offset relative to the section's start (`page index × 4,096 + 8 +
+/// position in the page`), one per key page. `Corruption` on any failure,
+/// never a panic. M5 and M6 (against level 0) are the open's.
 pub fn decode_ilv_map(
     pages: &[PageBuf],
     first_page: u32,
@@ -697,10 +684,9 @@ fn decode_ilv_map_with(
     ilv_map_offsets(pages, first_page, seed, object_id, key_pages, k).map_err(|f| corrupt(f.why))
 }
 
-/// IL9 (design 06 §I.5.1): a get-map fault, as `Db::verify` reports it:
-/// the first failing rule (M1-M7), the map page (logical), the key page
-/// ordinal whose record fails (M5-M7), whether the page's checksum failed
-/// (M1), and why.
+/// A get-map fault, as `Db::verify` reports it: the first failing rule
+/// (M1-M7), the map page (logical), the key page ordinal whose record fails
+/// (M5-M7), whether the page's checksum failed (M1), and why.
 #[derive(Debug)]
 struct MapFault {
     rule: crate::verify::Rule,
@@ -831,10 +817,10 @@ fn ilv_map_offsets(
     Ok(offsets)
 }
 
-/// IL2 (§I.2.4 M5, M6): the records of a map section that passed M1-M4
-/// (`map`, the section's pages; `offsets`, its records' offsets, one per
-/// key page) against index level 0's `run` and page columns. One pass over
-/// the records' bytes. `Corruption` on any failure, never a panic.
+/// The records of a map section that passed M1-M4 (`map`, the section's pages;
+/// `offsets`, its records' offsets, one per key page) against index level 0's
+/// `run` and page columns. One pass over the records' bytes. `Corruption` on
+/// any failure, never a panic.
 fn check_ilv_records(map: &[PageBuf], offsets: &[u32], l0: &Level0) -> Result<()> {
     if offsets.len() != l0.runs.len() || offsets.len() != l0.pages.len() {
         return Err(corrupt("get map: not one record per level 0 entry"));
@@ -942,9 +928,9 @@ fn check_ilv_record(
     Ok(())
 }
 
-/// IL2 (§I.2.4, §I.2.5): the map section of a region read `mp` (pages
-/// `[filter_first, footer)`), M1-M6 against index level 0 `l0`, and its
-/// offsets column. Only an ILV footer has one.
+/// The map section of a region read `mp` (pages `[filter_first, footer)`),
+/// M1-M6 against index level 0 `l0`, and its offsets column. Only an ILV
+/// footer has one.
 fn ilv_map_of_region(
     f: &Footer,
     mp: &[PageBuf],
@@ -964,22 +950,21 @@ fn ilv_map_of_region(
     Ok(offsets)
 }
 
-/// IL2 (§I.2.5 P3): the get map's first page, `index_first −
-/// ilv_map_pages`, which `parse_footer` tiled.
+/// The get map's first page, `index_first − ilv_map_pages`, which
+/// `parse_footer` tiled.
 fn ilv_map_first(f: &Footer) -> Result<u32> {
     f.index_first
         .checked_sub(f.ilv_map_pages)
         .ok_or_else(|| corrupt("footer: the get map before page 0"))
 }
 
-/// Slice 049a (design 05 §2.4): a table's extended bounds `(smallest,
-/// largest, bound_flags)` from its footer and its fragments. `smallest` is
-/// the lower of the first point key and the first fragment's start. With
-/// `p` the last point key and `e` the last fragment's end: an unbounded
-/// last fragment gives `("", 2)`; `e > p`, or no entries, `(e, 1)`
-/// (exclusive); otherwise `(p, 0)` (`e = p` among them: the fragment does
-/// not hold `p`). Without fragments (`None` or empty): the point bounds,
-/// inclusive.
+/// A table's extended bounds `(smallest, largest, bound_flags)` from its
+/// footer and its fragments. `smallest` is the lower of the first point key
+/// and the first fragment's start. With `p` the last point key and `e` the
+/// last fragment's end: an unbounded last fragment gives `("", 2)`; `e > p`,
+/// or no entries, `(e, 1)` (exclusive); otherwise `(p, 0)` (`e = p` among
+/// them: the fragment does not hold `p`). Without fragments (`None` or empty):
+/// the point bounds, inclusive.
 pub fn extended_bounds(footer: &Footer, frags: Option<&FragList>) -> (Vec<u8>, Vec<u8>, u8) {
     let points = (footer.entries > 0).then_some((&footer.smallest[..], &footer.largest[..]));
     let Some((l, last)) = frags.and_then(|l| Some((l, l.len().checked_sub(1)?))) else {
@@ -999,10 +984,9 @@ pub fn extended_bounds(footer: &Footer, frags: Option<&FragList>) -> (Vec<u8>, V
     }
 }
 
-/// Slice 049a: the range-tombstone section of `frags` (canonical, not
-/// empty) as its stream records, written straight into `n_pages` pages
-/// (design 05 §2.2): each page `used`, a zero word, then `used` stream
-/// bytes, every page but the last full. Not sealed.
+/// The range-tombstone section of `frags` (canonical, not empty) as its stream
+/// records, written straight into `n_pages` pages: each page `used`, a zero
+/// word, then `used` stream bytes, every page but the last full. Not sealed.
 fn section_pages(frags: &FragList, n_pages: usize) -> Vec<PageBuf> {
     struct Out {
         pages: Vec<PageBuf>,
@@ -1048,9 +1032,9 @@ fn section_pages(frags: &FragList, n_pages: usize) -> Vec<PageBuf> {
     out.pages
 }
 
-/// Slice 049a: the stream of a verified section, read across its pages (a
-/// record may cross a page boundary) without copying it whole: a key that
-/// crosses is copied into a scratch buffer of [`MAX_KEY_LEN`] bytes.
+/// The stream of a verified section, read across its pages (a record may cross
+/// a page boundary) without copying it whole: a key that crosses is copied
+/// into a scratch buffer of [`MAX_KEY_LEN`] bytes.
 struct Stream<'a> {
     pages: &'a [PageBuf],
     /// The page being read, and the offset in its stream bytes.
@@ -1157,21 +1141,19 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// Slice 049a: verifies the range-tombstone section `pages` (logical pages
-/// `first..`) of the table with footer `f`, whose `rd` is `rd` (rules 1 to
-/// 3 held), and decodes it into a flat list (design 05 §2.3, rules 4 to
-/// 10): each page's trailer (type 9, the object's id, its own number),
-/// `used` (4,064 in every page but the last, `1..=4,064` in it), the zero
-/// reserved word and the zeros after `used`; then exactly `rd_fragments`
-/// records ending exactly at the stream's end, with canonical varints,
-/// keys of at most 1,024 bytes, `start < end` when bounded and only the
-/// last unbounded, sorted without overlap, non-empty strictly descending
-/// lists within `[rd_min_seq, rd_max_seq]` attaining both, the totals
-/// equal to `rd_seqs` and `rd_key_bytes`, and the canonical form. The
-/// list's columns are sized by the footer's totals (which rule 3 bounded
-/// by the section's size) and filled with no further allocation, but for
-/// the fence above 16 fragments and the copy of a long list that crosses
-/// a page.
+/// Verifies the range-tombstone section `pages` (logical pages `first..`) of
+/// the table with footer `f`, whose `rd` is `rd` (rules 1 to 3 held), and
+/// decodes it into a flat list (rules 4 to 10): each page's trailer (type 9,
+/// the object's id, its own number), `used` (4,064 in every page but the last,
+/// `1..=4,064` in it), the zero reserved word and the zeros after `used`; then
+/// exactly `rd_fragments` records ending exactly at the stream's end, with
+/// canonical varints, keys of at most 1,024 bytes, `start < end` when bounded
+/// and only the last unbounded, sorted without overlap, non-empty strictly
+/// descending lists within `[rd_min_seq, rd_max_seq]` attaining both, the
+/// totals equal to `rd_seqs` and `rd_key_bytes`, and the canonical form. The
+/// list's columns are sized by the footer's totals (which rule 3 bounded by
+/// the section's size) and filled with no further allocation, but for the
+/// fence above 16 fragments and the copy of a long list that crosses a page.
 fn decode_section(
     f: &Footer,
     rd: &FooterRd,
@@ -1334,8 +1316,7 @@ const F_LARGE_BYTES: usize = 0xB8;
 const F_INLINE_MAX: usize = 0xC0;
 const F_OLD_INLINE_MAX: usize = 0xC2;
 const F_RESERVED_C4: usize = 0xC4;
-/// Slice 049a: the range-tombstone fields (flag bit 0 set), then reserved
-/// `0xE8..0x100`.
+/// The range-tombstone fields (flag bit 0 set), then reserved `0xE8..0x100`.
 const F_RD_PAGES: usize = 0xC4;
 const F_RD_FRAGMENTS: usize = 0xC8;
 const F_RD_SEQS: usize = 0xCC;
@@ -1343,29 +1324,29 @@ const F_RD_MIN_SEQ: usize = 0xD0;
 const F_RD_MAX_SEQ: usize = 0xD8;
 const F_RD_KEY_BYTES: usize = 0xE0;
 const F_RESERVED_E8: usize = 0xE8;
-/// Slice CB (design 06 §3.3 with §I.8's amendment): the codec fields,
-/// `0xE8..0xF2`, then `0xF2..0xF4` zero; `packed_raw_bytes` at `0xF8`; the
-/// dictionary directory from `0x900` (16 bytes an entry, zero after it).
+/// The codec fields, `0xE8..0xF2`, then `0xF2..0xF4` zero; `packed_raw_bytes`
+/// at `0xF8`; the dictionary directory from `0x900` (16 bytes an entry, zero
+/// after it).
 const F_DICT_FIRST: usize = 0xE8;
 const F_DICT_PAGES: usize = 0xEC;
 const F_DICT_COUNT: usize = 0xF0;
 const F_CODEC_MASK: usize = 0xF1;
 const F_RESERVED_F2: usize = 0xF2;
-/// IL2 (design 06 §I.2.5): `ilv_map_pages`.
+/// `ilv_map_pages`.
 const F_ILV_MAP_PAGES: usize = 0xF4;
 const F_PACKED_RAW: usize = 0xF8;
 const F_DICT_DIR: usize = 0x900;
 /// Bytes of one directory entry: `u64 dict_id`, `u32 first`, `u32 len`.
 const DICT_ENTRY_LEN: usize = 16;
-/// Slice CB (F11): the most pages of the dictionary region (8 × 16).
+/// The most pages of the dictionary region (8 × 16).
 const MAX_DICT_PAGES: u32 = 128;
-/// Slice 049a: footer flag bit 0, `HAS_RANGE_DELS`.
+/// Footer flag bit 0, `HAS_RANGE_DELS`.
 const FLAG_HAS_RANGE_DELS: u32 = 1;
-/// IL2 (design 06 §I.2.5): footer flag bit 1, `ILV_TABLE`.
+/// Footer flag bit 1, `ILV_TABLE`.
 const FLAG_ILV_TABLE: u32 = 2;
-/// Slice 049a: stream bytes per range-tombstone section page.
+/// Stream bytes per range-tombstone section page.
 const RD_USED_MAX: usize = PAYLOAD_END - RD_STREAM;
-/// Slice 049a: a section page's `used`, its reserved word, its stream.
+/// A section page's `used`, its reserved word, its stream.
 const RD_USED: usize = 0x00;
 const RD_RESERVED: usize = 0x04;
 const RD_STREAM: usize = 0x08;
@@ -1402,7 +1383,7 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
     put32(&mut b, F_FILTER_BLOCKS, f.filter_blocks);
     put32(&mut b, F_FILTER_MILLIBITS, f.filter_millibits_per_key);
     b[F_FILTER_PLANES] = f.filter_planes;
-    // Slice 049a (decision 2): an entry-free table has no filter.
+    // An entry-free table has no filter.
     b[F_FILTER_HASH] = if f.entries == 0 { 0 } else { FILTER_HASH_XXH3 };
     b[F_INDEX_LEVELS] = f.index_levels;
     put32(&mut b, F_INDEX_FIRST, f.index_first);
@@ -1430,11 +1411,11 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
         put64(&mut b, F_RD_MAX_SEQ, rd.max_seq);
         put64(&mut b, F_RD_KEY_BYTES, rd.key_bytes);
     }
-    // IL2: 0 on a runs table, so its footer is byte-identical (P2).
+    // 0 on a runs table, so its footer is byte-identical (P2).
     put32(&mut b, F_ILV_MAP_PAGES, f.ilv_map_pages);
-    // Slice CB (§3.3): every codec field is 0 on a codec-0 table, whose
-    // footer is then byte-identical (F10). The directory has at most 8
-    // entries (the builder writes one).
+    // Every codec field is 0 on a codec-0 table, whose footer is then
+    // byte-identical (F10). The directory has at most 8 entries (the builder
+    // writes one).
     let c = &f.codec;
     put32(&mut b, F_DICT_FIRST, c.dict_first);
     put32(&mut b, F_DICT_PAGES, c.dict_pages);
@@ -1458,11 +1439,11 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
 /// the trailer (`page_type` 6, `page_no = pages − 1`), magic, version,
 /// flags and every reserved byte zero, the identity fields equal to
 /// `identity`, the tiling of every section up to `pages` (window fields
-/// zero), and every rule of design 04 §1.8 "Footer" and design 03 §1.6
-/// "Footer" (filter planes in {1, 2, 4} with `filter_pages_per_plane =
-/// ceil(filter_blocks / (126 × planes))` and `filter_blocks ≥ 1`;
-/// `index_root = index_first + index_pages − 1`; `index_levels ≥ 1`; key
-/// lengths, `tcp_len`, seqs). `Corruption` on any failure, never a panic.
+/// zero), and every rule of FORMAT.md §5.2 (filter planes in {1, 2, 4} with
+/// `filter_pages_per_plane = ceil(filter_blocks / (126 × planes))` and
+/// `filter_blocks ≥ 1`; `index_root = index_first + index_pages − 1`;
+/// `index_levels ≥ 1`; key lengths, `tcp_len`, seqs). `Corruption` on any
+/// failure, never a panic.
 pub fn parse_footer(page: &PageBuf, pages: u32, identity: &ObjectIdentity) -> Result<Footer> {
     parse_footer_with(page, pages, identity, gluon_simd::kernels())
 }
@@ -1476,19 +1457,18 @@ fn parse_footer_with(
     parse_footer_ruled(page, pages, identity, k).map_err(|f| f.error)
 }
 
-/// Slice CC (IL9+IL10 minor 4): a footer [`parse_footer_ruled`] refused:
-/// the error, and the rule of design 06 its check enforces (P1-P5 of
-/// §I.2.5, F1 and F10-F17 of §3.3; every bound with no rule of its own is
-/// P4, "every existing bound is unchanged and still holds"). `Db::verify`
-/// takes the rule from here, never from the error's text.
+/// A footer [`parse_footer_ruled`] refused: the error, and the
+/// [`Rule`](crate::Rule) its check enforces (every bound with no rule of its
+/// own is P4). `Db::verify` takes the rule from here, never from the error's
+/// text.
 #[derive(Debug)]
 pub(crate) struct FooterFault {
     pub error: Error,
     pub rule: crate::verify::Rule,
 }
 
-/// Slice FMT-A: `e` naming the table file it was read from: a page parse
-/// does not know its file. Only ever called on an error.
+/// `e` naming the table file it was read from: a page parse does not know its
+/// file. Only ever called on an error.
 #[cold]
 fn in_table(e: Error, file: &dyn ReadableFile, object_id: u64) -> Error {
     e.in_file(|| {
@@ -1497,9 +1477,9 @@ fn in_table(e: Error, file: &dyn ReadableFile, object_id: u64) -> Error {
     })
 }
 
-/// Slice FMT-A: what a newer build wrote in the footer `b` of a table of
-/// `pages` pages, whose trailer and magic verify: another version, or a
-/// flag, codec or `codec_mask` bit no format version has used.
+/// What a newer build wrote in the footer `b` of a table of `pages` pages,
+/// whose trailer and magic verify: another version, or a flag, codec or
+/// `codec_mask` bit no format version has used.
 #[cold]
 fn unknown_footer(b: &PageBuf, pages: u32, id: &ObjectIdentity, k: &Kernels) -> Option<Unknown> {
     let sealed = k.xxh3_4088(b.first_chunk::<T_CHECKSUM>()?, id.seed()) == le64(b, T_CHECKSUM)
@@ -1532,8 +1512,8 @@ fn unknown_footer(b: &PageBuf, pages: u32, id: &ObjectIdentity, k: &Kernels) -> 
 }
 
 /// [`parse_footer_with`], each failure tagged with its rule
-/// ([`FooterFault`]). Slice FMT-A: every footer a newer build wrote fails a
-/// rule below; which one says nothing, so it is judged whole here.
+/// ([`FooterFault`]). Every footer a newer build wrote fails a rule below;
+/// which one says nothing, so it is judged whole here.
 pub(crate) fn parse_footer_ruled(
     page: &PageBuf,
     pages: u32,
@@ -1597,15 +1577,14 @@ fn parse_footer_known(
     if le32(b, F_VERSION) != TABLE_VERSION {
         return bad(Rule::P4, "version is not 2");
     }
-    // Slice 049a: flag bit 0 (`HAS_RANGE_DELS`); IL2 (P1): bit 1
-    // (`ILV_TABLE`).
+    // Flag bit 0 (`HAS_RANGE_DELS`); bit 1 (`ILV_TABLE`).
     let flags = le32(b, F_FLAGS);
     if flags & !(FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE) != 0 {
         return bad(Rule::P1, "a flag bit above bit 1 is set");
     }
     let has_rd = flags & FLAG_HAS_RANGE_DELS != 0;
-    // IL2 (P2): `ilv_map_pages` is non-zero exactly with `ILV_TABLE`, so a
-    // parsed footer's bit is `ilv_map_pages > 0`.
+    // P2: `ilv_map_pages` is non-zero exactly with `ILV_TABLE`, so a parsed
+    // footer's bit is `ilv_map_pages > 0`.
     let ilv_map_pages = le32(b, F_ILV_MAP_PAGES);
     if (flags & FLAG_ILV_TABLE != 0) != (ilv_map_pages > 0) {
         return bad(
@@ -1639,10 +1618,10 @@ fn parse_footer_known(
         );
     }
     // With the flag clear, `0xC4..0xE8` is zero; with it set, the `rd_*`
-    // fields fill it (slice 049a, rule 1). Slice CB: the codec fields at
-    // `0xE8..0xF2`, `0xF2..0xF4` zero, `packed_raw_bytes` at `0xF8` and
-    // the directory from `0x900`, zero after its `dict_count` entries (F11
-    // bounds the count first). IL2 (P5): `ilv_map_pages` at `0xF4`.
+    // fields fill it. The codec fields at `0xE8..0xF2`, `0xF2..0xF4` zero,
+    // `packed_raw_bytes` at `0xF8` and the directory from `0x900`, zero after
+    // its `dict_count` entries (F11 bounds the count first). `ilv_map_pages`
+    // at `0xF4`.
     let dict_count = usize::from(b[F_DICT_COUNT]);
     if dict_count > MAX_DICTS {
         return bad(Rule::F11, "dict_count above 8");
@@ -1715,8 +1694,8 @@ fn parse_footer_known(
     };
     let u = u64::from;
 
-    // Slice 049a: the section's fields (rules 1, 3 and 8's bounds), before
-    // anything is sized by them.
+    // The section's fields (rules 1, 3 and 8's bounds), before anything is
+    // sized by them.
     let rd_pages = match &f.rd {
         Some(rd) => {
             if let Err(m) = check_footer_rd(rd) {
@@ -1730,14 +1709,14 @@ fn parse_footer_known(
         return check_entry_free(f, b[F_FILTER_HASH], pages).or_else(|(rule, m)| bad(rule, m));
     }
 
-    // Groups (design 04 §1.8 "Footer").
+    // Groups.
     if f.key_pages == 0 || f.group_pages < f.key_pages || u(f.group_pages) > 65 * u(f.key_pages) {
         return bad(
             Rule::P4,
             "not 1 <= key_pages <= group_pages <= 65 x key_pages",
         );
     }
-    // IL2 (P2): one record per key page, at least one byte each.
+    // P2: one record per key page, at least one byte each.
     if f.ilv_map_pages > f.key_pages {
         return bad(Rule::P2, "ilv_map_pages above key_pages");
     }
@@ -1760,10 +1739,9 @@ fn parse_footer_known(
         );
     }
     // Tiling: groups, large, (no windows), filter, the range-tombstone
-    // section (slice 049a, decision 1), the get map (IL2, P3: an
-    // equality), index, footer.
-    // Slice CB (F12, §I.8): the dictionary region between the large region
-    // and the filter, at `group_pages + large_pages` when it has pages.
+    // section, the get map (an equality), index, footer. The dictionary region
+    // between the large region and the filter, at `group_pages + large_pages`
+    // when it has pages.
     let dict_first = u(f.group_pages) + u(f.large_pages);
     let c = &f.codec;
     if u(c.dict_first) != if c.dict_pages > 0 { dict_first } else { 0 } {
@@ -1778,8 +1756,8 @@ fn parse_footer_known(
     if u(f.filter_first) != filter_first || u(f.index_first) != index_first {
         return bad(Rule::P3, "filter_first or index_first does not tile");
     }
-    // Slice CB (F16): `0 < packed_raw_bytes ≤ entries × 65,536` with a
-    // codec (F10 made it 0 without one). Nothing is sized from it.
+    // `0 < packed_raw_bytes ≤ entries × 65,536` with a codec (F10 made it 0
+    // without one). Nothing is sized from it.
     if c.codec_mask != 0
         && (c.packed_raw_bytes == 0
             || u128::from(c.packed_raw_bytes)
@@ -1859,14 +1837,13 @@ fn parse_footer_known(
     Ok(f)
 }
 
-/// Slice CB (design 06 §3.3): the footer's codec fields and directory
-/// (`dict_count` already bounded by 8, the bytes after the directory
-/// checked zero), with the rules that need no other field: F10
-/// (`codec_mask` 0 implies every codec field 0; only bit 1 may be set),
-/// F11 (`dict_count` 0 exactly when `dict_pages` 0, `dict_pages ≤ 128`,
-/// a dictionary needs the mask) and F13 (the entries tile the region in
-/// order from page 0 to `dict_pages`, `1 ≤ len ≤ 65,535`, distinct ids).
-/// F12 and F16 are checked with the tiling.
+/// The footer's codec fields and directory (`dict_count` already bounded by 8,
+/// the bytes after the directory checked zero), with the rules that need no
+/// other field: F10 (`codec_mask` 0 implies every codec field 0; only bit 1
+/// may be set), F11 (`dict_count` 0 exactly when `dict_pages` 0, `dict_pages ≤
+/// 128`, a dictionary needs the mask) and F13 (the entries tile the region in
+/// order from page 0 to `dict_pages`, `1 ≤ len ≤ 65,535`, distinct ids). F12
+/// and F16 are checked with the tiling.
 fn parse_footer_codec(
     b: &PageBuf,
     dict_count: usize,
@@ -1927,13 +1904,12 @@ fn parse_footer_codec(
     Ok(c)
 }
 
-/// Slice 049a, design 05 §2.3 rules 1, 3 and 8's footer bounds, on a
-/// flagged footer's fields: `rd_pages >= 1`, `rd_fragments >= 1`,
-/// `rd_seqs >= rd_fragments`; with `cap = rd_pages × 4,064`,
-/// `rd_fragments × 11`, `rd_seqs × 8` and `rd_key_bytes` each at most
-/// `cap`, and `rd_key_bytes + 8 rd_seqs + 3 rd_fragments <= cap` (in
-/// `u64`, which cannot overflow: each term is checked against `cap <
-/// 2^44` first); `1 <= rd_min_seq <= rd_max_seq <= MAX_SEQ`.
+/// The range tombstone bounds of a flagged footer's fields: `rd_pages >= 1`,
+/// `rd_fragments >= 1`, `rd_seqs >= rd_fragments`; with `cap = rd_pages ×
+/// 4,064`, `rd_fragments × 11`, `rd_seqs × 8` and `rd_key_bytes` each at most
+/// `cap`, and `rd_key_bytes + 8 rd_seqs + 3 rd_fragments <= cap` (in `u64`,
+/// which cannot overflow: each term is checked against `cap < 2^44` first); `1
+/// <= rd_min_seq <= rd_max_seq <= MAX_SEQ`.
 fn check_footer_rd(rd: &FooterRd) -> std::result::Result<(), &'static str> {
     if rd.pages == 0 || rd.fragments == 0 || rd.seqs < rd.fragments {
         return Err(
@@ -1955,12 +1931,11 @@ fn check_footer_rd(rd: &FooterRd) -> std::result::Result<(), &'static str> {
     Ok(())
 }
 
-/// Slice 049a (design 05 §2.2, rule 11, decision 2): a footer with
-/// `entries = 0` has the flag set; every field §2.2 lists is zero, and so
-/// are `filter_hash` (`hash`) and `filter_millibits_per_key`; the tiling is
-/// the section then the footer (`large_first = filter_first = 0`,
-/// `index_first = rd_pages`, `index_pages = index_root = 0`); `(C, O)` as
-/// any footer's.
+/// A footer with `entries = 0` has the flag set; every field of a table with
+/// entries is zero, and so are `filter_hash` (`hash`) and
+/// `filter_millibits_per_key`; the tiling is the section then the footer
+/// (`large_first = filter_first = 0`, `index_first = rd_pages`, `index_pages =
+/// index_root = 0`); `(C, O)` as any footer's.
 fn check_entry_free(
     f: Footer,
     hash: u8,
@@ -1993,7 +1968,7 @@ fn check_entry_free(
         u64::from(f.tcp_len),
         f.run_value_bytes,
         f.large_value_bytes,
-        // IL2 (P2): an entry-free table is never an ILV table (the bit is
+        // P2: an entry-free table is never an ILV table (the bit is
         // `ilv_map_pages > 0`, checked first).
         u64::from(f.ilv_map_pages),
     ];
@@ -2003,7 +1978,7 @@ fn check_entry_free(
             "entries is 0 with a non-zero key, filter, index, count or seq field",
         ));
     }
-    // Slice CB (F17): no codec field.
+    // No codec field.
     let codec = [
         u64::from(f.codec.dict_first),
         u64::from(f.codec.dict_pages),
@@ -2035,9 +2010,8 @@ fn check_entry_free(
 
 // ───────────────────────────── writing ─────────────────────────────
 
-/// Where a table's pages go, append-only, in logical page order (design 03
-/// §1.5). An error poisons the build: the builder returns it and must not
-/// be used again.
+/// Where a table's pages go, append-only, in logical page order. An error
+/// poisons the build: the builder returns it and must not be used again.
 pub trait PageSink {
     /// Appends one page as the next logical page.
     fn append(&mut self, page: &PageBuf) -> Result<()>;
@@ -2119,17 +2093,17 @@ impl PageSink for FileSink {
     }
 }
 
-/// The caller's budget for what a builder buffers (decision "G3 scope":
-/// large values given as bytes are buffered and charged to the background
-/// share; slice MEM-2: those a compaction leaves in its inputs, or a flush in
-/// its memtable, are not). The builder calls `set` with its buffered bytes whenever they change, and
-/// `set(0)` when it is finished or dropped.
+/// The caller's budget for what a builder buffers (large values given as bytes
+/// are buffered and charged to the background share; those a compaction leaves
+/// in its inputs, or a flush in its memtable, are not). The builder calls
+/// `set` with its buffered bytes whenever they change, and `set(0)` when it is
+/// finished or dropped.
 pub trait BuildCharge: Send + std::fmt::Debug {
     fn set(&mut self, bytes: u64);
 }
 
-/// IL3 test hook ([`Table2Builder::page_buffer`]): the page buffer of a
-/// table builder, in pages.
+/// Test hook ([`Table2Builder::page_buffer`]): the page buffer of a table
+/// builder, in pages.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageBufferStats {
@@ -2150,19 +2124,19 @@ pub struct Table2Meta {
     /// `pages − 1`.
     pub pages: u32,
     pub footer: Footer,
-    /// Slice 049a: the table's fragments, when it has any.
+    /// The table's fragments, when it has any.
     pub range_dels: Option<Arc<FragList>>,
 }
 
 /// Calls its argument with each distinct key's `key_hash`: the filter's
-/// input (slice 040 review, change 2).
+/// input.
 type KeyHashes<'f> = dyn FnMut(&mut dyn FnMut(u64)) + 'f;
 
 /// Hashes per chunk of [`Hashes`]: 64 KiB.
 const HASH_CHUNK: usize = 8192;
 
-/// The distinct keys' `key_hash`es, in fixed chunks (as slice 028's
-/// `HashChunks`): the buffer grows one chunk at a time.
+/// The distinct keys' `key_hash`es, in fixed chunks (`HashChunks`): the buffer
+/// grows one chunk at a time.
 #[derive(Debug, Default)]
 struct Hashes {
     chunks: Vec<Vec<u64>>,
@@ -2192,7 +2166,7 @@ impl Hashes {
 
     /// What the charge holds while adding: [`Hashes::held_bytes`], plus
     /// the next chunk when the next `push` allocates it, so that the charge
-    /// covers a chunk before it exists (ruling 6).
+    /// covers a chunk before it exists.
     fn memory_bytes(&self) -> u64 {
         let ahead = match self.chunks.last() {
             Some(c) if c.len() < HASH_CHUNK => 0,
@@ -2225,14 +2199,14 @@ struct Level0 {
     pages: Vec<u32>,
     runs: Vec<u8>,
     fronts: Vec<u8>,
-    /// Slice 047 (V): per key page of an open table, the checksum (K1) of
-    /// the bytes that last passed every rule and the level 0 check; 0 when
-    /// none has. Empty in a builder's level 0.
+    /// Per key page of an open table, the checksum (K1) of the bytes that last
+    /// passed every rule and the level 0 check; 0 when none has. Empty in a
+    /// builder's level 0.
     verified: Box<[AtomicU64]>,
-    /// IL2 (design 06 §I.2.5): on a Full ILV table, per key page, the byte
-    /// offset of its get-map record relative to the map section's start
-    /// (exactly `key_pages` slots, built at open by the M-checks, never
-    /// persisted). Empty on a runs table, a shell and a builder's level 0.
+    /// On a Full ILV table, per key page, the byte offset of its get-map
+    /// record relative to the map section's start (exactly `key_pages` slots,
+    /// built at open by the M-checks, never persisted). Empty on a runs table,
+    /// a shell and a builder's level 0.
     ilv_offsets: Vec<u32>,
 }
 
@@ -2326,14 +2300,14 @@ pub struct Table2Builder<S: PageSink> {
     /// The bytes last given to `charge`.
     charged: u64,
     poisoned: bool,
-    /// Slice 049a: the table's range tombstones ([`Table2Builder::range_dels`]),
-    /// canonical and not empty.
+    /// The table's range tombstones ([`Table2Builder::range_dels`]), canonical
+    /// and not empty.
     range_dels: Option<Arc<FragList>>,
-    /// Slice CB (§3.3): the dictionary of slot 1
-    /// ([`Table2Builder::set_dictionary`]) and its `dict_id`.
+    /// The dictionary of slot 1 ([`Table2Builder::set_dictionary`]) and its
+    /// `dict_id`.
     dict: Option<(Vec<u8>, u64)>,
-    /// Slice CB (F16): the sum of `raw_len` over the packed values added;
-    /// non-zero exactly when one was (`raw_len ≥ 2`, F6).
+    /// The sum of `raw_len` over the packed values added; non-zero exactly
+    /// when one was (`raw_len ≥ 2`, F6).
     packed_raw_bytes: u64,
 }
 
@@ -2374,24 +2348,23 @@ impl<S: PageSink> Table2Builder<S> {
         })
     }
 
-    /// Keeps no key hash while adding (slice 040 review, change 2): the
-    /// caller gives the distinct keys' `key_hash`es at the end, through
+    /// Keeps no key hash while adding: the caller gives the distinct keys'
+    /// `key_hash`es at the end, through
     /// [`Table2Builder::finish_with_key_hashes`], as a flush does from its
-    /// memtable (slice 028), so the builder holds no 8 bytes per key.
-    /// Before the first `add`.
+    /// memtable, so the builder holds no 8 bytes per key. Before the first
+    /// `add`.
     pub fn without_hashes(mut self) -> Self {
         self.keep_hashes = false;
         self.recharge();
         self
     }
 
-    /// Slice 049a: the table's range tombstones, before `finish`. The list
-    /// must be canonical (`FragList::is_canonical`), else `InvalidArgument`
-    /// (the build poisoned). An empty list is no list.
+    /// The table's range tombstones, before `finish`. The list must be
+    /// canonical (`FragList::is_canonical`), else `InvalidArgument` (the build
+    /// poisoned). An empty list is no list.
     ///
     /// The list is held, not copied; its section is written at `finish`,
-    /// after the filter and before the index (decision 1). A later call
-    /// replaces it.
+    /// after the filter and before the index. A later call replaces it.
     pub fn range_dels(&mut self, frags: Arc<FragList>) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -2410,13 +2383,12 @@ impl<S: PageSink> Table2Builder<S> {
         Ok(())
     }
 
-    /// Slice CB (C5, design 06 §3.3, §4.3): the table's dictionary, the
-    /// decoder bytes (`EncoderDict::as_bytes()`, `1..=65,535` B; F13). It
-    /// becomes directory slot 1: its pages are the dictionary region,
-    /// written between the large region and the filter (F12), its
-    /// `dict_id` is XXH3-64(`bytes`, `SEED_FILE`) (F14), and every key page
-    /// that holds a packed value gets `dict` = 1 and `aux` = the id's low
-    /// 32 bits. Called before the first `add` or `add_packed`, at most
+    /// The table's dictionary, the decoder bytes (`EncoderDict::as_bytes()`,
+    /// `1..=65,535` B; F13). It becomes directory slot 1: its pages are the
+    /// dictionary region, written between the large region and the filter
+    /// (F12), its `dict_id` is XXH3-64(`bytes`, `SEED_FILE`) (F14), and every
+    /// key page that holds a packed value gets `dict` = 1 and `aux` = the id's
+    /// low 32 bits. Called before the first `add` or `add_packed`, at most
     /// once; otherwise, or for an empty or over-long dictionary,
     /// `InvalidArgument` and the build is poisoned.
     pub fn set_dictionary(&mut self, bytes: &[u8]) -> Result<()> {
@@ -2449,23 +2421,21 @@ impl<S: PageSink> Table2Builder<S> {
         Ok(())
     }
 
-    /// Slice CB (C5, design 06 §3.1, §3.3): appends one packed value, as
-    /// `GroupBuilder::add_packed` places it (by its stored length: kind 2
-    /// at or under the entry's cutoff, kind 5 above). `stored` is
-    /// `varint raw_len` then one simdlz block v1, encoded with the table's
-    /// dictionary when [`Table2Builder::set_dictionary`] gave one, else
-    /// with none. The footer counts it as the table holds it: `stored.len()`
-    /// in `raw_value_bytes` (and in `run_value_bytes` for kind 5) (F15),
-    /// `raw_len` in `packed_raw_bytes` (F16), and codec 1 in `codec_mask`.
-    /// `InvalidArgument` (the builder unchanged) for a `stored` whose
-    /// `raw_len` fails F6 or whose length is outside `2..=65,535`.
+    /// Appends one packed value, as `GroupBuilder::add_packed` places it (by
+    /// its stored length: kind 2 at or under the entry's cutoff, kind 5
+    /// above). `stored` is `varint raw_len` then one simdlz block v1, encoded
+    /// with the table's dictionary when [`Table2Builder::set_dictionary`] gave
+    /// one, else with none. The footer counts it as the table holds it:
+    /// `stored.len()` in `raw_value_bytes` (and in `run_value_bytes` for
+    /// kind 5) (F15), `raw_len` in `packed_raw_bytes` (F16), and codec 1 in
+    /// `codec_mask`. `InvalidArgument` (the builder unchanged) for a `stored`
+    /// whose `raw_len` fails F6 or whose length is outside `2..=65,535`.
     pub fn add_packed(&mut self, key: &[u8], seq: Seq, stored: &[u8]) -> Result<()> {
         self.add_packed_original(key, seq, seq, stored)
     }
 
-    /// Slice CE (C9b): [`Table2Builder::add_packed`] of an entry stored at
-    /// `seq` whose original seq is `original` (as
-    /// [`Table2Builder::add_original`]).
+    /// [`Table2Builder::add_packed`] of an entry stored at `seq` whose
+    /// original seq is `original` (as [`Table2Builder::add_original`]).
     pub(crate) fn add_packed_original(
         &mut self,
         key: &[u8],
@@ -2487,17 +2457,17 @@ impl<S: PageSink> Table2Builder<S> {
         self.account(key, seq, original, stored.len())
     }
 
-    /// Slice CE (C9b): whether a `Value` entry `(key, seq)` of `len`
-    /// stored bytes (`packed` or raw) would close the open group before
-    /// it is added (`GroupBuilder::would_close`). Changes nothing.
+    /// Whether a `Value` entry `(key, seq)` of `len` stored bytes (`packed` or
+    /// raw) would close the open group before it is added
+    /// (`GroupBuilder::would_close`). Changes nothing.
     pub(crate) fn would_close(&self, key: &[u8], seq: Seq, len: usize, packed: bool) -> bool {
         self.groups
             .as_ref()
             .is_some_and(|g| g.would_close(key, seq, len, packed))
     }
 
-    /// Slice CE (C9b): closes the open group before the entry `(key,
-    /// seq)`, which must be the next one added (`GroupBuilder::close_open`).
+    /// Closes the open group before the entry `(key, seq)`, which must be the
+    /// next one added (`GroupBuilder::close_open`).
     pub(crate) fn close_group(&mut self, key: &[u8], seq: Seq) -> Result<()> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -2512,8 +2482,7 @@ impl<S: PageSink> Table2Builder<S> {
         Ok(())
     }
 
-    /// Slice CE (C9b): the ordinal of the open group (the key pages closed
-    /// so far).
+    /// The ordinal of the open group (the key pages closed so far).
     pub(crate) fn open_group(&self) -> u64 {
         self.groups.as_ref().map_or(0, GroupBuilder::closed_groups)
     }
@@ -2535,12 +2504,12 @@ impl<S: PageSink> Table2Builder<S> {
         self.add_original(key, seq, seq, kind, value)
     }
 
-    /// Slice 060 (§2.1, ruling R2 (i)): [`Table2Builder::add`] of an entry
-    /// stored at `seq` whose original seq is `original` (`seq` is 0 for a
-    /// version a bottom compaction zeroed, else `original`). The footer's
-    /// `min_seq` is the smallest stored seq, its `max_seq` the largest
-    /// original seq: an upper bound on the writes the table holds, which
-    /// the 049e skip, open's F2 check and repair's WAL floor rely on.
+    /// [`Table2Builder::add`] of an entry stored at `seq` whose original seq
+    /// is `original` (`seq` is 0 for a version a bottom compaction zeroed,
+    /// else `original`). The footer's `min_seq` is the smallest stored seq,
+    /// its `max_seq` the largest original seq: an upper bound on the writes
+    /// the table holds, which the compaction's input skip, open's check and
+    /// repair's WAL floor rely on.
     pub(crate) fn add_original(
         &mut self,
         key: &[u8],
@@ -2559,9 +2528,9 @@ impl<S: PageSink> Table2Builder<S> {
         self.account(key, seq, original, value.len())
     }
 
-    /// Slice MEM-2: [`Table2Builder::add_original`] of a large value of a
-    /// compaction's input or a flush's memtable, which stays there until
-    /// `finish` copies it.
+    /// [`Table2Builder::add_original`] of a large value of a compaction's
+    /// input or a flush's memtable, which stays there until `finish` copies
+    /// it.
     #[cold]
     pub(crate) fn add_large_original(
         &mut self,
@@ -2603,8 +2572,7 @@ impl<S: PageSink> Table2Builder<S> {
         st.raw_value_bytes += value_len;
         match groups.last_class() {
             ValueKind::Tombstone => st.tombstones += 1,
-            // Slice CB (F15): a kind 5 value's stored bytes are a `rend`
-            // step.
+            // A kind 5 value's stored bytes are a `rend` step.
             ValueKind::Run | ValueKind::PackedRun => st.run_value_bytes += value_len,
             ValueKind::Large => st.large_value_bytes += value_len,
             ValueKind::Inline | ValueKind::PackedValue => {}
@@ -2666,14 +2634,14 @@ impl<S: PageSink> Table2Builder<S> {
             + self.dict_bytes()
     }
 
-    /// Slice CB: the dictionary the builder holds, by capacity.
+    /// The dictionary the builder holds, by capacity.
     fn dict_bytes(&self) -> u64 {
         self.dict.as_ref().map_or(0, |(d, _)| d.capacity() as u64)
     }
 
-    /// IL3 test hook (design 06 §I.4.3): the group builder's page buffer,
-    /// in pages: its length now, its capacity now, and the largest length
-    /// it has reached since the builder was created.
+    /// Test hook: the group builder's page buffer, in pages: its length now,
+    /// its capacity now, and the largest length it has reached since the
+    /// builder was created.
     #[doc(hidden)]
     pub fn page_buffer(&self) -> PageBufferStats {
         let (len, capacity, peak) = self
@@ -2694,8 +2662,8 @@ impl<S: PageSink> Table2Builder<S> {
         self.finish_attributed().map_err(|e| e.error)
     }
 
-    /// Slice MEM-2: [`Table2Builder::finish`], an error that came from
-    /// reading a large value out of an input table naming that table.
+    /// [`Table2Builder::finish`], an error that came from reading a large
+    /// value out of an input table naming that table.
     pub(crate) fn finish_attributed(self) -> std::result::Result<(S, Table2Meta), BuildError> {
         self.finish_inner(None)
     }
@@ -2780,11 +2748,10 @@ impl<S: PageSink> Table2Builder<S> {
             + ilv_map.capacity() as u64
             + self.dict_bytes();
 
-        // Slice CB (§3.3, F12, §I.8): the dictionary region, between the
-        // large region and the filter: the dictionary's bytes zero-padded
-        // to whole pages, no trailers. Written only when a packed value
-        // was added (F11: a dictionary needs `codec_mask`, which needs a
-        // codec-1 key page).
+        // The dictionary region, between the large region and the filter: the
+        // dictionary's bytes zero-padded to whole pages, no trailers. Written
+        // only when a packed value was added (F11: a dictionary needs
+        // `codec_mask`, which needs a codec-1 key page).
         let packed = self.packed_raw_bytes > 0;
         let mut dict_pages = 0u32;
         let mut dicts = Vec::new();
@@ -2850,8 +2817,7 @@ impl<S: PageSink> Table2Builder<S> {
         self.hashes = Hashes::default();
         set_charge(&mut self.charge, &mut self.charged, held);
 
-        // Slice 049a (decision 1): the range-tombstone section, between the
-        // filter and the index.
+        // The range-tombstone section, between the filter and the index.
         let rd_first = fits(filter_first + ppp)?;
         let rd = match &range_dels {
             Some(l) => {
@@ -2865,8 +2831,8 @@ impl<S: PageSink> Table2Builder<S> {
             None => None,
         };
 
-        // IL3 (design 06 §I.2.4, §I.4.1 step 6): an ILV table's get map,
-        // between the range-tombstone section and the index.
+        // An ILV table's get map, between the range-tombstone section and the
+        // index.
         let map_first = fits(u64::from(rd_first) + u64::from(rd.map_or(0, |r| r.pages)))?;
         let mut ilv_map_pages = 0u32;
         if !ilv_map.is_empty() {
@@ -2933,9 +2899,9 @@ impl<S: PageSink> Table2Builder<S> {
             smallest: std::mem::take(&mut self.smallest),
             largest,
             rd,
-            // IL3: non-zero exactly on an ILV table (P2).
+            // Non-zero exactly on an ILV table (P2).
             ilv_map_pages,
-            // Slice CB (§3.3): all 0 on a codec-0 table (F10).
+            // All 0 on a codec-0 table (F10).
             codec: FooterCodec {
                 dict_first,
                 dict_pages,
@@ -2965,10 +2931,10 @@ impl<S: PageSink> Table2Builder<S> {
         ))
     }
 
-    /// Slice 049a (decision 2): a table with range tombstones `l` and no
-    /// entry: the section, then the footer, whose fields §2.2 lists are
-    /// zero (no groups, filter or index), `index_first = rd_pages` and
-    /// `(C, O)` the writer's. Caller-given key hashes must be none.
+    /// A table with range tombstones `l` and no entry: the section, then the
+    /// footer, whose other fields are zero (no groups, filter or index),
+    /// `index_first = rd_pages` and `(C, O)` the writer's. Caller-given key
+    /// hashes must be none.
     fn finish_entry_free(
         mut self,
         l: Arc<FragList>,
@@ -3057,10 +3023,10 @@ impl<S: PageSink> Table2Builder<S> {
     }
 }
 
-/// Slice 049a: appends the range-tombstone section of `l` (canonical, not
-/// empty) to `sink` as logical pages `first..`, sealed (type 9), and
-/// returns the footer's `rd` fields. `on_held` gets the bytes its pages
-/// take before they are built, then 0.
+/// Appends the range-tombstone section of `l` (canonical, not empty) to `sink`
+/// as logical pages `first..`, sealed (type 9), and returns the footer's `rd`
+/// fields. `on_held` gets the bytes its pages take before they are built,
+/// then 0.
 fn write_section<S: PageSink>(
     sink: &mut S,
     l: &FragList,
@@ -3184,10 +3150,9 @@ const G_SLOTS_AT: usize = 0x20;
 /// Writes every index level from `index_first` (level 0 over `level0`,
 /// then one entry per page of the level below, until a level has one page,
 /// the root) through `GroupBuilder`'s index mode, which lays each page out
-/// with the page kernels and cuts it by rules 1 to 3 of design 04 §1.4.
-/// Returns the index's page count and levels. `on_held` gets the bytes the
-/// index builders and their refs hold, as they change (the caller charges
-/// them).
+/// with the page kernels and cuts it by the first three close rules. Returns
+/// the index's page count and levels. `on_held` gets the bytes the index
+/// builders and their refs hold, as they change (the caller charges them).
 fn write_index<S: PageSink>(
     sink: &mut S,
     level0: &Level0,
@@ -3290,25 +3255,23 @@ pub struct Found {
     /// `Inline`: bytes of the key page; `Run`: bytes of the group's run;
     /// `Large`: the extent; `None`: a tombstone.
     pub value: ValueLoc,
-    /// Slice CD (C8): a packed value's dictionary slot, its key page's
-    /// trailer `dict` (design 06 §3.1, at most 8 on a page that parsed;
-    /// 255 stands for any larger one); 0 for any other kind. A `u8`, so
-    /// `Found` stays 48 bytes.
+    /// A packed value's dictionary slot, its key page's trailer `dict` (at
+    /// most 8 on a page that parsed; 255 stands for any larger one); 0 for any
+    /// other kind. A `u8`, so `Found` stays 48 bytes.
     pub dict: u8,
 }
 
-/// Slice CD (C8, C10): whether `k` is a packed kind (2 or 5), by one
-/// shift of a constant: no compare chain on a codec-0 read's path.
+/// Whether `k` is a packed kind (2 or 5), by one shift of a constant: no
+/// compare chain on a codec-0 read's path.
 #[inline(always)]
 pub(crate) fn is_packed(k: ValueKind) -> bool {
     const PACKED: u8 = (1 << ValueKind::PackedValue as u8) | (1 << ValueKind::PackedRun as u8);
     (PACKED >> (k as u8 & 7)) & 1 == 1
 }
 
-/// Slice CD fix round (review finding 2, design 06 §5.2): a point read's
-/// decode hook. A read given one decodes a packed value (kinds 2 and 5)
-/// straight from where its stored bytes lie: an inline value, and a run
-/// value inside one page, from the page's frame; a run value that crosses
+/// A point read's decode hook. A read given one decodes a packed value (kinds
+/// 2 and 5) straight from where its stored bytes lie: an inline value, and a
+/// run value inside one page, from the page's frame; a run value that crosses
 /// pages from the hook's [`Unpack::gather`] scratch, which its pieces are
 /// copied into. Raw kinds never reach it.
 pub(crate) trait Unpack {
@@ -3321,18 +3284,16 @@ pub(crate) trait Unpack {
     /// Decodes the gathered bytes (a packed value of slot `slot`) into
     /// `out` (empty).
     fn unpack_gathered(&mut self, slot: u16, out: &mut Vec<u8>) -> Result<()>;
-    /// Slice OPT1 (design 06 §I.6 `Db::stats`): the store's read counters
-    /// a cold get on an ILV table counts into; `None` (the default) counts
-    /// nothing.
+    /// For `Db::stats`: the store's read counters a cold get on an ILV table
+    /// counts into; `None` (the default) counts nothing.
     fn read_stats(&self) -> Option<&ReadCounters> {
         None
     }
 }
 
-/// Slice OPT1 (speed item 5): a found run value whose bytes lie in one run
-/// page `page` (held in `held`): a packed one with a hook is decoded from
-/// the page into `out`, with no gather scratch; otherwise `None` (the
-/// caller copies or gathers as before).
+/// A found run value whose bytes lie in one run page `page` (held in `held`):
+/// a packed one with a hook is decoded from the page into `out`, with no
+/// gather scratch; otherwise `None` (the caller copies or gathers).
 #[inline]
 fn unpack_single(
     f: &Found,
@@ -3352,9 +3313,9 @@ fn unpack_single(
     )
 }
 
-/// Slice CD fix round: a found value's bytes into `out` by `fill`, or, for
-/// a packed value with a hook, gathered by `fill` into the hook's scratch
-/// and decoded from there into `out`.
+/// A found value's bytes into `out` by `fill`, or, for a packed value with a
+/// hook, gathered by `fill` into the hook's scratch and decoded from there
+/// into `out`.
 #[inline]
 fn fill_value(
     f: &Found,
@@ -3371,7 +3332,7 @@ fn fill_value(
     }
 }
 
-// Slice CD: the slot did not grow a point read's result (48 bytes before).
+// The slot did not grow a point read's result (48 bytes before).
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Found>() == 48);
 
@@ -3412,8 +3373,8 @@ impl Hasher for PageHasher {
     }
 }
 
-/// The class of a cached page (decision "G3 scope": the cache unit is one
-/// 4 KiB page keyed by table, logical page and class).
+/// The class of a cached page (the cache unit is one 4 KiB page keyed by
+/// table, logical page and class).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PageClass {
     /// A key page: cached with the layout its verification derived.
@@ -3433,10 +3394,9 @@ impl PageClass {
     }
 }
 
-/// Slice 050 (E): the class of a metadata page a table held as a shell
-/// reads through the cache (design 04 §2.3's typed lookups). Kept apart
-/// from [`PageClass`], whose two classes callers match on: only the
-/// engine's cache views hold metadata pages
+/// The class of a metadata page a table held as a shell reads through the
+/// cache. Kept apart from [`PageClass`], whose two classes callers match on:
+/// only the engine's cache views hold metadata pages
 /// ([`Table2Cache::get_meta`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetaClass {
@@ -3463,19 +3423,18 @@ impl MetaClass {
 /// derived, so a hit reads no header and derives nothing. Only a table
 /// reader makes one, after verifying the page.
 ///
-/// Slice 045: a single-page miss reads straight into the frame it admits,
-/// verifies it there, and admits that frame; frames the cache evicts, or
-/// did not keep, go back to the reading thread as spares
-/// ([`crate::pipeline::SPARE_PAGES`]) when no one else holds them. The
-/// handle is the layout (40 bytes, its `Option` niche-packed) and the
-/// frame's 8-byte pointer: `PAGE_CHARGE` is the frame, the handle and the
-/// `Arc`'s two counts.
+/// A single-page miss reads straight into the frame it admits, verifies it
+/// there, and admits that frame; frames the cache evicts, or did not keep, go
+/// back to the reading thread as spares ([`crate::pipeline::SPARE_PAGES`])
+/// when no one else holds them. The handle is the layout (40 bytes, its
+/// `Option` niche-packed) and the frame's 8-byte pointer: `PAGE_CHARGE` is the
+/// frame, the handle and the `Arc`'s two counts.
 ///
-/// The frame (slice 045: one page, aligned to 4 KiB, so that the uncached
-/// `StdFs` reads a page straight into it: one OS read, no bounce buffer, no
-/// copy) is a [`PageFrame`]: since slice 054 a frame of the cache's wired
-/// frame arena (`FrameArena`), or a boxed frame of its own (no arena, or
-/// the arena's fallback). A clone's frame is boxed.
+/// The frame (one page, aligned to 4 KiB, so that the uncached `StdFs` reads a
+/// page straight into it: one OS read, no bounce buffer, no copy) is a
+/// [`PageFrame`]: a frame of the cache's wired frame arena (`FrameArena`), or
+/// a boxed frame of its own (no arena, or the arena's fallback). A clone's
+/// frame is boxed.
 #[derive(Clone)]
 pub struct CachedPage {
     meta: Option<ViewMeta>,
@@ -3490,22 +3449,21 @@ impl CachedPage {
         CachedPage::in_frame(PageFrame::zeroed())
     }
 
-    /// `frame`, its bytes as they are, with no layout (slice 054).
+    /// `frame`, its bytes as they are, with no layout.
     #[inline]
     pub(crate) fn in_frame(frame: PageFrame) -> Arc<CachedPage> {
         Arc::new(CachedPage { meta: None, frame })
     }
 
-    /// The page's frame (slice 054: whose arena it came from).
+    /// The page's frame (whose arena it came from).
     #[inline]
     pub(crate) fn frame(&self) -> &PageFrame {
         &self.frame
     }
 
     /// A page of `bytes` with `meta`, copied once into a frame: a spare
-    /// frame of this thread's, else a new one (slice 045: a multi-page
-    /// read's admitted pages, and a scan's), through the cache's `arena`
-    /// (slice 054, [`take_frame`]).
+    /// frame of this thread's, else a new one (a multi-page read's admitted
+    /// pages, and a scan's), through the cache's `arena` ([`take_frame`]).
     #[inline]
     fn copied(
         meta: Option<ViewMeta>,
@@ -3522,8 +3480,8 @@ impl CachedPage {
     }
 
     /// A page of `bytes` with `meta`, copied into a frame (a spare of this
-    /// thread's, else a new one) without counting a copy: slice 050's tail
-    /// and demotion, which copy a shell's root once, at load.
+    /// thread's, else a new one) without counting a copy: a shell's load and
+    /// demotion, which copy a shell's root once, at load.
     fn filled(meta: Option<ViewMeta>, bytes: &PageBuf) -> Arc<CachedPage> {
         let (mut p, _) = take_frame(None);
         let m = Arc::make_mut(&mut p);
@@ -3584,8 +3542,8 @@ pub trait Table2Cache {
     fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>>;
     fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>);
 
-    /// Slice 054: the frame arena the cache's pages are read or copied
-    /// into (`FrameArena`); `None` (the default): boxed frames, as before.
+    /// The frame arena the cache's pages are read or copied into
+    /// (`FrameArena`); `None` (the default): boxed frames.
     #[inline]
     fn frames(&self) -> Option<&FrameArena> {
         None
@@ -3593,8 +3551,8 @@ pub trait Table2Cache {
 
     /// [`Table2Cache::get`] by a reader that will next touch the page's
     /// bytes `[from, from + len)`: a cache that can may start fetching them
-    /// before the handle arrives (slice 045, the engine's page cache). A
-    /// hint only; the default is `get`.
+    /// before the handle arrives (the engine's page cache). A hint only; the
+    /// default is `get`.
     #[inline]
     fn get_at(
         &mut self,
@@ -3608,12 +3566,11 @@ pub trait Table2Cache {
         self.get(object_id, page, class)
     }
 
-    /// [`Table2Cache::insert`], admitted as `priority` (slice 043, design
-    /// 04 §2.4): the table calls this, never `insert`. A key page with
-    /// runs a point read loaded is `Protected` (a key page with no run
-    /// `Normal`), a key page a scan read `Normal` (slice 062), a run page a
-    /// point read needed `Normal`, a run page a scan read `Low`. The
-    /// default ignores the priority.
+    /// [`Table2Cache::insert`], admitted as `priority`: the table calls this,
+    /// never `insert`. A key page with runs a point read loaded is `Protected`
+    /// (a key page with no run `Normal`), a key page a scan read `Normal`, a
+    /// run page a point read needed `Normal`, a run page a scan read `Low`.
+    /// The default ignores the priority.
     fn insert_with(
         &mut self,
         object_id: u64,
@@ -3628,8 +3585,8 @@ pub trait Table2Cache {
 
     /// [`Table2Cache::insert_with`], returning a page the insert evicted
     /// (or did not keep), if any, so the reading thread can reuse its frame
-    /// when no one else holds it (slice 045). The table calls this; the
-    /// default inserts with `insert_with` and returns nothing.
+    /// when no one else holds it. The table calls this; the default inserts
+    /// with `insert_with` and returns nothing.
     #[inline]
     fn insert_recycling(
         &mut self,
@@ -3643,19 +3600,18 @@ pub trait Table2Cache {
         None
     }
 
-    /// Slice 050 (E): metadata page `page` of class `class` of a table held
-    /// as a shell, if the cache holds it. The default holds none (a cache
-    /// that is not the engine's: every shell read misses).
+    /// Metadata page `page` of class `class` of a table held as a shell, if
+    /// the cache holds it. The default holds none (a cache that is not the
+    /// engine's: every shell read misses).
     #[inline]
     fn get_meta(&mut self, object_id: u64, page: u32, class: MetaClass) -> Option<Arc<CachedPage>> {
         let _ = (object_id, page, class);
         None
     }
 
-    /// Slice 050 (E): admits a shell's metadata page as `priority`,
-    /// returning a page the insert evicted or did not keep, as
-    /// [`Table2Cache::insert_recycling`]. The default keeps nothing and
-    /// hands `value` back.
+    /// Admits a shell's metadata page as `priority`, returning a page the
+    /// insert evicted or did not keep, as [`Table2Cache::insert_recycling`].
+    /// The default keeps nothing and hands `value` back.
     #[inline]
     fn insert_meta(
         &mut self,
@@ -3686,12 +3642,11 @@ fn admit<C: Table2Cache + ?Sized>(
     }
 }
 
-/// How a key page a point read loads is admitted (slice 043, design 04
-/// §2.4): `Protected` when its group has run pages (§2.3's `Key` class),
-/// `Normal` when it has none (the `Data` class). `run` is level 0's `run`,
-/// which a verified key page's `run_pages` equals. This is the point-read
-/// rule only: a scan admits its key pages `Normal` (slice 062,
-/// [`Table2Iter`]'s fill).
+/// How a key page a point read loads is admitted: `Protected` when its group
+/// has run pages (the `Key` class), `Normal` when it has none (the `Data`
+/// class). `run` is level 0's `run`, which a verified key page's `run_pages`
+/// equals. This is the point-read rule only: a scan admits its key pages
+/// `Normal` ([`Table2Iter`]'s fill).
 #[inline]
 fn key_priority(g: &GroupLoc) -> Priority {
     if g.run > 0 {
@@ -3745,28 +3700,26 @@ impl Table2Cache for PageCache {
 
 /// Page verifications run on this thread so far: every page checksum (K1)
 /// and every K4 validation the table v2 reader and `KeyPageView` run (one
-/// count per page verified). A cache hit adds nothing (slice 038,
-/// acceptance 5).
+/// count per page verified). A cache hit adds nothing.
 pub fn page_checks() -> u64 {
     crate::page::checks()
 }
 
-/// IL6 test hook (design 06 §I.3.2, the check counter): value-page
-/// hashes run on this thread so far, one per 4,096-byte page of an ILV
-/// table hashed against a key page's `rhash[j]` (L2 a), on every read path
-/// (gets, user scans, compaction inputs). A page taken from the cache (L2
-/// b) or lent under the scan memo (L2 c) adds nothing. IL9: `Db::verify`
-/// counts each value page it hashes here too, on the calling thread (one
-/// per value page of an ILV table, §I.5.1 item 3).
+/// Test hook (the check counter): value-page hashes run on this thread so far,
+/// one per 4,096-byte page of an ILV table hashed against a key page's
+/// `rhash[j]`, on every read path (gets, user scans, compaction inputs). A
+/// page taken from the cache or lent under the scan memo adds nothing.
+/// `Db::verify` counts each value page it hashes here too, on the calling
+/// thread (one per value page of an ILV table).
 #[doc(hidden)]
 pub fn ilv_value_hashes() -> u64 {
     ILV_VALUE_HASHES.with(std::cell::Cell::get)
 }
 
-/// IL6 test hook (design 06 §I.3.2): carried pages read apart on this
-/// thread so far: a scan span that started without its first group's
-/// carried page (level 0's walk could not see it, a shell's index-page
-/// boundary), so the page was read on its own, one page.
+/// Test hook: carried pages read apart on this thread so far: a scan span that
+/// started without its first group's carried page (level 0's walk could not
+/// see it, a shell's index-page boundary), so the page was read on its own,
+/// one page.
 #[doc(hidden)]
 pub fn ilv_carried_reads_apart() -> u64 {
     ILV_CARRIED_APART.with(std::cell::Cell::get)
@@ -3785,8 +3738,7 @@ fn count_carried_apart() {
     ILV_CARRIED_APART.with(|c| c.set(c.get() + 1));
 }
 
-/// Slice OPT1 (design 06 §I.6; ruling 1 moved these from `Db::stats` to
-/// the verify report): one table's entries by what they hold, counted by
+/// For the verify report: one table's entries by what they hold, counted by
 /// [`verify_table`]'s key-page walk over the key pages that verified.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EntryCounts {
@@ -3839,7 +3791,7 @@ impl EntryCounts {
     }
 }
 
-// ───────────────────────────── OPT1: the store's read counters ─────────────────────────────
+// ───────────────────────────── the store's read counters ─────────────────────────────
 
 /// Counts `n` scan events `c` into a scan's store counters, unless the
 /// scan is a compaction input (`input`).
@@ -3850,8 +3802,8 @@ fn count_scan(stats: Option<&ReadCounters>, input: bool, c: ReadCounter, n: u64)
     }
 }
 
-/// Slice OPT1 (design 06 §I.6 "`Db::stats`"): one of a store's read
-/// counters ([`ReadCounters`]); `crate::db::ReadStats` names each.
+/// One of a store's read counters ([`ReadCounters`]); `crate::db::ReadStats`
+/// names each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum ReadCounter {
@@ -3877,11 +3829,11 @@ pub(crate) enum ReadCounter {
     FillCkEmpty,
     /// Holes a scan read on their own (one page each).
     HolesFilled,
-    /// Slice OPS-2 (`Options::count_reads`): keys a point get found.
+    /// `Options::count_reads`: keys a point get found.
     GetFound,
-    /// Slice OPS-2: keys a point get did not find.
+    /// Keys a point get did not find.
     GetMissed,
-    /// Slice OPS-2: iterators opened, and scans.
+    /// Iterators opened, and scans.
     Iterators,
 }
 
@@ -3899,12 +3851,12 @@ struct ReadShard([std::sync::atomic::AtomicU64; READ_COUNTERS]);
 
 const _: () = assert!(std::mem::size_of::<ReadShard>() == 128);
 
-/// Slice OPT1 (design 06 §I.6: "the real ones are per-thread or sampled,
-/// never shared atomics on the get path"): a store's read counters since
-/// its open, one shard per reader thread (relaxed adds on a line only that
-/// thread writes), summed by `Db::stats`. Touched only off the hot paths:
-/// a cold get on an ILV table, and a scan's ILV page events; slice OPS-2:
-/// every get, iterator and scan too, but only with `Options::count_reads`.
+/// "the real ones are per-thread or sampled, never shared atomics on the get
+/// path": a store's read counters since its open, one shard per reader thread
+/// (relaxed adds on a line only that thread writes), summed by `Db::stats`.
+/// Touched only off the hot paths: a cold get on an ILV table, and a scan's
+/// ILV page events; every get, iterator and scan too, but only with
+/// `Options::count_reads`.
 ///
 /// Memory: 2 KiB (16 shards of 128 B), fixed, not charged to the budget.
 #[derive(Debug)]
@@ -3963,8 +3915,8 @@ impl ReadCounters {
     }
 }
 
-/// Slice 047 (V): key-page verifications run on this thread, split by
-/// kind. Index and run pages are not counted here.
+/// Key-page verifications run on this thread, split by kind. Index and run
+/// pages are not counted here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyPageChecks {
     /// Full checks: every page rule (`check_until`) and the page's level 0
@@ -3976,8 +3928,8 @@ pub struct KeyPageChecks {
     pub identity: u64,
 }
 
-/// Slice 047 (V): [`KeyPageChecks`] so far on this thread. Both kinds also
-/// count in [`page_checks`].
+/// V: [`KeyPageChecks`] so far on this thread. Both kinds also count in
+/// [`page_checks`].
 pub fn key_page_checks() -> KeyPageChecks {
     KEY_PAGE_CHECKS.with(std::cell::Cell::get)
 }
@@ -4012,19 +3964,19 @@ pub struct EntryRef<'a> {
     /// The value's bytes, resolved and verified (empty for a tombstone);
     /// a packed value's stored bytes (kinds 2 and 5).
     pub value: &'a [u8],
-    /// Slice CD (C10): a packed value's dictionary slot (its key page's
-    /// trailer `dict`); 0 for any other kind.
+    /// A packed value's dictionary slot (its key page's trailer `dict`); 0 for
+    /// any other kind.
     pub dict: u16,
 }
 
 /// An open table v2.
 ///
-/// Slice 050 (A): in one of two forms. **Full** (`shell` is `None`): the
-/// filter and index pages, index level 0 decoded and the fence, as before.
-/// **Shell**: the footer, cutoffs and seed, and the root index page,
-/// verified once (`Shell`); `meta`, `level0` and `fence` are empty, and
-/// every read pages the filter and index through the cache (B, C, D). The
-/// Full paths are unchanged behind one branch on `shell`.
+/// In one of two forms. **Full** (`shell` is `None`): the filter and index
+/// pages, index level 0 decoded and the fence. **Shell**: the footer, cutoffs
+/// and seed, and the root index page, verified once (`Shell`); `meta`,
+/// `level0` and `fence` are empty, and every read pages the filter and index
+/// through the cache (B, C, D). The Full paths are unchanged behind one branch
+/// on `shell`.
 pub struct Table2 {
     footer: Footer,
     seed: u64,
@@ -4035,28 +3987,27 @@ pub struct Table2 {
     meta: BlockBuf,
     /// Index level 0, resident: the fence's entries.
     level0: Level0,
-    /// The fence over level 0; slice 050: or, on a shell, its [`Shell`].
+    /// The fence over level 0; or, on a shell, its [`Shell`].
     fence: Fence,
-    /// Slice 049a: the decoded range-tombstone section, in both forms
-    /// (charged in [`Table2::resident_bytes`]); `None` when the flag is
-    /// clear.
+    /// The decoded range-tombstone section, in both forms (charged in
+    /// [`Table2::resident_bytes`]); `None` when the flag is clear.
     range_dels: Option<Arc<FragList>>,
-    /// IL5 (design 06 §I.3.1, §I.6): the most pages a cold point get on
-    /// this table, when it is an ILV table, reads in its one read
-    /// (`Options::interleave_get_pages`, `1..=64`; the store sets it as
-    /// the table loads, [`Table2::set_ilv_get_pages`]). Changes no byte.
+    /// The most pages a cold point get on this table, when it is an ILV table,
+    /// reads in its one read (`Options::interleave_get_pages`, `1..=64`; the
+    /// store sets it as the table loads, [`Table2::set_ilv_get_pages`]).
+    /// Changes no byte.
     ilv_get_pages: u8,
 }
 
-/// IL5: `Options::interleave_get_pages`' default, which a table opened
-/// outside a store reads with.
+/// `Options::interleave_get_pages`' default, which a table opened outside a
+/// store reads with.
 pub const DEFAULT_ILV_GET_PAGES: u8 = 8;
 
-/// Slice 050: a Full table's fence, or a shell's root (a shell has no
-/// level 0 to fence). One field, so the shell costs a Full table nothing:
-/// the box takes the place of the fence, with the variant in a niche of the
-/// fence's fields (`TABLE_OVERHEAD`, and so a Full table's charge, are as
-/// before the slice; checked below).
+/// A Full table's fence, or a shell's root (a shell has no level 0 to fence).
+/// One field, so the shell costs a Full table nothing: the box takes the place
+/// of the fence, with the variant in a niche of the fence's fields
+/// (`TABLE_OVERHEAD`, and so a Full table's charge, do not grow; checked
+/// below).
 enum Fence {
     Full(FenceIndex),
     Shell(Box<Shell>),
@@ -4078,21 +4029,20 @@ impl Fence {
     }
 }
 
-/// Slice 050 (A): what a table held as a shell keeps besides its footer:
-/// the root index page, verified once at load (its frame, with the layout
-/// its verification derived), and the table cache's counters of metadata
-/// page reads and hits.
+/// What a table held as a shell keeps besides its footer: the root index page,
+/// verified once at load (its frame, with the layout its verification
+/// derived), and the table cache's counters of metadata page reads and hits.
 pub(crate) struct Shell {
-    /// `None` on an entry-free table (slice 049a), which has no index.
+    /// `None` on an entry-free table, which has no index.
     root: Option<Arc<CachedPage>>,
     stats: Arc<MetaPageStats>,
     /// The charge the table would take Full (`TableCharge::wanted`): its
     /// exact Full charge once a region read learned it (a demotion, a load
-    /// or a promotion that read the region but did not keep it, review F3),
-    /// else F1's estimate.
+    /// or a promotion that read the region but did not keep it), else F1's
+    /// estimate.
     wanted: std::sync::atomic::AtomicU64,
-    /// F2: a promotion of this shell failed (its region did not read or
-    /// verify); it is not tried again, and the shell reads paged.
+    /// A promotion of this shell failed (its region did not read or verify);
+    /// it is not tried again, and the shell reads paged.
     promote_failed: std::sync::atomic::AtomicBool,
 }
 
@@ -4102,8 +4052,8 @@ impl Shell {
         self.wanted.load(AtomicOrdering::Relaxed)
     }
 
-    /// Records the exact Full charge a region read learned (review F3), so
-    /// a later promotion is judged by it rather than by the estimate.
+    /// Records the exact Full charge a region read learned, so a later
+    /// promotion is judged by it rather than by the estimate.
     pub(crate) fn set_wanted(&self, bytes: u64) {
         self.wanted.store(bytes, AtomicOrdering::Relaxed);
     }
@@ -4119,20 +4069,18 @@ impl Shell {
     }
 }
 
-/// Slice 050 (G): a store's counters of the index and filter pages its
-/// shells read from a file (a cache miss) and found in the cache. Relaxed
-/// atomics, exact.
+/// A store's counters of the index and filter pages its shells read from a
+/// file (a cache miss) and found in the cache. Relaxed atomics, exact.
 #[derive(Debug, Default)]
 pub(crate) struct MetaPageStats {
     pub(crate) reads: AtomicU64,
     pub(crate) hits: AtomicU64,
 }
 
-/// A key page's level 0 entry as a shell's walk holds it (slice 050, B3
-/// rule 4): its separator, and whether the key page is the table's first
-/// (`CONT_PREV` must be clear) or last (`CONT_NEXT` must be clear). The
-/// fix round's R1: the separator's key is read in place, in the level 0
-/// page the walk holds (or from the scan's copy), never stitched.
+/// A key page's level 0 entry as a shell's walk holds it: its separator, and
+/// whether the key page is the table's first (`CONT_PREV` must be clear) or
+/// last (`CONT_NEXT` must be clear). The separator's key is read in place, in
+/// the level 0 page the walk holds (or from the scan's copy), never stitched.
 #[derive(Debug, Clone, Copy)]
 struct Sep<'a> {
     key: KeyRef<'a>,
@@ -4155,9 +4103,8 @@ impl std::fmt::Debug for Table2 {
     }
 }
 
-/// Bounds a large reference (design 04 §1.8 "Large reference"): `len` in
-/// `65,537..=67,108,864` and the extent inside `large_pages`. Returns the
-/// extent's page count.
+/// Bounds a large reference: `len` in `65,537..=67,108,864` and the extent
+/// inside `large_pages`. Returns the extent's page count.
 fn large_extent_pages(r: &LargeRef, large_pages: u32) -> Result<u64> {
     let len = r.len as usize;
     if len <= RUN_VALUE_MAX || len > LARGE_VALUE_MAX {
@@ -4172,7 +4119,7 @@ fn large_extent_pages(r: &LargeRef, large_pages: u32) -> Result<u64> {
 }
 
 /// A cache hit for a `Run` lookup: `Corruption` unless the cache returned
-/// a run page (ruling 5: a key page's bytes are never read as run bytes).
+/// a run page (a key page's bytes are never read as run bytes).
 #[inline]
 fn run_hit(p: Arc<CachedPage>) -> Result<Arc<CachedPage>> {
     if p.class() == PageClass::Run {
@@ -4182,9 +4129,9 @@ fn run_hit(p: Arc<CachedPage>) -> Result<Arc<CachedPage>> {
     }
 }
 
-/// IL4 (design 06 §I.3, L1, L2 a): whether value page `page` hashes (K1,
-/// `SEED_FILE`) to `want`, the `rhash[j]` of a verified key page that
-/// covers it. Only then may a byte of it be lent.
+/// Whether value page `page` hashes (K1, `SEED_FILE`) to `want`, the
+/// `rhash[j]` of a verified key page that covers it. Only then may a byte of
+/// it be lent.
 #[inline]
 fn ilv_page_ok(k: &Kernels, page: &PageBuf, want: u64) -> bool {
     if planted(Canary::IlvLendUnverified) {
@@ -4194,10 +4141,9 @@ fn ilv_page_ok(k: &Kernels, page: &PageBuf, want: u64) -> bool {
     k.xxh3_4096(page, crate::coding::SEED_FILE) == want
 }
 
-/// IL4 (design 06 §I.2.3, I6 and I7): where an ILV range ended, as a
-/// forward walk of a table's key pages saw it: its last covered page, the
-/// offset just past its last byte there (`1..=4,096`), and whether the
-/// bytes after that offset are zero.
+/// Where an ILV range ended, as a forward walk of a table's key pages saw it:
+/// its last covered page, the offset just past its last byte there
+/// (`1..=4,096`), and whether the bytes after that offset are zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IlvEnd {
     page: u32,
@@ -4205,10 +4151,10 @@ struct IlvEnd {
     pad_zero: bool,
 }
 
-/// IL5 (design 06 §I.3.1): what a point read knows for an ILV key page's
-/// cold read: the key's tag (`None`: no tag, as `Table2::read_value`, or
-/// no value wanted) and, on a shell, the carried page from the walk back
-/// on its held level 0 page (a Full table walks its resident level 0).
+/// What a point read knows for an ILV key page's cold read: the key's tag
+/// (`None`: no tag, as `Table2::read_value`, or no value wanted) and, on a
+/// shell, the carried page from the walk back on its held level 0 page (a Full
+/// table walks its resident level 0).
 #[derive(Debug, Clone, Copy, Default)]
 struct IlvGet {
     tag: Option<u8>,
@@ -4216,15 +4162,14 @@ struct IlvGet {
 }
 
 /// The most level 0 entries a walk back for a carried page passes
-/// (§I.2.5; `ILV_BACK_MAX`).
+/// (`ILV_BACK_MAX`).
 const ILV_WALK_MAX: usize = ILV_BACK_MAX as usize;
 
-/// IL5/IL6 (design 06 §I.2.5): the carried page of the key page at logical
-/// page `at`, entry `i` of a level 0 page whose value heap is `vh`
-/// (`[run, front]` per entry): walk back over the entries with no own
-/// page, at most 16; the first with own pages ends on the carried page.
-/// `None` when the walk reaches the page's start first. Only the read
-/// count depends on it, never an answer.
+/// The carried page of the key page at logical page `at`, entry `i` of a level
+/// 0 page whose value heap is `vh` (`[run, front]` per entry): walk back over
+/// the entries with no own page, at most 16; the first with own pages ends on
+/// the carried page. `None` when the walk reaches the page's start first. Only
+/// the read count depends on it, never an answer.
 #[inline]
 fn shell_walk_carried(vh: &[u8], i: usize, at: u32) -> Option<u32> {
     for k in 1..=ILV_WALK_MAX {
@@ -4236,9 +4181,9 @@ fn shell_walk_carried(vh: &[u8], i: usize, at: u32) -> Option<u32> {
     None
 }
 
-/// IL5 (design 06 §I.2.3): an out-of-line value `[start, end)` of an ILV
-/// key page's range, as bytes `[s, e)` of its covered pages, on covered
-/// pages `j0..=j1` (at most [`MAX_VALUE_PAGES`]).
+/// An out-of-line value `[start, end)` of an ILV key page's range, as bytes
+/// `[s, e)` of its covered pages, on covered pages `j0..=j1` (at most
+/// [`MAX_VALUE_PAGES`]).
 #[derive(Debug, Clone, Copy)]
 struct IlvSpan {
     s: u32,
@@ -4383,8 +4328,8 @@ impl Table2 {
     /// As [`Table2::open`], calling `before_meta` with the verified footer
     /// between the two reads, before the filter and index are read: the
     /// owner charges what the footer implies ([`Table2::implied_bytes`])
-    /// before the second read allocates it (slice 040 review, L3). An
-    /// error from `before_meta` fails the open.
+    /// before the second read allocates it. An error from `before_meta` fails
+    /// the open.
     pub fn open_charged(
         fs: &Arc<dyn Fs>,
         path: &Path,
@@ -4409,13 +4354,13 @@ impl Table2 {
     /// only the index pages give, are not counted). At most
     /// [`Table2::resident_bytes`] once open.
     ///
-    /// Slice 049a: a flagged footer adds the columns of its range-tombstone
-    /// list, [`FragList::column_bytes`] of its totals (which `parse_footer`
-    /// bounded by the section's size); the section's raw pages are among
-    /// the pages read.
+    /// A flagged footer adds the columns of its range-tombstone list,
+    /// [`FragList::column_bytes`] of its totals (which `parse_footer` bounded
+    /// by the section's size); the section's raw pages are among the pages
+    /// read.
     ///
-    /// IL2 (design 06 §I.2.5): an ILV footer adds level 0's offsets
-    /// column, 4 B per key page; its map pages are among the pages read.
+    /// An ILV footer adds level 0's offsets column, 4 B per key page; its map
+    /// pages are among the pages read.
     pub fn implied_bytes(f: &Footer, pages: u32) -> u64 {
         let meta = u64::from(pages.saturating_sub(1).saturating_sub(f.filter_first));
         let per_entry =
@@ -4424,8 +4369,8 @@ impl Table2 {
         let rd = f.rd.as_ref().map_or(0, |rd| {
             FragList::column_bytes(u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes)
         });
-        // IL2 (§I.2.5): an ILV table's level 0 adds its offsets column; its
-        // map pages are among the pages read.
+        // An ILV table's level 0 adds its offsets column; its map pages are
+        // among the pages read.
         let per_entry = per_entry + u64::from(f.ilv_map_pages > 0) * size_of::<u32>() as u64;
         meta * PAGE_SIZE as u64 + u64::from(f.key_pages) * per_entry + rd
     }
@@ -4459,9 +4404,9 @@ impl Table2 {
             usize::from(footer.old_inline_max),
         )
         .map_err(|_| corrupt("footer: (C, O) out of range"))?;
-        // Slice 049a: the charge (`implied_bytes`, the list's columns
-        // among it) before the second read and the section's decode, which
-        // allocate it; the canary decodes first.
+        // The charge (`implied_bytes`, the list's columns among it) before the
+        // second read and the section's decode, which allocate it; the canary
+        // decodes first.
         let late = planted(Canary::RdChargeAfterDecode) && footer.rd.is_some();
         if !late {
             before_meta(&footer)?;
@@ -4500,9 +4445,9 @@ impl Table2 {
         })
     }
 
-    /// IL5: sets the pages a cold point get on this ILV table may read in
-    /// its one read (`Options::interleave_get_pages`), clamped to
-    /// `1..=64`. The store calls it as the table loads.
+    /// Sets the pages a cold point get on this ILV table may read in its one
+    /// read (`Options::interleave_get_pages`), clamped to `1..=64`. The store
+    /// calls it as the table loads.
     pub(crate) fn set_ilv_get_pages(&mut self, pages: u8) {
         self.ilv_get_pages = pages.clamp(1, 64);
     }
@@ -4511,14 +4456,13 @@ impl Table2 {
         &self.footer
     }
 
-    /// Slice CB (C5, design 06 §3.3, the `Dict` loader): reads the
-    /// dictionary of directory slot `slot` (`1..=dict_count`) from the
-    /// dictionary region and checks F14: the bytes from its `len` to its
-    /// page boundary are zero and XXH3-64(its `len` bytes, `SEED_FILE`)
-    /// is its `dict_id`. `Corruption` when F14 fails or the read does;
-    /// `InvalidArgument` for slot 0 or a slot past `dict_count`. One read
-    /// of the slot's pages; nothing is sized from an unchecked field
-    /// (`parse_footer` bounded the directory, F13).
+    /// The `Dict` loader: reads the dictionary of directory slot `slot`
+    /// (`1..=dict_count`) from the dictionary region and checks F14: the bytes
+    /// from its `len` to its page boundary are zero and XXH3-64(its `len`
+    /// bytes, `SEED_FILE`) is its `dict_id`. `Corruption` when F14 fails or
+    /// the read does; `InvalidArgument` for slot 0 or a slot past
+    /// `dict_count`. One read of the slot's pages; nothing is sized from an
+    /// unchecked field (`parse_footer` bounded the directory, F13).
     pub fn load_dict(&self, slot: u16) -> Result<crate::compress::TableDict> {
         let c = &self.footer.codec;
         let Some(d) = usize::from(slot)
@@ -4545,8 +4489,8 @@ impl Table2 {
         crate::compress::TableDict::new(&buf)
     }
 
-    /// Slice 049a: the table's decoded range-tombstone section, when it has
-    /// one (in either form).
+    /// The table's decoded range-tombstone section, when it has one (in either
+    /// form).
     pub fn range_dels(&self) -> Option<&Arc<FragList>> {
         self.range_dels.as_ref()
     }
@@ -4560,18 +4504,17 @@ impl Table2 {
             cutoffs: self.cutoffs,
             group_pages: self.footer.group_pages,
             large_pages: self.footer.large_pages,
-            // IL2 (rule I1): from the footer's `ILV_TABLE`, never from a
-            // process setting.
+            // Rule I1: from the footer's `ILV_TABLE`, never from a process
+            // setting.
             ilv: self.footer.ilv_map_pages > 0,
-            // Slice CB (C5): from the footer's codec fields (F1, F4).
+            // From the footer's codec fields (F1, F4).
             codec: self.footer.codec.context(),
         }
     }
 
-    /// IL2 (design 06 §I.2.5): key page `ordinal`'s get-map record offset,
-    /// relative to the start of the map section, from level 0's offsets
-    /// column. `None` on a runs table, on a shell (which holds no map) and
-    /// past the last key page.
+    /// Key page `ordinal`'s get-map record offset, relative to the start of
+    /// the map section, from level 0's offsets column. `None` on a runs table,
+    /// on a shell (which holds no map) and past the last key page.
     pub fn ilv_map_offset(&self, ordinal: u32) -> Option<u32> {
         self.level0.ilv_offsets.get(ordinal as usize).copied()
     }
@@ -4592,12 +4535,12 @@ impl Table2 {
     /// the filter and index pages, index level 0 (by capacity) and the
     /// fence built over it.
     ///
-    /// Slice 050: a shell keeps its root page's frame ([`PAGE_CHARGE`](
-    /// crate::cache::PAGE_CHARGE)) and its `Shell`.
+    /// A shell keeps its root page's frame
+    /// ([`PAGE_CHARGE`](crate::cache::PAGE_CHARGE)) and its `Shell`.
     ///
-    /// Slice 049a: both forms add the range-tombstone list's exact bytes
-    /// ([`FragList::memory_bytes`]); a Full table's region holds the
-    /// section's raw pages. An entry-free shell has no root page.
+    /// Both forms add the range-tombstone list's exact bytes
+    /// ([`FragList::memory_bytes`]); a Full table's region holds the section's
+    /// raw pages. An entry-free shell has no root page.
     pub fn resident_bytes(&self) -> u64 {
         let rd = self.range_dels.as_ref().map_or(0, |l| l.memory_bytes());
         if let Some(sh) = self.shell() {
@@ -4614,14 +4557,13 @@ impl Table2 {
             + rd
     }
 
-    /// Slice 050: whether the table is held as a shell.
+    /// Whether the table is held as a shell.
     #[inline]
     pub fn is_shell(&self) -> bool {
         self.shell().is_some()
     }
 
-    /// Slice 050: the shell's root and counters, when the table is held as
-    /// a shell.
+    /// The shell's root and counters, when the table is held as a shell.
     #[inline]
     pub(crate) fn shell(&self) -> Option<&Shell> {
         match &self.fence {
@@ -4639,7 +4581,7 @@ impl Table2 {
     /// (every resident plane is probed).
     pub fn may_contain(&self, hash: u64) -> bool {
         let f = &self.footer;
-        // Slice 049a: an entry-free table has no filter, and no key.
+        // An entry-free table has no filter, and no key.
         if f.entries == 0 {
             return false;
         }
@@ -4665,9 +4607,8 @@ impl Table2 {
         true
     }
 
-    /// P0 (design 04 §3.1, slice 044a): prefetches the filter slot
-    /// [`Table2::may_contain`] reads for `hash`, one line per plane, if
-    /// prefetch is on.
+    /// Prefetches the filter slot [`Table2::may_contain`] reads for `hash`,
+    /// one line per plane, if prefetch is on.
     #[inline]
     pub(crate) fn prefetch_filter(&self, hash: u64) {
         if !prefetch_on() || self.footer.entries == 0 {
@@ -4728,9 +4669,8 @@ impl Table2 {
         self.group(u32::try_from(i).ok()?)
     }
 
-    /// Tree descent (tests until G4): [`crate::page::index::descend`] over
-    /// this table's index pages. Equals `fence_get` in page, `run` and
-    /// `front`.
+    /// Tree descent (tests): [`crate::page::index::descend`] over this table's
+    /// index pages. Equals `fence_get` in page, `run` and `front`.
     pub fn descend(&self, key: &[u8], snapshot: Seq) -> Result<Option<GroupRef>> {
         let mp = self.meta_pages();
         let first = self.footer.filter_first;
@@ -4750,8 +4690,7 @@ impl Table2 {
 
     /// Checks key page `g` (verified by the caller) against its level 0
     /// entry: `run` (the header's `run_pages`), `front`, the last entry,
-    /// and `CONT_PREV` clear on the first key page, `CONT_NEXT` on the last
-    /// (design 04 §1.8 "Group position").
+    /// and `CONT_PREV` clear on the first key page, `CONT_NEXT` on the last.
     fn check_against_level0(
         &self,
         v: &KeyPageView<'_>,
@@ -4773,8 +4712,8 @@ impl Table2 {
                 g.front
             )));
         }
-        // Slice 050: a shell's walk gives the entry it holds (B3 rule 4),
-        // compared in place; a Full table's is its resident level 0's.
+        // A shell's walk gives the entry it holds, compared in place; a Full
+        // table's is its resident level 0's.
         let (ok, first, last_page) = match sep {
             Some(s) => {
                 let ok = v.len().checked_sub(1).is_some_and(|last| {
@@ -4809,8 +4748,8 @@ impl Table2 {
 
     /// Reads key page `g` alone (one 4 KiB read through `sc`, straight into
     /// a cache frame), verifies it in place (K1, K4, its level 0 entry) and
-    /// admits that frame (slice 045). A frame that fails is never admitted:
-    /// it goes back to the thread as a spare.
+    /// admits that frame. A frame that fails is never admitted: it goes back
+    /// to the thread as a spare.
     fn load_key_page<C: Table2Cache + ?Sized>(
         &self,
         g: &GroupLoc,
@@ -4872,13 +4811,13 @@ impl Table2 {
     /// Key page `g`, freshly read as `page`, verified: every page rule and
     /// its level 0 entry.
     ///
-    /// Slice 047 (V): K1 runs first, always. When the checksum it computes
-    /// equals the page's trailer and the checksum recorded when page `g`
-    /// last passed the full check, the bytes are those (unless XXH3-64
-    /// collides): an identity check, which takes the layout from the
-    /// header ([`KeyPageView::trusted`]). Otherwise the full check runs
-    /// (with K1's result), and records the checksum once every rule and
-    /// the level 0 check passed.
+    /// K1 runs first, always. When the checksum it computes equals the page's
+    /// trailer and the checksum recorded when page `g` last passed the full
+    /// check, the bytes are those (unless XXH3-64 collides): an identity
+    /// check, which takes the layout from the header
+    /// ([`KeyPageView::trusted`]). Otherwise the full check runs (with K1's
+    /// result), and records the checksum once every rule and the level 0 check
+    /// passed.
     #[inline]
     fn verify_key_page<'p>(
         &self,
@@ -4890,7 +4829,7 @@ impl Table2 {
         let recorded = slot.map_or(0, |s| s.load(AtomicOrdering::Relaxed));
         let trailer = page.last_chunk::<8>().map_or(0, |t| u64::from_le_bytes(*t));
         let sum = if planted(Canary::KeyPageK1Zero) {
-            // Review 1 (R4)'s test hook: the computed K1 stands as 0.
+            // The test hook: the computed K1 stands as 0.
             Some(0)
         } else {
             page.first_chunk::<{ gluon_simd::page::CHECKSUM_LEN }>()
@@ -4945,8 +4884,8 @@ impl Table2 {
         Ok(v)
     }
 
-    /// Slice 047 (V): the scan path's verification of key page `g`: always
-    /// the full check, which records the page's checksum once it passed.
+    /// The scan path's verification of key page `g`: always the full check,
+    /// which records the page's checksum once it passed.
     fn verify_key_page_full<'p>(
         &self,
         page: &'p PageBuf,
@@ -4974,8 +4913,8 @@ impl Table2 {
     /// What key page `g` (viewed as `v`) says of `key` at `snapshot`: K2
     /// and K3, then `CONT_NEXT` to `p + 1 + run_pages` when the key's
     /// versions may go on past the page.
-    /// `t` is the key's tag when the caller has its hash (slice 045, item
-    /// 4), so K3 does not hash the key again.
+    /// `t` is the key's tag when the caller has its hash, so K3 does not hash
+    /// the key again.
     #[inline]
     fn step_for(
         &self,
@@ -5023,13 +4962,12 @@ impl Table2 {
         }
     }
 
-    /// The point walk (design 04 §3.2 steps 6 to 9 and "Cold path"): the
-    /// fence's key page, then each `CONT_NEXT` successor, through
-    /// [`Table2::visit`]. With `out`, the found version's value goes there
-    /// (`out` empty on entry). `gap` is the reader gap; `None` reads every
-    /// key page alone (`Table2::get`, which needs no value). `hash` is
-    /// `key_hash(key)` when the caller has it. Slice CD fix round: `up`,
-    /// if given, decodes a packed value into `out` ([`Unpack`]).
+    /// The point walk: the fence's key page, then each `CONT_NEXT` successor,
+    /// through [`Table2::visit`]. With `out`, the found version's value goes
+    /// there (`out` empty on entry). `gap` is the reader gap; `None` reads
+    /// every key page alone (`Table2::get`, which needs no value). `hash` is
+    /// `key_hash(key)` when the caller has it. `up`, if given, decodes a
+    /// packed value into `out` ([`Unpack`]).
     #[allow(clippy::too_many_arguments)]
     fn point<C: Table2Cache + ?Sized>(
         &self,
@@ -5041,7 +4979,7 @@ impl Table2 {
         hash: Option<u64>,
         mut up: Option<&mut (dyn Unpack + '_)>,
     ) -> Result<Option<Found>> {
-        // Slice 049a: an entry-free table holds no entry; nothing is read.
+        // An entry-free table holds no entry; nothing is read.
         if self.footer.entries == 0 {
             return Ok(None);
         }
@@ -5049,8 +4987,8 @@ impl Table2 {
             return self.shell_point(sh, key, snapshot, cache, out, gap, hash, up);
         }
         let t = hash.map(tag);
-        // IL5 (design 06 §I.3.1): a value read on an ILV table looks its
-        // key page's get-map record up by the key's tag.
+        // A value read on an ILV table looks its key page's get-map record up
+        // by the key's tag.
         let ilv = IlvGet {
             tag: (gap.is_some() && self.is_ilv()).then(|| t.unwrap_or_else(|| tag(key_hash(key)))),
             walk: None,
@@ -5101,10 +5039,10 @@ impl Table2 {
     /// - **Any other miss:** the key page alone, verified and admitted,
     ///   then `resolve` and the value as on a hit.
     ///
-    /// IL5 (design 06 §I.3.1): on an ILV table a value read's miss reads
-    /// as the key page's get-map record says ([`Table2::ilv_get_range`]):
-    /// one read of the key page and the pages the key's value needs
-    /// ([`Table2::visit_ilv`]), or the key page alone.
+    /// On an ILV table a value read's miss reads as the key page's get-map
+    /// record says ([`Table2::ilv_get_range`]): one read of the key page and
+    /// the pages the key's value needs ([`Table2::visit_ilv`]), or the key
+    /// page alone.
     #[allow(clippy::too_many_arguments)]
     fn visit<C, R>(
         &self,
@@ -5124,8 +5062,8 @@ impl Table2 {
     {
         let id = self.footer.object_id;
         let burst = (64 * usize::from(g.front)).min(burst_cap());
-        // IL5 (§I.3.1 step 1): the key page's get-map record, hinted before
-        // the cache lookup, so a miss finds it near.
+        // The key page's get-map record, hinted before the cache lookup, so a
+        // miss finds it near.
         if ilv.tag.is_some()
             && prefetch_on()
             && let Some(b) = self.ilv_record(g.ordinal)
@@ -5133,7 +5071,7 @@ impl Table2 {
             gluon_simd::prefetch_read(b.as_ptr());
         }
         // The front burst is hinted from the cache entry as the page is
-        // found, then again (P2) from the handle (slice 045).
+        // found, then again (P2) from the handle.
         let (page, read) = match cache.get_at(id, g.page, PageClass::Key, 0, burst) {
             Some(p) => {
                 if prefetch_on() {
@@ -5142,14 +5080,14 @@ impl Table2 {
                 (p, false)
             }
             None => {
-                // Slice OPT1 (§I.6 `Db::stats`): a cold get on an ILV table
-                // of a store is counted.
+                // For `Db::stats`: a cold get on an ILV table of a store is
+                // counted.
                 if self.is_ilv() && up.as_deref().is_some_and(|u| u.read_stats().is_some()) {
                     return self.visit_ilv_cold(g, cache, out, gap, sc, sep, ilv, up, resolve);
                 }
                 if let Some(gap) = gap {
                     if self.is_ilv() {
-                        // IL5 (§I.3.1 step 3): the read the record says.
+                        // The read the record says.
                         if let Some((start, end)) = self.ilv_get_range(g, ilv) {
                             return self
                                 .visit_ilv(g, start, end, cache, out, gap, sc, sep, up, resolve);
@@ -5202,21 +5140,21 @@ impl Table2 {
             step
         };
         // A page this op read that the cache did not keep (a bypass, or the
-        // cache off) becomes a spare (slice 045).
+        // cache off) becomes a spare.
         if read {
             recycle(page);
         }
         Ok(step)
     }
 
-    /// Slice OPT1 (design 06 §I.6 `Db::stats`): [`Table2::visit`]'s miss
-    /// of ILV key page `g` with the store's read counters (`up`'s): the
-    /// same reads, then the cold get counted by its kind (key page alone,
-    /// one read by the map, the fallback: [`Table2::ilv_cold_kind`]), the
-    /// group-region pages it read (the read scratch's count), and, for a
-    /// read by the map whose key's value was not out of line (another
-    /// key's pair carried its tag), the read's pages besides the key page
-    /// as tag-collision pages. A get that fails counts nothing.
+    /// For `Db::stats`: [`Table2::visit`]'s miss of ILV key page `g` with the
+    /// store's read counters (`up`'s): the same reads, then the cold get
+    /// counted by its kind (key page alone, one read by the map, the fallback:
+    /// [`Table2::ilv_cold_kind`]), the group-region pages it read (the read
+    /// scratch's count), and, for a read by the map whose key's value was not
+    /// out of line (another key's pair carried its tag), the read's pages
+    /// besides the key page as tag-collision pages. A get that fails counts
+    /// nothing.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn visit_ilv_cold<C, R>(
@@ -5278,12 +5216,11 @@ impl Table2 {
         Ok(step)
     }
 
-    /// Slice OPT1 (§I.6): the kind a cold get of ILV key page `g` is
-    /// counted under: the fallback when there is no record to read (a
-    /// shell, no tag) or the record is `0xFF`; else one read by the map
-    /// when the record gave a range (`ranged`), else the key page alone
-    /// (record `0x00`, no pair with the tag, or a range past
-    /// `interleave_get_pages`).
+    /// The kind a cold get of ILV key page `g` is counted under: the fallback
+    /// when there is no record to read (a shell, no tag) or the record is
+    /// `0xFF`; else one read by the map when the record gave a range
+    /// (`ranged`), else the key page alone (record `0x00`, no pair with the
+    /// tag, or a range past `interleave_get_pages`).
     fn ilv_cold_kind(&self, g: &GroupLoc, ilv: IlvGet, ranged: bool) -> ReadCounter {
         let rec = ilv
             .tag
@@ -5296,9 +5233,8 @@ impl Table2 {
         }
     }
 
-    /// The whole-group miss (design 04 §3.2 "Cold path"; slice 044, rulings
-    /// 2 and 12) of key page `g`, whose run is `1..=min(gap + 1, 63)`
-    /// pages:
+    /// The whole-group miss of key page `g`, whose run is `1..=min(gap + 1,
+    /// 63)` pages:
     ///
     /// 1. The group's run pages are looked up as `Run` from the last one
     ///    down, until one is not cached (at most 63 lookups; usually one).
@@ -5316,7 +5252,7 @@ impl Table2 {
     ///    (whose bytes in the read are dropped unchecked).
     ///
     /// Every other page of the read is read-through: not verified, not
-    /// admitted, not copied out of the read buffer (design 04 §2.4).
+    /// admitted, not copied out of the read buffer.
     #[allow(clippy::too_many_arguments)]
     fn visit_group<C, R, const N: usize>(
         &self,
@@ -5400,8 +5336,8 @@ impl Table2 {
             }
         }
         // Everything the operation needs from the read verified: admit,
-        // each admitted page copied once into a frame of its own (slice
-        // 045); read-through pages stay in the scratch.
+        // each admitted page copied once into a frame of its own; read-through
+        // pages stay in the scratch.
         let key = CachedPage::copied(Some(v.detach()), kp, cache.frames());
         admit(
             cache,
@@ -5454,7 +5390,7 @@ impl Table2 {
             }
         }
         // The pages this op admitted that the cache did not keep become
-        // spares (slice 045).
+        // spares.
         recycle(key);
         let mut m = need;
         while m != 0 {
@@ -5529,10 +5465,10 @@ impl Table2 {
         Ok(step)
     }
 
-    /// How a key page a point read loads is admitted (§I.3.3): an ILV
-    /// table's `Normal` (IL8; with the get map a cold value is one read
-    /// whether or not its key page is resident, so protection buys no read),
-    /// a runs table's by [`key_priority`], as before.
+    /// How a key page a point read loads is admitted: an ILV table's `Normal`
+    /// (with the get map a cold value is one read whether or not its key page
+    /// is resident, so protection buys no read), a runs table's by
+    /// [`key_priority`].
     #[inline]
     fn point_key_priority(&self, g: &GroupLoc) -> Priority {
         if self.is_ilv() {
@@ -5542,10 +5478,9 @@ impl Table2 {
         }
     }
 
-    /// IL5 (design 06 §I.2.4, §I.2.5): key page `ordinal`'s get-map record,
-    /// from its first byte to its map page's payload end (M1-M6 checked it
-    /// at open). `None` on a runs table, a shell (no map) and past the last
-    /// key page.
+    /// Key page `ordinal`'s get-map record, from its first byte to its map
+    /// page's payload end (M1-M6 checked it at open). `None` on a runs table,
+    /// a shell (no map) and past the last key page.
     #[inline]
     fn ilv_record(&self, ordinal: u32) -> Option<&[u8]> {
         let off = *self.level0.ilv_offsets.get(ordinal as usize)? as usize;
@@ -5557,10 +5492,10 @@ impl Table2 {
         self.meta.get(at..page_end)
     }
 
-    /// IL5/IL6 (design 06 §I.2.5): key page `ordinal` (at logical page `p`)
-    /// of a Full table: its carried page from level 0 alone, walking back
-    /// over the entries with no own page, at most 16; `None` when none is
-    /// seen. Only the read count depends on it.
+    /// Key page `ordinal` (at logical page `p`) of a Full table: its carried
+    /// page from level 0 alone, walking back over the entries with no own
+    /// page, at most 16; `None` when none is seen. Only the read count depends
+    /// on it.
     #[inline]
     fn l0_carried(&self, ordinal: u32, p: u32) -> Option<u32> {
         let o = ordinal as usize;
@@ -5573,8 +5508,8 @@ impl Table2 {
         None
     }
 
-    /// IL5 (design 06 §I.3.1 step 3): a cold value read's one read `[start,
-    /// end)` of ILV key page `g`, or `None` for the key page alone:
+    /// A cold value read's one read `[start, end)` of ILV key page `g`, or
+    /// `None` for the key page alone:
     ///
     /// - record `0x00`, or no pair with the key's tag: `None`;
     /// - pairs with the tag: from `p − d` when any has bit 7, else `p`, to
@@ -5633,17 +5568,17 @@ impl Table2 {
         }
     }
 
-    /// IL5 (design 06 §I.3.1 steps 3-5): the cold value read of ILV key page
-    /// `g` in one read of `[start, end)` (`start ≤ p < end`):
+    /// The cold value read of ILV key page `g` in one read of `[start, end)`
+    /// (`start ≤ p < end`):
     ///
     /// 1. The key page is verified (K1, K4, its level 0 entry) and
     ///    `resolve`d.
     /// 2. With `out` and a found out-of-line value, each of its pages is
     ///    taken from the cache when it holds it; else from the read, hashed
-    ///    against the key page's `rhash[j]` (L2 a); else (a page outside
-    ///    the read) left for step 4.
+    ///    against the key page's `rhash[j]`; else (a page outside the read)
+    ///    left for step 4.
     /// 3. Only then are the key page and the pages taken from the read
-    ///    admitted, all `Normal` (§I.3.3): an error admits nothing.
+    ///    admitted, all `Normal`: an error admits nothing.
     /// 4. The value is copied, the pages outside the read read as a hit's
     ///    are ([`Table2::ilv_run_into`]).
     ///
@@ -5782,7 +5717,7 @@ impl Table2 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
             if let Some(rp) = &held[i] {
-                // A value page a point read needed (§I.3.3).
+                // A value page a point read needed.
                 admit(
                     cache,
                     id,
@@ -5831,7 +5766,7 @@ impl Table2 {
         self.point(key, snapshot, cache, None, None, None, None)
     }
 
-    /// [`Table2::get_value_gap`] at the default gap, 1 (slice 044, ruling 1).
+    /// [`Table2::get_value_gap`] at the default gap, 1.
     pub fn get_value<C: Table2Cache + ?Sized>(
         &self,
         key: &[u8],
@@ -5843,10 +5778,10 @@ impl Table2 {
     }
 
     /// [`Table2::get`] and the value's bytes into `out` (cleared first) in
-    /// one pass, at the reader gap `g` (slice 044a, design 04 §3.2): the
-    /// key page found is used once, with no second cache lookup and no
-    /// second check of the entry, and the value is copied once, from the
-    /// pages into `out`, reserved to its length first.
+    /// one pass, at the reader gap `g`: the key page found is used once, with
+    /// no second cache lookup and no second check of the entry, and the value
+    /// is copied once, from the pages into `out`, reserved to its length
+    /// first.
     ///
     /// A key page that misses the cache is read with its whole run when the
     /// run is at most `min(g + 1, 63)` pages (one read up to the last run
@@ -5870,10 +5805,9 @@ impl Table2 {
     }
 
     /// [`Table2::get_value_gap`] with `hash`, the caller's `key_hash(key)`
-    /// (slice 045, item 4: the filter's hash, reused so the page search
-    /// does not hash the key again). Same result, reads and admissions as
-    /// `get_value_gap(key, snapshot, cache, out, g)` when `hash` is
-    /// `key_hash(key)`.
+    /// (the filter's hash, reused so the page search does not hash the key
+    /// again). Same result, reads and admissions as `get_value_gap(key,
+    /// snapshot, cache, out, g)` when `hash` is `key_hash(key)`.
     #[allow(clippy::too_many_arguments)]
     pub fn get_value_hashed<C: Table2Cache + ?Sized>(
         &self,
@@ -5889,12 +5823,11 @@ impl Table2 {
         self.point(key, snapshot, cache, Some(out), Some(gap), Some(hash), None)
     }
 
-    /// Slice CD fix round (review finding 2, design 06 §5.2): as
-    /// [`Table2::get_value_hashed`], with a packed value (kinds 2 and 5)
-    /// decoded by `up` into `out` straight from its frame or cached page
-    /// (a value that crosses pages through `up`'s gather scratch): `out`
-    /// then holds exactly the value, never its stored bytes, and the
-    /// stored bytes are not copied first.
+    /// As [`Table2::get_value_hashed`], with a packed value (kinds 2 and 5)
+    /// decoded by `up` into `out` straight from its frame or cached page (a
+    /// value that crosses pages through `up`'s gather scratch): `out` then
+    /// holds exactly the value, never its stored bytes, and the stored bytes
+    /// are not copied first.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_value_unpacked<C: Table2Cache + ?Sized>(
         &self,
@@ -5948,7 +5881,7 @@ impl Table2 {
             }
             Ok(Step::Found(*found))
         };
-        // IL5: no tag, so an ILV key page's miss reads by the fallback.
+        // No tag, so an ILV key page's miss reads by the fallback.
         self.visit(
             &g,
             cache,
@@ -5968,10 +5901,9 @@ impl Table2 {
     /// a run range by [`Table2::run_into`], a large extent read and
     /// verified.
     ///
-    /// Slice CD fix round (finding 2): with `up`, a packed value is decoded
-    /// into `out` instead: an inline one straight from the key page's
-    /// frame, a run one as [`Table2::run_into`] and
-    /// [`Table2::ilv_run_into`] say.
+    /// With `up`, a packed value is decoded into `out` instead: an inline one
+    /// straight from the key page's frame, a run one as [`Table2::run_into`]
+    /// and [`Table2::ilv_run_into`] say.
     #[allow(clippy::too_many_arguments)]
     fn value_into<C: Table2Cache + ?Sized>(
         &self,
@@ -6020,29 +5952,27 @@ impl Table2 {
         }
     }
 
-    /// IL4 (design 06 §I.2.5, rule I1): whether the table is an ILV table
-    /// (its footer has `ILV_TABLE`), from the footer it opened.
+    /// Rule I1: whether the table is an ILV table (its footer has
+    /// `ILV_TABLE`), from the footer it opened.
     #[inline]
     pub(crate) fn is_ilv(&self) -> bool {
         self.footer.ilv_map_pages > 0
     }
 
-    /// IL4/IL5 (design 06 §I.3, L1 and L2; §I.3.1 step 2): out-of-line
-    /// value `[start, end)` of ILV key page `v`'s range into `out`: bytes
-    /// `[head + start, head + end)` of the covered pages (the page map, I4).
-    /// `held` holds the pages the caller already has (a cold read's,
-    /// verified and admitted); each other page is taken from the cache as
-    /// `Run` (L2 b), and the missing ones are read in clusters whose inner
-    /// gaps (pages strictly between two of them, key pages included) are at
-    /// most `gap` pages, one read each, in page order. A cluster's missing
-    /// pages are hashed against `v`'s `rhash[j]` (L2 a), each once, before
-    /// any is admitted (`Normal`) or lent; the cluster's other pages are
-    /// read-through. `held` is emptied.
+    /// Out-of-line value `[start, end)` of ILV key page `v`'s range into
+    /// `out`: bytes `[head + start, head + end)` of the covered pages (the
+    /// page map, I4). `held` holds the pages the caller already has (a cold
+    /// read's, verified and admitted); each other page is taken from the cache
+    /// as `Run`, and the missing ones are read in clusters whose inner gaps
+    /// (pages strictly between two of them, key pages included) are at most
+    /// `gap` pages, one read each, in page order. A cluster's missing pages
+    /// are hashed against `v`'s `rhash[j]`, each once, before any is admitted
+    /// (`Normal`) or lent; the cluster's other pages are read-through. `held`
+    /// is emptied.
     ///
-    /// Slice CD fix round (finding 2): with `packed` (the found packed
-    /// entry and the read's decode hook), the value is decoded into `out`:
-    /// straight from its page when it lies in one, else from the hook's
-    /// gather scratch its pieces are copied into.
+    /// With `packed` (the found packed entry and the read's decode hook), the
+    /// value is decoded into `out`: straight from its page when it lies in
+    /// one, else from the hook's gather scratch its pieces are copied into.
     #[allow(clippy::too_many_arguments)]
     fn ilv_run_into<C: Table2Cache + ?Sized>(
         &self,
@@ -6163,7 +6093,7 @@ impl Table2 {
             }
             if a == b {
                 // One missing page: read straight into a frame, verified
-                // there and admitted as read (slice 045).
+                // there and admitted as read.
                 let want = v
                     .covered_hash(sp.j0 + a as u32)
                     .ok_or_else(|| corrupt("a covered page with no rhash entry"))?;
@@ -6179,7 +6109,7 @@ impl Table2 {
                 }
                 count_check();
                 sc.before_admit(&mut rp);
-                // A value page a point read needed (§I.3.3).
+                // A value page a point read needed.
                 admit(
                     cache,
                     id,
@@ -6218,7 +6148,7 @@ impl Table2 {
             for i in a..=b {
                 if missing >> i & 1 == 1 {
                     let rp = CachedPage::copied(None, page(i)?, cache.frames());
-                    // A value page a point read needed (§I.3.3).
+                    // A value page a point read needed.
                     admit(
                         cache,
                         id,
@@ -6235,19 +6165,19 @@ impl Table2 {
         Ok(sp)
     }
 
-    /// Run value `[start, end)` of key page `v`'s group into `out`
-    /// (design 04 §3.2 "Run page miss"): each of its pages is looked up as
-    /// `Run` (P3 on the first, if cached); the missing ones are read in
-    /// clusters whose inner gaps are at most `gap` pages, one read each, in
-    /// page order. A cluster's missing pages are verified against `rhash`
-    /// (each once), then admitted `Normal` and copied; a cached page inside
-    /// a cluster is served from the cache, its bytes in the read dropped
-    /// unchecked. An error admits nothing from the cluster it is in.
+    /// Run value `[start, end)` of key page `v`'s group into `out`: each of
+    /// its pages is looked up as `Run` (P3 on the first, if cached); the
+    /// missing ones are read in clusters whose inner gaps are at most `gap`
+    /// pages, one read each, in page order. A cluster's missing pages are
+    /// verified against `rhash` (each once), then admitted `Normal` and
+    /// copied; a cached page inside a cluster is served from the cache, its
+    /// bytes in the read dropped unchecked. An error admits nothing from the
+    /// cluster it is in.
     ///
-    /// Slice CD fix round (finding 2): with `packed` (the found packed
-    /// entry and the read's decode hook), the value is decoded into `out`:
-    /// straight from its cached page when it lies in one, else from the
-    /// hook's gather scratch its pieces are copied into as above.
+    /// With `packed` (the found packed entry and the read's decode hook), the
+    /// value is decoded into `out`: straight from its cached page when it lies
+    /// in one, else from the hook's gather scratch its pieces are copied into
+    /// as above.
     #[allow(clippy::too_many_arguments)]
     fn run_into<C: Table2Cache + ?Sized>(
         &self,
@@ -6273,8 +6203,7 @@ impl Table2 {
             [const { None }; MAX_VALUE_PAGES];
         let mut missing = 0u32;
         for i in 0..n {
-            // The value's piece of the page, hinted from the cache entry
-            // (slice 045).
+            // The value's piece of the page, hinted from the cache entry.
             let (lo, hi) = s.piece(s.j0 + i);
             let hint = (hi - lo).min(VALUE_PREFETCH_BYTES);
             match cache.get_at(id, first + i, PageClass::Run, lo, hint) {
@@ -6301,9 +6230,9 @@ impl Table2 {
                 return up.unpack(u16::from(f.dict), b, out);
             }
             Some((f, up)) if n == 1 => {
-                // Slice OPT1 (speed item 5): in one page not cached: read
-                // straight into a frame, verified and admitted as
-                // `run_copy` does, and decoded from it: no gather scratch.
+                // In one page not cached: read straight into a frame, verified
+                // and admitted as `run_copy` does, and decoded from it: no
+                // gather scratch.
                 let mut rp = sc.read_frame(&*self.file, first, cache.frames())?;
                 if let Err(e) = v.verify_run_page(s.j0, rp.bytes()) {
                     recycle(rp);
@@ -6314,7 +6243,7 @@ impl Table2 {
                 let r = s
                     .bytes_in(s.j0, Some(&*rp))
                     .and_then(|b| up.unpack(u16::from(f.dict), b, out));
-                // A run page a point read needed (slice 043), verified.
+                // A run page a point read needed, verified.
                 admit(
                     cache,
                     id,
@@ -6359,7 +6288,7 @@ impl Table2 {
             }
             if a == b {
                 // One missing page: read straight into a frame, verified
-                // there and admitted as read (slice 045).
+                // there and admitted as read.
                 let mut rp = sc.read_frame(&*self.file, first + a, cache.frames())?;
                 if let Err(e) = v.verify_run_page(s.j0 + a, rp.bytes()) {
                     recycle(rp);
@@ -6368,7 +6297,7 @@ impl Table2 {
                 count_check();
                 sc.before_admit(&mut rp);
                 s.copy(s.j0 + a, Some(&*rp), out)?;
-                // A run page a point read needed (slice 043).
+                // A run page a point read needed.
                 admit(
                     cache,
                     id,
@@ -6402,7 +6331,7 @@ impl Table2 {
                             .ok_or_else(|| corrupt("a run range past its page"))?,
                     );
                     let rp = CachedPage::copied(None, rp, cache.frames());
-                    // A run page a point read needed (slice 043).
+                    // A run page a point read needed.
                     admit(
                         cache,
                         id,
@@ -6424,8 +6353,8 @@ impl Table2 {
         Ok(())
     }
 
-    /// Slice MEM-2: the large extent `r` of this table, unread: a
-    /// compaction's output copies it at its `finish`.
+    /// The large extent `r` of this table, unread: a compaction's output
+    /// copies it at its `finish`.
     fn large_input(&self, r: &LargeRef) -> Result<LargeInput> {
         large_extent_pages(r, self.footer.large_pages)?;
         let first = self
@@ -6485,8 +6414,7 @@ impl Table2 {
     /// As [`Table2::iter`] (`cache` `None`) or [`Table2::iter_cached`],
     /// owning what it reads: `table` lends the table (an `Arc<Table2>`, or
     /// an owner's handle that keeps it open) and `cache` the cache, both
-    /// held for the iterator's life and dropped with it (slice 040 review
-    /// M1).
+    /// held for the iterator's life and dropped with it.
     pub fn owning_iter<'t, T: Borrow<Table2>, C: Table2Cache>(
         table: T,
         cache: Option<C>,
@@ -6495,20 +6423,19 @@ impl Table2 {
     }
 }
 
-// ───────────────────────────── shells (slice 050) ─────────────────────────────
+// ───────────────────────────── shells ─────────────────────────────
 
-/// The two pages at a table's end, read in one 8 KiB read (slice 050, F1):
-/// the footer, verified, and the root index page in a frame of its own,
-/// verified, with its layout. A shell is this; a Full load reads the
-/// region after it.
+/// The two pages at a table's end, read in one 8 KiB read: the footer,
+/// verified, and the root index page in a frame of its own, verified, with its
+/// layout. A shell is this; a Full load reads the region after it.
 pub(crate) struct Tail {
     footer: Footer,
     seed: u64,
     cutoffs: Cutoffs,
-    /// `None` on an entry-free table (slice 049a): it has no index.
+    /// `None` on an entry-free table: it has no index.
     root: Option<Arc<CachedPage>>,
-    /// Slice 049a: the decoded range-tombstone section, once
-    /// [`Table2::read_section`] (or a demotion) set it.
+    /// The decoded range-tombstone section, once [`Table2::read_section`] (or
+    /// a demotion) set it.
     range_dels: Option<Arc<FragList>>,
 }
 
@@ -6542,9 +6469,9 @@ fn scratch_entry() -> PageEntry {
     }
 }
 
-/// An index page a shell's walk holds (fix round, R1): the shell's root,
-/// borrowed (no count of the shared root's `Arc` moves per get), or a page
-/// from the cache or the file.
+/// An index page a shell's walk holds: the shell's root, borrowed (no count of
+/// the shared root's `Arc` moves per get), or a page from the cache or the
+/// file.
 enum Held<'s> {
     Root(&'s Arc<CachedPage>),
     Page(Arc<CachedPage>),
@@ -6579,8 +6506,8 @@ impl Held<'_> {
 }
 
 /// The lower bound a shell's descent checks a child page's first entry
-/// against (B3 rule 2), in place: none (the leftmost path), entry `b` of
-/// the parent page, or entry `b` of a page further up.
+/// against, in place: none (the leftmost path), entry `b` of the parent page,
+/// or entry `b` of a page further up.
 enum Bound<'s> {
     None,
     InParent(usize),
@@ -6639,10 +6566,9 @@ fn sum_runs_scalar(vh: &[u8], i: usize) -> u64 {
 const FRESH_PAGES: usize = 8;
 
 /// Index pages a shell's walk read from the file and verified, not yet
-/// admitted (slice 050): a page passes its own checks when read, but the
-/// path checks against its parent (B3 rules 1 and 2), its successor
-/// checks (B4) and the key page's check against its level 0 entry (rule
-/// 4) come after, so a walk admits its pages only once it succeeds; a
+/// admitted: a page passes its own checks when read, but the path checks
+/// against its parent, its successor checks and the key page's check against
+/// its level 0 entry come after, so a walk admits its pages only once it succeeds; a
 /// failed walk caches none of them, and the next read of the page reads
 /// and fails again. A fixed array: no allocation. A walk that reads more
 /// pages than it holds admits the oldest early (they passed every check
@@ -6703,7 +6629,7 @@ impl Fresh {
     }
 }
 
-/// How a shell's metadata pages are admitted: `Meta` (slice 050, E).
+/// How a shell's metadata pages are admitted: `Meta` (E).
 #[inline]
 fn meta_priority() -> Priority {
     if planted(Canary::MetaAdmittedNormal) {
@@ -6726,9 +6652,9 @@ fn index_context_of(f: &Footer, seed: u64) -> IndexContext {
 }
 
 /// Verifies `page` as index page `no` at `level` of the table with footer
-/// `f` (slice 050, B2): `parse_index_page`'s checks (the trailer, the
-/// `GB2` page rules, the index kind rule, `ilevel`, the children's bounds),
-/// and at level 0 every value 2 bytes. Its layout.
+/// `f`: `parse_index_page`'s checks (the trailer, the `GB2` page rules, the
+/// index kind rule, `ilevel`, the children's bounds), and at level 0 every
+/// value 2 bytes. Its layout.
 fn verify_index_page(
     f: &Footer,
     seed: u64,
@@ -6755,10 +6681,10 @@ fn verify_index_page(
     Ok(v.detach())
 }
 
-/// Verifies `page` as the root of the table with footer `f` (slice 050,
-/// A): an index page at `index_levels − 1`, the only page of its level
-/// (`CONT_PREV` and `CONT_NEXT` clear), whose last separator is the
-/// footer's `largest`. Its layout.
+/// Verifies `page` as the root of the table with footer `f` (A): an index page
+/// at `index_levels − 1`, the only page of its level (`CONT_PREV` and
+/// `CONT_NEXT` clear), whose last separator is the footer's `largest`. Its
+/// layout.
 fn verify_root(f: &Footer, seed: u64, k: &'static Kernels, page: &PageBuf) -> Result<ViewMeta> {
     let level = f
         .index_levels
@@ -6779,9 +6705,8 @@ fn verify_root(f: &Footer, seed: u64, k: &'static Kernels, page: &PageBuf) -> Re
 /// `filter_first + p × filter_pages_per_plane + q`), held as `b`: its
 /// trailer, layout, hash, `planes`, `plane`, `n_blocks`, `first_block = q
 /// S`, `slots = min(S, n_blocks − first_block)`, and zeros in the reserved
-/// bytes, the unused slots and up to `0xFE8` (design 03 §1.6). Slice 050:
-/// the per-page part of [`check_filter`], which a shell runs on each
-/// filter page it reads.
+/// bytes, the unused slots and up to `0xFE8`. The per-page part of
+/// [`check_filter`], which a shell runs on each filter page it reads.
 fn check_filter_page(
     f: &Footer,
     b: &PageBuf,
@@ -6817,11 +6742,10 @@ fn check_filter_page(
 }
 
 impl Table2 {
-    /// Slice 050 (A, F1): reads table `file`'s last two pages, `[pages − 2,
-    /// pages)`, in one 8 KiB read, and verifies them: the footer (bound to
-    /// `identity` and `pages`, as `open` checks it) and the root index page
-    /// ([`verify_root`]). A file whose length is not `pages × 4096` is
-    /// `Corruption` before any read.
+    /// Reads table `file`'s last two pages, `[pages − 2, pages)`, in one 8 KiB
+    /// read, and verifies them: the footer (bound to `identity` and `pages`,
+    /// as `open` checks it) and the root index page ([`verify_root`]). A file
+    /// whose length is not `pages × 4096` is `Corruption` before any read.
     pub(crate) fn read_tail(
         file: &dyn ReadableFile,
         pages: u32,
@@ -6849,8 +6773,8 @@ impl Table2 {
             usize::from(footer.old_inline_max),
         )
         .map_err(|_| corrupt("footer: (C, O) out of range"))?;
-        // Slice 049a: an entry-free table has no root; only the footer is
-        // verified (the page before it is the section's last).
+        // An entry-free table has no root; only the footer is verified (the
+        // page before it is the section's last).
         if footer.entries == 0 {
             return Ok(Tail {
                 footer,
@@ -6875,11 +6799,10 @@ impl Table2 {
         })
     }
 
-    /// Slice 049a (decision 1): reads the range-tombstone section of a
-    /// shell whose footer `tail` verified, `[rd_first, index_first)`, in
-    /// one read, and decodes it into `tail` ([`decode_section`]). No read
-    /// when the flag is clear. The caller charges the list's columns
-    /// (`shell_charge` holds them) first.
+    /// Reads the range-tombstone section of a shell whose footer `tail`
+    /// verified, `[rd_first, index_first)`, in one read, and decodes it into
+    /// `tail` ([`decode_section`]). No read when the flag is clear. The caller
+    /// charges the list's columns (`shell_charge` holds them) first.
     pub(crate) fn read_section(
         file: &dyn ReadableFile,
         tail: &mut Tail,
@@ -6904,10 +6827,9 @@ impl Table2 {
         Ok(())
     }
 
-    /// Slice 050 (A): the table of `tail` held as a shell. No I/O.
-    /// `wanted` is the charge the table would take Full.
-    /// Slice 049a: a flagged table's `tail` holds its decoded section
-    /// ([`Table2::read_section`]), else `Corruption`.
+    /// The table of `tail` held as a shell. No I/O. `wanted` is the charge the
+    /// table would take Full. A flagged table's `tail` holds its decoded
+    /// section ([`Table2::read_section`]), else `Corruption`.
     pub(crate) fn shell_of(
         tail: Tail,
         file: Arc<dyn ReadableFile>,
@@ -6938,11 +6860,11 @@ impl Table2 {
         })
     }
 
-    /// Slice 050 (F1, F2): the table of `tail` in its Full form: one read of
-    /// `[filter_first, footer)` (the root again included, so the region is
-    /// one buffer, as `open` reads it), every page verified (`check_filter`,
-    /// `load_index`), level 0 and the fence built. Returns the table and the
-    /// bytes the region read moved.
+    /// The table of `tail` in its Full form: one read of `[filter_first,
+    /// footer)` (the root again included, so the region is one buffer, as
+    /// `open` reads it), every page verified (`check_filter`, `load_index`),
+    /// level 0 and the fence built. Returns the table and the bytes the region
+    /// read moved.
     pub(crate) fn full_of(
         tail: Tail,
         file: Arc<dyn ReadableFile>,
@@ -6959,9 +6881,9 @@ impl Table2 {
         Self::full_from(footer, seed, cutoffs, file, kernels, range_dels)
     }
 
-    /// [`Table2::full_of`] from the footer's parts. Slice 049a: `keep` is
-    /// the range-tombstone list a shell already decoded (a promotion keeps
-    /// it); `None` decodes the section from the region.
+    /// [`Table2::full_of`] from the footer's parts. `keep` is the
+    /// range-tombstone list a shell already decoded (a promotion keeps it);
+    /// `None` decodes the section from the region.
     fn full_from(
         footer: Footer,
         seed: u64,
@@ -6972,7 +6894,7 @@ impl Table2 {
     ) -> Result<(Table2, u64)> {
         let k = kernels;
         // The footer follows the index (`index_root + 1` when there is
-        // one; slice 049a: the section's end on an entry-free table).
+        // one; the section's end on an entry-free table).
         let footer_no = footer
             .index_first
             .checked_add(footer.index_pages)
@@ -7013,8 +6935,8 @@ impl Table2 {
         ))
     }
 
-    /// Slice 050 (F2): this shell's Full form, as [`Table2::full_of`] (one
-    /// region read, every page verified). `Corruption` on a Full table.
+    /// This shell's Full form, as [`Table2::full_of`] (one region read, every
+    /// page verified). `Corruption` on a Full table.
     pub(crate) fn promoted(&self) -> Result<(Table2, u64)> {
         if self.shell().is_none() {
             return Err(corrupt("promoting a table that is not a shell"));
@@ -7031,18 +6953,16 @@ impl Table2 {
         Ok((full, bytes))
     }
 
-    /// Slice 050 (F3): this Full table as a shell, built from its resident
-    /// pages with no I/O: its root page copied into a frame of its own and
-    /// verified again. `Corruption` on a shell.
-    /// `wanted` is the Full charge the table had.
+    /// This Full table as a shell, built from its resident pages with no I/O:
+    /// its root page copied into a frame of its own and verified again.
+    /// `Corruption` on a shell. `wanted` is the Full charge the table had.
     pub(crate) fn demoted(&self, stats: Arc<MetaPageStats>, wanted: u64) -> Result<Table2> {
         if self.shell().is_some() {
             return Err(corrupt("demoting a shell"));
         }
         let rd = self.range_dels.clone();
         if self.footer.entries == 0 {
-            // Slice 049a: an entry-free table's shell is its footer and
-            // its list.
+            // An entry-free table's shell is its footer and its list.
             let tail = Tail {
                 footer: self.footer.clone(),
                 seed: self.seed,
@@ -7077,10 +6997,9 @@ impl Table2 {
         Ok(shell)
     }
 
-    /// Slice 050 (B, C): [`Table2::point`] on a shell: the filter page the
-    /// hash probes (C), the descent from the root (B2, B3), then the key
-    /// pages as the Full walk visits them, with each `CONT_NEXT` successor
-    /// found sideways (B4).
+    /// [`Table2::point`] on a shell: the filter page the hash probes, the
+    /// descent from the root, then the key pages as the Full walk visits them,
+    /// with each `CONT_NEXT` successor found sideways.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn shell_point<C: Table2Cache + ?Sized>(
@@ -7153,7 +7072,7 @@ impl Table2 {
         let r = loop {
             let step = {
                 // The level 0 entry, read in place: its key page and its
-                // separator (R1: no copy).
+                // separator (no copy).
                 let v = match cur.page.page().view(self.kernels) {
                     Some(v) => v,
                     None => break Err(corrupt("an index page with no layout")),
@@ -7169,8 +7088,8 @@ impl Table2 {
                     )));
                 }
                 let sep = self.sep_at(&v, cur.i, &g);
-                // IL5 (§I.3.1): a shell holds no get map; its value reads
-                // fall back from the walk back on the held level 0 page.
+                // A shell holds no get map; its value reads fall back from the
+                // walk back on the held level 0 page.
                 let ilv = if gap.is_some() && self.is_ilv() {
                     IlvGet {
                         tag: Some(t),
@@ -7260,24 +7179,23 @@ impl Table2 {
         }
     }
 
-    /// **B2, B3: the descent on a shell.** From the root, at each index page
-    /// the entry the search picks names the child: `seek_internal(key,
-    /// snapshot)` for a point read (the first separator at or after `(key,
-    /// snapshot)` in internal order), `seek(key)` for a scan's seek (the
-    /// first whose user key is at least `key`). Each page below the root
-    /// comes through `cache` ([`Table2::index_page`]) and is checked against
-    /// the path: its last entry is its parent's separator, in key and seq
-    /// (rule 1), and its first entry follows the separator before (the
-    /// parent's entry `i − 1`, or the bound carried down) by `order_across`,
-    /// with `CONT_PREV` clear when there is none (rule 2). At level 0 the
-    /// key page is at `aux + i + Σ run[t < i]` (rule 3; `check_children`
-    /// bounded it inside `group_pages`). `None` when the target is past the
-    /// root's last entry. At most `index_levels − 1` page fetches; never a
-    /// loop.
+    /// **The descent on a shell.** From the root, at each index page the entry
+    /// the search picks names the child: `seek_internal(key, snapshot)` for a
+    /// point read (the first separator at or after `(key, snapshot)` in
+    /// internal order), `seek(key)` for a scan's seek (the first whose user
+    /// key is at least `key`). Each page below the root comes through `cache`
+    /// ([`Table2::index_page`]) and is checked against the path: its last
+    /// entry is its parent's separator, in key and seq (rule 1), and its first
+    /// entry follows the separator before (the parent's entry `i − 1`, or the
+    /// bound carried down) by `order_across`, with `CONT_PREV` clear when
+    /// there is none (rule 2). At level 0 the key page is at `aux + i + Σ
+    /// run[t < i]` (rule 3; `check_children` bounded it inside `group_pages`).
+    /// `None` when the target is past the root's last entry. At most
+    /// `index_levels − 1` page fetches; never a loop.
     ///
-    /// Fix round (R1): the separators are compared in place. The walk
-    /// holds the parent page (and the page of the bound, when it is
-    /// further up) instead of copying their entries, and borrows the root.
+    /// The separators are compared in place. The walk holds the parent page
+    /// (and the page of the bound, when it is further up) instead of copying
+    /// their entries, and borrows the root.
     fn shell_descend<'s, C: Table2Cache + ?Sized>(
         &self,
         sh: &'s Shell,
@@ -7288,8 +7206,7 @@ impl Table2 {
         fresh: &mut Fresh,
     ) -> Result<Option<L0At<'s>>> {
         let k = self.kernels;
-        // Slice 049a: an entry-free table has no index: no entry is `>=`
-        // any key.
+        // An entry-free table has no index: no entry is `>=` any key.
         let Some(root) = sh.root.as_ref() else {
             return Ok(None);
         };
@@ -7381,10 +7298,11 @@ impl Table2 {
     }
 
     /// One level of [`Table2::shell_descend`]: index page `page` (at
-    /// `level`) checked against its path (B3 rules 1 and 2, when it has a
-    /// parent), and the entry its search picks with the child's logical
-    /// page (`aux + i`, below level 0; at level 0 the caller adds the runs).
-    /// `None` past the page's last entry.
+    /// `level`) checked against its path (rules 1 and 2 of
+    /// [`Table2::shell_descend`], when it has a parent), and the entry its
+    /// search picks with the child's logical page (`aux + i`, below level 0;
+    /// at level 0 the caller adds the runs). `None` past the page's last
+    /// entry.
     #[inline]
     fn descend_step(
         &self,
@@ -7455,15 +7373,13 @@ impl Table2 {
         Ok(Some((i, child)))
     }
 
-    /// **B4: the next key page** after `cur`'s: entry `i + 1` of the same
-    /// level 0 page, or else entry 0 of the next level 0 page (the logical
-    /// page after it), read through `cache` and verified at level 0, whose
-    /// first entry must follow `cur`'s entry (its separator, compared in
-    /// place) by
+    /// **The next key page** after `cur`'s: entry `i + 1` of the same level 0
+    /// page, or else entry 0 of the next level 0 page (the logical page after
+    /// it), read through `cache` and verified at level 0, whose first entry
+    /// must follow `cur`'s entry (its separator, compared in place) by
     /// `order_across` (with `CONT_PREV` equal to the page before's
     /// `CONT_NEXT`), and whose `aux` must be where the page before ended.
-    /// `false` at the table's last key page (level 0 ends at
-    /// `group_pages`).
+    /// `false` at the table's last key page (level 0 ends at `group_pages`).
     fn shell_advance<'s, C: Table2Cache + ?Sized>(
         &self,
         sh: &'s Shell,
@@ -7532,12 +7448,11 @@ impl Table2 {
         Ok(true)
     }
 
-    /// Index page `no` of this shell, expected at `level` (B2): a cache hit
-    /// (class `Index`) attaches the layout it was admitted with; a miss
-    /// reads the one page into a frame (the thread's spare, else a new
-    /// one), verifies it ([`verify_index_page`]) and holds it in `fresh`,
-    /// admitted `Meta` once the walk succeeds. A page that fails is never
-    /// admitted.
+    /// Index page `no` of this shell, expected at `level`: a cache hit (class
+    /// `Index`) attaches the layout it was admitted with; a miss reads the one
+    /// page into a frame (the thread's spare, else a new one), verifies it
+    /// ([`verify_index_page`]) and holds it in `fresh`, admitted `Meta` once
+    /// the walk succeeds. A page that fails is never admitted.
     fn index_page<C: Table2Cache + ?Sized>(
         &self,
         sh: &Shell,
@@ -7644,22 +7559,20 @@ impl Table2 {
     }
 }
 
-/// Slice 049a (decision 1): the range-tombstone section's first page,
-/// `index_first − ilv_map_pages − rd_pages` (`filter_first + planes ×
-/// ppp`, which `parse_footer` tiled; IL2: the get map follows the
-/// section); 0 pages when the flag is clear.
+/// The range-tombstone section's first page, `index_first − ilv_map_pages −
+/// rd_pages` (`filter_first + planes × ppp`, which `parse_footer` tiled; the
+/// get map follows the section); 0 pages when the flag is clear.
 fn rd_first(f: &Footer) -> Result<u32> {
     let pages = f.rd.as_ref().map_or(0, |rd| rd.pages);
-    // IL2: the get map lies between the section and the index.
+    // The get map lies between the section and the index.
     f.index_first
         .checked_sub(f.ilv_map_pages)
         .and_then(|m| m.checked_sub(pages))
         .ok_or_else(|| corrupt("footer: the section before page 0"))
 }
 
-/// Slice 049a: the range-tombstone section of a region read `mp` (pages
-/// `[filter_first, footer)`), verified and decoded; `None` when the flag
-/// is clear.
+/// The range-tombstone section of a region read `mp` (pages `[filter_first,
+/// footer)`), verified and decoded; `None` when the flag is clear.
 fn section_of_region(
     f: &Footer,
     mp: &[PageBuf],
@@ -7680,9 +7593,9 @@ fn section_of_region(
 }
 
 /// The filter, verified, and index level 0 with its fence, from a region
-/// read `mp`. Slice 049a: an entry-free table has neither (empty). IL2: an
-/// ILV table's get map, checked (M1-M6), and level 0's offsets column; a
-/// map page that fails fails the load (Q37), and so a shell's promotion.
+/// read `mp`. An entry-free table has neither (empty). An ILV table's get map,
+/// checked (M1-M6), and level 0's offsets column; a map page that fails fails
+/// the load, and so a shell's promotion.
 fn index_of_region(
     f: &Footer,
     mp: &[PageBuf],
@@ -7694,8 +7607,8 @@ fn index_of_region(
     }
     check_filter(f, mp, seed, k)?;
     let mut level0 = load_index(f, mp, seed, k)?;
-    // IL2 (§I.2.4, Q37): an ILV table's get map, M1-M6, and level 0's
-    // offsets column. One branch; a runs table does no more.
+    // An ILV table's get map, M1-M6, and level 0's offsets column. One branch;
+    // a runs table does no more.
     if f.ilv_map_pages > 0 {
         level0.ilv_offsets = ilv_map_of_region(f, mp, seed, &level0, k)?;
     }
@@ -7703,10 +7616,10 @@ fn index_of_region(
     Ok((level0, fence))
 }
 
-/// Verifies every `GF2` page of the footer's planes (design 03 §1.6 "`GF2`
-/// filter page"): its trailer, layout, hash, `planes`, `plane`, `n_blocks`,
-/// `first_block = q × S`, `slots = min(S, n_blocks − first_block)`, and
-/// zeros in the reserved bytes, the unused slots and up to `0xFE8`.
+/// Verifies every `GF2` page of the footer's planes: its trailer, layout,
+/// hash, `planes`, `plane`, `n_blocks`, `first_block = q × S`, `slots = min(S,
+/// n_blocks − first_block)`, and zeros in the reserved bytes, the unused slots
+/// and up to `0xFE8`.
 fn check_filter(f: &Footer, mp: &[PageBuf], seed: u64, k: &Kernels) -> Result<()> {
     let planes = u32::from(f.filter_planes);
     for p in 0..planes {
@@ -7849,8 +7762,7 @@ fn load_index(f: &Footer, mp: &[PageBuf], seed: u64, k: &'static Kernels) -> Res
 }
 
 /// [`load_index`] over pages `mp` that start at logical page `base`
-/// (slice 059: `Db::verify` reads the section and index without the
-/// filter before them).
+/// (`Db::verify` reads the section and index without the filter before them).
 fn load_index_at(
     f: &Footer,
     mp: &[PageBuf],
@@ -7957,8 +7869,7 @@ fn load_index_at(
     if l0.key(n - 1) != f.largest.as_slice() {
         return Err(corrupt("footer: largest is not index level 0's last key"));
     }
-    // Slice 047 (V): nothing recorded yet; a table opened again starts
-    // unrecorded.
+    // Nothing recorded yet; a table opened again starts unrecorded.
     l0.verified = (0..n).map(|_| AtomicU64::new(0)).collect();
     Ok(l0)
 }
@@ -7966,16 +7877,15 @@ fn load_index_at(
 /// The most pages an iterator reads per `read_block` on a miss: 64 (256
 /// KiB), or one whole group when a group is longer. A `Direct` iterator
 /// ([`Table2::iter`], compaction's inputs) reads this much from its first
-/// read; an adaptive one (a user scan) grows to it (slice 041).
+/// read; an adaptive one (a user scan) grows to it.
 pub const READAHEAD_PAGES: u64 = 64;
 
 /// An iterator's read-ahead state that a scan hands from one table's
-/// iterator to the next (slice 041): the buffer, reused as the next read's
-/// spare so a scan across a level allocates its buffers once, the next
-/// read's size in groups (`None`: the iterator's own start, one group or
-/// its hint), how many entries the source has yielded so far (for a
-/// hinted scan's cap, ruling R1), and whether its hint is spent (ruling
-/// L4).
+/// iterator to the next: the buffer, reused as the next read's spare so a scan
+/// across a level allocates its buffers once, the next read's size in groups
+/// (`None`: the iterator's own start, one group or its hint), how many entries
+/// the source has yielded so far (for a hinted scan's cap), and whether its
+/// hint is spent.
 #[derive(Debug, Default)]
 pub(crate) struct ReadAhead {
     buf: Option<BlockBuf>,
@@ -7984,12 +7894,12 @@ pub(crate) struct ReadAhead {
     spent: bool,
 }
 
-/// Ruling R1 of slice 041: the groups a hinted scan's read holds at most
-/// when it still asks for `left` entries of a table of `entries` entries
-/// in `key_pages` groups: `ceil(left * key_pages / entries) + 1` (the
-/// groups `left` entries span at the table's mean, plus one for where the
-/// scan starts in its first group), exact in `u128` and saturating;
-/// `u64::MAX` (no estimate) for a footer that counts no entries.
+/// The groups a hinted scan's read holds at most when it still asks for `left`
+/// entries of a table of `entries` entries in `key_pages` groups: `ceil(left *
+/// key_pages / entries) + 1` (the groups `left` entries span at the table's
+/// mean, plus one for where the scan starts in its first group), exact in
+/// `u128` and saturating; `u64::MAX` (no estimate) for a footer that counts no
+/// entries.
 pub(crate) fn hint_groups(entries: u64, key_pages: u32, left: u64) -> u64 {
     if entries == 0 {
         return u64::MAX;
@@ -8013,30 +7923,27 @@ pub(crate) fn hint_groups(entries: u64, key_pages: u32, left: u64) -> u64 {
 ///   miss the group is taken from the read-ahead buffer if it holds it,
 ///   else read ahead as below; then it alone is verified and its pages
 ///   inserted. Groups read ahead but not reached are neither verified nor
-///   cached (slice 041), and a failing group's error comes when the scan
-///   reaches it.
-/// - **Read sizes (slice 041).** Through a cache (and a user scan of a
-///   store with no cache, `Table2Iter::adaptive`) the reads are
-///   adaptive, as RocksDB's auto read-ahead: the first miss reads one
-///   group, the one needed; each later miss reads twice as many groups as
-///   the read before, up to [`READAHEAD_PAGES`] pages; a seek to a group
-///   outside the buffer's span starts again at one group, a seek inside
-///   it reads nothing and keeps the size. A read is whole groups, at
-///   least one (a group longer than the size is read whole). An engine
-///   scan's iterator (`Table2Iter::hinted`) starts (and
-///   starts again after a seek) at the groups its limit spans instead of
-///   one, and every read holds at most the groups the entries it still
-///   asks for span (`hint_groups`). A `Direct`
-///   iterator ([`Table2::iter`], compaction's inputs) reads up to
-///   [`READAHEAD_PAGES`] pages from the first read.
+///   cached, and a failing group's error comes when the scan reaches it.
+/// - **Read sizes.** Through a cache (and a user scan of a store with no
+///   cache, `Table2Iter::adaptive`) the reads are adaptive, as RocksDB's auto
+///   read-ahead: the first miss reads one group, the one needed; each later
+///   miss reads twice as many groups as the read before, up to
+///   [`READAHEAD_PAGES`] pages; a seek to a group outside the buffer's span
+///   starts again at one group, a seek inside it reads nothing and keeps the
+///   size. A read is whole groups, at least one (a group longer than the size
+///   is read whole). An engine scan's iterator (`Table2Iter::hinted`) starts
+///   (and starts again after a seek) at the groups its limit spans instead of
+///   one, and every read holds at most the groups the entries it still asks
+///   for span (`hint_groups`). A `Direct` iterator ([`Table2::iter`],
+///   compaction's inputs) reads up to [`READAHEAD_PAGES`] pages from the first
+///   read.
 ///
 /// The iterator borrows its table and cache (`T = &Table2`, `M = &mut C`:
 /// [`Table2::iter`], [`Table2::iter_cached`]), or owns them
-/// ([`Table2::owning_iter`], slice 040 review M1): a merge that reads a
-/// level one table at a time then holds only the table it reads, not
-/// every table it passed. `T` is anything that lends the table (an
-/// `Arc<Table2>`, or an owner's handle); `M` anything that lends the
-/// cache.
+/// ([`Table2::owning_iter`]): a merge that reads a level one table at a time
+/// then holds only the table it reads, not every table it passed. `T` is
+/// anything that lends the table (an `Arc<Table2>`, or an owner's handle); `M`
+/// anything that lends the cache.
 pub struct Table2Iter<
     't,
     C: Table2Cache + ?Sized = PageCache,
@@ -8061,25 +7968,25 @@ pub struct Table2Iter<
     span: Option<BlockBuf>,
     span_first: u32,
     span_ords: (u32, u32),
-    /// Whether reads grow from one group (slice 041), or are
-    /// [`READAHEAD_PAGES`] pages from the first (`Direct`).
+    /// Whether reads grow from one group, or are [`READAHEAD_PAGES`] pages
+    /// from the first (`Direct`).
     adaptive: bool,
     /// The most pages one read holds (a whole group longer than it is read
-    /// whole): [`READAHEAD_PAGES`], or compaction's `P_c` (slice 046).
+    /// whole): [`READAHEAD_PAGES`], or compaction's `P_c`.
     max_pages: u64,
     /// Adaptive: the next read's size in groups.
     ra_groups: u64,
-    /// A hinted scan's limit (ruling R1): the size starts (and a seek
-    /// outside the span starts again) at its [`hint_groups`], and every
-    /// read holds at most `hint_groups` of the entries it still asks for.
-    /// `None`: no hint (table-level iterators, compaction).
+    /// A hinted scan's limit: the size starts (and a seek outside the span
+    /// starts again) at its [`hint_groups`], and every read holds at most
+    /// `hint_groups` of the entries it still asks for. `None`: no hint
+    /// (table-level iterators, compaction).
     limit: Option<u64>,
     /// Entries this iterator's source has yielded (counted across a
     /// level's tables): a hinted scan's reads are bounded by what is left.
     yielded: u64,
-    /// Ruling L4: the source read with nothing left of its limit, so its
-    /// hint is spent: that read was one group, and reads double from it
-    /// with no hint cap. Once per source (handed from table to table).
+    /// The source read with nothing left of its limit, so its hint is spent:
+    /// that read was one group, and reads double from it with no hint cap.
+    /// Once per source (handed from table to table).
     spent: bool,
     /// Without a cache: the loaded group's byte offset in `span`.
     cur_at: usize,
@@ -8090,53 +7997,50 @@ pub struct Table2Iter<
     /// A value that is not one slice of a page: large, or a run value
     /// across run pages read through a cache.
     value: Vec<u8>,
-    /// Slice 050 (D): on a shell, where the scan is on index level 0
-    /// (`None` before the first seek).
+    /// On a shell, where the scan is on index level 0 (`None` before the first
+    /// seek).
     shell: Option<Box<ShellCursor>>,
-    /// Slice 048b (R4): positioned by a reverse call (`seek_for_prev`,
-    /// `seek_to_last`): a read on a miss is one ascending block that ends
-    /// at the group needed ([`Table2Iter::read_span_rev`]). Cleared by
-    /// [`Table2Iter::seek`].
+    /// Positioned by a reverse call (`seek_for_prev`, `seek_to_last`): a read
+    /// on a miss is one ascending block that ends at the group needed
+    /// ([`Table2Iter::read_span_rev`]). Cleared by [`Table2Iter::seek`].
     rev: bool,
-    /// IL4 review round 1 (ruling 1): a compaction input (design 06
-    /// §I.3.2): checks I6 and I7 as the groups pass. User iterators do not.
-    /// Slice MEM-2: and leaves large values unread.
+    /// A compaction input: checks I6 and I7 as the groups pass. User iterators
+    /// do not. And leaves large values unread.
     input: bool,
-    /// IL5-IL8 review round 1 (ruling 3 d): the ILV-only state, allocated
-    /// once when the iterator is made over an ILV table; `None` over a
-    /// runs table, whose per-entry path never looks into it.
+    /// The ILV-only state, allocated once when the iterator is made over an
+    /// ILV table; `None` over a runs table, whose per-entry path never looks
+    /// into it.
     ilv: Option<Box<IlvIterState>>,
-    /// IL4 (§I.3.2, I6 and I7): a forward walk's last range end. `None`:
-    /// not known (the walk did not start at the table's first key page, or
-    /// went back); `Some(None)`: no range yet since the first key page.
+    /// A forward walk's last range end. `None`: not known (the walk did not
+    /// start at the table's first key page, or went back); `Some(None)`: no
+    /// range yet since the first key page.
     ilv_walk: Option<Option<IlvEnd>>,
     /// The ordinal the walk last loaded forward.
     ilv_walk_ord: Option<u32>,
-    /// Slice OPT1 (design 06 §I.6 `Db::stats`): the store's read counters
-    /// this scan's ILV page events count into (none for a table outside a
-    /// store; a compaction input counts nothing).
+    /// For `Db::stats`: the store's read counters this scan's ILV page events
+    /// count into (none for a table outside a store; a compaction input counts
+    /// nothing).
     stats: Option<Arc<ReadCounters>>,
-    /// Slice OPT1 (speed item 1): where the last packed entry's stored
-    /// bytes lie, while they are still there: set as it is yielded,
-    /// cleared at every step and by [`Table2Iter::unlend`]
-    /// ([`Table2Iter::lent_value`]).
+    /// Where the last packed entry's stored bytes lie, while they are still
+    /// there: set as it is yielded, cleared at every step and by
+    /// [`Table2Iter::unlend`] ([`Table2Iter::lent_value`]).
     lent: Option<Src>,
 }
 
-/// Slice 050 (D): a scan's place on a shell's index level 0. The
-/// iterator's ordinals are `base + j` for entry `j` of the level 0 page it
-/// holds (`base` grows by the page's entries at each crossing, so the
-/// read-ahead's ordinals stay apart); its reads stay within that page's key
-/// pages. A seek descends from the root ([`Table2::shell_descend`]); the
-/// next page is reached sideways ([`Table2::shell_advance`], B4). The scan
-/// never promotes the table and never reads its region.
+/// A scan's place on a shell's index level 0. The iterator's ordinals are
+/// `base + j` for entry `j` of the level 0 page it holds (`base` grows by the
+/// page's entries at each crossing, so the read-ahead's ordinals stay apart);
+/// its reads stay within that page's key pages. A seek descends from the root
+/// ([`Table2::shell_descend`]); the next page is reached sideways
+/// ([`Table2::shell_advance`]). The scan never promotes the table and never
+/// reads its region.
 struct ShellCursor {
     /// The level 0 page, with its layout; `None`: the scan is past the end.
     page: Option<Arc<CachedPage>>,
     base: u32,
     /// The logical page of each entry's key page: `aux + j + Σ run[t < j]`.
     starts: Vec<u32>,
-    /// The separator of the group being loaded (B3 rule 4).
+    /// The separator of the group being loaded.
     sep: PageEntry,
     /// The separator of the group loaded before, when the scan loads in
     /// sequence: the bound its successor's first entry follows.
@@ -8236,46 +8140,42 @@ impl<C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> std::fmt::Debu
     }
 }
 
-/// IL5-IL8 review round 1 (ruling 3 d): a [`Table2Iter`]'s state over an
-/// ILV table, boxed so a runs table's iterator stays as small as before
-/// and its per-entry path tests none of it.
+/// A [`Table2Iter`]'s state over an ILV table, boxed so a runs table's
+/// iterator stays small and its per-entry path tests none of it.
 #[derive(Debug, Default)]
 struct IlvIterState {
-    /// IL6 (design 06 §I.3.2, §I.4.3): with no cache, a 4 KiB buffer
-    /// holding `carried_lp`, the carried page of a group whose span read
-    /// did not hold it (read apart, one page).
+    /// With no cache, a 4 KiB buffer holding `carried_lp`, the carried page of
+    /// a group whose span read did not hold it (read apart, one page).
     carried: Vec<u8>,
     carried_lp: Option<u32>,
-    /// IL6 (IL4 review round 1, ruling 2: span lending): with no cache, a
-    /// loaded group with a carried page and own pages has its key page
-    /// moved into `carried` and its carried page copied into the key
-    /// page's slot (this logical page, at this offset), so its covered
-    /// pages lie contiguous in the read-ahead buffer and every value is
-    /// lent with no copy. The iterator's `cur_at` is then [`MOVED_KEY`].
+    /// Span lending: with no cache, a loaded group with a carried page and own
+    /// pages has its key page moved into `carried` and its carried page copied
+    /// into the key page's slot (this logical page, at this offset), so its
+    /// covered pages lie contiguous in the read-ahead buffer and every value
+    /// is lent with no copy. The iterator's `cur_at` is then [`MOVED_KEY`].
     /// Cleared as the next group loads.
     moved: Option<(u32, usize)>,
-    /// IL6: the logical pages `[first, end)` of this table the read-ahead
-    /// buffer holds (empty: none, as a spare handed over by another
-    /// table's iterator).
+    /// The logical pages `[first, end)` of this table the read-ahead buffer
+    /// holds (empty: none, as a spare handed over by another table's
+    /// iterator).
     span_pages: (u32, u32),
-    /// IL6 (§I.3.2): replacements of the read-ahead buffer and of
-    /// `carried` so far, so a memo of bytes checked in a buffer is never
-    /// used for bytes it did not see.
+    /// Replacements of the read-ahead buffer and of `carried` so far, so a
+    /// memo of bytes checked in a buffer is never used for bytes it did not
+    /// see.
     ilv_gen: u64,
-    /// IL6 (§I.3.2, L2 c): the last verified group's first and last covered
-    /// pages ([`IlvMemo`]).
+    /// The last verified group's first and last covered pages ([`IlvMemo`]).
     memo: [Option<IlvMemo>; 2],
-    /// IL7 (§I.3.2, L4): bit `j`: covered page `j` of the loaded group (a
-    /// `fill_ck` load through a cache) is a hole: `runs[j]` is a
-    /// placeholder, filled before any value touching it is lent.
+    /// Bit `j`: covered page `j` of the loaded group (a `fill_ck` load through
+    /// a cache) is a hole: `runs[j]` is a placeholder, filled before any value
+    /// touching it is lent.
     holes: u64,
-    /// IL7: through a cache, the key of the seek loading its group
-    /// (`seek_pending`), so `fill_ck` knows the scan's first entry before
-    /// it reads.
+    /// Through a cache, the key of the seek loading its group
+    /// (`seek_pending`), so `fill_ck` knows the scan's first entry before it
+    /// reads.
     seek_key: Vec<u8>,
     seek_pending: bool,
-    /// IL7: the next forward read's first page, when `fill_ck` reads from
-    /// the first needed page the cache lacks.
+    /// The next forward read's first page, when `fill_ck` reads from the first
+    /// needed page the cache lacks.
     span_start_at: Option<u32>,
 }
 
@@ -8285,10 +8185,9 @@ struct IlvIterState {
 /// makes ([`fast_key_page`]) fails over to [`moved_key_page`] only then.
 const MOVED_KEY: usize = usize::MAX;
 
-/// IL6 (design 06 §I.3.2, L2 c): a covered page a scan verified: its
-/// logical page, the `rhash` it hashed to, and the frame holding the bytes
-/// (through a cache) or the buffer generation they were checked in (no
-/// cache). 32 bytes.
+/// A covered page a scan verified: its logical page, the `rhash` it hashed to,
+/// and the frame holding the bytes (through a cache) or the buffer generation
+/// they were checked in (no cache). 32 bytes.
 #[derive(Debug, Clone)]
 struct IlvMemo {
     lp: u32,
@@ -8297,18 +8196,18 @@ struct IlvMemo {
     frame: Option<Arc<CachedPage>>,
 }
 
-/// IL6: where a covered page is in an iterator with no cache: at this
-/// offset of the read-ahead buffer, or in the carried-page buffer.
+/// Where a covered page is in an iterator with no cache: at this offset of the
+/// read-ahead buffer, or in the carried-page buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IlvLoc {
     Span(usize),
     Carried,
 }
 
-/// IL6: where logical page `lp` is in an iterator with no cache, from its
-/// read-ahead buffer's pages `span_pages`, its carried page, and `moved`:
-/// the carried page copied into the loaded group's key-page slot (logical
-/// page, offset; [`Table2Iter::ilv_direct`]).
+/// Where logical page `lp` is in an iterator with no cache, from its
+/// read-ahead buffer's pages `span_pages`, its carried page, and `moved`: the
+/// carried page copied into the loaded group's key-page slot (logical page,
+/// offset; [`Table2Iter::ilv_direct`]).
 #[inline]
 fn ilv_loc_of(
     span_pages: (u32, u32),
@@ -8329,7 +8228,7 @@ fn ilv_loc_of(
     }
 }
 
-/// IL6: the page at `loc`.
+/// The page at `loc`.
 #[inline]
 fn ilv_loc_bytes<'b>(
     span: Option<&'b [u8]>,
@@ -8342,9 +8241,9 @@ fn ilv_loc_bytes<'b>(
     }
 }
 
-/// IL6: ILV key page `v`'s `covered` covered pages, as `(logical page,
-/// rhash)` into `want`: the count, `1..=64`. `Corruption` for a page at or
-/// past `group_pages` (I4) or a missing hash.
+/// ILV key page `v`'s `covered` covered pages, as `(logical page, rhash)` into
+/// `want`: the count, `1..=64`. `Corruption` for a page at or past
+/// `group_pages` (I4) or a missing hash.
 fn ilv_want(
     v: &KeyPageView<'_>,
     covered: u32,
@@ -8368,11 +8267,11 @@ fn ilv_want(
     Ok(n)
 }
 
-/// IL6 (design 06 §I.3.2): where ILV value `sp` of key page `v` is lent
-/// from: through a cache, one covered page's frame in `runs`; with none,
-/// the read-ahead buffer (`span`, holding pages `span_pages`) when its
-/// pages lie there contiguously, or the carried-page buffer; otherwise its
-/// pieces stitched into `value` (`Src::Owned`).
+/// Where ILV value `sp` of key page `v` is lent from: through a cache, one
+/// covered page's frame in `runs`; with none, the read-ahead buffer (`span`,
+/// holding pages `span_pages`) when its pages lie there contiguously, or the
+/// carried-page buffer; otherwise its pieces stitched into `value`
+/// (`Src::Owned`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn ilv_src(
@@ -8456,7 +8355,7 @@ enum Src {
     RunPage(usize, usize, usize),
     /// `value`.
     Owned,
-    /// IL6: bytes of the carried-page buffer.
+    /// Bytes of the carried-page buffer.
     Carried(usize, usize),
 }
 
@@ -8478,9 +8377,8 @@ fn fast_key_page<'b>(
     }
 }
 
-/// IL6: the loaded ILV group's key page moved into the carried-page buffer
-/// ([`IlvIterState::moved`]); out of line, so the runs path never pays for
-/// it.
+/// The loaded ILV group's key page moved into the carried-page buffer
+/// ([`IlvIterState::moved`]); out of line, so the runs path never pays for it.
 #[cold]
 #[inline(never)]
 fn moved_key_page(ilv: &Option<Box<IlvIterState>>) -> Result<&PageBuf> {
@@ -8550,11 +8448,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             spent: false,
             cur_at: 0,
             key: None,
-            // Pre-sized to their largest (slice 040 review, change 3): a
-            // group's run pages, the longest key and a page of value, so
-            // that passing entries allocates nothing as they vary (slice
-            // 019's scan bound). A value across run pages longer than a
-            // page, or a large one, grows `value`.
+            // Pre-sized to their largest: a group's run pages, the longest key
+            // and a page of value, so that passing entries allocates nothing
+            // as they vary. A value across run pages longer than a page, or a
+            // large one, grows `value`.
             runs: Vec::with_capacity(MAX_RUN_PAGES),
             entry: PageEntry {
                 key: Vec::with_capacity(MAX_KEY_LEN),
@@ -8575,8 +8472,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// Slice 050: group `ord`'s place, from the resident level 0 or the
-    /// shell's held index page.
+    /// Group `ord`'s place, from the resident level 0 or the shell's held
+    /// index page.
     fn loc(&self, ord: u32) -> Result<GroupLoc> {
         let t = lent(&self.table);
         match &self.shell {
@@ -8605,16 +8502,16 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// The separator of the group being loaded, on a shell (B3 rule 4).
+    /// The separator of the group being loaded, on a shell.
     fn sep(&self, g: &GroupLoc) -> Option<Sep<'_>> {
         let t = lent(&self.table);
         let c = self.shell.as_ref()?;
         Some(t.sep_of(&c.sep, g))
     }
 
-    /// Slice 050 (D): on a shell whose held index page is done, the next
-    /// level 0 page (B4); `false` past the table's last key page (and on a
-    /// Full table, whose level 0 is all resident).
+    /// On a shell whose held index page is done, the next level 0 page;
+    /// `false` past the table's last key page (and on a Full table, whose
+    /// level 0 is all resident).
     fn cross(&mut self) -> Result<bool> {
         let t = lent(&self.table);
         let (Some(sh), Some(c)) = (t.shell(), self.shell.as_mut()) else {
@@ -8672,9 +8569,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// Slice 050 (D): a seek on a shell: the descent from the root, by user
-    /// key (`v.seek`), to the level 0 entry whose key page holds the first
-    /// entry `≥ key`; that page's group is loaded. Past the end: none.
+    /// A seek on a shell: the descent from the root, by user key (`v.seek`),
+    /// to the level 0 entry whose key page holds the first entry `≥ key`; that
+    /// page's group is loaded. Past the end: none.
     fn shell_seek(&mut self, key: &[u8]) -> Result<()> {
         let t = lent(&self.table);
         let Some(sh) = t.shell() else {
@@ -8731,51 +8628,48 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// Makes the reads adaptive (slice 041): one group first, then
-    /// doubling up to [`READAHEAD_PAGES`] pages. An iterator through a
-    /// cache is adaptive already; this is for a user scan of a store with
-    /// no cache, whose iterator reads the file.
+    /// Makes the reads adaptive: one group first, then doubling up to
+    /// [`READAHEAD_PAGES`] pages. An iterator through a cache is adaptive
+    /// already; this is for a user scan of a store with no cache, whose
+    /// iterator reads the file.
     pub(crate) fn adaptive(mut self) -> Self {
         self.adaptive = true;
         self
     }
 
     /// Caps each read at `pages` pages, within `1..=READAHEAD_PAGES`
-    /// (slice 046: compaction's `P_c`). A group longer than that is still
-    /// read whole.
+    /// (compaction's `P_c`). A group longer than that is still read whole.
     pub(crate) fn with_max_pages(mut self, pages: u64) -> Self {
         self.max_pages = pages.clamp(1, READAHEAD_PAGES);
         self
     }
 
-    /// IL4 review round 1 (ruling 1): a compaction input (design 06
-    /// §I.3.2): checks I6 and I7 as the groups pass, and lends an ILV
-    /// group's covered pages from the read-ahead buffer (§I.4.3). For an
-    /// iterator with no cache that reads forward. Slice MEM-2: it reads no
-    /// large value: such an entry has an empty `value`, and
-    /// [`Table2Iter::large_input`] says where the value is.
+    /// A compaction input: checks I6 and I7 as the groups pass, and lends an
+    /// ILV group's covered pages from the read-ahead buffer. For an iterator
+    /// with no cache that reads forward. It reads no large value: such an
+    /// entry has an empty `value`, and [`Table2Iter::large_input`] says where
+    /// the value is.
     pub(crate) fn compaction_input(mut self) -> Self {
         self.input = true;
         self
     }
 
-    /// Slice OPT1 (design 06 §I.6 `Db::stats`): counts the scan's ILV page
-    /// events (carried pages read apart, memo reuses, `fill_ck` loads,
-    /// holes filled) into `stats`, a store's read counters.
+    /// For `Db::stats`: counts the scan's ILV page events (carried pages read
+    /// apart, memo reuses, `fill_ck` loads, holes filled) into `stats`, a
+    /// store's read counters.
     pub(crate) fn with_read_stats(mut self, stats: Option<Arc<ReadCounters>>) -> Self {
         self.stats = stats;
         self
     }
 
-    /// Sizes the reads from a scan's `limit` (slice 041, ruling R1): the
-    /// first read (and the first after a seek outside the span) holds at
-    /// most [`hint_groups`] groups of `limit`, and every read at most
-    /// `hint_groups` of the entries the source still asks for (`limit`
-    /// less those it yielded); the size doubles from the hint as before,
-    /// within those caps and [`READAHEAD_PAGES`] pages. Once nothing is
-    /// left of `limit` the hint is spent (ruling L4): the next read is one
-    /// group, and reads double from it uncapped. For an adaptive iterator
-    /// (an engine scan's).
+    /// Sizes the reads from a scan's `limit`: the first read (and the first
+    /// after a seek outside the span) holds at most [`hint_groups`] groups of
+    /// `limit`, and every read at most `hint_groups` of the entries the source
+    /// still asks for (`limit` less those it yielded); the size doubles from
+    /// the hint, within those caps and [`READAHEAD_PAGES`] pages. Once nothing
+    /// is left of `limit` the hint is spent: the next read is one group, and
+    /// reads double from it uncapped. For an adaptive iterator (an engine
+    /// scan's).
     pub(crate) fn hinted(mut self, limit: usize) -> Self {
         self.limit = Some(u64::try_from(limit).unwrap_or(u64::MAX));
         self.ra_groups = self.initial_groups();
@@ -8828,11 +8722,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// Bytes of buffers this iterator holds (slice 048a, P3: a long-lived
-    /// iterator charges them): the read-ahead buffer, the value and key
-    /// buffers and the run-page list; over an ILV table also its boxed
-    /// state ([`IlvIterState`]: the memo, the hole mask, the seek key and
-    /// the carried-page buffer, §I.4.3).
+    /// Bytes of buffers this iterator holds (a long-lived iterator charges
+    /// them): the read-ahead buffer, the value and key buffers and the
+    /// run-page list; over an ILV table also its boxed state
+    /// ([`IlvIterState`]: the memo, the hole mask, the seek key and the
+    /// carried-page buffer).
     pub(crate) fn buffer_bytes(&self) -> usize {
         self.span.as_ref().map_or(0, BlockBuf::alloc_len)
             + self.value.capacity()
@@ -8865,14 +8759,13 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             self.next_ord = key_pages;
             return Ok(());
         }
-        // A seek outside the span starts the read size again (slice 041:
-        // one group, or the scan's hint, ruling R1); inside it, the scan
-        // goes on with the size it had.
+        // A seek outside the span starts the read size again (one group, or
+        // the scan's hint); inside it, the scan goes on with the size it had.
         if !self.in_span(ord) {
             self.ra_groups = self.initial_groups();
         }
-        // IL7: through a cache, an ILV group's `fill_ck` reads from the
-        // seek's entry on.
+        // Through a cache, an ILV group's `fill_ck` reads from the seek's
+        // entry on.
         let ck = self.cache.is_some();
         if ck && let Some(st) = self.ilv.as_deref_mut() {
             st.seek_key.clear();
@@ -8905,12 +8798,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     /// Reads the groups from `ord` on into the reused buffer: whole
     /// groups, at least group `ord`, up to [`READAHEAD_PAGES`] pages, and
-    /// when adaptive at most `ra_groups` groups, which then doubles (slice
-    /// 041); a hinted scan's read also at most [`hint_groups`] of the
-    /// entries it still asks for (ruling R1), while it asks for some. The
-    /// first read with none left (the merge's peek, or a scan whose
-    /// entries were shadowed) spends the hint (ruling L4): it is one group,
-    /// and the reads after it double from there with no hint cap.
+    /// when adaptive at most `ra_groups` groups, which then doubles; a hinted
+    /// scan's read also at most [`hint_groups`] of the entries it still asks
+    /// for, while it asks for some. The first read with none left (the merge's
+    /// peek, or a scan whose entries were shadowed) spends the hint: it is one
+    /// group, and the reads after it double from there with no hint cap.
     fn read_span(&mut self, ord: u32) -> Result<()> {
         if self.rev && !planted(Canary::RevSpanStartsAtGroup) {
             return self.read_span_rev(ord);
@@ -8936,10 +8828,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         } else {
             u64::MAX
         };
-        // IL6 (design 06 §I.3.2): an ILV span starts at its first group's
-        // carried page (level 0's walk; the key page when it sees none),
-        // which counts toward the read's pages; IL7: or where `fill_ck`
-        // says.
+        // An ILV span starts at its first group's carried page (level 0's
+        // walk; the key page when it sees none), which counts toward the
+        // read's pages; or where `fill_ck` says.
         let mut start = u64::from(g.page);
         if let Some(st) = self.ilv.as_deref() {
             if let Some(at) = st.span_start_at {
@@ -8947,12 +8838,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             } else if let Some(c) = self.walk_carried(ord) {
                 start = u64::from(c);
             }
-            // IL5-IL8 review round 1 (ruling 1): the carried page counts
-            // toward the cap. A first group that passes it only through its
-            // carried page is read from its key page; the carried page is
-            // then fetched apart (one page, counted) by the group's load
-            // (`move_key_page`, `read_carried`, `ilv_cached_span`), or is a
-            // hole `fill_ck` leaves.
+            // The carried page counts toward the cap. A first group that
+            // passes it only through its carried page is read from its key
+            // page; the carried page is then fetched apart (one page, counted)
+            // by the group's load (`move_key_page`, `read_carried`,
+            // `ilv_cached_span`), or is a hole `fill_ck` leaves.
             let gend = u64::from(g.page) + 1 + u64::from(g.run);
             if start < u64::from(g.page) && gend - start > self.max_pages {
                 start = u64::from(g.page);
@@ -9020,7 +8910,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let page =
             page_at(buf, at).ok_or_else(|| corrupt(format!("group at {}: not read", g.page)))?;
         let v = t.verify_key_page_full(page, g, self.sep(g).as_ref())?;
-        // IL4: an ILV group's value pages are checked as they are gathered
+        // An ILV group's value pages are checked as they are gathered
         // (`Table2Iter::load_ilv`).
         if !t.is_ilv() {
             for j in 0..v.run_pages() {
@@ -9040,7 +8930,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         o: u32,
         runs: &mut Vec<Arc<CachedPage>>,
     ) -> Result<(GroupLoc, Arc<CachedPage>)> {
-        // Slice 054: the frames come through the cache's arena.
+        // The frames come through the cache's arena.
         let arena = self
             .cache
             .as_ref()
@@ -9058,7 +8948,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 .ok_or_else(|| corrupt("a run page not read"))?;
             count_check();
             // Copied once into a frame: a spare of this thread's, else a
-            // new one (slice 045).
+            // new one.
             runs.push(CachedPage::copied(None, rp, arena));
         }
         let key = CachedPage::copied(Some(v.detach()), v.page_bytes(), arena);
@@ -9069,9 +8959,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// (read ahead from `ord` first if the buffer does not hold it),
     /// verified, its pages inserted and kept. Only this group is verified
     /// and inserted: the groups after it in the buffer wait until the scan
-    /// reaches them (slice 041), so a scan that stops early leaves them
-    /// unverified and uncached, and a bad one is reported when reached
-    /// (ruling 8 of slice 038).
+    /// reaches them, so a scan that stops early leaves them unverified and
+    /// uncached, and a bad one is reported when reached.
     fn fill(&mut self, ord: u32) -> Result<()> {
         let id = lent(&self.table).footer.object_id;
         if !self.in_span(ord) {
@@ -9091,16 +8980,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let Some(cache) = lent_cache(&mut self.cache) else {
             return Err(corrupt("no cache"));
         };
-        // Slice 062: the key page a scan read is `Normal` whatever its
-        // runs: a scan's key pages do not take protection (a point read's
-        // do, `key_priority`), so a long scan of key pages with runs does
-        // not overflow the protected class and demote the hot key pages
-        // point reads made `Protected`. A key page the cache already holds
-        // keeps its class (the insert is held). Slice 043: the run pages a
-        // scan read are `Low`, the first to go (every run page of a group
-        // the scan reaches; only the needed ones is G6's).
-        // Pages the inserts evict become this thread's spares when no one
-        // else holds them (slice 045).
+        // The key page a scan read is `Normal` whatever its runs: a scan's key
+        // pages do not take protection (a point read's do, `key_priority`), so
+        // a long scan of key pages with runs does not overflow the protected
+        // class and demote the hot key pages point reads made `Protected`. A
+        // key page the cache already holds keeps its class (the insert is
+        // held). The run pages a scan read are `Low`, the first to go (every
+        // run page of a group the scan reaches). Pages the inserts evict
+        // become this thread's spares when no one else holds them.
         admit(
             cache,
             id,
@@ -9256,10 +9143,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok((g, meta))
     }
 
-    /// IL6 (design 06 §I.2.5): group `ord`'s carried page from level 0
-    /// alone (a Full table's resident level 0, or a shell's held level 0
-    /// page); `None` when the walk sees none. Only the read count depends
-    /// on it.
+    /// Group `ord`'s carried page from level 0 alone (a Full table's resident
+    /// level 0, or a shell's held level 0 page); `None` when the walk sees
+    /// none. Only the read count depends on it.
     fn walk_carried(&self, ord: u32) -> Option<u32> {
         let t = lent(&self.table);
         match &self.shell {
@@ -9276,10 +9162,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// IL6 (§I.3.2, L2 c): the memo of logical page `lp` when it holds
-    /// bytes that hashed to `want` and that this iterator still lends:
-    /// through a cache, their frame; with none, bytes checked in the
-    /// buffers of the current generation.
+    /// The memo of logical page `lp` when it holds bytes that hashed to `want`
+    /// and that this iterator still lends: through a cache, their frame; with
+    /// none, bytes checked in the buffers of the current generation.
     fn memo_of(&self, lp: u32, want: u64) -> Option<&IlvMemo> {
         let cached = self.cache.is_some();
         let st = self.ilv.as_deref()?;
@@ -9318,9 +9203,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// IL6 (I8): through a cache, when the memo holds logical page `lp`
-    /// under another hash than `want` (a memo miss): its frame hashed
-    /// against `want`, `Corruption` when it fails.
+    /// I8: through a cache, when the memo holds logical page `lp` under
+    /// another hash than `want` (a memo miss): its frame hashed against
+    /// `want`, `Corruption` when it fails.
     fn memo_check_disagree(&self, at: u32, j: usize, lp: u32, want: u64) -> Result<()> {
         if planted(Canary::IlvMemoSkipsCompare) {
             return Ok(());
@@ -9340,10 +9225,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Err(self.ilv_mismatch(at, j, lp, want))
     }
 
-    /// IL6: the memo of the group whose covered pages are `want` (logical
-    /// page, hash), just verified: its first and last pages (none for a
-    /// hole), with the current generation and, through a cache, their
-    /// frames in `runs`. A group with no range leaves it as it was.
+    /// The memo of the group whose covered pages are `want` (logical page,
+    /// hash), just verified: its first and last pages (none for a hole), with
+    /// the current generation and, through a cache, their frames in `runs`. A
+    /// group with no range leaves it as it was.
     fn set_memo(&mut self, want: &[(u32, u64)], holes: u64) {
         let Some(last) = want.len().checked_sub(1) else {
             return;
@@ -9374,9 +9259,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         st.memo = [one(0), one(last)];
     }
 
-    /// IL6 (§I.3.2): reads logical page `lp` apart into `carried`, one
-    /// page: a span that started without its first group's carried page
-    /// (level 0's walk could not see it). Counted.
+    /// Reads logical page `lp` apart into `carried`, one page: a span that
+    /// started without its first group's carried page (level 0's walk could
+    /// not see it). Counted.
     fn read_carried(&mut self, lp: u32) -> Result<()> {
         let t = lent(&self.table);
         let st = self
@@ -9403,13 +9288,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// IL6 (design 06 §I.3.2; L1, L2 a and c): with no cache, the loaded
-    /// ILV group's covered pages, lent where they lie: the read-ahead
-    /// buffer, or `carried` for a carried page the span did not hold (read
-    /// apart, [`Table2Iter::read_carried`]). Each is hashed against the
-    /// key page's `rhash[j]` before any byte of it is lent, unless it is
-    /// the group's first or last page and the memo holds it under the same
-    /// hash from the same buffer generation. A page that fails is
+    /// With no cache, the loaded ILV group's covered pages, lent where they
+    /// lie: the read-ahead buffer, or `carried` for a carried page the span
+    /// did not hold (read apart, [`Table2Iter::read_carried`]). Each is hashed
+    /// against the key page's `rhash[j]` before any byte of it is lent, unless
+    /// it is the group's first or last page and the memo holds it under the
+    /// same hash from the same buffer generation. A page that fails is
     /// `Corruption` (I8 when the memo holds it under another hash).
     fn ilv_direct(&mut self, g: &GroupLoc, meta: &FullMeta) -> Result<()> {
         let t = lent(&self.table);
@@ -9463,34 +9347,32 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// IL6: where logical page `lp` is with no cache ([`ilv_loc_of`]).
+    /// Where logical page `lp` is with no cache ([`ilv_loc_of`]).
     fn ilv_loc(&self, lp: u32) -> Option<IlvLoc> {
         let st = self.ilv.as_deref()?;
         ilv_loc_of(st.span_pages, st.carried_lp, st.moved, lp)
     }
 
-    /// IL6: the page at `loc` with no cache ([`ilv_loc_bytes`]).
+    /// The page at `loc` with no cache ([`ilv_loc_bytes`]).
     fn ilv_page(&self, loc: IlvLoc) -> Option<&PageBuf> {
         let st = self.ilv.as_deref()?;
         ilv_loc_bytes(self.span.as_deref(), &st.carried, loc)
     }
 
-    /// IL6 (IL4 review round 1, ruling 2: span lending; §I.4.3: compaction
-    /// inputs hold the span buffer and no copy of a group): with no cache,
-    /// loaded group `g` with a carried page (`base`) and own pages. The
-    /// group is in the buffer whole (key page and own pages), so its key
-    /// page moves into `carried` and the carried page takes its slot:
-    /// copied from the buffer; swapped in from `carried` when that holds it
-    /// already (IL5-IL8 review round 1, ruling 2: a group before read it
-    /// apart, so it is not read again); else read there (one page,
-    /// counted). The covered pages then lie contiguous right before the own
-    /// pages. The group leaves the buffer's span (on the side the walk moves
-    /// away from), so it is never loaded again from the changed slot; the
-    /// key page is found by [`moved_key_page`] (`cur_at` is
-    /// [`MOVED_KEY`]). Returns bit 0 when the carried page was read (it is
-    /// hashed whatever the memo holds). Bytes moved within the buffers keep
-    /// their generation: the memo, of this generation only, still decides
-    /// whether they are hashed again.
+    /// Span lending (compaction inputs hold the span buffer and no copy of a
+    /// group): with no cache, loaded group `g` with a carried page (`base`)
+    /// and own pages. The group is in the buffer whole (key page and own
+    /// pages), so its key page moves into `carried` and the carried page takes
+    /// its slot: copied from the buffer; swapped in from `carried` when that
+    /// holds it already (a group before read it apart, so it is not read
+    /// again); else read there (one page, counted). The covered pages then lie
+    /// contiguous right before the own pages. The group leaves the buffer's
+    /// span (on the side the walk moves away from), so it is never loaded
+    /// again from the changed slot; the key page is found by
+    /// [`moved_key_page`] (`cur_at` is [`MOVED_KEY`]). Returns bit 0 when the
+    /// carried page was read (it is hashed whatever the memo holds). Bytes
+    /// moved within the buffers keep their generation: the memo, of this
+    /// generation only, still decides whether they are hashed again.
     fn move_key_page(&mut self, g: &GroupLoc, base: u32) -> Result<u64> {
         let key_at = self.cur_at;
         let t = lent(&self.table);
@@ -9564,12 +9446,11 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(read)
     }
 
-    /// IL6/IL7 (design 06 §I.3.2): ILV group `g` through a cache. With its
-    /// key page cached, each covered page comes from the memo (L2 c) or the
-    /// cache (L2 b); when one is missing, a forward user scan loads the
-    /// group by `fill_ck`, and any other read loads it as a miss does. A
-    /// miss: the group from the read-ahead buffer (read first if it does
-    /// not hold it), its key page verified and admitted `Normal`
+    /// ILV group `g` through a cache. With its key page cached, each covered
+    /// page comes from the memo or the cache; when one is missing, a forward
+    /// user scan loads the group by `fill_ck`, and any other read loads it as
+    /// a miss does. A miss: the group from the read-ahead buffer (read first
+    /// if it does not hold it), its key page verified and admitted `Normal`
     /// ([`Table2Iter::fill`]), then its covered pages
     /// ([`Table2Iter::ilv_cached_span`]).
     fn load_cached_ilv(&mut self, g: &GroupLoc) -> Result<()> {
@@ -9599,10 +9480,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         self.ilv_cached_span(g)
     }
 
-    /// IL6 (§I.3.2): the cached key page's covered pages into `runs`, each
-    /// from the memo (its first and last pages, L2 c) or the cache (L2 b),
-    /// and a placeholder (the key page's frame) for each the cache lacks:
-    /// their mask. The memo is set when none is missing.
+    /// The cached key page's covered pages into `runs`, each from the memo
+    /// (its first and last pages) or the cache, and a placeholder (the key
+    /// page's frame) for each the cache lacks: their mask. The memo is set
+    /// when none is missing.
     fn ilv_gather(&mut self, g: &GroupLoc) -> Result<u64> {
         let t = lent(&self.table);
         let (k, id, gp) = (t.kernels, t.footer.object_id, t.footer.group_pages);
@@ -9647,15 +9528,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(missing)
     }
 
-    /// IL6 (§I.3.2; L1, L2 a and c): through a cache, once a miss loaded
-    /// group `g`'s key page from the read-ahead buffer, its covered pages
-    /// into `runs`: the memo's frame for its first or last page (no second
-    /// copy, no second admission); else the page from the buffer, or, for
-    /// a carried page the buffer does not hold, from the cache or read
-    /// apart (one page, counted); each page not from the memo or the cache
-    /// hashed against the key page's `rhash[j]` (L2 a) and copied once into
-    /// a frame. Once every page passed, the new frames are admitted `Low`
-    /// (§I.3.3).
+    /// Through a cache, once a miss loaded group `g`'s key page from the
+    /// read-ahead buffer, its covered pages into `runs`: the memo's frame for
+    /// its first or last page (no second copy, no second admission); else the
+    /// page from the buffer, or, for a carried page the buffer does not hold,
+    /// from the cache or read apart (one page, counted); each page not from
+    /// the memo or the cache hashed against the key page's `rhash[j]` and
+    /// copied once into a frame. Once every page passed, the new frames are
+    /// admitted `Low`.
     fn ilv_cached_span(&mut self, g: &GroupLoc) -> Result<()> {
         let t = lent(&self.table);
         let (k, id, gp) = (t.kernels, t.footer.object_id, t.footer.group_pages);
@@ -9746,7 +9626,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 let j = m.trailing_zeros() as usize;
                 m &= m - 1;
                 if let (Some(rp), Some(&(lp, _))) = (self.runs.get(j), want.get(j)) {
-                    // A value page of a group a scan loaded (§I.3.3).
+                    // A value page of a group a scan loaded.
                     admit(cache, id, lp, PageClass::Run, Arc::clone(rp), Priority::Low);
                 }
             }
@@ -9755,20 +9635,19 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// IL7 (design 06 §I.3.2 `fill_ck`): a forward user scan through a
-    /// cache loads group `g` (not in the read-ahead buffer), whose key page
-    /// the cache holds but not the covered pages `missing` (`runs` holds
-    /// the others, and placeholders for these). The entries the scan will
-    /// read here are known before any read: from the seek's entry (else
-    /// entry 0) on, at most the hinted scan's remaining count plus one (the
-    /// merge's peek); every one with no hint. When the cache holds every
-    /// page they need, nothing is read. Otherwise one forward read starts
-    /// at the first missing page they need and ends where a span read
-    /// would end ([`Table2Iter::read_span`]): the key page, a carried page
-    /// no needed entry touches and the pages of entries before the seek are
-    /// not read. Each missing page the read holds is hashed (L2 a), copied
-    /// into a frame and, once all passed, admitted `Low`; the others are
-    /// holes (L4), filled when an entry touches them
+    /// `fill_ck`: a forward user scan through a cache loads group `g` (not in
+    /// the read-ahead buffer), whose key page the cache holds but not the
+    /// covered pages `missing` (`runs` holds the others, and placeholders for
+    /// these). The entries the scan will read here are known before any read:
+    /// from the seek's entry (else entry 0) on, at most the hinted scan's
+    /// remaining count plus one (the merge's peek); every one with no hint.
+    /// When the cache holds every page they need, nothing is read. Otherwise
+    /// one forward read starts at the first missing page they need and ends
+    /// where a span read would end ([`Table2Iter::read_span`]): the key page,
+    /// a carried page no needed entry touches and the pages of entries before
+    /// the seek are not read. Each missing page the read holds is hashed,
+    /// copied into a frame and, once all passed, admitted `Low`; the others
+    /// are holes, filled when an entry touches them
     /// ([`Table2Iter::fill_holes`]).
     fn fill_ck(&mut self, g: &GroupLoc, missing: u64) -> Result<()> {
         count_scan(self.stats.as_deref(), self.input, ReadCounter::FillCk, 1);
@@ -9870,7 +9749,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                     let j = m.trailing_zeros() as usize;
                     m &= m - 1;
                     if let (Some(rp), Some(&(lp, _))) = (self.runs.get(j), want.get(j)) {
-                        // A value page of a group a scan loaded (§I.3.3).
+                        // A value page of a group a scan loaded.
                         admit(cache, id, lp, PageClass::Run, Arc::clone(rp), Priority::Low);
                     }
                 }
@@ -9883,10 +9762,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// IL7 (design 06 §I.3.2 `fill_holes`, L4): before entry `i` of the
-    /// loaded group (`meta`) is lent, each hole its value touches is taken
-    /// from the cache, or read on its own (one page), hashed against the key
-    /// page's `rhash[j]` (L2 a) and admitted `Low`; then its bit is cleared.
+    /// `fill_holes`: before entry `i` of the loaded group (`meta`) is lent,
+    /// each hole its value touches is taken from the cache, or read on its own
+    /// (one page), hashed against the key page's `rhash[j]` and admitted
+    /// `Low`; then its bit is cleared.
     fn fill_holes(&mut self, meta: &FullMeta, i: usize) -> Result<()> {
         let t = lent(&self.table);
         let (k, id, gp) = (t.kernels, t.footer.object_id, t.footer.group_pages);
@@ -9933,7 +9812,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                         ReadCounter::HolesFilled,
                         1,
                     );
-                    // A hole filled on demand (§I.3.3).
+                    // A hole filled on demand.
                     admit(
                         cache,
                         id,
@@ -9956,10 +9835,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// IL7 (ruling 6): a `prev` on a group `fill_ck` loaded with holes
-    /// reloads it as a reverse miss (the normal reverse path, which leaves
-    /// no hole), keeping the position. Out of line (IL5-IL8 review round 1,
-    /// ruling 3 b): `prev` reaches it only on such a group.
+    /// A `prev` on a group `fill_ck` loaded with holes reloads it as a reverse
+    /// miss (the normal reverse path, which leaves no hole), keeping the
+    /// position. Out of line: `prev` reaches it only on such a group.
     #[cold]
     #[inline(never)]
     fn reload_holes_back(&mut self) -> Result<()> {
@@ -9976,13 +9854,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// IL4 (design 06 §I.3.2, §I.5.1): I6 and I7 as a forward walk loads
-    /// group `ord` (`in_seq`: right after the group before it). A range
-    /// that continues a page (`head > 0`) starts exactly where the range
-    /// before ended, mid-page (I6); a range that starts fresh leaves the
-    /// page the range before ended in zero past its end (I7). Checked
-    /// where the walk knows the range before: from the table's first key
-    /// page on, in sequence.
+    /// I6 and I7 as a forward walk loads group `ord` (`in_seq`: right after
+    /// the group before it). A range that continues a page (`head > 0`) starts
+    /// exactly where the range before ended, mid-page (I6); a range that
+    /// starts fresh leaves the page the range before ended in zero past its
+    /// end (I7). Checked where the walk knows the range before: from the
+    /// table's first key page on, in sequence.
     fn ilv_walk_step(&mut self, ord: u32, in_seq: bool, meta: &FullMeta) -> Result<()> {
         if !in_seq
             || self
@@ -10060,8 +9937,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// IL4 (I7): at the end of a forward walk, the stream's last page is
-    /// zero past the last range's end.
+    /// I7: at the end of a forward walk, the stream's last page is zero past
+    /// the last range's end.
     fn ilv_walk_end(&mut self) -> Result<()> {
         if let Some(Some(e)) = self.ilv_walk.take()
             && e.off < PAGE_SIZE
@@ -10075,7 +9952,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    // ─────────────────────────── reverse (slice 048b, R4) ───────────────────────────
+    // ─────────────────────────── reverse ───────────────────────────
     //
     // The position is the forward one read the other way: the loaded group
     // (`next_ord - 1`) and `pos`, the index of the entry after the one
@@ -10084,7 +9961,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     // at `pos == 0`, steps to the group before (`back`), checking the pair
     // across the boundary with the forward step's rules, mirrored.
 
-    /// Slice 048b: the previous entry, or `None` before the first.
+    /// The previous entry, or `None` before the first.
     pub fn prev(&mut self) -> Result<Option<EntryRef<'_>>> {
         self.lent = None;
         let mut meta = loop {
@@ -10098,9 +9975,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 return Ok(None);
             }
         };
-        // IL7 (ruling 6): a group `fill_ck` left holes in is loaded again
-        // as a reverse miss before `prev` lends from it. Not at a group
-        // boundary (IL5-IL8 review round 1, ruling 3 b): a `prev` right
+        // A group `fill_ck` left holes in is loaded again as a reverse miss
+        // before `prev` lends from it. Not at a group boundary: a `prev` right
         // after a forward `fill_ck` load lends from that same group with no
         // `back`, so the test stays here, on the boxed state a runs table
         // lacks, with the reload out of line.
@@ -10117,30 +9993,30 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         self.entry_at(meta, self.pos)
     }
 
-    /// Slice 048b: positions after the last entry whose user key is
-    /// `<= key`, so that [`Table2Iter::prev`] returns it. Reads the group
-    /// holding that entry, and the groups after it only while the key's
-    /// versions continue into them (`CONT_NEXT`).
+    /// Positions after the last entry whose user key is `<= key`, so that
+    /// [`Table2Iter::prev`] returns it. Reads the group holding that entry,
+    /// and the groups after it only while the key's versions continue into
+    /// them (`CONT_NEXT`).
     pub fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
         self.seek_back(Some(key), true)
     }
 
-    /// Slice 048b: positions after the table's last entry.
+    /// Positions after the table's last entry.
     pub fn seek_to_last(&mut self) -> Result<()> {
         self.seek_back(None, true)
     }
 
-    /// Slice 048b: positions after the last entry whose user key is
-    /// `< key` (a merge's direction switch: every version of `key` is
-    /// passed). Reads the group where `key` would start, and none after.
+    /// Positions after the last entry whose user key is `< key` (a merge's
+    /// direction switch: every version of `key` is passed). Reads the group
+    /// where `key` would start, and none after.
     pub(crate) fn seek_before(&mut self, key: &[u8]) -> Result<()> {
         self.seek_back(Some(key), false)
     }
 
-    /// Slice 048b: positions after the table's last entry without
-    /// restarting the read size: a level's reverse walk entering the table
-    /// before the one it finished, whose read-ahead state it was handed
-    /// (R2, "as forward": [`Table2Iter::with_read_ahead`]).
+    /// Positions after the table's last entry without restarting the read
+    /// size: a level's reverse walk entering the table before the one it
+    /// finished, whose read-ahead state it was handed (as forward:
+    /// [`Table2Iter::with_read_ahead`]).
     pub(crate) fn seek_end(&mut self) -> Result<()> {
         self.rev = true;
         self.meta = None;
@@ -10155,8 +10031,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// Slice 048b (R5, ruling R6): a direction switch restarts the read
-    /// size at one group (or a hinted scan's hint).
+    /// A direction switch restarts the read size at one group (or a hinted
+    /// scan's hint).
     pub(crate) fn restart_read_ahead(&mut self) {
         self.ra_groups = self.initial_groups();
     }
@@ -10210,7 +10086,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// as forward), and so on until they end. An error ends the iteration
     /// with no group loaded, as [`Table2Iter::load_back`] and
     /// [`Table2Iter::back`] do: no later `prev` returns an entry of the
-    /// group held before the error (review ruling 3).
+    /// group held before the error.
     fn settle_back(&mut self, key: &[u8], incl: bool) -> Result<()> {
         let r = self.settle_back_inner(key, incl);
         if r.is_err() {
@@ -10251,8 +10127,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// Loads group `ord` for a reverse walk, with `pos` past its last
     /// entry. `cont_prev`: the `CONT_PREV` of the group after it, which
     /// the walk just left, and which this group's `CONT_NEXT` must equal
-    /// (D04 §1.8, the forward step's rule mirrored). An error ends the
-    /// iteration.
+    /// (the forward step's rule mirrored). An error ends the iteration.
     fn load_back(&mut self, ord: u32, cont_prev: Option<bool>) -> Result<()> {
         let r = self.load_back_inner(ord, cont_prev);
         if r.is_err() {
@@ -10264,7 +10139,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     fn load_back_inner(&mut self, ord: u32, cont_prev: Option<bool>) -> Result<()> {
         let k = lent(&self.table).kernels;
-        // IL4: a walk that goes back no longer knows the range before.
+        // A walk that goes back no longer knows the range before.
         self.ilv_walk = None;
         self.ilv_walk_ord = None;
         let (g, meta) = self.load_group(ord)?;
@@ -10400,10 +10275,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// `n` at most `ra_groups` when adaptive (which then doubles, up to
     /// [`READAHEAD_PAGES`]), and the groups below `ord` only while the read
     /// stays within `max_pages` (group `ord` itself is read whole). The
-    /// mirror of [`Table2Iter::read_span`] (slice 041; R4), so reverse
-    /// reads go at descending offsets. A reverse reader has no limit hint:
-    /// `limit` sizes forward scans only. On a shell the read stays within
-    /// the held index page's groups.
+    /// mirror of [`Table2Iter::read_span`], so reverse reads go at descending
+    /// offsets. A reverse reader has no limit hint: `limit` sizes forward
+    /// scans only. On a shell the read stays within the held index page's
+    /// groups.
     fn read_span_rev(&mut self, ord: u32) -> Result<()> {
         let g = self.loc(ord)?;
         let first_ord = self.shell.as_ref().map_or(0, |c| c.base);
@@ -10414,9 +10289,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         };
         let end = u64::from(g.page) + 1 + u64::from(g.run);
         let ilv = lent(&self.table).is_ilv();
-        // IL6 (design 06 §I.3.2): on an ILV table a span starts at its first
-        // group's carried page (level 0's walk), which counts toward the
-        // read's pages.
+        // On an ILV table a span starts at its first group's carried page
+        // (level 0's walk), which counts toward the read's pages.
         let carried_of = |it: &Self, o: u32, page: u32| {
             u64::from(if ilv {
                 it.walk_carried(o).filter(|&c| c < page).unwrap_or(page)
@@ -10439,10 +10313,9 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             o -= 1;
             count += 1;
         }
-        // IL5-IL8 review round 1 (ruling 1): the lowest group's carried
-        // page counts toward the cap too. A span that passes it only
-        // through that page starts at the lowest group's key page; the
-        // carried page is fetched apart by the group's load.
+        // The lowest group's carried page counts toward the cap too. A span
+        // that passes it only through that page starts at the lowest group's
+        // key page; the carried page is fetched apart by the group's load.
         let lowest = carried_of(self, o, u32::try_from(start).unwrap_or(u32::MAX)).min(start);
         let start = if end.saturating_sub(lowest) > self.max_pages {
             start
@@ -10474,13 +10347,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         Ok(())
     }
 
-    /// Slice 048b on a shell: a reverse seek. The descent by user key
-    /// (as forward) lands on the first level 0 entry whose separator's
-    /// key is `>= key`, which [`Table2Iter::seek_back`]'s rule then uses;
-    /// the table's end descends by the root's last separator, in key and
-    /// seq, to the last group. `seek`: a seek (the read size starts again
-    /// outside the span), not a level's entry into the table
-    /// ([`Table2Iter::seek_end`]).
+    /// A reverse seek on a shell. The descent by user key (as forward) lands
+    /// on the first level 0 entry whose separator's key is `>= key`, which
+    /// [`Table2Iter::seek_back`]'s rule then uses; the table's end descends by
+    /// the root's last separator, in key and seq, to the last group. `seek`: a
+    /// seek (the read size starts again outside the span), not a level's entry
+    /// into the table ([`Table2Iter::seek_end`]).
     fn shell_seek_back(&mut self, key: Option<&[u8]>, incl: bool, seek: bool) -> Result<()> {
         let t = lent(&self.table);
         let Some(sh) = t.shell() else {
@@ -10502,7 +10374,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let last = match key {
             Some(_) => None,
             None => {
-                // Slice 049a: an entry-free table ends where it starts.
+                // An entry-free table ends where it starts.
                 let Some(root) = sh.root.as_ref() else {
                     c.finish();
                     self.next_ord = 0;
@@ -10573,7 +10445,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// Slice 048b (B4 mirrored): on a shell whose held index page's first
+    /// The next-page step mirrored: on a shell whose held index page's first
     /// group the reverse walk left, holds the index page before it: the
     /// logical page before, read through the cache and verified at level
     /// 0. The held page's first entry must follow the one before's last
@@ -10602,12 +10474,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let no = no
             .checked_sub(1)
             .ok_or_else(|| corrupt("index level 0 before page 0"))?;
-        // B4 mirrored, checked before anything read here is admitted (as
-        // `shell_advance` does forward, slice 050's `Fresh` contract): the
-        // held page's first entry follows the one before's last by
-        // `order_across`, with `CONT_PREV` here equal to its `CONT_NEXT`,
-        // and the one before ends where the held page's `aux` starts. A
-        // page that fails is dropped here and recycled by `discard`.
+        // Checked before anything read here is admitted (as `shell_advance`
+        // does forward, the `Fresh` contract): the held page's first entry
+        // follows the one before's last by `order_across`, with `CONT_PREV`
+        // here equal to its `CONT_NEXT`, and the one before ends where the
+        // held page's `aux` starts. A page that fails is dropped here and
+        // recycled by `discard`.
         let check = |before: Arc<CachedPage>| -> Result<Arc<CachedPage>> {
             let v = page
                 .view(k)
@@ -10683,8 +10555,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             };
             let v = KeyPageView::attach_full(page, t.kernels, &meta);
             v.entry_into(i, &mut self.entry);
-            // Slice CD (C10): a packed value's dictionary slot, read from
-            // the trailer only for a packed kind.
+            // A packed value's dictionary slot, read from the trailer only for
+            // a packed kind.
             dict = if is_packed(self.entry.kind) {
                 v.dict()
             } else {
@@ -10697,7 +10569,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 ValueLoc::Inline { start, end } => {
                     Src::Span(self.cur_at + start, self.cur_at + end)
                 }
-                // IL6: an ILV value, lent from where its covered pages lie.
+                // An ILV value, lent from where its covered pages lie.
                 ValueLoc::Run { start, end } if t.is_ilv() => {
                     self.ilv_value(&meta, i, start, end)?
                 }
@@ -10727,7 +10599,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                         Src::Owned
                     }
                 }
-                // Slice MEM-2: a compaction takes the reference
+                // A compaction takes the reference
                 // ([`Table2Iter::large_input`]).
                 ValueLoc::Large(_) if self.input => Src::Empty,
                 ValueLoc::Large(r) => {
@@ -10782,9 +10654,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         })
     }
 
-    /// Slice MEM-2: the large value of the entry a compaction input last
-    /// yielded (with an empty `value`), where the table holds it; `None`
-    /// for any other entry.
+    /// The large value of the entry a compaction input last yielded (with an
+    /// empty `value`), where the table holds it; `None` for any other entry.
     pub(crate) fn large_input(&self) -> Result<Option<LargeInput>> {
         match &self.entry.value {
             ValueLoc::Large(r) if self.input => lent(&self.table).large_input(r).map(Some),
@@ -10792,32 +10663,29 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         }
     }
 
-    /// Slice OPT1 (speed item 1): the stored bytes of the packed entry
-    /// last yielded, lent again from where they lie (the span buffer, a
-    /// cached page, the carried page or the stitch buffer), while the
-    /// iterator has not moved since: `None` once it has (any step, or
-    /// [`Table2Iter::unlend`]), or for an entry that is not packed.
+    /// The stored bytes of the packed entry last yielded, lent again from
+    /// where they lie (the span buffer, a cached page, the carried page or the
+    /// stitch buffer), while the iterator has not moved since: `None` once it
+    /// has (any step, or [`Table2Iter::unlend`]), or for an entry that is not
+    /// packed.
     #[inline]
     pub(crate) fn lent_value(&self) -> Option<&[u8]> {
         self.src_bytes(self.lent?).ok()
     }
 
-    /// Slice OPT1 (speed item 1): forgets the lent entry
-    /// ([`Table2Iter::lent_value`]); an owner calls it before any call
-    /// that may move the iterator's buffers other than a step.
+    /// Forgets the lent entry ([`Table2Iter::lent_value`]); an owner calls it
+    /// before any call that may move the iterator's buffers other than a step.
     #[inline]
     pub(crate) fn unlend(&mut self) {
         self.lent = None;
     }
 
-    /// IL6/IL7 (design 06 §I.3.2): where ILV value `start..end` of entry
-    /// `i` of the loaded group (`meta`) is lent from: the holes it touches
-    /// filled first (L4; an error ends the iteration), then the view
-    /// attached again and the value found where its covered pages lie (all
-    /// verified when the group loaded), stitched only when they are not
-    /// contiguous in one buffer ([`ilv_src`]). Out of line (IL5-IL8 review
-    /// round 1, ruling 3 a and c): a runs table's per-entry path tests
-    /// none of it.
+    /// Where ILV value `start..end` of entry `i` of the loaded group (`meta`)
+    /// is lent from: the holes it touches filled first (L4; an error ends the
+    /// iteration), then the view attached again and the value found where its
+    /// covered pages lie (all verified when the group loaded), stitched only
+    /// when they are not contiguous in one buffer ([`ilv_src`]). Out of line:
+    /// a runs table's per-entry path tests none of it.
     #[inline(never)]
     fn ilv_value(&mut self, meta: &FullMeta, i: usize, start: u32, end: u32) -> Result<Src> {
         if self.ilv.as_deref().is_some_and(|st| st.holes != 0)
@@ -10860,8 +10728,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         self.lent = None;
         let k = lent(&self.table).kernels;
         if lent(&self.table).is_shell() && self.shell.is_none() {
-            // Slice 050: a shell's scan starts with a descent to its first
-            // key page.
+            // A shell's scan starts with a descent to its first key page.
             self.shell_seek(&[])?;
         }
         // A loaded group with an entry left, loading the next group when
@@ -10889,16 +10756,16 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     }
 }
 
-// ───────────────────────────── salvage (slice 059c) ─────────────────────────────
+// ───────────────────────────── salvage ─────────────────────────────
 
-/// Slice FMT-A (repair): `UnsupportedVersion` naming `path` if a newer build
-/// wrote the footer, a key page or an index page of the table file `file`.
-/// Reads every page once, [`NEWER_SCAN_PAGES`] at a time, so that a repair
-/// decides before it salvages or moves anything; a page is hashed only when
-/// its trailer names itself, and judged only when it verifies. `listed` is
-/// the identity the manifest records, if it lists the table; the one the
-/// last page names itself is tried too, so a table with neither has no page
-/// that verifies. What does not read is left to the salvage.
+/// Repair: `UnsupportedVersion` naming `path` if a newer build wrote the
+/// footer, a key page or an index page of the table file `file`. Reads every
+/// page once, [`NEWER_SCAN_PAGES`] at a time, so that a repair decides before
+/// it salvages or moves anything; a page is hashed only when its trailer names
+/// itself, and judged only when it verifies. `listed` is the identity the
+/// manifest records, if it lists the table; the one the last page names itself
+/// is tried too, so a table with neither has no page that verifies. What does
+/// not read is left to the salvage.
 pub(crate) fn refuse_newer_table(
     file: &dyn ReadableFile,
     path: &Path,
@@ -10945,8 +10812,8 @@ pub(crate) fn refuse_newer_table(
 /// Pages [`refuse_newer_table`] reads at once.
 const NEWER_SCAN_PAGES: u32 = 64;
 
-/// Slice FMT-A: `UnsupportedVersion` if `b` verifies as page `no` of object
-/// `id` and is a newer build's footer, key page or index page.
+/// `UnsupportedVersion` if `b` verifies as page `no` of object `id` and is a
+/// newer build's footer, key page or index page.
 fn newer_page_of(b: &PageBuf, no: u32, id: &ObjectIdentity, k: &Kernels) -> Result<()> {
     let t = b[T_PAGE_TYPE];
     if le64(b, T_OBJECT_ID) != id.object_id {
@@ -10965,9 +10832,9 @@ fn newer_page_of(b: &PageBuf, no: u32, id: &ObjectIdentity, k: &Kernels) -> Resu
     Ok(())
 }
 
-/// Slice 059c (repair): the identity footer page `b` names in its own
-/// bytes (store uuid, shard, object id, nonce), unverified. A manifest-lost
-/// repair seals-checks the footer under it ([`parse_footer`]).
+/// Repair: the identity footer page `b` names in its own bytes (store uuid,
+/// shard, object id, nonce), unverified. A manifest-lost repair seals-checks
+/// the footer under it ([`parse_footer`]).
 pub(crate) fn footer_identity(b: &PageBuf) -> ObjectIdentity {
     let mut store_uuid = [0u8; 16];
     store_uuid.copy_from_slice(&b[F_UUID..F_UUID + 16]);
@@ -10979,10 +10846,9 @@ pub(crate) fn footer_identity(b: &PageBuf) -> ObjectIdentity {
     }
 }
 
-/// Slice 059c: whether `b` is a sealed page of type `page_type`, page
-/// `page_no` of the object `(object_id, seed)`: the trailer rule every
-/// sealed page passes (checksum, object id, page number, type, zero codec
-/// and reserved bytes).
+/// Whether `b` is a sealed page of type `page_type`, page `page_no` of the
+/// object `(object_id, seed)`: the trailer rule every sealed page passes
+/// (checksum, object id, page number, type, zero codec and reserved bytes).
 pub(crate) fn sealed_as(
     b: &PageBuf,
     seed: u64,
@@ -10994,8 +10860,8 @@ pub(crate) fn sealed_as(
     check_trailer(b, seed, object_id, page_no, page_type, "page", k).is_ok()
 }
 
-/// Slice 059c: the page type of `b` if it is a sealed page `page_no` of the
-/// object `(object_id, seed)`, whatever its type.
+/// The page type of `b` if it is a sealed page `page_no` of the object
+/// `(object_id, seed)`, whatever its type.
 pub(crate) fn sealed_type(
     b: &PageBuf,
     seed: u64,
@@ -11007,9 +10873,9 @@ pub(crate) fn sealed_type(
     sealed_as(b, seed, object_id, page_no, t, k).then_some(t)
 }
 
-/// Slice 059c: one range tombstone a repair salvaged: `[start, end)`
-/// (`None`: unbounded) and the newest sequence of its fragment, the only
-/// one a repair needs (every version below it in the range is deleted).
+/// One range tombstone a repair salvaged: `[start, end)` (`None`: unbounded)
+/// and the newest sequence of its fragment, the only one a repair needs (every
+/// version below it in the range is deleted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SalvagedFrag {
     pub start: Vec<u8>,
@@ -11017,13 +10883,13 @@ pub(crate) struct SalvagedFrag {
     pub seq: Seq,
 }
 
-/// Slice 059c: the range-tombstone section `pages` (logical pages
-/// `first..`) of the table with footer `f` (its `rd` set), salvaged.
-/// Returns the fragments and whether the section was read whole: when
-/// every page verifies and the section decodes under every rule of the
-/// read path ([`decode_section`]), all of them and `true`; otherwise the
-/// records of the pages before the first page that does not verify, as far
-/// as they decode ([`salvage_section_prefix`]), and `false`.
+/// The range-tombstone section `pages` (logical pages `first..`) of the table
+/// with footer `f` (its `rd` set), salvaged. Returns the fragments and whether
+/// the section was read whole: when every page verifies and the section
+/// decodes under every rule of the read path ([`decode_section`]), all of them
+/// and `true`; otherwise the records of the pages before the first page that
+/// does not verify, as far as they decode ([`salvage_section_prefix`]), and
+/// `false`.
 pub(crate) fn salvage_section(
     f: &Footer,
     pages: &[PageBuf],
@@ -11047,13 +10913,13 @@ pub(crate) fn salvage_section(
     (frags, false)
 }
 
-/// Slice 059c: the records of a range-tombstone section read up to its
-/// first page that does not verify as a section page (type 9, page
-/// `first + i` of `(object_id, seed)`), each page's stream bytes being its
-/// first `used` bytes (at most 4,064), and decoded up to the first record
-/// that does not decode whole (a record a lost page cut is dropped).
-/// Returns them, and whether every page verified and the stream ended on a
-/// record boundary. Every read is bounds-checked: no panic on any bytes.
+/// The records of a range-tombstone section read up to its first page that
+/// does not verify as a section page (type 9, page `first + i` of `(object_id,
+/// seed)`), each page's stream bytes being its first `used` bytes (at most
+/// 4,064), and decoded up to the first record that does not decode whole (a
+/// record a lost page cut is dropped). Returns them, and whether every page
+/// verified and the stream ended on a record boundary. Every read is
+/// bounds-checked: no panic on any bytes.
 pub(crate) fn salvage_section_prefix(
     pages: &[PageBuf],
     first: u32,
@@ -11134,13 +11000,13 @@ pub(crate) fn salvage_section_prefix(
     (out, whole)
 }
 
-// ───────────────────────────── verify (slice 059) ─────────────────────────────
+// ───────────────────────────── verify ─────────────────────────────
 
-/// Slice 059: the most pages [`verify_table`] reads at once from the group
-/// and large regions and the filter (1 MiB: `verify::SCRATCH_BYTES`).
+/// The most pages [`verify_table`] reads at once from the group and large
+/// regions and the filter (1 MiB: `verify::SCRATCH_BYTES`).
 pub(crate) const VERIFY_CHUNK_PAGES: u32 = 256;
 
-/// Slice 059: where [`verify_table`] reports.
+/// Where [`verify_table`] reports.
 pub(crate) trait VerifySink {
     /// One problem, `offset` bytes into the table when there is one.
     fn problem(&mut self, kind: crate::verify::ProblemKind, offset: Option<u64>, detail: String);
@@ -11151,8 +11017,7 @@ pub(crate) trait VerifySink {
     /// structures decoded from them): the caller charges them, until the
     /// next call or the table's end.
     fn charge_meta(&mut self, bytes: u64);
-    /// IL9 (design 06 §I.5.1 item 7): one problem of an ILV table, with
-    /// the first rule that failed and where.
+    /// One problem of an ILV table, with the first rule that failed and where.
     fn ruled(
         &mut self,
         kind: crate::verify::ProblemKind,
@@ -11160,19 +11025,18 @@ pub(crate) trait VerifySink {
         detail: String,
         rule: crate::verify::RuleFault,
     );
-    /// Slice CC (C6): from now on, the table's codec checks hold `bytes`
-    /// (its dictionaries and the stored bytes of one packed value) beside
-    /// the scratch and `charge_meta`'s bytes.
+    /// From now on, the table's codec checks hold `bytes` (its dictionaries
+    /// and the stored bytes of one packed value) beside the scratch and
+    /// `charge_meta`'s bytes.
     fn charge_codec(&mut self, bytes: u64);
-    /// Slice CC (C6, C7): the decoder pool every packed value decodes
-    /// through.
+    /// The decoder pool every packed value decodes through.
     fn pool(&self) -> &crate::compress::DecoderPool;
-    /// Slice OPT1 (ruling 1): the open options' `min_value_bytes`, the
-    /// floor [`EntryCounts::raw_fallback_values`] is counted against.
+    /// The open options' `min_value_bytes`, the floor
+    /// [`EntryCounts::raw_fallback_values`] is counted against.
     fn min_value_bytes(&self) -> usize;
 }
 
-/// Slice 059: what [`verify_table`] learned from the table's own bytes.
+/// What [`verify_table`] learned from the table's own bytes.
 #[derive(Debug, Default)]
 pub(crate) struct TableFacts {
     /// Distinct pages read and checked.
@@ -11182,26 +11046,25 @@ pub(crate) struct TableFacts {
     /// The range-tombstone list, when the footer has a section and it
     /// decoded.
     pub frags: Option<Arc<FragList>>,
-    /// IL9 (design 06 §I.5.1 item 7), on an ILV table: value pages covered
-    /// by two key pages or more, and the zero bytes after the last range's
-    /// end in every value page no later range continues.
+    /// On an ILV table: value pages covered by two key pages or more, and the
+    /// zero bytes after the last range's end in every value page no later
+    /// range continues.
     pub shared_pages: u64,
     pub padded_bytes: u64,
-    /// Slice CC (C6): the packed values (kinds 2 and 5) that decoded.
+    /// The packed values (kinds 2 and 5) that decoded.
     pub packed_values: u64,
-    /// Slice OPT1 (§I.6, ruling 1): the entries of the key pages that
-    /// verified, by kind.
+    /// The entries of the key pages that verified, by kind.
     pub entry_counts: EntryCounts,
 }
 
-/// IL9 (design 06 §I.5.1 item 3): counts one value page `Db::verify`
-/// hashed on this thread ([`ilv_value_hashes`]).
+/// Counts one value page `Db::verify` hashed on this thread
+/// ([`ilv_value_hashes`]).
 #[inline]
 fn count_value_hash() {
     ILV_VALUE_HASHES.with(|c| c.set(c.get() + 1));
 }
 
-/// IL9: a [`crate::verify::RuleFault`] with no key page, page or count.
+/// A [`crate::verify::RuleFault`] with no key page, page or count.
 fn fault(rule: crate::verify::Rule) -> crate::verify::RuleFault {
     crate::verify::RuleFault {
         rule,
@@ -11213,11 +11076,10 @@ fn fault(rule: crate::verify::Rule) -> crate::verify::RuleFault {
     }
 }
 
-/// IL9 (design 06 §I.2.5, P1-P5): the rule a footer that `parse_footer`
-/// refused breaks, from the parser's typed tag ([`FooterFault`]): a
-/// P-rule only when the footer claims to be an ILV table's (`ILV_TABLE` or
-/// a non-zero `ilv_map_pages`), `None` on a runs table's footer; an
-/// F-rule (slice CC, design 06 §3.3) on every table.
+/// The rule a footer that `parse_footer` refused breaks, from the parser's
+/// typed tag ([`FooterFault`]): a P-rule only when the footer claims to be an
+/// ILV table's (`ILV_TABLE` or a non-zero `ilv_map_pages`), `None` on a runs
+/// table's footer; an F-rule on every table.
 fn footer_rule(fp: &PageBuf, rule: crate::verify::Rule) -> Option<crate::verify::Rule> {
     use crate::verify::Rule;
     let p_rule = matches!(rule, Rule::P1 | Rule::P2 | Rule::P3 | Rule::P4 | Rule::P5);
@@ -11227,11 +11089,9 @@ fn footer_rule(fp: &PageBuf, rule: crate::verify::Rule) -> Option<crate::verify:
     Some(rule)
 }
 
-/// IL9 (design 06 §I.2.3, I1-I4): the rule a key page the page parser
-/// refused breaks, from the parser's typed tag
-/// ([`crate::page::take_page_rule`]): I1 and the F-rules on every table,
-/// I2-I4 on an ILV table only; `None` for the rules every key page has
-/// (D04 §1.8).
+/// The rule a key page the page parser refused breaks, from the parser's typed
+/// tag ([`crate::page::take_page_rule`]): I1 and the F-rules on every table,
+/// I2-I4 on an ILV table only; `None` for the rules every key page has.
 fn key_page_rule(
     tag: Option<(crate::verify::Rule, u32)>,
     ilv: bool,
@@ -11348,8 +11208,8 @@ impl crate::page::LargePages for LargeSrc<'_, '_> {
 /// was reported.
 struct Stop;
 
-/// Slice FMT-A: reports page `no` of a table a newer build wrote, once, and
-/// ends the table's walk: its other rules are not this build's to check.
+/// Reports page `no` of a table a newer build wrote, once, and ends the
+/// table's walk: its other rules are not this build's to check.
 fn newer_page_stop(sink: &mut dyn VerifySink, e: Error, object_id: u64, no: u32) -> Stop {
     let e = e.in_file(|| PathBuf::from(format!("{object_id:016x}.gtb")));
     sink.problem(
@@ -11360,21 +11220,21 @@ fn newer_page_stop(sink: &mut dyn VerifySink, e: Error, object_id: u64, no: u32)
     Stop
 }
 
-/// Slice 059 (`Db::verify`): checks every byte of table `file` (`pages`
-/// pages, its length checked by the caller) under the manifest's
-/// `identity`, reporting each problem to `sink` and going on past it where
-/// the format lets it. Reads through `scratch` (taken and given back), at
-/// most [`VERIFY_CHUNK_PAGES`] pages at a time, but for the section and
-/// index, read whole. Every check is the open or read path's own.
+/// `Db::verify`: checks every byte of table `file` (`pages` pages, its length
+/// checked by the caller) under the manifest's `identity`, reporting each
+/// problem to `sink` and going on past it where the format lets it. Reads
+/// through `scratch` (taken and given back), at most [`VERIFY_CHUNK_PAGES`]
+/// pages at a time, but for the section and index, read whole. Every check is
+/// the open or read path's own.
 ///
-/// What the section and index cost is told to [`VerifySink::charge_meta`]
-/// (review 1, M2): before they are read, their pages plus the decoded
-/// bytes the footer implies ([`Table2::implied_bytes`] less the pages it
-/// counts, as `Table2::open` charges before its second read: index level
-/// 0's columns and the range-tombstone list's); once index level 0 and the
-/// list are built, before any later read, the pages plus their exact bytes
-/// ([`Level0::memory_bytes`], [`FragList::memory_bytes`]); and after the
-/// pages are let go, those bytes alone. The checks:
+/// What the section and index cost is told to [`VerifySink::charge_meta`]:
+/// before they are read, their pages plus the decoded bytes the footer implies
+/// ([`Table2::implied_bytes`] less the pages it counts, as `Table2::open`
+/// charges before its second read: index level 0's columns and the
+/// range-tombstone list's); once index level 0 and the list are built, before
+/// any later read, the pages plus their exact bytes ([`Level0::memory_bytes`],
+/// [`FragList::memory_bytes`]); and after the pages are let go, those bytes
+/// alone. The checks:
 ///
 /// - **Footer:** `parse_footer` under `identity`; a footer that verifies
 ///   only under the identity its own bytes name is `Mismatch`.
@@ -11477,15 +11337,14 @@ fn verify_inner(
             ));
         }
         Err(e) => {
-            // Slice CC (IL9+IL10 minor 4): the rule comes from the parser's
-            // typed tag, never from the text.
+            // The rule comes from the parser's typed tag, never from the text.
             let why = if vplanted(V::RewordsParserFaults) {
                 "reworded".to_string()
             } else {
                 e.error.to_string()
             };
-            // IL9 (§I.2.5): an ILV footer's failure names its P-rule; an
-            // F-rule (slice CC) is named on every table.
+            // An ILV footer's failure names its P-rule; an F-rule is named on
+            // every table.
             match footer_rule(&fp, e.rule) {
                 Some(rule) => sink.ruled(
                     P::Structure,
@@ -11502,8 +11361,8 @@ fn verify_inner(
         }
     };
     facts.footer = Some(f.clone());
-    // IL9 (design 06 §I.5.1): an ILV table is checked as one, by the
-    // footer's `ILV_TABLE` (I1), never read as a runs table.
+    // An ILV table is checked as one, by the footer's `ILV_TABLE` (I1), never
+    // read as a runs table.
     let ilv = f.ilv_map_pages > 0;
     let cutoffs = match Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max)) {
         Ok(c) => c,
@@ -11522,13 +11381,13 @@ fn verify_inner(
         cutoffs,
         group_pages: f.group_pages,
         large_pages: f.large_pages,
-        // IL9 (I1): from the footer.
+        // I1: from the footer.
         ilv,
-        // Slice CB: from the footer (F1, F4).
+        // From the footer (F1, F4).
         codec: f.codec.context(),
     };
-    // Slice CC (C6): a codec table's dictionaries, each slot checked (F14)
-    // before any value is decoded with it.
+    // A codec table's dictionaries, each slot checked (F14) before any value
+    // is decoded with it.
     let mut codec = CodecCheck::load(&f, rd, k, sink)?;
 
     // The filter, page by page.
@@ -11563,9 +11422,9 @@ fn verify_inner(
     let mut level0: Option<Level0> = None;
     // The bytes of index level 0 and the range-tombstone list, once built.
     let mut decoded = 0u64;
-    // IL9: the get map (`[map_first, index_first)`, inside the read below)
-    // and, when it passed M1-M6 against a verified level 0, the copy the
-    // walk keeps for M7.
+    // The get map (`[map_first, index_first)`, inside the read below) and,
+    // when it passed M1-M6 against a verified level 0, the copy the walk keeps
+    // for M7.
     let map_first = f.index_first.saturating_sub(f.ilv_map_pages);
     let mut walk = IlvWalk {
         on: ilv,
@@ -11598,7 +11457,7 @@ fn verify_inner(
         let (mut rd_bad, mut index_bad) = (false, false);
         for (i, b) in mp.iter().enumerate() {
             let no = rd_first + i as u32;
-            // IL9: the get map's pages are checked by M1-M7 below.
+            // The get map's pages are checked by M1-M7 below.
             if ilv && (map_first..f.index_first).contains(&no) {
                 if let Some(w) = rd.seen.get_mut((no / 64) as usize) {
                     *w |= 1 << (no % 64);
@@ -11659,8 +11518,8 @@ fn verify_inner(
                     } else {
                         e.to_string()
                     };
-                    // Slice CC (minor 5): `FLAG_ILV` on an index page is
-                    // I1, with the page (and an index page's codec F1).
+                    // `FLAG_ILV` on an index page is I1, with the page (and an
+                    // index page's codec F1).
                     match crate::page::take_page_rule() {
                         Some((rule @ (Rule::I1 | Rule::F1), no)) => sink.ruled(
                             P::Structure,
@@ -11676,7 +11535,7 @@ fn verify_inner(
                 }
             }
         }
-        // IL9 (§I.5.1 item 1): the get map, M1-M6, and M7's packing.
+        // The get map, M1-M6, and M7's packing.
         if ilv {
             let at = map_first.saturating_sub(rd_first) as usize;
             if let Some(map) = mp.get(at..at + f.ilv_map_pages as usize) {
@@ -11732,7 +11591,7 @@ fn verify_inner(
     facts.padded_bytes = walk.padded_bytes;
     facts.packed_values = codec.as_ref().map_or(0, |c| c.packed_values);
     let all_ok = all_ok?;
-    // Slice CC (C6): F1 and F16 exactness, on the footer page.
+    // F1 and F16 exactness, on the footer page.
     if let Some(c) = &codec {
         c.finish(&f, footer_no, all_ok, sink);
     }
@@ -11778,12 +11637,11 @@ fn verify_inner(
     Ok(())
 }
 
-/// Slice CC (C6, design 06 §3.2, §3.3, §I.5.1 item 6): what `Db::verify`
-/// checks of a table whose `codec_mask` is not 0, beside the codec-0
-/// checks: every directory slot's dictionary (F14, once per slot), every
-/// packed value (kinds 2 and 5) decoded through the store's decoder pool
-/// (F6, F7, F9), `codec_mask` exactness (F1: some key page has codec 1)
-/// and `packed_raw_bytes` exactness (F16: the sum of the `raw_len`s).
+/// What `Db::verify` checks of a table whose `codec_mask` is not 0, beside the
+/// codec-0 checks: every directory slot's dictionary (F14, once per slot),
+/// every packed value (kinds 2 and 5) decoded through the store's decoder pool
+/// (F6, F7, F9), `codec_mask` exactness (F1: some key page has codec 1) and
+/// `packed_raw_bytes` exactness (F16: the sum of the `raw_len`s).
 ///
 /// A context is checked out only once a value's stored bytes are in
 /// memory, held for one decode and returned before the next read. A
@@ -11905,9 +11763,8 @@ impl CodecCheck {
         self.codec_pages += 1;
         let slot = v.dict();
         let skip_decode = vplanted(V::CcSkipsPackedDecode);
-        // Slice CD (CC review minor 2): the hash check of each value page
-        // of this key page, once; slice OPT1 (speed item 6): starting from
-        // the checks the run-page and covered-page walks made (`seen`).
+        // The hash check of each value page of this key page, once, starting
+        // from the checks the run-page and covered-page walks made (`seen`).
         let mut memo = seen;
         for i in 0..v.len() {
             if !matches!(v.kind_at(i), ValueKind::PackedValue | ValueKind::PackedRun) {
@@ -11918,9 +11775,9 @@ impl CodecCheck {
                 self.sum_known = false;
                 continue;
             };
-            // CC review minor 2: a value over a page that failed its hash
-            // (reported as that, by the run-page or covered-page check) is
-            // neither summed nor decoded: the sum is unknown, not wrong.
+            // A value over a page that failed its hash (reported as that, by
+            // the run-page or covered-page check) is neither summed nor
+            // decoded: the sum is unknown, not wrong.
             if !ok && !Self::pages_ok(v, i, at, k, rd, &mut memo) {
                 self.sum_known = false;
                 continue;
@@ -12078,9 +11935,8 @@ impl CodecCheck {
                     let (Some(no), Some(h)) = (v.covered_page(j), v.covered_hash(j)) else {
                         return false;
                     };
-                    // OPT1 red commit (speed item 6): a value page this
-                    // check hashes is counted as every other hash of
-                    // `Db::verify` is ([`ilv_value_hashes`]).
+                    // A value page this check hashes is counted as every other
+                    // hash of `Db::verify` is ([`ilv_value_hashes`]).
                     rd.page(no).is_some_and(|b| {
                         count_value_hash();
                         k.xxh3_4096(b, crate::coding::SEED_FILE) == h
@@ -12138,8 +11994,8 @@ impl CodecCheck {
     }
 }
 
-/// Slice CD (CC review minor 2): one key page's value-page hash checks,
-/// by the page's index in the key page's run or range (the first 64).
+/// One key page's value-page hash checks, by the page's index in the key
+/// page's run or range (the first 64).
 #[derive(Debug, Default, Clone, Copy)]
 struct PageMemo {
     known: u64,
@@ -12159,9 +12015,8 @@ impl PageMemo {
     }
 }
 
-/// IL9 (design 06 §I.5.1 items 1 and 5): a verified get map, kept for
-/// the walk's M7: its pages (`ilv_map_pages`, charged with the table's
-/// metadata) and each key page's record offset.
+/// A verified get map, kept for the walk's M7: its pages (`ilv_map_pages`,
+/// charged with the table's metadata) and each key page's record offset.
 #[derive(Debug, Default)]
 struct HeldMap {
     pages: Vec<PageBuf>,
@@ -12184,11 +12039,10 @@ impl HeldMap {
     }
 }
 
-/// IL9 (design 06 §I.5.1 item 1): the get map `map` (logical pages
-/// `first..`) of footer `f`: M1-M4, then each record's M5 and M6 against
-/// index level 0 (when it verified), then M7's packing (greedy). Reports
-/// each failure with its rule; returns the map for M7's record check when
-/// every rule held and level 0 verified.
+/// The get map `map` (logical pages `first..`) of footer `f`: M1-M4, then each
+/// record's M5 and M6 against index level 0 (when it verified), then M7's
+/// packing (greedy). Reports each failure with its rule; returns the map for
+/// M7's record check when every rule held and level 0 verified.
 fn verify_map(
     f: &Footer,
     map: &[PageBuf],
@@ -12290,7 +12144,7 @@ fn verify_map(
     })
 }
 
-/// IL9: how a value page the walk is done with ends.
+/// How a value page the walk is done with ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PadEnd {
     /// A later range continues it to its end: no pad.
@@ -12302,8 +12156,8 @@ enum PadEnd {
     Unknown,
 }
 
-/// IL9 (design 06 §I.5.1 items 3 and 4): the value page the walk holds,
-/// hashed once, and what its covering `rhash` entries said.
+/// The value page the walk holds, hashed once, and what its covering `rhash`
+/// entries said.
 #[derive(Debug, Clone, Copy)]
 struct Shared {
     page: u32,
@@ -12384,14 +12238,13 @@ impl Shared {
     }
 }
 
-/// IL9 (design 06 §I.5.1 items 3-5): `Db::verify`'s walk of an ILV
-/// table's stream, one key page at a time in order. Every value page is
-/// hashed once, as the key page that writes its first byte passes (or,
-/// when that key page did not verify, as the first later one that covers
-/// it does), and compared with every covering `rhash` entry (I5, I8); the
-/// walk checks that each continued range starts where the one before
-/// ended (I6) and that a page no later range continues is zero past its
-/// last range (I7); each key page's map record is recomputed (M7).
+/// `Db::verify`'s walk of an ILV table's stream, one key page at a time in
+/// order. Every value page is hashed once, as the key page that writes its
+/// first byte passes (or, when that key page did not verify, as the first
+/// later one that covers it does), and compared with every covering `rhash`
+/// entry (I5, I8); the walk checks that each continued range starts where the
+/// one before ended (I6) and that a page no later range continues is zero past
+/// its last range (I7); each key page's map record is recomputed (M7).
 #[derive(Debug, Default)]
 struct IlvWalk {
     /// The table is an ILV table.
@@ -12428,9 +12281,9 @@ impl IlvWalk {
     }
 
     /// Key page `at` (verified as `v`): its covered pages and the stream.
-    /// Slice OPT1 (speed item 6): each covered page's hash check against
-    /// this key page's `rhash` entry is noted in `seen` (by its index in
-    /// the range), so the packed-value check reuses it.
+    /// Each covered page's hash check against this key page's `rhash` entry is
+    /// noted in `seen` (by its index in the range), so the packed-value check
+    /// reuses it.
     #[allow(clippy::too_many_arguments)]
     fn key_page(
         &mut self,
@@ -12545,7 +12398,7 @@ impl IlvWalk {
     }
 
     /// The walk is done with the page it holds: its I5 and I8 findings
-    /// (§I.5.1's report order), its count, and its pad (I7).
+    /// (in the report's order), its count, and its pad (I7).
     fn end_page(&mut self, pad: PadEnd, _k: &Kernels, sink: &mut dyn VerifySink) {
         use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
         let Some(c) = self.cur.take() else {
@@ -12623,9 +12476,8 @@ impl IlvWalk {
         self.end_page(pad, k, sink);
     }
 
-    /// M7 (§I.5.1 item 5): key page ordinal `o` at `at` (verified as `v`):
-    /// its map record, recomputed as the builder writes it, equals the
-    /// stored one.
+    /// M7: key page ordinal `o` at `at` (verified as `v`): its map record,
+    /// recomputed as the builder writes it, equals the stored one.
     fn record(&mut self, v: &KeyPageView<'_>, o: u32, at: u32, sink: &mut dyn VerifySink) {
         use crate::verify::{Canary as V, ProblemKind as P, Rule, RuleFault, planted as vplanted};
         if vplanted(V::IlvSkipsMapCanonical) {
@@ -12656,8 +12508,8 @@ impl IlvWalk {
     }
 }
 
-/// IL9 (§I.2.4, M7): key page `v` at logical page `at`'s get-map record,
-/// as the builder writes it (`page::builder`'s `ilv_record`), into `out`.
+/// Key page `v` at logical page `at`'s get-map record, as the builder writes
+/// it (`page::builder`'s `ilv_record`), into `out`.
 fn ilv_record_of(v: &KeyPageView<'_>, at: u32, entry: &mut PageEntry, out: &mut Vec<u8>) {
     out.clear();
     let Some(r) = v.ilv() else {
@@ -12669,7 +12521,7 @@ fn ilv_record_of(v: &KeyPageView<'_>, at: u32, entry: &mut PageEntry, out: &mut 
     let mut count = 0usize;
     let mut slot_of = [0u16; 256];
     for i in 0..v.len() {
-        // Slice CB (§I.8): a kind 5 value is out of line in the stream too.
+        // A kind 5 value is out of line in the stream too.
         if !matches!(v.kind_at(i), ValueKind::Run | ValueKind::PackedRun) {
             continue;
         }
@@ -12783,7 +12635,7 @@ fn verify_groups(
         let at = g.map_or(p, |g| g.page);
         rd.ensure(at, span, gp)
             .map_err(|e| io_stop(sink, &e, page_off(at)))?;
-        // A copy: an ILV key page's carried page may be read apart (IL9).
+        // A copy: an ILV key page's carried page may be read apart.
         let kbuf: PageBuf = *rd.page(at).ok_or(Stop)?;
         let page = &kbuf;
         let sum = page
@@ -12817,9 +12669,8 @@ fn verify_groups(
                         } else {
                             e.to_string()
                         };
-                        // IL9 (§I.2.3): an ILV key page names its I-rule;
-                        // slice CC: I1 and the F-rules on every table, from
-                        // the parser's typed tag.
+                        // An ILV key page names its I-rule; I1 and the F-rules
+                        // on every table, from the parser's typed tag.
                         match key_page_rule(tag, ctx.ilv) {
                             Some(rule) => sink.ruled(
                                 P::Structure,
@@ -12842,7 +12693,7 @@ fn verify_groups(
             all_ok = false;
             prev_next = None;
             have_last = false;
-            // IL9: where this key page's range ended is not known.
+            // Where this key page's range ended is not known.
             walk.known = false;
             match full {
                 Some(_) => o += 1,
@@ -12856,7 +12707,7 @@ fn verify_groups(
         resync = false;
         key_pages += 1;
         entries += v.len() as u64;
-        // Slice OPT1 (ruling 1): its entries by kind, from this walk.
+        // Its entries by kind, from this walk.
         counts.add_page(&v, packs, min_value_bytes);
 
         // Across the key page before.
@@ -12906,10 +12757,9 @@ fn verify_groups(
             );
         }
 
-        // IL9 (§I.5.1 items 3-5): an ILV key page's covered pages, the
-        // stream walk and its map record.
-        // Slice OPT1 (speed item 6): the value-page hash checks made here,
-        // reused by the packed-value check below.
+        // An ILV key page's covered pages, the stream walk and its map record.
+        // The value-page hash checks made here, reused by the packed-value
+        // check below.
         let mut seen = PageMemo::default();
         if walk.on {
             if !skip_runs {
@@ -12943,8 +12793,8 @@ fn verify_groups(
             }
         }
 
-        // Slice CC (C6): its packed values, decoded (codec 1 only: a
-        // codec-0 key page costs this one branch).
+        // Its packed values, decoded (codec 1 only: a codec-0 key page costs
+        // this one branch).
         if v.codec() != 0
             && let Some(c) = codec.as_deref_mut()
         {
@@ -12969,7 +12819,7 @@ fn verify_groups(
             None => p = next,
         }
     }
-    // IL9: the stream's last page ends padded (I7).
+    // The stream's last page ends padded (I7).
     walk.end_table(k, sink);
     if all_ok && (key_pages != u64::from(f.key_pages) || entries != f.entries) {
         sink.problem(
@@ -13014,11 +12864,11 @@ mod tests {
         }
     }
 
-    /// Slice 049a (added test): every byte of a flagged table's
-    /// range-tombstone section, changed and resealed under the object's
-    /// seed, is never a panic, through the Full open and through the
-    /// shell's section read; an accepted section is canonical and matches
-    /// its footer's totals. With entries and entry-free.
+    /// Added test: every byte of a flagged table's range-tombstone section,
+    /// changed and resealed under the object's seed, is never a panic, through
+    /// the Full open and through the shell's section read; an accepted section
+    /// is canonical and matches its footer's totals. With entries and
+    /// entry-free.
     #[test]
     fn every_resealed_section_byte_is_no_panic() {
         use crate::fs::SimFs;
@@ -13116,9 +12966,9 @@ mod tests {
         }
     }
 
-    /// Slice 038 follow-up: the group region reaches the sink in runs of
-    /// at least `DRAIN_PAGES` pages, even when every group is one key page,
-    /// and the bytes equal a page-at-a-time `MemSink` build's.
+    /// The group region reaches the sink in runs of at least `DRAIN_PAGES`
+    /// pages, even when every group is one key page, and the bytes equal a
+    /// page-at-a-time `MemSink` build's.
     #[test]
     fn the_group_region_reaches_the_sink_in_runs() {
         let id = ObjectIdentity {
@@ -13162,10 +13012,9 @@ mod tests {
         assert!(calls_n <= group_pages / DRAIN_PAGES + 8, "{calls_n} calls");
     }
 
-    /// Slice 050 fix round (R1): the run sum of a shell's descent equals
-    /// the bytewise sum, for every prefix of value heaps of 0..=600 bytes
-    /// (level 0 pages hold at most 256 entries, 512 bytes) of random runs,
-    /// all-255 runs included.
+    /// The run sum of a shell's descent equals the bytewise sum, for every
+    /// prefix of value heaps of 0..=600 bytes (level 0 pages hold at most 256
+    /// entries, 512 bytes) of random runs, all-255 runs included.
     #[test]
     fn sum_runs_equals_the_bytewise_sum() {
         let mut rng = crate::fs::SimRng::new(50);
@@ -13189,10 +13038,10 @@ mod tests {
         }
     }
 
-    /// Slice 050 fix round (R1): a key read in place ([`KeyRef`]) orders
-    /// against another page's, and against whole bytes, exactly as the
-    /// keys' bytes do: keys of 0..=40 bytes under shared and differing
-    /// prefixes, on pages of different prefix lengths, every pair.
+    /// A key read in place ([`KeyRef`]) orders against another page's, and
+    /// against whole bytes, exactly as the keys' bytes do: keys of 0..=40
+    /// bytes under shared and differing prefixes, on pages of different prefix
+    /// lengths, every pair.
     #[test]
     fn key_refs_order_as_the_keys_bytes_do() {
         let id = ObjectIdentity {
@@ -13255,8 +13104,8 @@ mod tests {
         }
     }
 
-    /// Ruling R1's hint: exact, saturating, and no estimate for a footer
-    /// of no entries.
+    /// The hint: exact, saturating, and no estimate for a footer of no
+    /// entries.
     #[test]
     fn hint_groups_is_exact_and_saturates() {
         // 32 entries per group: 4,096 entries span 128 groups, plus one.
@@ -13269,16 +13118,15 @@ mod tests {
         assert_eq!(hint_groups(u64::MAX, 1, u64::MAX), 2);
     }
 
-    /// Slice 048b review ruling 3 (red): a reverse seek on a **shell**
-    /// whose key's versions continue (`CONT_NEXT`) past the held level 0
-    /// page fails when crossing to the next level 0 page (here a flipped
-    /// bit in it: `cross` is `Err`). After that error no `prev` returns an
-    /// entry: each is `Ok(None)` or an error, as a forward `next` after an
-    /// error returns none (048a: "an error ends the iteration"; the
-    /// forward control below). A shell is only reachable inside the crate
-    /// (`Table2::shell_of`), so this is a unit test; on a Full table the
-    /// same seek's failure is a `load`, which clears the group first
-    /// (`tests/rev_table.rs` pins that).
+    /// A reverse seek on a **shell** whose key's versions continue
+    /// (`CONT_NEXT`) past the held level 0 page fails when crossing to the
+    /// next level 0 page (here a flipped bit in it: `cross` is `Err`). After
+    /// that error no `prev` returns an entry: each is `Ok(None)` or an error,
+    /// as a forward `next` after an error returns none ("an error ends the
+    /// iteration"; the forward control below). A shell is only reachable
+    /// inside the crate (`Table2::shell_of`), so this is a unit test; on a
+    /// Full table the same seek's failure is a `load`, which clears the group
+    /// first (`tests/rev_table.rs` pins that).
     #[test]
     fn no_prev_returns_an_entry_after_a_shell_reverse_seek_fails_crossing() {
         use crate::fs::SimFs;

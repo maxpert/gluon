@@ -1,4 +1,4 @@
-//! Spike P1 measurement.
+//! Point lookups over 4 KiB pages with SIMD, against the engine's tables.
 //!
 //! ```text
 //! p1 run     --shape 1|2|3 --keys N --mode mem|file [--dir D] [--probes P]
@@ -7,9 +7,9 @@
 //! ```
 //!
 //! `run` builds one data set (key shape, key count, 100-byte values, one
-//! version per key), the `GB2` page set and an M0 table with the same
-//! entries, then measures point lookups for every system, for uniform and
-//! Zipf (0.99, scrambled) probe orders with 50% hits and 50% misses:
+//! version per key), the `GB2` page set and an engine table with the same
+//! entries, then measures point lookups for every system, for uniform and Zipf
+//! (0.99, scrambled) probe orders with 50% hits and 50% misses:
 //!
 //! - one thread: ns per lookup from the whole loop (no per-op timer), and
 //!   p50 and p99 from a second pass that times every lookup;
@@ -19,17 +19,18 @@
 //! - `page-simd`, `page-scalar`: the page path (fence search, then in-page
 //!   search) at the detected SIMD level and at scalar. In `mem` mode the
 //!   pages are held in memory (as cached frames: no copy, no re-verify); in
-//!   `file` mode every lookup first probes an in-memory `GF1` filter (M0's
-//!   code, M0's 10 bits per key, probed where `Table::get` probes it), then
-//!   reads its page through `Fs` and verifies it.
-//! - `m0-simd`, `m0-scalar`: M0 `Table::get` (filter, index binary search,
-//!   8 KiB block read and verify, block search) at the same levels. In
+//!   `file` mode every lookup first probes an in-memory `GF1` filter (the
+//!   engine's code, 10 bits per key, probed where `Table::get` probes it),
+//!   then reads its page through `Fs` and verifies it.
+//! - `m0-simd`, `m0-scalar`: the engine's `Table::get` (filter, index binary
+//!   search, 8 KiB block read and verify, block search) at the same levels. In
 //!   `mem` mode the table is on [`MemFs`], an in-memory `Fs` whose reads do
 //!   not lock (`SimFs` takes a mutex per read, which would serialise the
 //!   N-thread run); in `file` mode it is on `StdFs`.
 //! - `pagefs-simd` (`mem` mode only, diagnostic): the page path reading each
-//!   page through `MemFs` with copy and verify, as M0 does. It separates the
-//!   gain of the layout from the gain of not copying and re-verifying.
+//!   page through `MemFs` with copy and verify, as the engine does. It
+//!   separates the gain of the layout from the gain of not copying and
+//!   re-verifying.
 //!
 //! Cache state: in `mem` mode both data sets are in DRAM. In `file` mode the
 //! files are on the SSD and in the OS cache: both files are read end to end
@@ -149,7 +150,7 @@ impl Fs for MemFs {
         0x5031
     }
     fn lock(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
-        todo!("slice 026: MemFs::lock {}", path.display())
+        todo!("MemFs::lock {}", path.display())
     }
 }
 
@@ -507,7 +508,7 @@ fn load_avg() -> String {
 struct Built {
     keys: Keys,
     set: Option<PageSet>,
-    /// `mem` mode: the M0 table and the page file on `MemFs`.
+    /// `mem` mode: the engine table and the page file on `MemFs`.
     memfs: Option<Arc<dyn Fs>>,
     m0_fs: Arc<dyn Fs>,
     m0_path: PathBuf,
@@ -588,7 +589,7 @@ fn warm_file(fs: &Arc<dyn Fs>, path: &Path) -> u64 {
     f.len()
 }
 
-/// M0's resident index and filter sizes, from the table footer.
+/// The engine table's resident index and filter sizes, from the table footer.
 fn m0_index_bytes(fs: &Arc<dyn Fs>, path: &Path) -> (u64, u64) {
     let f = fs.open(path).expect("open M0 table");
     let mut footer = [0u8; 64];
@@ -843,7 +844,8 @@ fn run(args: &Args) {
         }
     }
 
-    // Summary: medians, ratios to M0 at the same level, SIMD over scalar.
+    // Summary: medians, ratios to the engine at the same level, SIMD over
+    // scalar.
     let med = |dist: &str, sys: &str, col: usize| -> f64 {
         let mut v: Vec<f64> = results
             .iter()

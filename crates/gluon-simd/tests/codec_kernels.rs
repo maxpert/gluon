@@ -1,33 +1,28 @@
-//! Slice CB, part C3 (design 06 §3.1 "Kind codes 2 and 5", §3.2 rules F3,
-//! F5 and F8, §8.3 C3, §I.8 amendments): the kernels K4
-//! (`validate_groups`) and K17 (`value_rules`) accept kind 2
-//! (`PackedValue`, inline in the value heap) and kind 5 (`PackedRun`, out
-//! of line: in the group's run, or on an ILV table in the value stream; the
+//! The kernels K4 (`validate_groups`) and K17 (`value_rules`) accept kind 2
+//! (`PackedValue`, inline in the value heap) and kind 5 (`PackedRun`, out of
+//! line: in the group's run, or on an ILV table in the value stream; the
 //! kernel sees only the `rend` steps either way) at every SIMD level.
 //!
-//! | Clause (slice CB, C3) | Test |
+//! | Clause | Test |
 //! |---|---|
-//! | scalar / NEON / SSE4.2 differential on kind-2 and kind-5 lanes (AVX2 and AVX-512 by review) | `k4_differential_with_kinds_2_and_5`, `k17_differential_with_kinds_2_and_5` |
+//! | scalar / NEON / SSE4.2 differential on kind-2 and kind-5 lanes (AVX2 and AVX-512 only where the CPU has them) | `k4_differential_with_kinds_2_and_5`, `k17_differential_with_kinds_2_and_5` |
 //! | K4 rule 1 accepts codes 2 and 5 (codes 6 and 7 and bit 6 still rejected) | `k4_accepts_kinds_2_and_5_at_every_lane`, `k4_still_rejects_codes_6_7_and_bit_6` |
-//! | An unused lane with kind 2 or 5 is rejected (F3, K4 rule 6) | `k4_rejects_kinds_2_and_5_on_an_unused_lane` |
-//! | Step ranges (F5): kind 5 `rend` step in `2..=65,535`, kind 2 `vend` step in `2..=lim`; kind 2 has `rend` step 0, kind 5 `vend` step 0 | `k17_step_ranges_f5` |
-//! | Rule 8 (F8): a kind 2 step above `lim` and a kind 5 step at or under it are rejected; `lim` is `O` for a `SAME_KEY` entry | `k17_class_rule_f8` |
+//! | An unused lane with kind 2 or 5 is rejected (K4 rule 6) | `k4_rejects_kinds_2_and_5_on_an_unused_lane` |
+//! | Step ranges: kind 5 `rend` step in `2..=65,535`, kind 2 `vend` step in `2..=lim`; kind 2 has `rend` step 0, kind 5 `vend` step 0 | `k17_step_ranges_f5` |
+//! | Rule 8: a kind 2 step above `lim` and a kind 5 step at or under it are rejected; `lim` is `O` for a `SAME_KEY` entry | `k17_class_rule_f8` |
 //! | Flags: a kind 2 lane clears `ALL_PLAIN`, a kind 5 lane sets `HAS_RUN` | `k17_flags_of_packed_lanes` |
 //! | Index pages take no packed kind | `k17_index_roles_reject_kinds_2_and_5` |
 //!
 //! **The oracles** ([`o_k4`], [`o_k17`]) are written from the documented
 //! rules of `gluon_simd::page::validate_groups` and `value_rules` with
-//! design 06 §3.1's changes: K4 rule 1 accepts codes `{0, 1, 2, 3, 4, 5}`;
-//! K17 rule 2 takes a `rend` step in `1..=65,536` for code 4, in
-//! `2..=65,535` for code 5 and 0 for every other code; K17 rule 3 gives
-//! code 2 code 0's class rule plus F5's floor (`2 ≤ vlen ≤ lim`) and code 5
-//! code 4's (`vlen = 0`, step above `lim`); `FLAG_HAS_RUN` when some code
-//! is 4 or 5 (a page with a kind 5 entry has a `rend` column, which the
-//! parser ties to `HAS_RUN`). `ValueSummary::all_run` on a page with kind 5
-//! lanes is **not** settled by the spec ("every entry's code is 4" is its
-//! documented meaning; design 06 §3.1 lists only the inline fast paths),
-//! so the oracle does not pin it: every level must still equal the scalar
-//! reference on it (see the slice report, ambiguity 1).
+//! the packed kinds: K4 rule 1 accepts codes `{0, 1, 2, 3, 4, 5}`; K17 rule 2
+//! takes a `rend` step in `1..=65,536` for code 4, in `2..=65,535` for code 5
+//! and 0 for every other code; K17 rule 3 gives code 2 code 0's class rule
+//! plus a floor of 2 (`2 ≤ vlen ≤ lim`) and code 5 code 4's (`vlen = 0`, step
+//! above `lim`); `FLAG_HAS_RUN` when some code is 4 or 5 (a page with a kind 5
+//! entry has a `rend` column, which the parser ties to `HAS_RUN`).
+//! `ValueSummary::all_run` on a page with kind 5 lanes is not pinned by the
+//! oracle: every level must still equal the scalar reference on it.
 //!
 //! Every failure message names its seed, `n`, the entry and the level.
 //! Seeds: `GLUON_G2_SEED` replays one; otherwise `0..GLUON_G2_SEEDS`
@@ -45,15 +40,15 @@ use gluon_simd::page::{
     GroupCheck, PAGE_LEN, PAYLOAD_END, ValueCheck, ValueRole, ValueSummary,
 };
 
-/// The spec's numbers, written out so a changed constant fails here too.
+/// The format's numbers, written out so a changed constant fails here too.
 const INLINE_LIMIT: u32 = 2048;
 const RUN_VALUE_MAX: u32 = 65_536;
 const MAX_RUN_BYTES: u32 = 262_144;
-/// F5: a kind 5 step is at most 65,535 (a packed value is smaller than its
-/// raw length, which is at most 65,536).
+/// A kind 5 step is at most 65,535 (a packed value is smaller than its raw
+/// length, which is at most 65,536).
 const PACKED_RUN_MAX: u32 = 65_535;
-/// F5: the floor of a packed step (a varint byte and at least one block
-/// byte; the decode rejects anything under 10, F6).
+/// The floor of a packed step (a varint byte and at least one block byte; the
+/// decode rejects anything under 10).
 const PACKED_MIN: u32 = 2;
 
 /// Where the K17 pages here put their columns: after the groups of 256
@@ -67,9 +62,8 @@ const _: () = assert!(VHEAP_AT + 2 * 64 <= PAYLOAD_END);
 
 // ───────────────────────────── oracles ─────────────────────────────
 
-/// K4 with design 06 §3.1's rule 1: `k & 7 ∈ {0..=5}`, bit 6 clear, `hc ≤
-/// 4`; every other rule as `g2_util::o_validate_groups` (which this slice
-/// amends the same way).
+/// K4 with rule 1: `k & 7 ∈ {0..=5}`, bit 6 clear, `hc ≤ 4`; every other rule
+/// as `g2_util::o_validate_groups`.
 fn o_k4(b: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     g2_util::o_validate_groups(b, p)
 }
@@ -82,9 +76,9 @@ fn rd32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// K17 from its documented rules with design 06 §3.1 and §3.2 (F5, F8):
-/// see the module doc. `all_run` is returned as the scalar reference's, so
-/// a comparison against this oracle does not pin it.
+/// K17 from its documented rules with the packed kinds: see the module doc.
+/// `all_run` is returned as the scalar reference's, so a comparison against
+/// this oracle does not pin it.
 fn o_k17(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let n = usize::from(p.n);
     if n == 0 || n > 256 || usize::from(p.vend_off) + 2 * n > PAYLOAD_END {
@@ -193,7 +187,7 @@ fn k17_case(page: &[u8; PAGE_LEN], p: &ValueCheck, what: &dyn Fn() -> String) ->
     assert_eq!(
         scalar,
         want,
-        "{}: scalar K17 against the spec oracle (codes 2 and 5 of design 06 §3.1)",
+        "{}: scalar K17 against the oracle (codes 2 and 5)",
         what()
     );
     for k in levels() {
@@ -214,14 +208,14 @@ fn k4_case(page: &[u8; PAGE_LEN], p: &GroupCheck, what: &dyn Fn() -> String) -> 
     assert_eq!(
         page::validate_groups(page, p),
         want,
-        "{}: scalar K4 against the spec oracle (codes 2 and 5 of design 06 §3.1)",
+        "{}: scalar K4 against the oracle (codes 2 and 5)",
         what()
     );
     for k in levels() {
         assert_eq!(
             k.validate_groups(page, p),
             want,
-            "{}: level {} against the spec oracle",
+            "{}: level {} against the oracle",
             what(),
             k.level()
         );
@@ -445,8 +439,8 @@ fn k4_still_rejects_codes_6_7_and_bit_6() {
 
 #[test]
 fn k4_rejects_kinds_2_and_5_on_an_unused_lane() {
-    // F3 (K4 rule 6): an unused lane's kinds byte is 0, so a packed kind
-    // there is rejected even when every used lane is packed.
+    // K4 rule 6: an unused lane's kinds byte is 0, so a packed kind there is
+    // rejected even when every used lane is packed.
     for seed in seeds(1) {
         let mut rng = Rng::new(seed ^ 0xCB03_0003);
         for n in [1usize, 2, 15, 17, 31, 33, 100, 255] {
@@ -788,7 +782,7 @@ fn k17_flags_of_packed_lanes() {
             assert_eq!(s.large, [0; 4], "{}: large", ctx());
         }
     }
-    // Every entry plain (code 0, hc 0): ALL_PLAIN, as before the slice.
+    // Every entry plain (code 0, hc 0): ALL_PLAIN.
     let es = vec![E::new(0, 3, 0); 40];
     let (b, p) = k17_page(&es, role, false, 0);
     let s = k17_case(&b, &p, &|| "all plain".into());
@@ -796,9 +790,8 @@ fn k17_flags_of_packed_lanes() {
 }
 
 /// Index pages hold no packed value: a kind 2 or 5 lane fails K17 under
-/// both index roles. The whole summary is compared with the oracle, so
-/// this is red at the red commit for kind 5 (today's scalar does not
-/// derive `HAS_RUN` from code 5; C3 does, whatever the role).
+/// both index roles. The whole summary is compared with the oracle: code 5
+/// sets `HAS_RUN` whatever the role.
 #[test]
 fn k17_index_roles_reject_kinds_2_and_5() {
     for n in [1usize, 16, 17, 64] {
@@ -827,7 +820,7 @@ fn k17_index_roles_reject_kinds_2_and_5() {
 
 #[test]
 fn the_page_helpers_place_columns_where_k17_reads_them() {
-    // Green at the red commit: a test-bug guard on today's codes.
+    // A guard against test bugs, on the plain codes.
     let es = vec![E::new(0, 5, 0), E::new(4, 0, 900), E::new(3, 16, 0)];
     let (b, p) = k17_page(&es, key(512, 0), true, 0xAB);
     let s = page::value_rules(&b, &p);

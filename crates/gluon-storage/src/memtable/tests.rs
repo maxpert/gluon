@@ -1,5 +1,4 @@
-//! Slice 003 tests for the memtable (interface in the M0 plan, §P2). Written
-//! before the code.
+//! Tests for the memtable.
 //!
 //! Seeds: `GLUON_MEMTABLE_SEEDS` sets the count of the differential test
 //! (default 64), and `GLUON_MEMTABLE_SEED=n` replays one seed. A seeded
@@ -118,9 +117,9 @@ fn new_memtable_is_empty() {
     assert_eq!(m.get(b"a", 0), None);
 }
 
-/// Ambiguity: §P2 doesn't say what `max_seq` returns before any insert.
-/// Seq 0 is reserved as "before every write" (`key.rs`), so 0 is the only
-/// value that cannot be confused with an inserted seq.
+/// `max_seq` before any insert: seq 0 is reserved as "before every write"
+/// (`key.rs`), so 0 is the only value that cannot be confused with an inserted
+/// seq.
 #[test]
 fn max_seq_of_empty_memtable_is_zero() {
     let m = Memtable::new();
@@ -200,7 +199,7 @@ fn versions_inserted_out_of_seq_order_still_resolve_by_seq() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: tombstones are returned, not hidden
+// Tombstones are returned, not hidden
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -445,7 +444,7 @@ fn batch_ops_inserted_at_consecutive_seqs_later_op_wins() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 3: approximate_bytes
+// Approximate_bytes
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -515,9 +514,8 @@ fn iter_outlives_the_memtable() {
     );
 }
 
-/// §P2 calls `iter` "an owned snapshot iterator"; this test reads that as
-/// "reflects the entries present when `iter` was called". Inserts after
-/// that must not appear in it.
+/// `iter` reflects the entries present when it was called. Inserts after that
+/// must not appear in it.
 #[test]
 fn iter_does_not_see_later_inserts() {
     let m = Memtable::new();
@@ -539,7 +537,7 @@ fn iter_does_not_see_later_inserts() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 1: differential test against a naive model
+// Differential test against a naive model
 // ---------------------------------------------------------------------------
 
 /// The naive model: every insert, in insertion order.
@@ -791,7 +789,7 @@ fn differential_deep_version_chains() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 4: one writer, concurrent readers, no torn entries
+// One writer, concurrent readers, no torn entries
 // ---------------------------------------------------------------------------
 
 const CONC_KEYS: u64 = 16;
@@ -948,9 +946,8 @@ fn one_writer_and_concurrent_readers_see_no_torn_entries() {
     );
 }
 
-/// §P2 calls `iter` an owned *snapshot* iterator. With one writer inserting
-/// in seq order, a snapshot holds exactly seqs `1..=n` for some `n`. This
-/// reading of "snapshot" is the tests' interpretation.
+/// `iter` is an owned *snapshot* iterator. With one writer inserting in seq
+/// order, a snapshot holds exactly seqs `1..=n` for some `n`.
 #[test]
 fn iter_is_a_consistent_snapshot_under_concurrent_inserts() {
     let m = Memtable::new();

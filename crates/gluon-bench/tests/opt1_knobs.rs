@@ -1,11 +1,9 @@
-//! Slice OPT1 (design 06 revision 7, §I.6 "The bench", §I.8 OPT1 "the
-//! bench records every knob"): every layout and compression knob of §I.6
-//! is a `gluon-bench` flag, is applied to the store, and is recorded in the
-//! meta line of every run record (`load` and `run`).
+//! Every layout and compression knob is a `gluon-bench` flag, is applied to
+//! the store, and is recorded in the meta line of every run record (`load` and
+//! `run`).
 //!
-//! The flags (§I.6's list, plus the existing `--old-inline-max`) and the
-//! `settings` entry of the meta line each one is recorded under (the
-//! `Options` field's path; the existing entries keep their names):
+//! The flags and the `settings` entry of the meta line each one is recorded
+//! under (the `Options` field's path):
 //!
 //! | Flag | Setting | Recorded value |
 //! |---|---|---|
@@ -23,9 +21,9 @@
 //! | `--decoder-contexts N` | `compression.decoder_contexts` | `N` |
 //!
 //! Without a flag, each entry is present and records what the store ran
-//! with (`Options::default()`'s value). `RunRecord` is frozen (its tests
-//! do not let it grow), so the knobs live in the meta line that follows
-//! each record, as every other engine setting does.
+//! with (`Options::default()`'s value). `RunRecord` does not grow (its tests
+//! pin its fields), so the knobs live in the meta line that follows each
+//! record, as every other engine setting does.
 //!
 //! The values not pinned here (left open): the spelling of `ilv_max_back`
 //! under `runs`, and of `compression.bottommost_codec` when it is unset (= the
@@ -36,9 +34,8 @@
 //! `inline_max` is `--inline-value-max`. Refused: an out-of-range or
 //! unknown knob value fails the command (exit status not 0), naming the
 //! flag or the field; nothing is clamped or wrapped (`--ilv-max-back 260`
-//! is not 4). No POC switch: no `PACK_MIN`, `GLUON_POC` or `poc_` in
-//! `crates/gluon-bench/src` (§I.6 R15: "the bench's `PACK_MIN`" does not
-//! survive).
+//! is not 4). No experiment switch: no `PACK_MIN`, `GLUON_POC` or `poc_` in
+//! `crates/gluon-bench/src`.
 //!
 //! Run: `cargo test -p gluon-bench --release --test opt1_knobs`.
 
@@ -180,9 +177,8 @@ fn codec_name(c: Codec) -> &'static str {
     }
 }
 
-/// §I.6 "records every one in each run record": with no knob flag, every
-/// entry is present in the load's and the run's meta lines and records
-/// `Options::default()`.
+/// With no knob flag, every entry is present in the load's and the run's meta
+/// lines and records `Options::default()`.
 #[test]
 fn every_knob_is_recorded_at_its_default() {
     let t = TempDir::new("defaults");
@@ -241,9 +237,8 @@ fn every_knob_is_recorded_at_its_default() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// §I.6 "The bench takes the same knobs as flags ... and records every one
-/// in each run record": a load and a run, each with every knob set away
-/// from its default (and to different values), record each flag's value.
+/// A load and a run, each with every knob set away from its default (and to
+/// different values), record each flag's value.
 #[test]
 fn every_knob_flag_is_recorded_in_every_run_record() {
     let t = TempDir::new("flags");
@@ -318,7 +313,7 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
     ]
     .concat());
     // A third run: `--value-layout runs`, and `interleaved` with no
-    // `--ilv-max-back` (§I.6's default `max_back`, 4).
+    // `--ilv-max-back` (the default `max_back`, 4).
     ok(&[
         "run",
         "readrandom",
@@ -466,9 +461,8 @@ fn layout_flags_are_applied_to_the_tables() {
     }
 }
 
-/// Slice FLIP1: a load with no knob flag writes the default shape
-/// (interleaved, `C` 1,024); the flags still select the one from before
-/// the flip and the H1 benchmark's (runs, `C` 2,048, lean off, no codec);
+/// A load with no knob flag writes the default shape (interleaved, `C` 1,024);
+/// the flags still select the plain one (runs, `C` 2,048, lean off, no codec);
 /// and `--ilv-max-back` alone keeps the default layout.
 #[test]
 fn flags_select_the_shape_from_before_the_flip() {
@@ -514,9 +508,9 @@ fn flags_select_the_shape_from_before_the_flip() {
 }
 
 /// An out-of-range or unknown knob value fails the command, naming the
-/// flag or the field (§I.6 "Validation at open ... Nothing is clamped"):
-/// the bench neither clamps nor wraps a value into range. A flag the bench
-/// does not know ("unknown option") is not a refusal of its value.
+/// flag or the field: the bench neither clamps nor wraps a value into range. A
+/// flag the bench does not know ("unknown option") is not a refusal of its
+/// value.
 #[test]
 fn out_of_range_knob_flags_are_refused() {
     let cases: &[(&[&str], &[&str])] = &[
@@ -618,8 +612,8 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// §I.6 R15: "the bench's `PACK_MIN`" and the `GLUON_POC_*` environment
-/// reads do not survive.
+/// "the bench's `PACK_MIN`" and the `GLUON_POC_*` environment reads do not
+/// survive.
 #[test]
 fn no_poc_switch_in_the_bench() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -638,5 +632,9 @@ fn no_poc_switch_in_the_bench() {
             }
         }
     }
-    assert!(hits.is_empty(), "POC switches left:\n{}", hits.join("\n"));
+    assert!(
+        hits.is_empty(),
+        "experiment switches left:\n{}",
+        hits.join("\n")
+    );
 }

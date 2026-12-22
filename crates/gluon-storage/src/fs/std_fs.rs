@@ -1,23 +1,21 @@
 //! [`Fs`] over the operating system's files.
 //!
-//! [`StdFs::uncached`] (slice 012) is the same file system with the OS page
-//! cache bypassed for table files (`*.gtb`), so every cached table byte is
-//! inside the process, in the block cache.
+//! [`StdFs::uncached`] is the same file system with the OS page cache bypassed
+//! for table files (`*.gtb`), so every cached table byte is inside the
+//! process, in the block cache.
 //!
-//! Reads of table files are aligned (slice 015). A read of
-//! `[off, off + len)` is one OS read (`gluon_sys::pread`) of
-//! `[floor(off, A), ceil(off + len, A))` into a buffer aligned to `M`, and
-//! the requested range is exposed from that buffer:
+//! Reads of table files are aligned. A read of `[off, off + len)` is one OS
+//! read (`gluon_sys::pread`) of `[floor(off, A), ceil(off + len, A))` into a
+//! buffer aligned to `M`, and the requested range is exposed from that buffer:
 //! [`ReadableFile::read_block`] returns the aligned buffer itself, with no
-//! copy; [`ReadableFile::read_exact_at`] copies the range into the
-//! caller's buffer, unless the read is already aligned (offset and length
-//! multiples of `A`, the caller's buffer at a multiple of `M`), which it
-//! reads straight into the caller's buffer: the same OS read, with no
-//! buffer of its own and no copy (slice 044a, the point read's scratch).
-//! `A` and `M` are the override given to
-//! [`StdFs::uncached_with_alignment`], else `gluon_sys::io_alignment` of
-//! the table file, detected once per file when it is opened (tables are
-//! opened once and kept open).
+//! copy; [`ReadableFile::read_exact_at`] copies the range into the caller's
+//! buffer, unless the read is already aligned (offset and length multiples of
+//! `A`, the caller's buffer at a multiple of `M`), which it reads straight
+//! into the caller's buffer: the same OS read, with no buffer of its own and
+//! no copy (the point read's scratch). `A` and `M` are the override given to
+//! [`StdFs::uncached_with_alignment`], else `gluon_sys::io_alignment` of the
+//! table file, detected once per file when it is opened (tables are opened
+//! once and kept open).
 //!
 //! - macOS: `F_NOCACHE` on the descriptor of every table file opened or
 //!   created, for reads and writes alike. `F_NOCACHE` does not require
@@ -33,7 +31,6 @@
 //!   `posix_fadvise(DONTNEED)` on the aligned range, which, being whole
 //!   pages, drops them. Writes to table files are unchanged: buffered,
 //!   with `posix_fadvise(DONTNEED)` on the whole file after each sync.
-//!   Untested on Linux in slice 015 (built and linted only).
 //! - Other unix platforms: aligned reads (to the override, or 4 KiB),
 //!   without any page cache bypass.
 //!
@@ -359,10 +356,10 @@ impl AlignedReadable {
                 }
                 b
             }
-            // A fresh one is not zero-filled first (slice 022): the read
-            // fills it from the front, and `finish` zeroes whatever the
-            // end of the file left unread past `need`. A failed or short
-            // read drops it without exposing a byte.
+            // A fresh one is not zero-filled first: the read fills it from the
+            // front, and `finish` zeroes whatever the end of the file left
+            // unread past `need`. A failed or short read drops it without
+            // exposing a byte.
             _ => {
                 let mut rb = AlignedBuf::for_read(n, mem)?;
                 // `got` is `rb.filled()`: the buffer is filled only here.
@@ -555,10 +552,10 @@ impl Fs for StdFs {
     }
 
     fn nonce(&self) -> u64 {
-        // Slice 057: drawn from the OS random source (`getrandom`). Zero is
-        // what an unwritten header reads as, so a zero draw (probability
-        // 2^-64) is drawn again. `Fs::nonce` is infallible, and a store must
-        // not get a predictable identity, so an unavailable OS source panics.
+        // Drawn from the OS random source (`getrandom`). Zero is what an
+        // unwritten header reads as, so a zero draw (probability 2^-64) is
+        // drawn again. `Fs::nonce` is infallible, and a store must not get a
+        // predictable identity, so an unavailable OS source panics.
         loop {
             match getrandom::u64() {
                 Ok(0) => continue,
@@ -629,7 +626,7 @@ struct StdLock {
 
 impl Drop for StdLock {
     fn drop(&mut self) {
-        // An error leaves the lock to the close that follows, as before.
+        // An error leaves the lock to the close that follows.
         let _ = self.file.unlock();
     }
 }

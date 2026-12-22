@@ -1,37 +1,36 @@
-//! The in-place key-page reader (slice 035, G2): [`KeyPageView`] reads a
-//! verified `GB2` key page where it lies, as `GB1`'s `BlockReader` does,
-//! with the kernels of one SIMD level. [`validate_key_page`] is K4 at page
-//! level.
+//! The in-place key-page reader: [`KeyPageView`] reads a verified `GB2` key
+//! page where it lies, as `GB1`'s `BlockReader` does, with the kernels of one
+//! SIMD level. [`validate_key_page`] is K4 at page level.
 //!
-//! Verification ([`check`]) accepts exactly the pages G1's
-//! [`super::parse_key_page`] accepts. It runs the same rules, in an order
-//! that lets the kernels carry the column work:
+//! Verification ([`check`]) accepts exactly the pages
+//! [`super::parse_key_page`] accepts. It runs the same rules, in an order that
+//! lets the kernels carry the column work:
 //!
 //! 1. the trailer, with the checksum by K1 at 4,088 bytes;
 //! 2. the header (with `FLAG_ILV` against the table, and on an ILV page
-//!    with a run its head: design 06 §I.2.3, rules I1 and I2), the derived
-//!    section offsets and the zero gaps (each gap checked with `mismatch`
-//!    against a zero page), `cp_len`, `prefix16`;
+//!    with a run its head: rules I1 and I2), the derived section offsets and
+//!    the zero gaps (each gap checked with `mismatch` against a zero page),
+//!    `cp_len`, `prefix16`;
 //! 3. **K4** (`validate_groups`): kinds codes, short heads, `kend` order and
 //!    bounds, seq deltas and their `SAME_KEY` descents, seq bounds, unused
 //!    lanes and hints, for every entry at once;
-//! 4. **K16** (`order_heads`, slice 042): the key order on the head column,
-//!    16 entries at a time, `SAME_KEY` on every strict rise, and the mask of
-//!    entries whose head ties the previous one;
-//! 5. **K17** (`value_rules`, slice 042): `vend`, `rend` and the class of
-//!    every value as column compares, and the flags the entries imply;
-//!    then the large bounds of the entries K17 marks, the flags, `run_pages`,
-//!    `SAME_KEY` on entry 0 and `cp_len` maximal;
+//! 4. **K16** (`order_heads`): the key order on the head column, 16 entries at
+//!    a time, `SAME_KEY` on every strict rise, and the mask of entries whose
+//!    head ties the previous one;
+//! 5. **K17** (`value_rules`): `vend`, `rend` and the class of every value as
+//!    column compares, and the flags the entries imply; then the large bounds
+//!    of the entries K17 marks, the flags, `run_pages`, `SAME_KEY` on entry 0
+//!    and `cp_len` maximal;
 //! 6. one pass over the entries for the rules that need the key: its length,
 //!    its tag (the key stitched into a stack buffer that already holds the
 //!    prefix, by 16-byte moves) and, only where K16 found a head tie, its
 //!    order against the previous key (valid counts, then the suffixes by
 //!    `mismatch`, in place).
 //!
-//! The order of the rules differs from G1's; the set does not, so the
+//! The order of the rules differs from the parser's; the set does not, so the
 //! verdicts are equal. Every rejection is `Error::Corruption`; nothing is
-//! allocated, and every index is checked before use, so a kernel that
-//! accepted a bad page could not make this code panic.
+//! allocated, and every index is checked before use, so a kernel that accepted
+//! a bad page could not make this code panic.
 //!
 //! Search (K2, K3) follows `GB1`'s reader: `rank16` on the hint line and on
 //! the groups gives the head tie run of the needle; `seek` binary-searches
@@ -61,28 +60,26 @@ fn corrupt(msg: impl Into<String>) -> Error {
 }
 
 thread_local! {
-    /// Slice CC (IL9+IL10 minor 4): the rule of design 06 the last page
-    /// check that failed on this thread enforces, and the page it failed
-    /// on: set only on a failure (never on the hot path that passes), and
-    /// taken by `Db::verify` right after the parse. The parsers' error type
-    /// is the crate's `Error`, so the tag travels beside it, typed; verify
-    /// never classifies a failure by its text.
+    /// The rule the last page check that failed on this thread enforces, and
+    /// the page it failed on: set only on a failure (never on the hot path
+    /// that passes), and taken by `Db::verify` right after the parse. The
+    /// parsers' error type is the crate's `Error`, so the tag travels beside
+    /// it, typed; verify never classifies a failure by its text.
     static PAGE_RULE: std::cell::Cell<Option<(crate::verify::Rule, u32)>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Slice CC: tags `e`, a page check's failure on page `page_no`, with
-/// `rule` ([`take_page_rule`]).
+/// Tags `e`, a page check's failure on page `page_no`, with `rule`
+/// ([`take_page_rule`]).
 #[cold]
 fn ruled(rule: crate::verify::Rule, page_no: u32, e: Error) -> Error {
     PAGE_RULE.with(|c| c.set(Some((rule, page_no))));
     e
 }
 
-/// Slice CC: the rule tag of the last page check that failed on this
-/// thread since the last call (`None`: no tag, or none failed), and its
-/// page. Verify calls it once before a parse (to clear) and once after a
-/// failure.
+/// The rule tag of the last page check that failed on this thread since the
+/// last call (`None`: no tag, or none failed), and its page. Verify calls it
+/// once before a parse (to clear) and once after a failure.
 pub(crate) fn take_page_rule() -> Option<(crate::verify::Rule, u32)> {
     PAGE_RULE.with(|c| c.take())
 }
@@ -108,10 +105,10 @@ fn cmp_bytes(k: &Kernels, a: &[u8], b: &[u8]) -> Ordering {
     }
 }
 
-/// Slice 050 (fix round, R1): a user key where a key or index page holds
-/// it, in its three parts (the page prefix, the head's valid bytes, the
-/// suffix), or a key's bytes whole. A shell's walk compares the separators
-/// of two pages through these, with no copy of either key.
+/// A user key where a key or index page holds it, in its three parts (the page
+/// prefix, the head's valid bytes, the suffix), or a key's bytes whole. A
+/// shell's walk compares the separators of two pages through these, with no
+/// copy of either key.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KeyRef<'a> {
     prefix: &'a [u8],
@@ -208,10 +205,9 @@ fn lane_mask(lo: usize, hi: usize) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FullMeta(Layout);
 
-/// IL1 (design 06 §I.2.3): the ILV head of a key page that has `FLAG_ILV`
-/// and `HAS_RUN` (8 bytes at `rend_off + 4n`: `base` u32, `head` u16, a
-/// reserved u16 that is 0), and the number of value pages the page's range
-/// covers.
+/// The ILV head of a key page that has `FLAG_ILV` and `HAS_RUN` (8 bytes at
+/// `rend_off + 4n`: `base` u32, `head` u16, a reserved u16 that is 0), and the
+/// number of value pages the page's range covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IlvRange {
     /// Logical page of the value page holding the page's first stream
@@ -223,10 +219,10 @@ pub struct IlvRange {
     pub covered: u32,
 }
 
-/// A view's layout, kept apart from its bytes in 40 bytes (slice 038: a
-/// cached key page keeps it beside its bytes, so a hit derives nothing;
-/// the table iterator keeps it beside the group it read). Every offset and
-/// length of a page fits a `u16`.
+/// A view's layout, kept apart from its bytes in 40 bytes (a cached key page
+/// keeps it beside its bytes, so a hit derives nothing; the table iterator
+/// keeps it beside the group it read). Every offset and length of a page fits
+/// a `u16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ViewMeta {
     seq_base: Seq,
@@ -248,8 +244,8 @@ pub(crate) struct ViewMeta {
 }
 
 /// [`Layout::all_run`] packed into [`ViewMeta`]: an enum, so that
-/// `Option<ViewMeta>` takes no tag of its own (slice 045: a cached key
-/// page's handle stays within `PAGE_CHARGE`'s floor).
+/// `Option<ViewMeta>` takes no tag of its own (a cached key page's handle
+/// stays within `PAGE_CHARGE`'s floor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AllRun {
     Unknown,
@@ -361,8 +357,8 @@ impl Layout {
 }
 
 thread_local! {
-    /// Page verifications (K1 and K4) run on this thread (slice 038,
-    /// acceptance 5): `table2::page_checks`.
+    /// Page verifications (K1 and K4) run on this thread:
+    /// `table2::page_checks`.
     static CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -378,10 +374,10 @@ pub(crate) fn checks() -> u64 {
 }
 
 /// What a `GB2` page is checked as: a key page of a table, or an index page
-/// at an expected level (slice 038). Both share every layout rule; they
-/// differ in the trailer's `page_type`, the kind byte, `ilevel` and `aux`,
-/// the group position (key pages only) and the value rule (key pages: the
-/// classes under `(C, O)`; index pages: kind 0 and the index value rule).
+/// at an expected level. Both share every layout rule; they differ in the
+/// trailer's `page_type`, the kind byte, `ilevel` and `aux`, the group
+/// position (key pages only) and the value rule (key pages: the classes under
+/// `(C, O)`; index pages: kind 0 and the index value rule).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Role<'c> {
     Key(&'c TableContext),
@@ -392,16 +388,16 @@ pub(crate) enum Role<'c> {
     },
 }
 
-/// Every page-level rule of design 04 §1.8, as [`super::parse_key_page`]
-/// applies them; the layout of an accepted page.
+/// Every page-level rule, as [`super::parse_key_page`] applies them; the
+/// layout of an accepted page.
 fn check(page: &PageBuf, page_no: u32, role: Role<'_>, k: &'static Kernels) -> Result<Layout> {
     check_collect(page, page_no, role, k, None)
 }
 
 /// Where [`check`] appends each entry's full user key as it verifies it
-/// (slice 038: the reader builds the resident index level 0 from the
-/// verification pass, with no second decode): the keys end to end in
-/// `bytes`, each key's end offset pushed to `ends`.
+/// (the reader builds the resident index level 0 from the verification pass,
+/// with no second decode): the keys end to end in `bytes`, each key's end
+/// offset pushed to `ends`.
 pub(crate) struct KeyCollect<'o> {
     pub(crate) bytes: &'o mut Vec<u8>,
     pub(crate) ends: &'o mut Vec<usize>,
@@ -417,12 +413,11 @@ fn check_collect(
     check_until::<STOP_NONE>(page, page_no, role, k, collect)
 }
 
-/// Steps of [`check_until`] (slice 042's step benchmark): `STOP_K1` returns
-/// after the trailer and K1, `STOP_HEADER` after the header and section
-/// rules, `STOP_GROUPS` after K4, `STOP_COLUMNS` after K16, K17 and the
-/// page-wide rules (before the pass over the keys), `STOP_NONE` runs every
-/// rule. An early stop returns a placeholder layout; only the benchmark
-/// asks for one.
+/// Steps of [`check_until`] (for the step benchmark): `STOP_K1` returns after
+/// the trailer and K1, `STOP_HEADER` after the header and section rules,
+/// `STOP_GROUPS` after K4, `STOP_COLUMNS` after K16, K17 and the page-wide
+/// rules (before the pass over the keys), `STOP_NONE` runs every rule. An
+/// early stop returns a placeholder layout; only the benchmark asks for one.
 const STOP_NONE: u8 = 0;
 const STOP_K1: u8 = 1;
 const STOP_HEADER: u8 = 2;
@@ -440,14 +435,13 @@ fn check_until<const STOP: u8>(
 }
 
 /// [`check_until`] with `sum`, when given, standing for the K1 checksum of
-/// the page's first 4,088 bytes (slice 047, V: the caller computed it).
+/// the page's first 4,088 bytes (V: the caller computed it).
 ///
-/// IL1 (design 06 §I.2.3): one branch on the page's `FLAG_ILV` picks the
-/// body, so a page without the flag (every runs table's page, and every
-/// index page) runs the pre-IL1 code, with each ILV rule compiled out, and
-/// only `ILV_TABLE`'s rule I1 left. The IL1 fix round measured the rules
-/// inline at +2-5% per page on `seq0_bench` `parse` and `validate`: they
-/// spilled the key loop's registers.
+/// One branch on the page's `FLAG_ILV` picks the body, so a page without the
+/// flag (every runs table's page, and every index page) runs the plain code,
+/// with each ILV rule compiled out, and only `ILV_TABLE`'s rule I1 left.
+/// Inline, the rules cost 2-5% per page to parse and validate: they spilled
+/// the key loop's registers.
 #[inline]
 fn check_summed<const STOP: u8>(
     page: &PageBuf,
@@ -502,7 +496,7 @@ fn check_body<const STOP: u8, const ILV: bool>(
         } => (seed, object_id, PAGE_TYPE_INDEX, KIND_INDEX_PAGE),
     };
 
-    // The trailer (design 03 §1.2), the checksum by K1.
+    // The trailer, the checksum by K1.
     let Some(sealed) = b.first_chunk::<T_CHECKSUM>() else {
         return Err(at("short page"));
     };
@@ -522,12 +516,12 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if b[T_PAGE_TYPE] != page_type {
         return Err(at("wrong page_type"));
     }
-    // Slice FMT-A: before every other rule of the page.
+    // Before every other rule of the page.
     if is_newer(b) {
         return Err(newer_error(b));
     }
-    // Slice CB (design 06 §3.1): a key page's trailer `codec` and `dict`
-    // are F1, F2 and F4's (below); an index page's are 0.
+    // A key page's trailer `codec` and `dict` are F1, F2 and F4's (below); an
+    // index page's are 0.
     let codec = b[T_CODEC];
     let dict = rd16(b, T_RESERVED);
     if matches!(role, Role::Index { .. }) && (codec != 0 || dict != 0) {
@@ -542,13 +536,13 @@ fn check_body<const STOP: u8, const ILV: bool>(
         return Err(at("layout is not 0x02 or the kind byte is wrong"));
     }
     let flags = rd16(b, H_FLAGS);
-    // Slice 060: `NO_VEND` (bit 8) is known on key pages only.
+    // `NO_VEND` (bit 8) is known on key pages only.
     let known = match role {
         Role::Key(_) => FLAGS_KNOWN_KEY,
         Role::Index { .. } => FLAGS_KNOWN,
     };
     if flags & !known != 0 {
-        // Slice CC (minor 5): `FLAG_ILV` on an index page is I1's.
+        // `FLAG_ILV` on an index page is I1's.
         let e = at("unknown flag bits");
         return Err(
             if matches!(role, Role::Index { .. }) && flags & FLAG_ILV != 0 {
@@ -558,9 +552,9 @@ fn check_body<const STOP: u8, const ILV: bool>(
             },
         );
     }
-    // IL1, rule I1 (design 06 §I.2.3): a key page has `FLAG_ILV` exactly
-    // when its table's footer has `ILV_TABLE` (an index page never has it:
-    // bit 7 is unknown there). `ILV` is the flag, as `check_summed` read it.
+    // Rule I1: a key page has `FLAG_ILV` exactly when its table's footer has
+    // `ILV_TABLE` (an index page never has it: bit 7 is unknown there). `ILV`
+    // is the flag, as `check_summed` read it.
     if let Role::Key(ctx) = role
         && ILV != ctx.ilv
     {
@@ -584,8 +578,8 @@ fn check_body<const STOP: u8, const ILV: bool>(
             if b[H_ILEVEL] != 0 {
                 return Err(at("ilevel non-zero on a key page"));
             }
-            // Slice CB (design 06 §3.2): F1 and F4 on `codec`, `dict` and
-            // `aux` (all 0 on a codec-0 page); F2 after the entries.
+            // F1 and F4 on `codec`, `dict` and `aux` (all 0 on a codec-0
+            // page); F2 after the entries.
             let aux = rd32(b, H_AUX);
             if (u32::from(codec) | u32::from(dict) | aux) != 0 {
                 ctx.codec
@@ -614,16 +608,16 @@ fn check_body<const STOP: u8, const ILV: bool>(
     let has_run = flags & FLAG_HAS_RUN != 0;
     let rend_off = usize::from(rd16(b, H_REND_OFF));
     let rhash_off = usize::from(rd16(b, H_RHASH_OFF));
-    // IL1: an ILV range may lie inside its carried page (`run_pages` 0
-    // with a run; I2 below); without a run `run_pages` is 0.
+    // An ILV range may lie inside its carried page (`run_pages` 0 with a run;
+    // I2 below); without a run `run_pages` is 0.
     let pages_agree = if ILV {
         has_run || run_pages == 0
     } else {
         has_run == (run_pages >= 1)
     };
     if !pages_agree || has_run != (rend_off != 0) || has_run != (rhash_off != 0) {
-        // Slice CC (minor 4): `HAS_RUN` against `run_pages` is the ILV
-        // range's (I2); against the section offsets, the sections' (I3).
+        // `HAS_RUN` against `run_pages` is the ILV range's (I2); against the
+        // section offsets, the sections' (I3).
         let rule = if pages_agree { R::I3 } else { R::I2 };
         return Err(ruled(
             rule,
@@ -640,9 +634,8 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if seq_w != seq_width(span) {
         return Err(at("seq_w is not the smallest width for seq_max - seq_base"));
     }
-    // Slice 060 (§3): `NO_VEND` only with an empty value heap; the page
-    // then has no `vend` column, `vend_off` is 0, and K17 reads every
-    // `vend` as 0.
+    // `NO_VEND` only with an empty value heap; the page then has no `vend`
+    // column, `vend_off` is 0, and K17 reads every `vend` as 0.
     let no_vend = flags & FLAG_NO_VEND != 0;
     // The `NoVendIgnoresHeap` canary reads a `NO_VEND` page as if its
     // heap were empty, whatever `vheap_len` says.
@@ -658,13 +651,12 @@ fn check_body<const STOP: u8, const ILV: bool>(
     // Section offsets: exactly the derived ones, inside the payload, with
     // zeros between and after them.
     //
-    // IL1, rules I2 and I3 (design 06 §I.2.3): on an ILV page with a run,
-    // the 8-byte head follows `rend` and `rhash` has `covered` entries.
-    // The sections through the head do not depend on `covered`: derive
-    // them, check the head against `rend[n-1]` as stored (K17 checks the
-    // steps that reach it and returns that value as `run_len`), then
-    // derive the page. A runs table's page (`ILV` false) derives as before
-    // IL1.
+    // Rules I2 and I3: on an ILV page with a run, the 8-byte head follows
+    // `rend` and `rhash` has `covered` entries. The sections through the head
+    // do not depend on `covered`: derive them, check the head against
+    // `rend[n-1]` as stored (K17 checks the steps that reach it and returns
+    // that value as `run_len`), then derive the page. A runs table's page
+    // (`ILV` false) derives the plain layout.
     let s = if ILV && has_run {
         let s0 = Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, 0);
         if !s0.fits() {
@@ -751,10 +743,10 @@ fn check_body<const STOP: u8, const ILV: bool>(
         Role::Index { level: 0, .. } => ValueRole::Index0,
         Role::Index { .. } => ValueRole::IndexUpper,
     };
-    // Every offset and length here was bounded by the page above. Slice
-    // CB: split once per page on the trailer codec (F1 left it 0 or 1; an
-    // index page's is 0). A codec-0 page runs K17's plain loop, which
-    // rejects kinds 2 and 5: F2's "codec 0 has no packed entry".
+    // Every offset and length here was bounded by the page above. Split once
+    // per page on the trailer codec (F1 left it 0 or 1; an index page's is 0).
+    // A codec-0 page runs K17's plain loop, which rejects kinds 2 and 5: F2's
+    // "codec 0 has no packed entry".
     let values = k.value_rules_codec(
         b,
         &ValueCheck {
@@ -829,9 +821,9 @@ fn check_body<const STOP: u8, const ILV: bool>(
     // the prefix (written once): its head bytes, then its suffix by
     // 16-byte moves whose slack the buffer and the page both have room for.
     //
-    // Each entry's tag is checked as its key is stitched (slice 045 measured
-    // a four-lane batch of the tags at +41 ns per 100 B key page on neon,
-    // `g42_steps`, and dropped it: see [`tag_unchecked`]).
+    // Each entry's tag is checked as its key is stitched (a four-lane batch of
+    // the tags measured 41 ns slower per 100 B key page on neon: see
+    // [`tag_unchecked`]).
     let mut key_buf = [0u8; MAX_KEY_LEN + 4 + COPY_SLACK];
     key_buf[..cp].copy_from_slice(prefix);
     // Collected keys: sized once for the page (each key is at most `cp +
@@ -870,8 +862,8 @@ fn check_body<const STOP: u8, const ILV: bool>(
             s.kheap_off + kprev,
             suffix.len(),
         );
-        // Slice 047's canary `StitchDropsLastByte16` (S itself was dropped):
-        // the stitched 16-byte key loses its last byte.
+        // The canary `StitchDropsLastByte16`: the stitched 16-byte key loses
+        // its last byte.
         let key_len = if key_len == 16 && planted(Canary::StitchDropsLastByte16) {
             15
         } else {
@@ -909,9 +901,9 @@ fn check_body<const STOP: u8, const ILV: bool>(
     if kprev != kheap_len {
         return Err(at("key suffixes do not fill the key heap"));
     }
-    // F2 (slice CB): codec ≠ 0 exactly when an entry is packed. On codec
-    // 0 (every index page) K17's plain loop refused the packed kinds; a
-    // codec-1 page (F1 left codec 0 or 1) needs one.
+    // F2: codec ≠ 0 exactly when an entry is packed. On codec 0 (every index
+    // page) K17's plain loop refused the packed kinds; a codec-1 page (F1 left
+    // codec 0 or 1) needs one.
     if codec != 0
         && !(0..n).any(|i| {
             let kb = b[GROUPS_OFF + GROUP_SIZE * (i / 16) + G_KINDS + i % 16];
@@ -951,10 +943,10 @@ fn check_body<const STOP: u8, const ILV: bool>(
     })
 }
 
-/// Slice CC (minor 4): the rule a key page's `codec`, `dict` and `aux`
-/// that `CodecContext::check_page` refused break: F1 (codec above 1, or 1
-/// without the footer's bit), F2 (codec 0 with a slot or `aux`), F4 (the
-/// slot or its `aux`).
+/// The rule a key page's `codec`, `dict` and `aux` that
+/// `CodecContext::check_page` refused break: F1 (codec above 1, or 1 without
+/// the footer's bit), F2 (codec 0 with a slot or `aux`), F4 (the slot or its
+/// `aux`).
 #[cold]
 fn codec_page_rule(codec: u8, ctx: &TableContext) -> crate::verify::Rule {
     use crate::verify::Rule as R;
@@ -965,13 +957,12 @@ fn codec_page_rule(codec: u8, ctx: &TableContext) -> crate::verify::Rule {
     }
 }
 
-/// IL1, rule I2 (design 06 §I.2.3), as [`check`] applies it: the ILV head
-/// at `rend_off + 4n` of a `FLAG_ILV` page with `HAS_RUN` (`1 ≤ n ≤ 256`;
-/// the `rend` section with the head lies in the payload). `head` < 4,096,
-/// the reserved `u16` is 0, `covered` = `ceil((head + rend[n-1]) / 4,096)`
-/// is in 1..=64, `base == p + 1` when `head == 0` and `1 ≤ p − base ≤ 16`
-/// when `head > 0`, and `run_pages == covered − (head > 0)`. Returns
-/// `covered`.
+/// Rule I2, as [`check`] applies it: the ILV head at `rend_off + 4n` of a
+/// `FLAG_ILV` page with `HAS_RUN` (`1 ≤ n ≤ 256`; the `rend` section with the
+/// head lies in the payload). `head` < 4,096, the reserved `u16` is 0,
+/// `covered` = `ceil((head + rend[n-1]) / 4,096)` is in 1..=64, `base == p +
+/// 1` when `head == 0` and `1 ≤ p − base ≤ 16` when `head > 0`, and `run_pages
+/// == covered − (head > 0)`. Returns `covered`.
 fn ilv_head_rule(
     b: &PageBuf,
     page_no: u32,
@@ -1015,8 +1006,8 @@ fn ilv_head_rule(
     Ok(covered)
 }
 
-/// Slice CB (F2): bit `c` set for the packed kind codes 2 and 5, so
-/// `PACKED_CODES >> code` has bit 0 set exactly for them.
+/// Bit `c` set for the packed kind codes 2 and 5, so `PACKED_CODES >> code`
+/// has bit 0 set exactly for them.
 const PACKED_CODES: u8 = (1 << ValueKind::PackedValue as u8) | (1 << ValueKind::PackedRun as u8);
 
 /// The header flags K17 derives from the entries.
@@ -1106,8 +1097,8 @@ fn move16(dst: &mut [u8], at: usize, src: &[u8], from: usize, len: usize) {
 
 /// Whether the tag of entry `i` goes unchecked: only with the
 /// `TagPassSkipsLastLane` canary planted, for the last of every four entries
-/// (lane 3 of the four-entry groups the dropped batched pass used; slice
-/// 045, item 3). Without the canary this folds to `false`.
+/// (lane 3 of the four-entry groups the dropped batched pass used). Without
+/// the canary this folds to `false`.
 #[inline(always)]
 fn tag_unchecked(i: usize) -> bool {
     i % 4 == 3 && planted(Canary::TagPassSkipsLastLane)
@@ -1151,8 +1142,8 @@ struct Needle<'k> {
     suffix: &'k [u8],
 }
 
-/// A key page that passed every page-level rule of design 04 §1.8, read
-/// in place: no entry is decoded until it is asked for.
+/// A key page that passed every page-level rule, read in place: no entry is
+/// decoded until it is asked for.
 ///
 /// Built by [`KeyPageView::parse_with_kernels`], which accepts and rejects
 /// exactly the pages [`super::parse_key_page`] does. Every accessor reads
@@ -1185,9 +1176,8 @@ impl<'a> KeyPageView<'a> {
         Ok(KeyPageView { page, kernels, l })
     }
 
-    /// Slice 047 (V): [`KeyPageView::parse_with_kernels`] with `sum`, the K1
-    /// checksum of the page's first 4,088 bytes, already computed by the
-    /// caller.
+    /// V: [`KeyPageView::parse_with_kernels`] with `sum`, the K1 checksum of
+    /// the page's first 4,088 bytes, already computed by the caller.
     #[inline]
     pub(crate) fn parse_summed(
         page: &'a PageBuf,
@@ -1200,7 +1190,7 @@ impl<'a> KeyPageView<'a> {
         Ok(KeyPageView { page, kernels, l })
     }
 
-    /// Slice 038: a view of a key page **already verified** by
+    /// A view of a key page **already verified** by
     /// [`KeyPageView::parse_with_kernels`] (or by the table reader) for the
     /// same `(object, page_no)`: a cache hit. It runs no checksum and no K4:
     /// it reads the header and derives the layout only, so it costs a few
@@ -1219,16 +1209,15 @@ impl<'a> KeyPageView<'a> {
         let vheap_len = usize::from(rd16(b, H_VHEAP_LEN));
         let run_pages = usize::from(rd16(b, H_RUN_PAGES));
         let has_run = flags & FLAG_HAS_RUN != 0;
-        // Slice 060: the `vend` column's presence from the header flag.
+        // The `vend` column's presence from the header flag.
         let has_vend = flags & FLAG_NO_VEND == 0;
         // The offsets are derived, not read: on a verified page they equal
         // the header's, and derived ones that fit keep every column read in
         // the page whatever the bytes. A header no verified page has gives
         // an empty view rather than a panic.
         let s = if flags & FLAG_ILV != 0 && has_run {
-            // IL1: the head follows `rend`, and `rhash` has `covered`
-            // entries: the own pages, plus the carried page when `head >
-            // 0` (I2).
+            // The head follows `rend`, and `rhash` has `covered` entries: the
+            // own pages, plus the carried page when `head > 0` (I2).
             let nn = n.min(MAX_ENTRIES);
             let derive = |count| {
                 Sections::derive_ilv(nn, seq_w.min(8), has_vend, kheap_len, vheap_len, count)
@@ -1284,10 +1273,10 @@ impl<'a> KeyPageView<'a> {
         }
     }
 
-    /// Slice 038: entry `i` decoded into `out`, reusing its buffers: equal
-    /// to `*out = self.entry(i)`, but `out.key` keeps its allocation, so a
-    /// caller that reuses one [`PageEntry`] allocates nothing once its key
-    /// buffer has grown to the longest key (at most 1,024 bytes).
+    /// Entry `i` decoded into `out`, reusing its buffers: equal to `*out =
+    /// self.entry(i)`, but `out.key` keeps its allocation, so a caller that
+    /// reuses one [`PageEntry`] allocates nothing once its key buffer has
+    /// grown to the longest key (at most 1,024 bytes).
     ///
     /// # Panics
     ///
@@ -1312,10 +1301,9 @@ impl<'a> KeyPageView<'a> {
         key.extend_from_slice(self.suffix(i));
     }
 
-    /// Slice 038: verifies `page` as an index page at `level` of the object
-    /// `(object_id, seed)` (the layout rules of a key page and the index
-    /// kind rule of [`super::index`]), and returns a view of it. `aux` is
-    /// not bounded here.
+    /// Verifies `page` as an index page at `level` of the object `(object_id,
+    /// seed)` (the layout rules of a key page and the index kind rule of
+    /// [`super::index`]), and returns a view of it. `aux` is not bounded here.
     pub(crate) fn parse_index(
         page: &'a PageBuf,
         page_no: u32,
@@ -1334,8 +1322,8 @@ impl<'a> KeyPageView<'a> {
     }
 
     /// As [`KeyPageView::parse_index`], appending each entry's full user
-    /// key to `collect` as the verification stitches it (slice 038: the
-    /// resident index level 0 is built from this pass).
+    /// key to `collect` as the verification stitches it (the resident index
+    /// level 0 is built from this pass).
     pub(crate) fn parse_index_collect(
         page: &'a PageBuf,
         page_no: u32,
@@ -1427,7 +1415,7 @@ impl<'a> KeyPageView<'a> {
     }
 
     /// The header's `aux`: an index page's first child; on a key page the
-    /// low 32 bits of its dictionary's `dict_id`, or 0 (slice CB, F4).
+    /// low 32 bits of its dictionary's `dict_id`, or 0.
     pub(crate) fn aux(&self) -> u32 {
         rd32(self.page, H_AUX)
     }
@@ -1470,8 +1458,7 @@ impl<'a> KeyPageView<'a> {
         self.seq(i) == seq && self.cmp_key(i, key) == Ordering::Equal
     }
 
-    /// Slice 050 (R1): entry `i`'s user key in place, in its parts.
-    /// `i < len()`.
+    /// Entry `i`'s user key in place, in its parts. `i < len()`.
     #[inline]
     pub(crate) fn key_ref(&self, i: usize) -> KeyRef<'a> {
         let valid = self.valid(i);
@@ -1536,15 +1523,14 @@ impl<'a> KeyPageView<'a> {
         self.l.run_len
     }
 
-    /// IL1 (design 06 §I.2.3): the ILV head and the covered page count of
-    /// a page with `FLAG_ILV` and `HAS_RUN`; `None` on any other page (a
-    /// runs table's page, or an ILV page without a run).
+    /// The ILV head and the covered page count of a page with `FLAG_ILV` and
+    /// `HAS_RUN`; `None` on any other page (a runs table's page, or an ILV
+    /// page without a run).
     ///
     /// Read from the page on each call (8 bytes and `run_len`), so a view
     /// rebuilt from a [`ViewMeta`] answers too. Entry `i`'s stored bytes are
     /// `[head + rend[i−1], head + rend[i])` of the covered pages in order;
-    /// [`ValueLoc::Run`] keeps `rend[i−1]..rend[i]` (as the POC did), and a
-    /// reader adds `head`.
+    /// [`ValueLoc::Run`] keeps `rend[i−1]..rend[i]`, and a reader adds `head`.
     pub fn ilv(&self) -> Option<IlvRange> {
         if self.l.flags & FLAG_ILV == 0 || self.l.rend_off == 0 || self.l.n == 0 {
             return None;
@@ -1563,10 +1549,10 @@ impl<'a> KeyPageView<'a> {
         })
     }
 
-    /// IL1 (design 06 §I.2.3, the page map, rule I4): the logical page of
-    /// covered page `j`: `base` for `j` = 0; for `j` ≥ 1, `p + j` when
-    /// `head > 0` (page 0 is the carried page) and `base + j` when `head ==
-    /// 0`. `None` when `j ≥ covered` or [`KeyPageView::ilv`] is `None`.
+    /// The page map (rule I4): the logical page of covered page `j`: `base`
+    /// for `j` = 0; for `j` ≥ 1, `p + j` when `head > 0` (page 0 is the
+    /// carried page) and `base + j` when `head == 0`. `None` when `j ≥
+    /// covered` or [`KeyPageView::ilv`] is `None`.
     pub fn covered_page(&self, j: u32) -> Option<u32> {
         let r = self.ilv()?;
         if j >= r.covered {
@@ -1580,9 +1566,8 @@ impl<'a> KeyPageView<'a> {
         }
     }
 
-    /// IL1 (design 06 §I.2.3): `rhash[j]`, the XXH3-64 (seed `SEED_FILE`)
-    /// covered page `j` must have. `None` when `j ≥ covered` or
-    /// [`KeyPageView::ilv`] is `None`.
+    /// `rhash[j]`, the XXH3-64 (seed `SEED_FILE`) covered page `j` must have.
+    /// `None` when `j ≥ covered` or [`KeyPageView::ilv`] is `None`.
     pub fn covered_hash(&self, j: u32) -> Option<u64> {
         let r = self.ilv()?;
         if j >= r.covered {
@@ -1593,22 +1578,20 @@ impl<'a> KeyPageView<'a> {
         Some(u64::from_le_bytes(*h))
     }
 
-    /// Slice CB (C4, design 06 §3.1): the trailer's `codec` byte (`0xFF5`):
-    /// 0 none, 1 simdlz block v1.
+    /// The trailer's `codec` byte (`0xFF5`): 0 none, 1 simdlz block v1.
     pub fn codec(&self) -> u8 {
         self.page[T_CODEC]
     }
 
-    /// Slice CB (C4, design 06 §3.1): the trailer's `dict` slot (`0xFF6`):
-    /// 0 none, `1..=8` an entry of the footer's directory.
+    /// The trailer's `dict` slot (`0xFF6`): 0 none, `1..=8` an entry of the
+    /// footer's directory.
     pub fn dict(&self) -> u16 {
         rd16(self.page, T_RESERVED)
     }
 
-    /// Whether every entry's kind is `RunValue` (design 04 §1.3), or
-    /// `PackedRun` (slice CB: every value's bytes are `rend[i-1]..rend[i]`,
-    /// raw or packed; [`KeyPageView::value`]'s fast path): derived at
-    /// page-in, no format bit. The fast-path question of acceptance 8.
+    /// Whether every entry's kind is `RunValue`, or `PackedRun` (every value's
+    /// bytes are `rend[i-1]..rend[i]`, raw or packed; [`KeyPageView::value`]'s
+    /// fast path): derived at page-in, no format bit.
     pub fn all_run(&self) -> bool {
         match self.l.all_run {
             Some(a) => a,
@@ -1692,8 +1675,8 @@ impl<'a> KeyPageView<'a> {
         }
     }
 
-    /// `vend[i]`; 0 on a page without the column (slice 060: `NO_VEND`,
-    /// `vend_off` 0, which a page with the column never has).
+    /// `vend[i]`; 0 on a page without the column (`NO_VEND`, `vend_off` 0,
+    /// which a page with the column never has).
     fn vend(&self, i: usize) -> usize {
         if self.l.vend_off == 0 {
             0
@@ -1740,7 +1723,7 @@ impl<'a> KeyPageView<'a> {
     /// When `i ≥ len()`.
     pub fn value(&self, i: usize) -> ValueLoc {
         assert!(i < self.l.n, "entry {i} of a {}-entry page", self.l.n);
-        // Acceptance 8: on a page whose every kind is `RunValue` (derived
+        // On a page whose every kind is `RunValue` (derived
         // at page-in, no format bit), the value is the `rend` step, with no
         // kinds byte read.
         if self.l.all_run == Some(true) {
@@ -1751,8 +1734,8 @@ impl<'a> KeyPageView<'a> {
         }
         match self.kind(i) {
             ValueKind::Tombstone => ValueLoc::None,
-            // Slice CB: a packed inline value is the `vend` step's stored
-            // bytes, as an inline value's.
+            // A packed inline value is the `vend` step's stored bytes, as an
+            // inline value's.
             ValueKind::Inline | ValueKind::PackedValue => {
                 let start = if i == 0 { 0 } else { self.vend(i - 1) };
                 ValueLoc::Inline {
@@ -1760,8 +1743,8 @@ impl<'a> KeyPageView<'a> {
                     end: self.l.vheap_off + self.vend(i),
                 }
             }
-            // Slice CB: a packed out-of-line value is the `rend` step's
-            // stored bytes, as a run value's.
+            // A packed out-of-line value is the `rend` step's stored bytes, as
+            // a run value's.
             ValueKind::Run | ValueKind::PackedRun => ValueLoc::Run {
                 start: if i == 0 { 0 } else { self.rend(i - 1) },
                 end: self.rend(i),
@@ -1879,10 +1862,10 @@ impl<'a> KeyPageView<'a> {
         }
     }
 
-    /// Slice 048b (R4): the index of the first entry whose user key is
-    /// `> key`, or `len()` when there is none: the upper bound a reverse
-    /// seek positions at. As [`KeyPageView::seek`], with the binary search
-    /// inside the head tie run going past the entries equal to `key`.
+    /// The index of the first entry whose user key is `> key`, or `len()` when
+    /// there is none: the upper bound a reverse seek positions at. As
+    /// [`KeyPageView::seek`], with the binary search inside the head tie run
+    /// going past the entries equal to `key`.
     pub(crate) fn seek_after(&self, key: &[u8]) -> usize {
         let nd = match self.needle(key) {
             Ok(nd) => nd,
@@ -1967,8 +1950,7 @@ impl<'a> KeyPageView<'a> {
     }
 
     /// [`KeyPageView::get`] with `t`, the caller's `tag(key_hash(key))`
-    /// (slice 045, item 4: the filter's hash reused, so the key is not
-    /// hashed again).
+    /// (the filter's hash reused, so the key is not hashed again).
     #[inline]
     pub(crate) fn get_tagged(&self, key: &[u8], t: u8, snapshot: Seq) -> Option<usize> {
         let nd = self.needle(key).ok()?;
@@ -2008,11 +1990,11 @@ impl<'a> KeyPageView<'a> {
         self.kernels.wanted_pages(select, col)
     }
 
-    /// Slice 059: whether run page `j` (`j < run_pages`) hashes to
-    /// `rhash[j]`: the checksum part of [`KeyPageView::verify_run_page`]
-    /// alone, which `Db::verify` asks after that check fails, to tell a
-    /// checksum mismatch from a padding error. `false` past `run_pages`,
-    /// and on an ILV page (IL1: its `rhash` is by covered page).
+    /// Whether run page `j` (`j < run_pages`) hashes to `rhash[j]`: the
+    /// checksum part of [`KeyPageView::verify_run_page`] alone, which
+    /// `Db::verify` asks after that check fails, to tell a checksum mismatch
+    /// from a padding error. `false` past `run_pages`, and on an ILV page (its
+    /// `rhash` is by covered page).
     pub(crate) fn run_page_hash_ok(&self, j: u32, run_page: &PageBuf) -> bool {
         j < self.l.run_pages
             && self.l.flags & FLAG_ILV == 0
@@ -2023,9 +2005,8 @@ impl<'a> KeyPageView<'a> {
     /// As [`super::KeyPage::verify_run_page`], with K1 at 4,096 bytes:
     /// XXH3-64 of run page `j` with `SEED_FILE` equals `rhash[j]`, and the
     /// last run page is zero past the run. `Corruption` otherwise, or when
-    /// `j ≥ run_pages`, or on an ILV page (IL1: its `rhash` is by covered
-    /// page, [`KeyPageView::covered_hash`]; ILV value pages are checked
-    /// from IL4 on).
+    /// `j ≥ run_pages`, or on an ILV page (its `rhash` is by covered page,
+    /// [`KeyPageView::covered_hash`]).
     pub fn verify_run_page(&self, j: u32, run_page: &PageBuf) -> Result<()> {
         let p = self.l.page_no;
         if self.l.flags & FLAG_ILV != 0 {
@@ -2058,8 +2039,8 @@ impl<'a> KeyPageView<'a> {
     }
 }
 
-/// Slice 042: the verifier's internals for tests and the step benchmark.
-/// Not an API: nothing outside `tests/` calls it.
+/// The verifier's internals for tests and the step benchmark. Not an API:
+/// nothing outside `tests/` calls it.
 #[doc(hidden)]
 pub mod testing {
     use gluon_simd::Kernels;
@@ -2127,7 +2108,7 @@ pub mod testing {
         /// After K4 (`validate_groups`).
         Groups,
         /// After K16, K17 and the page-wide rules, before the pass over the
-        /// keys (slice 042's verifier; added after the first benchmark).
+        /// keys.
         Columns,
         /// Every rule.
         All,
@@ -2186,11 +2167,10 @@ pub mod testing {
         Ok((l.into(), Some(keys)))
     }
 
-    /// Slice 045, item 3: the per-key pass's tag computation, as the
-    /// verifier runs it: `out[i]` is set to `tag(key_hash(keys[i]))`. The
-    /// batched (four-lane) version was measured slower and dropped; the
-    /// `TagPassSkipsLastLane` canary still leaves out every fourth key.
-    /// `out` is as long as `keys`.
+    /// The per-key pass's tag computation, as the verifier runs it: `out[i]`
+    /// is set to `tag(key_hash(keys[i]))`. The batched (four-lane) version
+    /// measured slower; the `TagPassSkipsLastLane` canary still leaves out
+    /// every fourth key. `out` is as long as `keys`.
     pub fn tag_pass(keys: &[&[u8]], out: &mut [u8]) {
         for (i, (&key, o)) in keys.iter().zip(out.iter_mut()).enumerate() {
             if !tag_unchecked(i) {

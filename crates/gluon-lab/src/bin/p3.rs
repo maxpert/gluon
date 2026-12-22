@@ -1,4 +1,5 @@
-//! Spike P3: page groups (slice 027, design 04 §8 experiments V1, V2, V6).
+//! Page groups: space, point reads, old versions and scans, as the experiments
+//! V1, V2, V6 and K1 to K3 below.
 //!
 //! ```text
 //! p3 [all|v1|v2|v6|tie|k1|k2|k3] [--v1-mib N] [--v2-mib N] [--v6-mib N]
@@ -10,35 +11,34 @@
 //! then `raw` lines (one JSON object per cell).
 //!
 //! - **V1, space.** Useful bytes (key + value) over stored bytes (group and
-//!   large regions) at values of 100 to 8,000 B, for design 03's three key
-//!   shapes, at `C` = 1,024 and 2,048 (`O` = 0, every key has one version),
-//!   against a computed `GB1`-style baseline: values up to 2,048 B inline,
-//!   longer ones in an overflow extent padded to whole 4 KiB pages with a
-//!   16-byte reference in the data page (design 03 §1.3, §1.4).
+//!   large regions) at values of 100 to 8,000 B, for three key shapes, at `C`
+//!   = 1,024 and 2,048 (`O` = 0, every key has one version), against a
+//!   computed `GB1`-style baseline: values up to 2,048 B inline, longer ones
+//!   in an overflow extent padded to whole 4 KiB pages with a 16-byte
+//!   reference in the data page.
 //! - **V2, reads per hit.** Cold-start uniform `get`s of 1,536-byte values
-//!   over at least 1 GiB of logical data per key shape (random 24 B, design
-//!   04 §1.4's model, and design 03's shapes 1 to 3), through
-//!   `ColdReadModel` at budgets of 2, 5 and 10% of the logical bytes, for
-//!   `C` = 1,024 and 2,048, with a sweep of the protected key-page share.
+//!   over at least 1 GiB of logical data per key shape (random 24 B, and
+//!   shapes 1 to 3), through `ColdReadModel` at budgets of 2, 5 and 10% of the
+//!   logical bytes, for `C` = 1,024 and 2,048, with a sweep of the protected
+//!   key-page share.
 //! - **V6, old versions.** Space at `O` in {0, 64, 256, `C`} (`C` = 1,024)
 //!   with 10, 30 and 50% of the entries old versions (a long snapshot pins
 //!   them), and latest-snapshot reads per hit at budgets of 5, 30 and 60%
 //!   as the gain proxy.
-//! - **Tie sweep** (review finding 1). Shape 3 at 4 to 150 keys per entity,
-//!   under each `TieMinFill` setting: V1's space at `C` = 1,024 and 0, and
-//!   V2's reads per hit for 1,536-byte values.
-//! - **K1-K3, key-only pages** (`C` = 0, decision "Key pages hold keys
-//!   only"). Values of 16 B to 8,000 B, three key shapes. K1: space and
-//!   key-page density against `C` = 1,024 and the `GB1` baseline. K2:
-//!   reads per hit and key-page hits by budget and key share, against the
-//!   same data inline, and the key pages fully resident. K3: scans of 10,
-//!   100 and 1,000 entries with selective fetch, against reading whole
-//!   groups and against `GB1`. K2 and K3 run at server NVMe's gap (1) and
-//!   the M3's (4).
+//! - **Tie sweep**. Shape 3 at 4 to 150 keys per entity, under each
+//!   `TieMinFill` setting: V1's space at `C` = 1,024 and 0, and V2's reads per
+//!   hit for 1,536-byte values.
+//! - **K1-K3, key-only pages** (`C` = 0). Values of 16 B to 8,000 B, three key
+//!   shapes. K1: space and key-page density against `C` = 1,024 and the `GB1`
+//!   baseline. K2: reads per hit and key-page hits by budget and key share,
+//!   against the same data inline, and the key pages fully resident. K3: scans
+//!   of 10, 100 and 1,000 entries with selective fetch, against reading whole
+//!   groups and against `GB1`. K2 and K3 run at server NVMe's gap (1) and the
+//!   M3's (4).
 //!
-//! Gaps follow design 03 §4.5: `g` counts the pages strictly between two
-//! reads, so a cold key page and its run are one read when the run is at
-//! most `g + 1` pages ([`model_gap`]).
+//! A gap `g` counts the pages strictly between two reads, so a cold key page
+//! and its run are one read when the run is at most `g + 1` pages
+//! ([`model_gap`]).
 
 use std::time::Instant;
 
@@ -52,24 +52,24 @@ use gluon_storage::key::MAX_SEQ;
 const MIB: u64 = 1 << 20;
 const OBJECT_ID: u64 = 0x0000_0000_0027_0001;
 const NONCE: u64 = 0x5EED_0027_0000_0001;
-/// The coalescing gap of the M3 (design 03 §1.7, §4.5): 4 pages.
+/// The coalescing gap of the M3: 4 pages.
 const GAP_M3: u32 = 4;
-/// The coalescing gap of server NVMe (design 03 §1.7): 1 page.
+/// The coalescing gap of server NVMe: 1 page.
 const GAP_NVME: u32 = 1;
 /// The device gaps K2 and K3 report side by side.
 const GAPS: [u32; 2] = [GAP_NVME, GAP_M3];
 
-/// The model's `gap` for design 03 §4.5's device gap `g`, which counts the
-/// pages strictly between two reads: a cold key page and its run are one
-/// read when the run is at most `g + 1` pages (review round 2, M2).
+/// The model's `gap` for a device gap `g`, which counts the pages strictly
+/// between two reads: a cold key page and its run are one read when the run is
+/// at most `g + 1` pages.
 fn model_gap(g: u32) -> u32 {
     CacheConfig::for_device_gap(0, 0, g).gap
 }
-/// Overflow cutoff of the baseline (design 03 §1.3).
+/// Overflow cutoff of the baseline.
 const GB1_INLINE_MAX: usize = 2048;
-/// The tie-rule setting the report recommends; K1-K3 use it.
+/// The recommended tie-rule setting; K1-K3 use it.
 const TIE_REC: TieMinFill = TieMinFill::AtLeast(75);
-/// The tie-rule settings the review asked for.
+/// The tie-rule settings compared.
 const TIES: [TieMinFill; 4] = [
     TieMinFill::Always,
     TieMinFill::AtLeast(50),
@@ -80,8 +80,8 @@ const TIES: [TieMinFill; 4] = [
 const PERS: [u64; 12] = [4, 8, 11, 15, 16, 17, 20, 24, 32, 47, 64, 150];
 /// Value sizes of K1-K3.
 const K_LENS: [usize; 9] = [16, 64, 100, 256, 512, 1100, 1536, 4500, 8000];
-/// Filter bits per key charged in the memory note (design 03's `GF2`
-/// plane is 10 bits per key on disk).
+/// Filter bits per key charged in the memory note (the `GF2` plane is 10 bits
+/// per key on disk).
 const FILTER_BITS_PER_KEY: u64 = 10;
 /// A placeholder configuration for building a model that `run_gets` resets.
 const EMPTY_CACHE: CacheConfig = CacheConfig {
@@ -166,8 +166,8 @@ enum Shape {
     /// Shape 3: `tenantTTT:entityEEEEE:IIIIIIII` (30 B): 16 tenants, 1,000
     /// entities each, ids spaced by 3.
     TenantEntityId,
-    /// Random 24-byte keys: design 04 §1.4's density model (24-byte keys)
-    /// with no common prefix to compress, the densest-heap worst case.
+    /// Random 24-byte keys with no common prefix to compress, the densest-heap
+    /// worst case.
     Random24,
 }
 
@@ -361,9 +361,9 @@ fn build_uniform_t(
 /// The `GB1`-style baseline, computed: values up to 2,048 B inline in 4 KiB
 /// data pages; a longer value as a 16-byte reference in the data page plus
 /// an overflow extent of `ceil(len / 4096)` pages. The data pages are packed
-/// by the same builder at `C` = 2,048 (a group without a run is a design 03
-/// data page, byte for byte apart from `prefix16`, which sits in reserved
-/// header bytes), with each overflow value replaced by a 16-byte stand-in.
+/// by the same builder at `C` = 2,048 (a group without a run is a plain data
+/// page, byte for byte apart from `prefix16`), with each overflow value
+/// replaced by a 16-byte stand-in.
 fn gb1_baseline(keys: &[Vec<u8>], len: usize) -> Space {
     let mut b = GroupBuilder::new(cut(GB1_INLINE_MAX, 0), OBJECT_ID, NONCE);
     let mut v = Vec::with_capacity(len);
@@ -700,9 +700,9 @@ fn build_versions(keys: &[Vec<u8>], vs: &[Versions], c: usize, o: usize) -> (Gro
 }
 
 /// Pages a latest-snapshot scan of the whole table reads with selective
-/// fetch (V5): every key page, plus each run page that holds a byte of a
-/// newest version's run value. Read from the raw key pages: `n`, `rend_off`,
-/// the `kinds` bytes and the `rend` column (design 04 §1.3).
+/// fetch: every key page, plus each run page that holds a byte of a newest
+/// version's run value. Read from the raw key pages: `n`, `rend_off`, the
+/// `kinds` bytes and the `rend` column.
 fn latest_scan_pages(t: &GroupTable) -> u64 {
     let rd16 = |b: &[u8], at: usize| usize::from(u16::from_le_bytes([b[at], b[at + 1]]));
     let rd32 =
@@ -745,7 +745,7 @@ fn v6(mib: u64, gets: u64) {
          {gets} uniform gets at budgets of 5, 30 and 60% of the logical bytes (key share 25%), \
          steady half, at gaps g = {GAP_M3} and {GAP_NVME}, and with the key page always read \
          alone (\"alone\"). A key-page miss at gap g reads and admits the whole group when its \
-         run is at most g + 1 pages: a policy choice of the model (§4.5's coalescing), not of \
+         run is at most g + 1 pages: a policy choice of the model (coalescing within the gap), not of \
          the layout.\n"
     );
     println!(
@@ -851,7 +851,7 @@ fn v6(mib: u64, gets: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Tie sweep (review finding 1)
+// Tie sweep
 
 /// Key pages and their entry counts, as a fingerprint of a partition.
 fn partition_of(t: &GroupTable) -> Vec<u32> {
@@ -1111,7 +1111,7 @@ fn k2(mib: u64, gets: u64) {
             let logical = (n * (key_len(shape) + len)) as u64;
             let budget_of = |b: u64| (logical * b / 100 / PAGE_SIZE as u64) as usize;
 
-            // The inline baseline (L2): same keys and values at C = 1,024.
+            // The inline baseline: same keys and values at C = 1,024.
             let mut inline = [f64::NAN; 3];
             if len <= 1024 {
                 let (ti, si) = build_uniform_t(&keys, len, cut(1024, 0), TIE_REC);
@@ -1381,8 +1381,8 @@ struct ScanCost {
 /// Reads `want` (ascending, distinct pages) through `cache`. The missing
 /// pages are read in stretches: a new read starts when the next missing page
 /// is more than `gap` pages past the previous one, and the pages in between
-/// are read through (counted, not admitted: design 03 §4.5's coalescing). The
-/// missing pages are admitted as their class, unless `bypass` (never cached).
+/// are read through (counted, not admitted). The missing pages are admitted as
+/// their class, unless `bypass` (never cached).
 fn fetch(
     cache: &mut PageCache,
     want: &[(u32, FrameClass)],
@@ -1562,7 +1562,7 @@ fn scan_once(
             }
             ScanLayout::Gb1(g) => {
                 // The data pages walked, then the overflow extents of the
-                // fetched values (`Bypass`: never cached, design 03 §2.4).
+                // fetched values (`Bypass`: never cached).
                 let mut want = Vec::new();
                 for p in st.dpage[first_entry]..=st.dpage[last_entry] {
                     want.push((p, FrameClass::Data));

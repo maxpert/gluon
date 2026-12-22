@@ -1,17 +1,15 @@
-//! Slice 042, acceptance 3: the harness each new verification kernel is
-//! checked in. Every kernel the slice adds (the spec leaves which ones to
-//! the implementer: say an order check over the head column, `kend`/`vend`
-//! monotonicity, the kind and value-class rules as column compares) must
-//! equal its scalar reference at every level this CPU supports, on inputs
-//! of every length 0 to 256 at every start alignment (so every tail
-//! length), with ties, `FF` bytes and a single rule broken at every
-//! position.
+//! The harness each new verification kernel is checked in. Every such kernel
+//! (an order check over the head column, `kend`/`vend` monotonicity, the kind
+//! and value-class rules as column compares) must equal its scalar reference
+//! at every level this CPU supports, on inputs of every length 0 to 256 at
+//! every start alignment (so every tail length), with ties, `FF` bytes and a
+//! single rule broken at every position.
 //!
 //! The kernels do not exist yet, so this file holds the harness
 //! ([`check_kernel`]) and the input generators ([`byte_pairs`],
-//! [`columns_u16`], [`columns_u32`]) and runs them on the kernels today's
-//! verifier already calls with slices (`mismatch`, K13 `copy_slack`) and on
-//! K11's column prefix sums. A new kernel `k` adds one test of the shape
+//! [`columns_u16`], [`columns_u32`]) and runs them on the kernels the verifier
+//! calls with slices (`mismatch`, K13 `copy_slack`) and on K11's column prefix
+//! sums. A new kernel `k` adds one test of the shape
 //!
 //! ```text
 //! #[test]
@@ -22,8 +20,8 @@
 //! ```
 //!
 //! with `o_k` an oracle written from the kernel's documented semantics, as
-//! `g2_util` has one per G2 kernel. Inputs are placed at every alignment
-//! by the generators, so a vector loop's head and tail both run.
+//! `g2_util` has one per page kernel. Inputs are placed at every alignment by
+//! the generators, so a vector loop's head and tail both run.
 //!
 //! Seeds: `GLUON_G2_SEEDS` (default 1) or `GLUON_G2_SEED`, as `g2_util`.
 
@@ -238,7 +236,7 @@ pub fn columns_u32(rng: &mut Rng) -> Vec<(String, Placed<u32>)> {
     out
 }
 
-// ───────────────────────────── the verifier's kernels today ─────────────────────────────
+// ───────────────────────────── the verifier's kernels ─────────────────────────────
 
 #[test]
 fn mismatch_every_length_alignment_and_position() {

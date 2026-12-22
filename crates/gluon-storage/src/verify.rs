@@ -69,20 +69,20 @@
 // for the whole verify, as a compaction charges its buffers. A table's
 // range-tombstone section and index are read whole, as `Table2::open`
 // reads them (the index is checked as one tree), and charged beside the
-// scratch while that table is checked (review 1, M2): before the read,
-// their pages plus what the footer implies the decoded index level 0 and
-// range-tombstone list hold (`Table2::implied_bytes`, as the open charges
-// before its second read); once built, before any later read, the pages
-// plus the exact bytes of both (`Level0::memory_bytes`,
-// `FragList::memory_bytes`); then, the pages let go, those bytes alone.
+// scratch while that table is checked: before the read, their pages plus what
+// the footer implies the decoded index level 0 and range-tombstone list hold
+// (`Table2::implied_bytes`, as the open charges before its second read); once
+// built, before any later read, the pages plus the exact bytes of both
+// (`Level0::memory_bytes`, `FragList::memory_bytes`); then, the pages let go,
+// those bytes alone.
 //
-// The WAL (review 1, M1) is read record by record through the same
-// scratch charge, only up to each segment's limit (its successor's
-// `prev_end`, or the synced end for the tail): a record longer than the
-// scratch is read alone and charged at its length beside it. So the WAL
-// check holds at most the scratch plus the longest record.
+// The WAL is read record by record through the same scratch charge, only up to
+// each segment's limit (its successor's `prev_end`, or the synced end for the
+// tail): a record longer than the scratch is read alone and charged at its
+// length beside it. So the WAL check holds at most the scratch plus the
+// longest record.
 //
-// # Decisions the spec left open
+// # Choices
 //
 // - An I/O error reading a file is a problem of that file (`Missing` for
 //   `NotFound`, `Mismatch` for a short read, else `Structure`), not an
@@ -101,10 +101,10 @@
 // - A directory listing that fails with anything but `NotFound` (the top
 //   directory, `wal/` or `lost/`) is one `Structure` problem, its `file`
 //   the directory's name in the store (`.` for the top) and its `detail`
-//   the path and the error (review 1, L3). `NotFound` lists nothing.
+//   the path and the error. `NotFound` lists nothing.
 // - `bytes_read` counts the WAL bytes read too.
 //
-// # ILV tables (slices IL9+IL10, design 06 §I.5.1)
+// # ILV tables
 //
 // An ILV table (footer `ILV_TABLE`) is checked as one, never as a runs
 // table: the footer (P1-P5), the get map (M1-M6 when read, M7 against
@@ -112,7 +112,7 @@
 // parser), every value page hashed exactly once and compared with every
 // covering `rhash` entry (I5, I8), and the stream walk (I6, I7). Each such
 // problem carries its [`RuleFault`]; each table whose footer verified
-// gets a [`TableReport`]. Decisions the spec left open:
+// gets a [`TableReport`]. Choices:
 //
 // - The footer and page parsers return their first failure; its rule is
 //   read from that failure. A footer gets a P-rule only when it claims to
@@ -386,10 +386,9 @@ impl VerifyReport {
     }
 }
 
-/// Planted bugs for the slice 059 canary tests (`tests/verify_canary.rs`),
-/// compiled only with `RUSTFLAGS='--cfg gluon_canary'`. A planted bug
-/// applies to the calling thread only: the thread that calls
-/// [`crate::Db::verify`].
+/// Planted bugs for the canary tests (`tests/verify_canary.rs`), compiled only
+/// with `RUSTFLAGS='--cfg gluon_canary'`. A planted bug applies to the calling
+/// thread only: the thread that calls [`crate::Db::verify`].
 #[cfg(gluon_canary)]
 pub mod canary {
     use std::cell::Cell;
@@ -411,37 +410,36 @@ pub mod canary {
         SkipsWal,
         /// The checker stops at the first problem.
         StopsAtFirst,
-        /// Review 1, L2: the checker reads in the foreground class (no
+        /// The checker reads in the foreground class (no
         /// `with_class(IoClass::Background, ..)`).
         ReadsForeground,
-        /// Review 1, L2: the checker charges nothing to the background
-        /// share (neither its scratch nor what it holds beside it).
+        /// The checker charges nothing to the background share (neither its
+        /// scratch nor what it holds beside it).
         ChargesNothing,
-        /// IL9: a shared value page's hash is compared with its first
-        /// covering key page's entry only (I5 and I8 stop there).
+        /// A shared value page's hash is compared with its first covering key
+        /// page's entry only (I5 and I8 stop there).
         IlvComparesFirstSharer,
-        /// IL9: the stream walk is skipped (no I6, no I7).
+        /// The stream walk is skipped (no I6, no I7).
         IlvSkipsStreamWalk,
-        /// IL9: the map is not recomputed from the key pages (no M7).
+        /// The map is not recomputed from the key pages (no M7).
         IlvSkipsMapCanonical,
-        /// IL9: a shared value page is hashed again for each covering key
-        /// page, not once.
+        /// A shared value page is hashed again for each covering key page, not
+        /// once.
         IlvHashesPerSharer,
-        /// Slice CC (C6): the checker decodes no packed value (no F6, F7
-        /// or F9; `packed_values` stays 0).
+        /// The checker decodes no packed value (no F6, F7 or F9;
+        /// `packed_values` stays 0).
         CcSkipsPackedDecode,
-        /// Slice CC (C6): the checker does not check `codec_mask`
-        /// exactness against the key pages (F1).
+        /// The checker does not check `codec_mask` exactness against the key
+        /// pages (F1).
         CcSkipsCodecMaskExact,
-        /// Slice CC (C6): the checker does not sum `raw_len` against the
-        /// footer's `packed_raw_bytes` (F16).
+        /// The checker does not sum `raw_len` against the footer's
+        /// `packed_raw_bytes` (F16).
         CcSkipsPackedRawExact,
-        /// Slice CC (C6): the checker loads no dictionary slot (no F14).
+        /// The checker loads no dictionary slot (no F14).
         CcSkipsDictCheck,
-        /// Slice CC (IL9+IL10 minor 4), fault injection, not a bug: every
-        /// footer and page parser failure verify classifies has its text
-        /// replaced by `"reworded"` before the classification. The typed
-        /// rule tags must give the same rules.
+        /// Fault injection, not a bug: every footer and page parser failure
+        /// verify classifies has its text replaced by `"reworded"` before the
+        /// classification. The typed rule tags must give the same rules.
         RewordsParserFaults,
     }
 
@@ -475,12 +473,10 @@ mod canary_off {
         StopsAtFirst,
         ReadsForeground,
         ChargesNothing,
-        // IL9.
         IlvComparesFirstSharer,
         IlvSkipsStreamWalk,
         IlvSkipsMapCanonical,
         IlvHashesPerSharer,
-        // Slice CC (C6, IL9+IL10 minor 4).
         #[allow(dead_code)]
         CcSkipsPackedDecode,
         #[allow(dead_code)]
@@ -576,7 +572,7 @@ impl Collector {
         self.push_rule(file, kind, offset, detail, None);
     }
 
-    /// [`Collector::push`] with the ILV rule that failed (IL9).
+    /// [`Collector::push`] with the ILV rule that failed.
     fn push_rule(
         &mut self,
         file: &str,
@@ -609,9 +605,9 @@ struct TableSink<'c> {
     out: &'c mut Collector,
     file: &'c str,
     charge: &'c mut Charge,
-    /// Slice CC: the decoder pool.
+    /// The decoder pool.
     pool: &'c crate::compress::DecoderPool,
-    /// Slice OPT1: [`Inputs::min_value_bytes`].
+    /// [`Inputs::min_value_bytes`].
     min_value_bytes: usize,
     /// The bytes of `charge_meta` and `charge_codec`, beside the scratch.
     meta: u64,
@@ -913,7 +909,7 @@ fn check_table(
     };
     out.r.pages = out.r.pages.saturating_add(facts.pages);
     let f = facts.footer.as_ref()?;
-    // IL9 (design 06 §I.5.1 item 7): the table's counts.
+    // The table's counts.
     let ilv = f.ilv_map_pages > 0;
     out.r.table_reports.push(TableReport {
         file: name.to_owned(),
@@ -927,9 +923,9 @@ fn check_table(
         shared_pages: facts.shared_pages,
         padded_bytes: facts.padded_bytes,
         map_pages: u64::from(f.ilv_map_pages),
-        // Slice CC (C6): the packed values the walk decoded.
+        // The packed values the walk decoded.
         packed_values: facts.packed_values,
-        // Slice OPT1 (ruling 1): the entries by kind, from the same walk.
+        // The entries by kind, from the same walk.
         inline_values: facts.entry_counts.inline_values,
         out_of_line_values: facts.entry_counts.out_of_line_values,
         raw_fallback_values: facts.entry_counts.raw_fallback_values,

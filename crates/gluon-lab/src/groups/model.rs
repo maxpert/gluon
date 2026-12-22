@@ -1,15 +1,15 @@
-//! The cold-read model for experiment V2 (design 04 §8): device reads per
-//! `get` over a table's real pages, through a page cache of a fixed budget.
+//! The cold-read model for `p3`'s experiment V2: device reads per `get` over a
+//! table's real pages, through a page cache of a fixed budget.
 //!
-//! What the model counts (design 04 §2.3, §2.4, §3.2 "Cold path"):
+//! What the model counts:
 //!
 //! - Fences, index and filters are resident: locating a key page costs no
 //!   read. Only key pages and run pages are read.
 //! - A `get` reads at the latest sequence number.
 //! - **Key page.** Cached: no read. Cold: one read. When the key page is
 //!   cold and its `run_pages ≤ gap`, that one read covers the whole group,
-//!   and every page of it is admitted. For design 03 §4.5's device gap `g`,
-//!   `gap` is `g + 1` ([`CacheConfig::for_device_gap`]).
+//!   and every page of it is admitted. For a device gap `g`, `gap` is `g + 1`
+//!   ([`CacheConfig::for_device_gap`]).
 //! - A key's versions that continue (`CONT_NEXT`) take the next key page,
 //!   at `p + 1 + run_pages`, by the same rule.
 //! - **Run value.** The pages of the value's interval in the run, from
@@ -20,8 +20,8 @@
 //!   `run_pages ≥ 1` (class `Key`) is protected while `Key` frames are within
 //!   `key_share_pages`. Other frames (class `Data` key pages and `Run` pages)
 //!   share the rest of `budget_pages`; the order in which unprotected frames
-//!   leave is the implementation's (S3-FIFO per §2.4, or LRU). At most
-//!   `budget_pages` frames are cached at once; a budget of 0 caches nothing.
+//!   leave is the implementation's (S3-FIFO or LRU). At most `budget_pages`
+//!   frames are cached at once; a budget of 0 caches nothing.
 //! - Large values are outside the model (V2 uses 1.5 KiB values).
 //!
 //! Choices of this implementation:
@@ -37,7 +37,7 @@
 //!   taken as exact (its false positives are outside the model). A key whose
 //!   newest version is a tombstone costs its key page and is not a hit.
 //! - A large value costs one read of its whole extent, never admitted
-//!   (`Bypass`, §2.4).
+//!   (`Bypass`).
 //! - Every key page is parsed and verified once, when the model is made.
 //! - At the latest sequence number the newest version is the key's first
 //!   entry, which is on the key page the fence names, so a `get` never needs
@@ -55,22 +55,20 @@ use super::{GroupTable, PAGE_SIZE, ValueKind, object_seed};
 pub struct CacheConfig {
     /// Frames the cache may hold.
     pub budget_pages: usize,
-    /// Protected share for `Key` frames (`key_page_share`, §2.4), in frames.
+    /// Protected share for `Key` frames (`key_page_share`), in frames.
     pub key_share_pages: usize,
     /// The most run pages a cold key page brings in the same read: a cold
     /// key page whose group has at most `gap` run pages is read with its
-    /// whole group. Under design 03 §4.5's coalescing gap `g` (the pages
-    /// strictly between two reads), that is `g + 1`: build it with
-    /// [`CacheConfig::for_device_gap`]. (The field keeps the meaning the
-    /// slice's red tests give it.)
+    /// whole group. Under a coalescing gap `g` (the pages strictly between two
+    /// reads), that is `g + 1`: build it with [`CacheConfig::for_device_gap`].
     pub gap: u32,
 }
 
 impl CacheConfig {
-    /// A configuration for design 03 §4.5's device gap `g`: the pages
-    /// strictly between two ranges that one read still covers. A run of up
-    /// to `g + 1` pages leaves at most `g` pages between the key page and
-    /// any page of it, so `gap` is `g + 1`.
+    /// A configuration for device gap `g`: the pages strictly between two
+    /// ranges that one read still covers. A run of up to `g + 1` pages leaves
+    /// at most `g` pages between the key page and any page of it, so `gap` is
+    /// `g + 1`.
     pub fn for_device_gap(budget_pages: usize, key_share_pages: usize, g: u32) -> CacheConfig {
         CacheConfig {
             budget_pages,
@@ -144,7 +142,7 @@ impl ModelPage {
     }
 }
 
-/// Frame classes of §2.3.
+/// Frame classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameClass {
     Data,
@@ -275,7 +273,7 @@ pub struct ColdReadModel<'t> {
     pages: Vec<ModelPage>,
     cache: PageCache,
     stats: ModelStats,
-    /// Gets whose key page was cached (lab instrumentation for P3).
+    /// Gets whose key page was cached (lab instrumentation).
     key_page_cached: u64,
 }
 
@@ -441,7 +439,7 @@ impl<'t> ColdReadModel<'t> {
     }
 
     /// Admits every key page, in fence order, as if each had been read (lab
-    /// aid: the "key pages fully resident" case of P3). Counts no read.
+    /// aid: the "key pages fully resident" case). Counts no read.
     pub fn preload_key_pages(&mut self) {
         for i in 0..self.pages.len() {
             let (p, run_pages) = (self.pages[i].page, self.pages[i].run_pages);

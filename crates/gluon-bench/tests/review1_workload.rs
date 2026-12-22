@@ -1,5 +1,5 @@
-//! Review 1 (H2, L1): YCSB E's Zipf hot set must stay put as inserts grow
-//! the key space, and the scramble must spread the hot keys.
+//! YCSB E's Zipf hot set must stay put as inserts grow the key space, and the
+//! scramble must spread the hot keys.
 
 use std::collections::HashMap;
 

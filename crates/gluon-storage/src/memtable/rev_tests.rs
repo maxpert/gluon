@@ -1,5 +1,4 @@
-//! Slice 048b, acceptance §4.5: the memtable cursor in reverse (R3).
-//! Written before the code.
+//! The memtable cursor in reverse.
 //!
 //! # The interface under test (as the tests need it)
 //!

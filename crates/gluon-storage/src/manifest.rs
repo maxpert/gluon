@@ -5,7 +5,7 @@
 //! integration tests can reach them; they are not part of the public API.
 //!
 //! `Version` (with `Arc<TableHandle>` per level) is not here: it needs open
-//! tables, which belong to the engine slice.
+//! tables, which belong to the engine.
 //!
 //! # Format
 //!
@@ -29,25 +29,25 @@
 //!      4 AddTable u8 level, u64 number, u64 size, bytes smallest,
 //!        bytes largest, u64 min_seq, u64 max_seq, u64 entries
 //!      5 RemoveTable u8 level, u64 number
-//!      6 Identity (slice 039, design 03 §11.1; 32 bytes) 16 B store_uuid,
+//!      6 Identity (32 bytes) 16 B store_uuid,
 //!        u32 origin_shard, u32 0, u64 writer_epoch
-//!      7 AddTable2 (slice 039) u8 level, u64 number, u32 pages, u64 nonce,
+//!      7 AddTable2 u8 level, u64 number, u32 pages, u64 nonce,
 //!        16 B store_uuid, u32 origin_shard, bytes smallest, bytes largest,
 //!        u64 min_seq, u64 max_seq, u64 entries
-//!      8 AddTable3 (slice 049a, design 05 §2.4) tag 7's fields, then
+//!      8 AddTable3 tag 7's fields, then
 //!        u8 bound_flags, u32 rd_fragments, u64 rd_min_seq, u64 rd_max_seq,
 //!        u64 rd_covered
 //!      (u64 little-endian; bytes = canonical LEB128 length, then the bytes)
 //!
-//! Slice 049a: a table with range tombstones (`TableMeta::rd` is `Some`)
+//! A table with range tombstones (`TableMeta::rd` is `Some`)
 //! is written as tag 8, in edits and in a roll's snapshot and carry
 //! records; every other table is still tag 7, byte for byte. Tag 8's
 //! `smallest` and `largest` are the table's extended bounds; `bound_flags`
 //! is 0 (`largest` inclusive), 1 (exclusive) or 2 (unbounded, `largest`
 //! empty). See [`check_rd`] for its rules.
 //!
-//! Slice 039 (G3b, design 03 §11.1): `Identity` is the first tag of
-//! record 0 and appears nowhere else; a manifest without one (an M0 store)
+//! `Identity` is the first tag of
+//! record 0 and appears nowhere else; a manifest without one
 //! is refused; tag 4 in a manifest with an `Identity` is `Corruption`, so
 //! tag 4 is read only to name it in that error and is never written; tables
 //! are added with tag 7; `NextFile` never decreases. `pages` is
@@ -62,13 +62,13 @@
 //! A new manifest holds one record, the snapshot: `Identity`, `LogNumber`,
 //! `NextFile`, `LastSeq`, then one `AddTable2` per table sorted by (level,
 //! number).
-//! Later records are the edits, in append order. Slice 030 (F1): the
-//! manifest an open installs may hold one more record, written with the
-//! snapshot, that carries the proof of tables still on disk that an edit of
-//! the previous manifest removed: per table, `AddTable2` then `RemoveTable`
-//! (see [`ManifestWriter::create_carrying`]). The format is unchanged.
+//! Later records are the edits, in append order. The manifest an open installs
+//! may hold one more record, written with the snapshot, that carries the proof
+//! of tables still on disk that an edit of the previous manifest removed: per
+//! table, `AddTable2` then `RemoveTable` (see
+//! [`ManifestWriter::create_carrying`]).
 //!
-//! # Rolling while open (slice 036, DUR-3)
+//! # Rolling while open
 //!
 //! A running store rolls to a new manifest ([`ManifestWriter::roll`]) once
 //! an append leaves the current one above `max_manifest_bytes` and above
@@ -83,14 +83,14 @@
 //! the next open still knows them dead. Any failure in a roll poisons the
 //! writer.
 //!
-//! # Newer versions (slice FMT-A)
+//! # Newer versions
 //!
 //! What a newer build wrote, in bytes whose checksums verify, is
 //! [`Error::UnsupportedVersion`]: another header version, a bit of 0x0C, a
 //! record type other than 1, a tag above 8, and a `CURRENT` of another form
-//! whose last line is still the hash of everything before it (ruling 2). A
-//! bit of 0x20 is no error; `recover_all` reports it. The version is
-//! judged first, then the features, then every other rule.
+//! whose last line is still the hash of everything before it. A bit of 0x20 is
+//! no error; `recover_all` reports it. The version is judged first, then the
+//! features, then every other rule.
 //!
 //! Where the replay finds damage, the records after it are read for a newer
 //! one, so that repair never rebuilds a manifest over edits it cannot read.
@@ -101,7 +101,7 @@
 //! store never sets one. So a build that does not know the feature refuses
 //! the store here, before it reads anything else.
 //!
-//! # Recovery rules (decision 7)
+//! # Recovery rules
 //!
 //! - `CURRENT` and the header are exact: any damage is `Corruption`.
 //! - Records are read forward, expecting index 0, 1, 2 and so on. A record
@@ -117,21 +117,21 @@
 //!     records before it; otherwise `Corruption`.
 //!   - (b) `hcheck` does not verify at P (or the frame is cut short): every
 //!     offset after P is scanned for a frame that verifies with the nonce
-//!     and has an index above the expected one (ruling 12: its payload is
-//!     not checked). One is `Corruption` (damage before an acknowledged
-//!     record); none means P is the torn tail. See `later_frame_after`.
-//! - Accepted limitation (ruling 11): damage that leaves no authentic record
-//!   after the first damaged one (a zeroed tail, destroyed frames of the
-//!   last records, a cut at a record boundary) reads as a torn tail, and the
-//!   edits it destroyed are lost silently. Detection is guaranteed only when
-//!   an authentic frame survives after the damage.
+//!     and has an index above the expected one (its payload is not checked).
+//!     One is `Corruption` (damage before an acknowledged record); none means
+//!     P is the torn tail. See `later_frame_after`.
+//! - Accepted limitation: damage that leaves no authentic record after the
+//!   first damaged one (a zeroed tail, destroyed frames of the last records, a
+//!   cut at a record boundary) reads as a torn tail, and the edits it
+//!   destroyed are lost silently. Detection is guaranteed only when an
+//!   authentic frame survives after the damage.
 //! - The snapshot record must be intact: a manifest with no valid record is
 //!   `Corruption` (`create` never installs one).
 //! - Replay starts from `VersionState::default()`; each edit is validated
 //!   against the current state, then applied in place (see `validate`).
-//!   Slice 039: record 0 must start with `Identity`; a second `Identity`
-//!   (the same, or with another uuid or shard), tag 4, and a `NextFile`
-//!   below the one before it are `Corruption` naming the rule.
+//!   Record 0 must start with `Identity`; a second `Identity` (the same, or
+//!   with another uuid or shard), tag 4, and a `NextFile` below the one before
+//!   it are `Corruption` naming the rule.
 //!
 //! Recovery reads only; it never deletes, renames or writes anything.
 
@@ -156,9 +156,9 @@ const HEADER_LEN: usize = 64;
 const HEADER_NUMBER: usize = 0x10;
 /// Offset of the header's nonce.
 const HEADER_NONCE: usize = 0x18;
-/// Offset of the features a reader must understand (u32, slice FMT-A).
+/// Offset of the features a reader must understand (u32).
 const HEADER_FEATURES: usize = 0x0C;
-/// Offset of the features a reader may ignore (u32, slice FMT-A).
+/// Offset of the features a reader may ignore (u32).
 const HEADER_IGNORABLE: usize = 0x20;
 /// Start of the header's zero bytes.
 const HEADER_ZERO: usize = 0x24;
@@ -182,10 +182,10 @@ const TAG_ADD_TABLE: u8 = 4;
 const TAG_REMOVE_TABLE: u8 = 5;
 const TAG_IDENTITY: u8 = 6;
 const TAG_ADD_TABLE2: u8 = 7;
-/// Slice 049a: `AddTable3`, a table with range tombstones.
+/// `AddTable3`, a table with range tombstones.
 const TAG_ADD_TABLE3: u8 = 8;
 
-/// Tag 7 records a table's size in pages of this many bytes (slice 039).
+/// Tag 7 records a table's size in pages of this many bytes.
 pub const PAGE_BYTES: u64 = 4096;
 
 /// The pages tag 7 records for a table of `size` bytes: `ceil(size /
@@ -198,12 +198,12 @@ fn size_pages(size: u64) -> Option<u32> {
 /// 4 KiB pages (saturating), as tag 7 records it. The engine sets
 /// `TableMeta::size` with this when it creates a table (flush, compaction
 /// outputs) as well as on recovery, so a table's size, and the level bytes
-/// compaction scores, do not change across a reopen (slice 039 follow-up).
+/// compaction scores, do not change across a reopen.
 pub(crate) fn page_rounded(len: u64) -> u64 {
     len.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES)
 }
 
-/// The smallest `max_manifest_bytes` an open accepts (slice 036).
+/// The smallest `max_manifest_bytes` an open accepts.
 pub const MIN_MAX_MANIFEST_BYTES: u64 = 64 << 10;
 
 const CURRENT: &str = "CURRENT";
@@ -213,9 +213,9 @@ const CURRENT_LINE_LEN: usize = 9 + 16 + 1;
 /// The line, then 16 hex digits and `"\n"`.
 const CURRENT_LEN: usize = CURRENT_LINE_LEN + 16 + 1;
 
-/// Slice 039 (design 03 §11.1, tag 6 `Identity`): who the store is. Written
-/// as the first tag of record 0 of every manifest, and nowhere else; open
-/// and a roll copy it into each new manifest unchanged.
+/// Tag 6 `Identity`: who the store is. Written as the first tag of record 0 of
+/// every manifest, and nowhere else; open and a roll copy it into each new
+/// manifest unchanged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Identity {
     /// Two `Fs::nonce` draws at store creation (see [`Identity::generate`]).
@@ -227,9 +227,9 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// A new store's identity (slice 039): `store_uuid` is two `fs.nonce()`
-    /// draws, the first in bytes 0..8 and the second in bytes 8..16, each
-    /// little-endian; `origin_shard` and `writer_epoch` are 0.
+    /// A new store's identity: `store_uuid` is two `fs.nonce()` draws, the
+    /// first in bytes 0..8 and the second in bytes 8..16, each little-endian;
+    /// `origin_shard` and `writer_epoch` are 0.
     pub fn generate(fs: &dyn Fs) -> Identity {
         let mut store_uuid = [0u8; 16];
         store_uuid[..8].copy_from_slice(&fs.nonce().to_le_bytes());
@@ -246,12 +246,12 @@ impl Identity {
 ///
 /// `smallest` and `largest` are user keys.
 ///
-/// Slice 039 (tag 7 `AddTable2`): `size` is recorded as whole 4 KiB pages
-/// (`u32`); the engine's `size` is always the file's length rounded up to
-/// whole pages (`page_rounded`), for a new table as for a recovered one.
-/// The table carries its `nonce` (from `Fs::nonce` when the
-/// table was created) and the `store_uuid` and `origin_shard` of the store
-/// that wrote it, which seed its pages (design 03 §1.2).
+/// Tag 7 `AddTable2`: `size` is recorded as whole 4 KiB pages (`u32`); the
+/// engine's `size` is always the file's length rounded up to whole pages
+/// (`page_rounded`), for a new table as for a recovered one. The table carries
+/// its `nonce` (from `Fs::nonce` when the table was created) and the
+/// `store_uuid` and `origin_shard` of the store that wrote it, which seed its
+/// pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableMeta {
     pub number: u64,
@@ -261,19 +261,19 @@ pub struct TableMeta {
     pub min_seq: Seq,
     pub max_seq: Seq,
     pub entries: u64,
-    /// Slice 039: the table's nonce.
+    /// The table's nonce.
     pub nonce: u64,
-    /// Slice 039: the uuid of the store that wrote the table.
+    /// The uuid of the store that wrote the table.
     pub store_uuid: [u8; 16],
-    /// Slice 039: the shard of the store that wrote the table.
+    /// The shard of the store that wrote the table.
     pub origin_shard: u32,
-    /// Slice 049a (design 05 §2.4): `Some` exactly when the table has
-    /// range tombstones and is recorded with tag 8 `AddTable3`; then
-    /// `smallest` and `largest` are the extended bounds.
+    /// `Some` exactly when the table has range tombstones and is recorded with
+    /// tag 8 `AddTable3`; then `smallest` and `largest` are the extended
+    /// bounds.
     pub rd: Option<TableRd>,
 }
 
-/// Slice 049a: tag 8's five fields after tag 7's (design 05 §2.4).
+/// Tag 8's five fields after tag 7's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableRd {
     /// Bit 0 `largest_exclusive`, bit 1 `largest_unbounded`; at most 2.
@@ -281,7 +281,7 @@ pub struct TableRd {
     pub fragments: u32,
     pub min_seq: Seq,
     pub max_seq: Seq,
-    /// A scheduling hint (049f): any value is accepted.
+    /// A scheduling hint: any value is accepted.
     pub covered: u64,
 }
 
@@ -297,13 +297,13 @@ pub struct VersionState {
     pub log_number: u64,
     pub next_file: u64,
     pub last_seq: Seq,
-    /// Slice 039: the store's identity (tag 6).
+    /// The store's identity (tag 6).
     pub identity: Identity,
 }
 
 impl VersionState {
-    /// Slice 039: the nonce of table `number`, if this version holds it
-    /// (for 040's object seeds).
+    /// The nonce of table `number`, if this version holds it (for the object
+    /// seeds).
     pub fn table_nonce(&self, number: u64) -> Option<u64> {
         self.levels
             .iter()
@@ -319,13 +319,13 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Written as tag 7 `AddTable2` (slice 039).
+    /// Written as tag 7 `AddTable2`.
     AddTable(u8, TableMeta),
     RemoveTable(u8, u64),
-    /// Tag 6 (slice 039).
+    /// Tag 6.
     Identity(Identity),
-    /// Tag 4, M0's `AddTable`, as read: its level and table number. Always
-    /// refused (slice 039) and never written.
+    /// Tag 4, a reserved `AddTable`, as read: its level and table number.
+    /// Always refused and never written.
     AddTableM0(u8, u64),
 }
 
@@ -360,8 +360,8 @@ impl VersionEdit {
         self
     }
 
-    /// Adds a table: tag 7 `AddTable2` (slice 039), with its size in whole
-    /// pages and its nonce, uuid and shard.
+    /// Adds a table: tag 7 `AddTable2`, with its size in whole pages and its
+    /// nonce, uuid and shard.
     pub fn add_table(&mut self, level: u8, meta: TableMeta) -> &mut Self {
         self.tags.push(Tag::AddTable(level, meta));
         self
@@ -442,7 +442,7 @@ fn encode_payload(tags: &[Tag]) -> Result<Vec<u8>> {
             }
             Tag::AddTableM0(_, n) => {
                 return Err(Error::InvalidArgument(format!(
-                    "tag 4 (AddTable) of table {n}: never written since slice 039"
+                    "tag 4 (AddTable) of table {n}: reserved, never written"
                 )));
             }
         }
@@ -534,7 +534,7 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
             )
         }
         other => {
-            // Slice FMT-A: only an authentic payload is decoded.
+            // Only an authentic payload is decoded.
             return Err(Unknown {
                 what: "manifest edit tag",
                 found: u64::from(other),
@@ -623,8 +623,7 @@ fn current_bytes(number: u64) -> Vec<u8> {
     format!("{line}{h:016x}\n").into_bytes()
 }
 
-/// Slice FMT-A (ruling 2): whether the last line of `CURRENT` is the hash
-/// of everything before it.
+/// Whether the last line of `CURRENT` is the hash of everything before it.
 fn current_authentic(b: &[u8]) -> bool {
     let Some(at) = b.len().checked_sub(CURRENT_LEN - CURRENT_LINE_LEN) else {
         return false;
@@ -634,9 +633,9 @@ fn current_authentic(b: &[u8]) -> bool {
 }
 
 /// Parses `CURRENT`; anything but the exact bytes `current_bytes` writes is
-/// corruption, or, when its hash verifies, a newer build's (slice FMT-A).
-/// Slice FMT-D: so is a number at the limit. The manifest's header must hold
-/// this same number ([`check_header`]), so it needs no check of its own.
+/// corruption, or, when its hash verifies, a newer build's. So is a number at
+/// the limit. The manifest's header must hold this same number
+/// ([`check_header`]), so it needs no check of its own.
 fn parse_current(b: &[u8]) -> Result<u64> {
     let number = parse_current_v1(b).map_err(|e| {
         if !current_authentic(b) {
@@ -681,7 +680,7 @@ fn parse_current_v1(b: &[u8]) -> Result<u64> {
 /// describes the invalid edit; the caller decides whether that is corruption
 /// (replay) or an invalid argument (writer).
 ///
-/// Checked (decision 5 as ruled, and decision 9):
+/// Checked:
 /// - `RemoveTable` names a table that is at that level;
 /// - `AddTable` uses a number not present at any level;
 /// - `LastSeq`, and each `AddTable`'s `min_seq` and `max_seq`, are at most
@@ -690,7 +689,7 @@ fn parse_current_v1(b: &[u8]) -> Result<u64> {
 ///   unit, so only its net value is compared: `LastSeq(150), LastSeq(300)`
 ///   after 200 is valid.
 ///
-/// Slice 039 (design 03 §11.1), against `marks`:
+/// Against `marks`:
 /// - the first record (`marks.identity` is `None`) starts with `Identity`,
 ///   and `Identity` appears nowhere else: a second one, the same or with
 ///   another uuid or shard, is refused;
@@ -699,15 +698,14 @@ fn parse_current_v1(b: &[u8]) -> Result<u64> {
 ///   within an edit (equal is valid);
 /// - each table's size fits `u32` pages.
 ///
-/// Slice FMT-D: every file number is below `NUMBER_LIMIT`, and a table's is
-/// not 0. Here rather than in [`decode_tag`], so that a newer build's tag
-/// later in the edit is still found first, and so that the writer is held to
-/// it. `LogNumber` 0 is "none", and so is `NextFile` 0, which a snapshot
-/// without the field also gives.
+/// Every file number is below `NUMBER_LIMIT`, and a table's is not 0. Here
+/// rather than in [`decode_tag`], so that a newer build's tag later in the
+/// edit is still found first, and so that the writer is held to it.
+/// `LogNumber` 0 is "none", and so is `NextFile` 0, which a snapshot without
+/// the field also gives.
 ///
-/// Not checked (ruling on decision 5; the engine protects itself at open):
-/// `log_number` going backwards, and a table number at or above
-/// `next_file`.
+/// Not checked (the engine protects itself at open): `log_number` going
+/// backwards, and a table number at or above `next_file`.
 fn validate(
     tags: &[Tag],
     level_of: impl Fn(u64) -> Option<u8>,
@@ -716,7 +714,7 @@ fn validate(
     let last_seq = marks.last_seq;
     if marks.identity.is_none() && !matches!(tags.first(), Some(Tag::Identity(_))) {
         return Err(
-            "no Identity as the first tag of the snapshot record: an M0 manifest (no \
+            "no Identity as the first tag of the snapshot record: an early manifest (no \
              Identity) or a misplaced Identity, refused"
                 .to_owned(),
         );
@@ -841,13 +839,12 @@ fn validate(
     Ok(())
 }
 
-/// Slice 049a: design 05 §2.4's rules of a tag 8 record `m` (whose `rd`
-/// is `rd`), each refused: `bound_flags` above 2; `bound_flags` 2 with a
-/// non-empty `largest`; `bound_flags` 1 with `smallest >= largest`, or 0
-/// with `smallest > largest`; `rd_fragments` 0; `rd_min_seq` 0 or above
-/// `rd_max_seq`, or `rd_max_seq` above `MAX_SEQ`; and with `entries` 0, a
-/// non-zero `min_seq` or `max_seq`, or `bound_flags` 0. `rd_covered` is a
-/// hint: any value is accepted.
+/// The rules of a tag 8 record `m` (whose `rd` is `rd`), each refused:
+/// `bound_flags` above 2; `bound_flags` 2 with a non-empty `largest`;
+/// `bound_flags` 1 with `smallest >= largest`, or 0 with `smallest > largest`;
+/// `rd_fragments` 0; `rd_min_seq` 0 or above `rd_max_seq`, or `rd_max_seq`
+/// above `MAX_SEQ`; and with `entries` 0, a non-zero `min_seq` or `max_seq`,
+/// or `bound_flags` 0. `rd_covered` is a hint: any value is accepted.
 fn check_rd(m: &TableMeta, rd: &TableRd) -> std::result::Result<(), String> {
     let n = m.number;
     let bad = |what: String| Err(format!("AddTable3 (tag 8) of table {n}: {what}"));
@@ -894,10 +891,10 @@ struct Replay {
     log_number: u64,
     next_file: u64,
     last_seq: Seq,
-    /// Set by the snapshot record's `Identity` (slice 039).
+    /// Set by the snapshot record's `Identity`.
     identity: Option<Identity>,
-    /// Every table a replayed `RemoveTable` named (slice 026), with the
-    /// level and metadata it had (slice 030, F1).
+    /// Every table a replayed `RemoveTable` named, with the level and metadata
+    /// it had.
     removed: BTreeMap<u64, (u8, TableMeta)>,
 }
 
@@ -962,9 +959,9 @@ impl Replay {
     }
 }
 
-/// The snapshot tags of a [`VersionState`], in the pinned order (decision
-/// 3, slice 039): `Identity`, `LogNumber`, `NextFile`, `LastSeq`, then
-/// `AddTable2` by (level, number). Empty levels are skipped, however deep.
+/// The snapshot tags of a [`VersionState`], in the pinned order: `Identity`,
+/// `LogNumber`, `NextFile`, `LastSeq`, then `AddTable2` by (level, number).
+/// Empty levels are skipped, however deep.
 fn snapshot_tags(v: &VersionState) -> Result<Vec<Tag>> {
     let mut tables = Vec::new();
     for (l, ts) in v.levels.iter().enumerate() {
@@ -1005,24 +1002,23 @@ pub struct ManifestWriter {
     /// makes a manifest that replay rejects.
     tables: BTreeMap<u64, u8>,
     last_seq: Seq,
-    /// The version's `log_number` so far (slice 036: a roll's snapshot).
+    /// The version's `log_number` so far (a roll's snapshot).
     log_number: u64,
     /// The version's `next_file` so far: an edit or roll below it is
-    /// refused (slice 039, `NextFile` never decreases).
+    /// refused (`NextFile` never decreases).
     next_file: u64,
-    /// The identity record 0 holds; a roll copies it (slice 039).
+    /// The identity record 0 holds; a roll copies it.
     identity: Identity,
     /// Bytes written to this file: the header and every record.
     len: u64,
     /// The roll rule's `S`: this file's length right after its creation,
     /// that is the header, record 0 (the snapshot) and the carry record if
-    /// any (slice 036, review round 1 ruling 1).
+    /// any.
     snapshot_len: u64,
     /// Tables an acknowledged edit removed whose files may still be on
-    /// disk (slice 036): a roll carries their proof
-    /// ([`ManifestWriter::create_carrying`]). The engine adds a
-    /// compaction's inputs with its edit and drops them once their removal
-    /// is durable.
+    /// disk: a roll carries their proof ([`ManifestWriter::create_carrying`]).
+    /// The engine adds a compaction's inputs with its edit and drops them once
+    /// their removal is durable.
     awaiting: BTreeMap<u64, (u8, TableMeta)>,
     poisoned: bool,
 }
@@ -1048,13 +1044,12 @@ impl ManifestWriter {
     }
 
     /// [`ManifestWriter::create`], with a second record written and synced
-    /// with the snapshot when `carry` is not empty (slice 030, F1): for each
-    /// `(level, meta)`, `AddTable(level, meta)` then `RemoveTable(level,
-    /// meta.number)`. The version it recovers to is the snapshot's; what it
-    /// adds is that [`recover_with_removed`] names those tables, so the
-    /// proof that they are dead survives an open that dies before it
-    /// deletes them. A carried table must not be in the snapshot
-    /// (`InvalidArgument`, nothing written).
+    /// with the snapshot when `carry` is not empty: for each `(level, meta)`,
+    /// `AddTable(level, meta)` then `RemoveTable(level, meta.number)`. The
+    /// version it recovers to is the snapshot's; what it adds is that
+    /// [`recover_with_removed`] names those tables, so the proof that they are
+    /// dead survives an open that dies before it deletes them. A carried table
+    /// must not be in the snapshot (`InvalidArgument`, nothing written).
     pub fn create_carrying(
         fs: &Arc<dyn Fs>,
         dir: &Path,
@@ -1093,8 +1088,8 @@ impl ManifestWriter {
             encode_record(&mut bytes, 1, &encode_payload(&edit)?, nonce)?;
             next_index = 2;
         }
-        // The roll rule's `S` (slice 036, review round 1 ruling 1): the
-        // whole file as created, the carry record included.
+        // The roll rule's `S`: the whole file as created, the carry record
+        // included.
         let snapshot_len = bytes.len() as u64;
 
         // 1. A stale CURRENT.tmp would make the create below fail.
@@ -1102,8 +1097,8 @@ impl ManifestWriter {
         if fs.exists(&tmp) {
             fs.remove(&tmp)?;
         }
-        // 2. The new manifest, synced, and its directory entry synced
-        //    (D-B5), before CURRENT can name it.
+        // 2. The new manifest, synced, and its directory entry synced, before
+        //    CURRENT can name it.
         let mut file = fs.create(&manifest_path(dir, number))?;
         file.append(&bytes)?;
         file.sync()?;
@@ -1184,8 +1179,8 @@ impl ManifestWriter {
         self.number
     }
 
-    /// Slice 039: the store identity this manifest records (tag 6), which
-    /// every roll copies unchanged.
+    /// The store identity this manifest records (tag 6), which every roll
+    /// copies unchanged.
     pub fn identity(&self) -> Identity {
         self.identity
     }
@@ -1206,23 +1201,23 @@ impl ManifestWriter {
         self.len == 0
     }
 
-    /// The roll rule (slice 036): this manifest is above `max_bytes` and
-    /// above twice `S`, its length right after its creation (the header,
-    /// the snapshot record and the carry record, if any). The second
-    /// condition keeps a store whose snapshot, or carry, is itself large
-    /// from rolling on every edit: a roll comes at most once per doubling
-    /// of the file. Every edit is appended only while this is false, so
-    /// the file never exceeds `max(max_bytes, 2 × S)` plus one edit.
+    /// The roll rule: this manifest is above `max_bytes` and above twice `S`,
+    /// its length right after its creation (the header, the snapshot record
+    /// and the carry record, if any). The second condition keeps a store whose
+    /// snapshot, or carry, is itself large from rolling on every edit: a roll
+    /// comes at most once per doubling of the file. Every edit is appended
+    /// only while this is false, so the file never exceeds `max(max_bytes, 2 ×
+    /// S)` plus one edit.
     pub fn roll_due(&self, max_bytes: u64) -> bool {
         !self.poisoned && self.len > max_bytes && self.len > self.snapshot_len.saturating_mul(2)
     }
 
     /// Records tables that an edit this writer appended removed, and whose
-    /// files are not yet durably deleted (slice 036): until
-    /// [`ManifestWriter::tables_deleted`] names them, every roll carries
-    /// their proof, so that the next open deletes them rather than moving
-    /// them to `lost/`. A table still in the version is ignored: its proof
-    /// would be false.
+    /// files are not yet durably deleted: until
+    /// [`ManifestWriter::tables_deleted`] names them, every roll carries their
+    /// proof, so that the next open deletes them rather than moving them to
+    /// `lost/`. A table still in the version is ignored: its proof would be
+    /// false.
     pub fn awaiting_deletion(&mut self, tables: impl IntoIterator<Item = (u8, TableMeta)>) {
         for (level, meta) in tables {
             if !self.tables.contains_key(&meta.number) {
@@ -1239,12 +1234,12 @@ impl ManifestWriter {
         }
     }
 
-    /// Rolls to manifest `number` (slice 036, DUR-3): a snapshot of the
-    /// version this manifest describes, with `levels` its tables (the
-    /// caller's live copy, checked against this writer's) and `next_file`
-    /// the counter after `number` was taken from it, plus the carry record
-    /// of the tables [`ManifestWriter::awaiting_deletion`] holds. In order,
-    /// each step durable before the next:
+    /// Rolls to manifest `number`: a snapshot of the version this manifest
+    /// describes, with `levels` its tables (the caller's live copy, checked
+    /// against this writer's) and `next_file` the counter after `number` was
+    /// taken from it, plus the carry record of the tables
+    /// [`ManifestWriter::awaiting_deletion`] holds. In order, each step
+    /// durable before the next:
     ///
     /// 1. `MANIFEST-{number}` written and synced, then the directory synced;
     /// 2. `CURRENT.tmp` written and synced, renamed over `CURRENT`, then the
@@ -1254,10 +1249,10 @@ impl ManifestWriter {
     ///    and the next open deletes it unread (the next roll's directory
     ///    sync also makes the removal durable).
     ///
-    /// Slice 039: the snapshot starts with this writer's `Identity`,
-    /// unchanged, and every table keeps its nonce, uuid and shard (the
-    /// carry record too, as tag 7). A `next_file` below the version's is
-    /// refused (`NextFile` never decreases, across manifests too).
+    /// The snapshot starts with this writer's `Identity`, unchanged, and every
+    /// table keeps its nonce, uuid and shard (the carry record too, as tag 7).
+    /// A `next_file` below the version's is refused (`NextFile` never
+    /// decreases, across manifests too).
     ///
     /// On `Ok` this writer appends to the new manifest. Any failure, a
     /// `levels` that is not this writer's version included, poisons it:
@@ -1296,7 +1291,7 @@ impl ManifestWriter {
                 self.number
             )));
         }
-        // Slice 039: `NextFile` never decreases, across manifests too.
+        // `NextFile` never decreases, across manifests too.
         if next_file < self.next_file {
             return Err(Error::InvalidArgument(format!(
                 "manifest roll to {number}: NextFile {next_file} is below the version's {}",
@@ -1326,7 +1321,7 @@ impl ManifestWriter {
             log_number: self.log_number,
             next_file,
             last_seq: self.last_seq,
-            // Slice 039: the identity is copied unchanged.
+            // The identity is copied unchanged.
             identity: self.identity,
         };
         let carry: Vec<(u8, TableMeta)> = self.awaiting.values().cloned().collect();
@@ -1397,12 +1392,12 @@ fn check_header(b: &[u8], number: u64) -> Result<(u64, u32)> {
     Ok((get_u64(h, HEADER_NONCE), get_u32(h, HEADER_IGNORABLE)))
 }
 
-/// Slice FMT-A: `UnsupportedVersion` if a newer build wrote the manifest at
-/// `path`: its header, or a record of it. For a manifest no `CURRENT` that
-/// reads names, before an open or a repair deletes or moves it; damage, a
-/// missing file and an older manifest are not this function's. Returns
-/// whether the file was read: one that was not is not known to be garbage,
-/// and an open leaves it where it is (slice FMT-W).
+/// `UnsupportedVersion` if a newer build wrote the manifest at `path`: its
+/// header, or a record of it. For a manifest no `CURRENT` that reads names,
+/// before an open or a repair deletes or moves it; damage, a missing file and
+/// an older manifest are not this function's. Returns whether the file was
+/// read: one that was not is not known to be garbage, and an open leaves it
+/// where it is.
 pub(crate) fn refuse_newer_file(fs: &Arc<dyn Fs>, path: &Path) -> Result<bool> {
     let Ok(b) = fs.read_all(path) else {
         return Ok(false);
@@ -1443,8 +1438,8 @@ enum Rec<'a> {
     Torn,
 }
 
-/// Slice FMT-A (ruling 5): the type of the authentic frame at `pos`, if it
-/// is not one this build knows.
+/// The type of the authentic frame at `pos`, if it is not one this build
+/// knows.
 fn unknown_type(b: &[u8], pos: usize) -> Option<Unknown> {
     (b[pos + 4] != RECORD_EDIT).then(|| Unknown {
         what: "manifest record type",
@@ -1453,9 +1448,9 @@ fn unknown_type(b: &[u8], pos: usize) -> Option<Unknown> {
     })
 }
 
-/// Slice FMT-A: `UnsupportedVersion` if an authentic record at or after
-/// `pos` has a type, or a tag in a payload that verifies, that this build
-/// does not know. For a manifest whose replay found damage at `pos`.
+/// `UnsupportedVersion` if an authentic record at or after `pos` has a type,
+/// or a tag in a payload that verifies, that this build does not know. For a
+/// manifest whose replay found damage at `pos`.
 ///
 /// Linear: each offset costs one 16-byte hash; a payload is hashed only if
 /// its frame verifies and it starts at or past the end of every payload
@@ -1489,7 +1484,7 @@ fn refuse_newer_after(b: &[u8], mut pos: usize, nonce: u64) -> Result<()> {
     Ok(())
 }
 
-/// Reads record `index` at `pos` (decision 7).
+/// Reads record `index` at `pos`.
 fn read_record(b: &[u8], pos: usize, index: u64, nonce: u64) -> Result<Rec<'_>> {
     let at = |what: &str| Error::corruption(format!("manifest record {index} at {pos}: {what}"));
     if pos + FRAME > b.len() || !authentic(b, pos, nonce) {
@@ -1525,12 +1520,11 @@ fn read_record(b: &[u8], pos: usize, index: u64, nonce: u64) -> Result<Rec<'_>> 
     }
 }
 
-/// Rule (b) of decision 7, as simplified by ruling 12: whether, at some
-/// byte offset after `pos`, there is a frame that verifies with `nonce`
-/// (`hcheck`) and has an index above `index`. Its payload is not looked at:
-/// the writer syncs record k before it writes record k + 1, so an authentic
-/// later frame proves the record at `pos` was acknowledged, even if that
-/// later record is itself a torn append. A frame with an index at most
+/// Whether, at some byte offset after `pos`, there is a frame that verifies
+/// with `nonce` (`hcheck`) and has an index above `index`. Its payload is not
+/// looked at: the writer syncs record k before it writes record k + 1, so an
+/// authentic later frame proves the record at `pos` was acknowledged, even if
+/// that later record is itself a torn append. A frame with an index at most
 /// `index` does not count.
 ///
 /// Strictly linear: each offset costs one 16-byte hash and nothing else.
@@ -1548,16 +1542,16 @@ pub fn recover(fs: &Arc<dyn Fs>, dir: &Path) -> Result<VersionState> {
 }
 
 /// [`recover`], plus the number of every table a `RemoveTable` edit of the
-/// replayed records names (slice 026): the tables the recovered manifest
-/// proves dead, which open may delete. Only the manifest `CURRENT` names
-/// counts, up to its torn tail.
+/// replayed records names: the tables the recovered manifest proves dead,
+/// which open may delete. Only the manifest `CURRENT` names counts, up to its
+/// torn tail.
 pub fn recover_with_removed(fs: &Arc<dyn Fs>, dir: &Path) -> Result<(VersionState, BTreeSet<u64>)> {
     recover_with_dead(fs, dir).map(|(state, dead)| (state, dead.into_keys().collect()))
 }
 
 /// [`recover_with_removed`], with the level and metadata each removed table
-/// had when it was added (slice 030, F1: open carries them into its new
-/// manifest, see [`ManifestWriter::create_carrying`]).
+/// had when it was added (open carries them into its new manifest, see
+/// [`ManifestWriter::create_carrying`]).
 #[allow(clippy::type_complexity)]
 pub fn recover_with_dead(
     fs: &Arc<dyn Fs>,
@@ -1572,8 +1566,8 @@ pub(crate) struct ManifestRead {
     pub state: VersionState,
     /// See [`recover_with_dead`].
     pub dead: BTreeMap<u64, (u8, TableMeta)>,
-    /// Slice FMT-A: the features the header names that a reader may ignore
-    /// (the u32 at 0x20); this build knows none.
+    /// The features the header names that a reader may ignore (the u32 at
+    /// 0x20); this build knows none.
     pub ignorable: u32,
 }
 
@@ -1688,7 +1682,7 @@ mod tests {
     }
 
     /// A table's size rounds up to whole pages, and the rounded size is
-    /// what tag 7 records and decodes back (slice 039 follow-up).
+    /// what tag 7 records and decodes back.
     #[test]
     fn page_rounded_matches_tag_7() {
         for (len, want) in [
@@ -1744,8 +1738,8 @@ mod tests {
         );
     }
 
-    /// Review round 1, ruling 1: `S` counts the carry record, so a large
-    /// carry does not make every later edit roll again.
+    /// `S` counts the carry record, so a large carry does not make every later
+    /// edit roll again.
     #[test]
     fn carry_counts_in_the_roll_rule() {
         let start = VersionState {
@@ -1851,9 +1845,9 @@ mod tests {
         }
     }
 
-    /// Slice 039: a roll whose `next_file` is below the version's would
-    /// make `NextFile` fall across manifests: refused, nothing written, the
-    /// writer poisoned. An equal one is valid.
+    /// A roll whose `next_file` is below the version's would make `NextFile`
+    /// fall across manifests: refused, nothing written, the writer poisoned.
+    /// An equal one is valid.
     #[test]
     fn roll_refuses_a_falling_next_file() {
         let start = VersionState {

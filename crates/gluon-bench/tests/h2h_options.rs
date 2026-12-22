@@ -1,5 +1,5 @@
-//! Slice 013, added by the implementer: every option the head-to-head
-//! added is parsed by the command line and applied by the engine.
+//! Every option of the RocksDB comparison is parsed by the command line and
+//! applied by the engine.
 //!
 //! - Gluon: `--block-cache`, `--uncached`, `--warmup-pct`, and the cache
 //!   accounting of the meta line.

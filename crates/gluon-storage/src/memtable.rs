@@ -5,25 +5,25 @@
 //! sequence number and see the newest version at or below it. Tombstones are
 //! entries like any other; the memtable does not hide them.
 //!
-//! Slice F1: a concurrent skiplist keyed by [`InternalKey`], as in LevelDB,
-//! RocksDB and Pebble. One writer inserts (the engine's writer mutex
-//! serialises writers); readers seek and walk without locks. Entries are
-//! never modified or removed after insert.
+//! A concurrent skiplist keyed by [`InternalKey`], as in LevelDB, RocksDB and
+//! Pebble. One writer inserts (the engine's writer mutex serialises writers);
+//! readers seek and walk without locks. Entries are never modified or removed
+//! after insert.
 //!
-//! - **No reference counts on reads (slice 016).** The map is
+//! - **No reference counts on reads.** The map is
 //!   [`crossbeam_skiplist::base::SkipList`] on the default epoch collector.
-//!   Every call pins its own epoch guard and drops it before returning, so
-//!   no guard outlives a call. Reads use the guard-scoped `lower_bound` and
-//!   `range`, which write no per-node count. Only `insert` touches a count,
-//!   on the writer's own new node, and releases it at once.
+//!   Every call pins its own epoch guard and drops it before returning, so no
+//!   guard outlives a call. Reads use the guard-scoped `lower_bound` and
+//!   `range`, which write no per-node count. Only `insert` touches a count, on
+//!   the writer's own new node, and releases it at once.
 //!
 //! - **Comparator.** [`InternalKey`]'s `Ord` is the hot operation of every
-//!   seek. Slice 016: each key carries an inline `u64` prefix (its first 8
-//!   bytes, big-endian, zero-padded; [`key_prefix`]), compared first. Only
-//!   on a prefix tie does it read the boxed key: the length decides when
-//!   either key is at most 8 bytes long, otherwise the SIMD `mismatch`
-//!   kernel finds the first differing byte after the prefix, and the seq
-//!   (descending) breaks a full tie.
+//!   seek. Each key carries an inline `u64` prefix (its first 8 bytes,
+//!   big-endian, zero-padded; [`key_prefix`]), compared first. Only on a
+//!   prefix tie does it read the boxed key: the length decides when either key
+//!   is at most 8 bytes long, otherwise the SIMD `mismatch` kernel finds the
+//!   first differing byte after the prefix, and the seq (descending) breaks a
+//!   full tie.
 //! - **Lookups do not allocate.** The map key borrows as `dyn LookupKey`,
 //!   so `get` and the iterators seek with a stack-held `(key, seq)` probe.
 //! - **Iterators stream.** [`Memtable::range`] and [`Memtable::iter`] hold
@@ -56,9 +56,9 @@ use crate::table_cache::TableCache;
 
 /// Estimated bookkeeping bytes per entry on top of its key and value bytes,
 /// derived from the current types: the map's key and value structs (the key
-/// includes slice 016's 8-byte inline prefix) plus the skiplist node's own
-/// fields ([`NODE_OVERHEAD`]). 80 bytes on 64-bit targets. An estimate only;
-/// it is used to decide when to flush, never persisted.
+/// includes the 8-byte inline prefix) plus the skiplist node's own fields
+/// ([`NODE_OVERHEAD`]). 80 bytes on 64-bit targets. An estimate only; it is
+/// used to decide when to flush, never persisted.
 ///
 /// Allocator rounding (size classes) is left out: it depends on the
 /// allocator. With 16-byte keys and 100-byte values the charge matches the
@@ -80,16 +80,16 @@ const AVG_TOWER_POINTERS: usize = 2;
 /// Largest number of entries one refill of an iterator's buffer reads.
 pub(crate) const REFILL: usize = 64;
 
-/// Slice MEM-2: key and value bytes a refill copies before it stops, having
-/// read at least one entry: it holds less than this and one more entry.
+/// Key and value bytes a refill copies before it stops, having read at least
+/// one entry: it holds less than this and one more entry.
 const REFILL_BYTES: usize = 256 << 10;
 
 /// Entries the first refill reads; each later refill reads twice as many
 /// as the one before, up to [`REFILL`]. A scan over several sources often
-/// takes only a few entries from the memtable (slice 019 profile: YCSB E
-/// over 3-5 sources spent about a third of its time walking and copying a
-/// 32-entry first refill it mostly did not use), so the first is small;
-/// one that reads on pays about one extra seek per doubling.
+/// takes only a few entries from the memtable (a 32-entry first refill cost
+/// YCSB E about a third of its time, mostly for entries it did not use), so
+/// the first is small; one that reads on pays about one extra seek per
+/// doubling.
 const FIRST_REFILL: usize = 8;
 
 type Map = SkipList<InternalKey, Entry>;
@@ -108,24 +108,24 @@ pub struct Memtable {
     /// Stored (release) after the entry is in the map, so a reader that
     /// loads it (acquire) finds every entry up to it in the map.
     max_seq: AtomicU64,
-    /// The store's memory ledger (slice 028), if this memtable is charged
-    /// to one: every insert adds its charge, and the drop releases the
-    /// total, so a sealed memtable counts until it is flushed.
+    /// The store's memory ledger, if this memtable is charged to one: every
+    /// insert adds its charge, and the drop releases the total, so a sealed
+    /// memtable counts until it is flushed.
     ledger: Option<Arc<Ledger>>,
-    /// Slice 048a (P2): set once the flush that dropped this memtable from
-    /// the version retired it: its charge moved from the memtables share
-    /// to the reader-held charge, released when the memtable drops.
+    /// Set once the flush that dropped this memtable from the version retired
+    /// it: its charge moved from the memtables share to the reader-held
+    /// charge, released when the memtable drops.
     retired: OnceLock<Retired>,
-    /// Slice 049d (design 05 §3.2): the range tombstone list, `None` until
-    /// the first range delete. Replaced whole by the one writer
-    /// ([`Memtable::swap_range_dels`]); readers load it without a lock.
+    /// The range tombstone list, `None` until the first range delete. Replaced
+    /// whole by the one writer ([`Memtable::swap_range_dels`]); readers load
+    /// it without a lock.
     frags: ArcSwapOption<MemFrags>,
     /// Set (release) before the first list is swapped in, never cleared:
     /// a reader that loads it set (acquire) finds the list.
     has_range_dels: AtomicBool,
 }
 
-/// A retired memtable's charge (slice 048a, P2).
+/// A retired memtable's charge.
 #[derive(Debug)]
 struct Retired {
     /// The reader-held charge, released as the memtable drops.
@@ -157,7 +157,7 @@ impl fmt::Debug for Memtable {
 /// decides, then the seq. The kernel table is resolved once per process
 /// (`gluon_simd::kernels` caches it); each call costs one predictable
 /// indirect call into the kernel (`gluon_simd` has no static entry point
-/// for `mismatch`; see requirement 3 in the slice 016 notes below).
+/// for `mismatch`).
 #[inline]
 pub(crate) fn cmp_internal_simd(a: &[u8], aseq: Seq, b: &[u8], bseq: Seq) -> Ordering {
     let i = gluon_simd::kernels().mismatch(a, b);
@@ -172,9 +172,8 @@ pub(crate) fn cmp_internal_simd(a: &[u8], aseq: Seq, b: &[u8], bseq: Seq) -> Ord
 /// Bytes of the user key the inline prefix holds.
 const PREFIX_LEN: usize = 8;
 
-/// The inline prefix of a user key (slice 016, requirement 1): its first 8
-/// bytes read as a big-endian `u64`, zero-padded on the right when the key
-/// is shorter than 8 bytes.
+/// The inline prefix of a user key: its first 8 bytes read as a big-endian
+/// `u64`, zero-padded on the right when the key is shorter than 8 bytes.
 ///
 /// Prefix order never contradicts user-key order: if `key_prefix(a) <
 /// key_prefix(b)` then `a < b`. Equal prefixes decide nothing (`b"ab"` and
@@ -191,10 +190,9 @@ pub fn key_prefix(key: &[u8]) -> u64 {
     u64::from_be_bytes(b)
 }
 
-/// Internal-key order with the inline prefix compared first (slice 016,
-/// requirement 1); equal to [`cmp_internal_simd`] (and so to
-/// [`crate::key::cmp_internal`]) whenever `ap == key_prefix(a)` and `bp ==
-/// key_prefix(b)`.
+/// Internal-key order with the inline prefix compared first; equal to
+/// [`cmp_internal_simd`] (and so to [`crate::key::cmp_internal`]) whenever `ap
+/// == key_prefix(a)` and `bp == key_prefix(b)`.
 ///
 /// - Different prefixes decide: big-endian `u64` order is unsigned byte
 ///   order over the first 8 bytes, and zero padding never reverses it (a
@@ -382,8 +380,7 @@ impl Memtable {
         Memtable::with_ledger(None)
     }
 
-    /// An empty memtable charged to `ledger`'s memtables share (slice
-    /// 028).
+    /// An empty memtable charged to `ledger`'s memtables share.
     pub(crate) fn charged(ledger: Arc<Ledger>) -> Self {
         Memtable::with_ledger(Some(ledger))
     }
@@ -403,15 +400,14 @@ impl Memtable {
         }
     }
 
-    /// Slice 048a (P2): the flush that wrote this memtable has installed
-    /// the version that drops it, and still holds it. Moves its charge
-    /// from the memtables share to the reader-held charge (the metadata
-    /// share, making room in the table cache `room`), then wakes writers
-    /// waiting for memtable room: a writer never waits on a memtable that
-    /// only readers hold. The drop releases the reader-held charge
-    /// instead. Once; later calls, and a memtable charged to no ledger, do
-    /// nothing. The memtable takes no inserts after its seal, so its
-    /// charge no longer changes.
+    /// The flush that wrote this memtable has installed the version that drops
+    /// it, and still holds it. Moves its charge from the memtables share to
+    /// the reader-held charge (the metadata share, making room in the table
+    /// cache `room`), then wakes writers waiting for memtable room: a writer
+    /// never waits on a memtable that only readers hold. The drop releases the
+    /// reader-held charge instead. Once; later calls, and a memtable charged
+    /// to no ledger, do nothing. The memtable takes no inserts after its seal,
+    /// so its charge no longer changes.
     pub(crate) fn retire(&self, room: Option<&Arc<TableCache>>) {
         let Some(l) = &self.ledger else {
             return;
@@ -517,26 +513,24 @@ impl Memtable {
     }
 
     /// Whether nothing has been inserted: no entry and no range tombstone
-    /// (slice 049d: a memtable holding only range deletes is not empty, so
-    /// it seals and flushes).
+    /// (a memtable holding only range deletes is not empty, so it seals and
+    /// flushes).
     pub fn is_empty(&self) -> bool {
         self.map.is_empty() && !self.has_range_dels()
     }
 
-    /// Slice 049d (design 05 §3.2): the memtable's range tombstone list,
-    /// `None` while it holds none. An owned `Arc`, for a holder that keeps
-    /// it (an iterator's span cursor, flush, the writer): it writes the
-    /// list's shared count, so a point read uses
-    /// [`Memtable::range_cover`] or [`Memtable::range_dels_guard`].
+    /// The memtable's range tombstone list, `None` while it holds none. An
+    /// owned `Arc`, for a holder that keeps it (an iterator's span cursor,
+    /// flush, the writer): it writes the list's shared count, so a point read
+    /// uses [`Memtable::range_cover`] or [`Memtable::range_dels_guard`].
     pub fn range_dels(&self) -> Option<Arc<MemFrags>> {
         self.frags.load_full()
     }
 
-    /// Slice 049d (speed proof, P4): the newest covering sequence of `key`
-    /// at `snapshot` in the list, 0 without one. The list is read under an
-    /// `ArcSwapOption::load` guard held only for the lookup: no shared
-    /// reference count is written, so concurrent readers of one list do
-    /// not contend on its `Arc`.
+    /// The newest covering sequence of `key` at `snapshot` in the list, 0
+    /// without one. The list is read under an `ArcSwapOption::load` guard held
+    /// only for the lookup: no shared reference count is written, so
+    /// concurrent readers of one list do not contend on its `Arc`.
     #[inline]
     pub(crate) fn range_cover(&self, key: &[u8], snapshot: Seq) -> Seq {
         self.frags
@@ -545,41 +539,40 @@ impl Memtable {
             .map_or(0, |f| f.cover(key, snapshot))
     }
 
-    /// Slice 049d (speed proof, P4): the list under an `ArcSwapOption`
-    /// guard, for a short read that looks up several keys (`multi_get`'s
-    /// pass over one memtable, a bounded scan's span cursor). No shared
-    /// reference count is written while a per-thread slot is free; hold it
-    /// only for the read.
+    /// The list under an `ArcSwapOption` guard, for a short read that looks up
+    /// several keys (`multi_get`'s pass over one memtable, a bounded scan's
+    /// span cursor). No shared reference count is written while a per-thread
+    /// slot is free; hold it only for the read.
     #[inline]
     pub(crate) fn range_dels_guard(&self) -> arc_swap::Guard<Option<Arc<MemFrags>>> {
         self.frags.load()
     }
 
-    /// Slice 049d (design 05 §3.2, §5.1): whether a range tombstone was
-    /// inserted (set before the list is swapped in; never cleared).
+    /// Whether a range tombstone was inserted (set before the list is swapped
+    /// in; never cleared).
     #[inline]
     pub fn has_range_dels(&self) -> bool {
         self.has_range_dels.load(AtomicOrdering::Acquire)
     }
 
-    /// Slice 049d: `MemFrags::bytes()` of the list, 0 without one.
+    /// `MemFrags::bytes()` of the list, 0 without one.
     pub(crate) fn range_del_bytes(&self) -> u64 {
         self.frags.load().as_ref().map_or(0, |f| f.bytes())
     }
 
-    /// Slice 049d (decision 2): charges a range batch's growth before its
-    /// list is swapped in: the list's `bytes()` growth plus each range
-    /// op's entry charge (its two bounds as key and value). The writer
-    /// calls it under the writer mutex before the WAL append; the charge
-    /// joins the memtable's count, released with it.
+    /// Charges a range batch's growth before its list is swapped in: the
+    /// list's `bytes()` growth plus each range op's entry charge (its two
+    /// bounds as key and value). The writer calls it under the writer mutex
+    /// before the WAL append; the charge joins the memtable's count, released
+    /// with it.
     pub(crate) fn charge_range_dels(&self, bytes: u64) {
         self.charge(bytes);
     }
 
-    /// Slice 049d (design 05 §3.2, step 4): installs `list`, built by the
-    /// one writer from the current one with sequences above every one in
-    /// it, and charged ([`Memtable::charge_range_dels`]). The flag is set
-    /// first, then the list swapped in.
+    /// Installs `list`, built by the one writer from the current one with
+    /// sequences above every one in it, and charged
+    /// ([`Memtable::charge_range_dels`]). The flag is set first, then the list
+    /// swapped in.
     pub(crate) fn swap_range_dels(&self, list: Arc<MemFrags>) {
         if !self.has_range_dels.load(AtomicOrdering::Relaxed) {
             self.has_range_dels.store(true, AtomicOrdering::Release);
@@ -587,8 +580,8 @@ impl Memtable {
         self.frags.store(Some(list));
     }
 
-    /// Slice 049d: adds `[start, end) @ seq` to the list and charges it, as
-    /// the WAL replay does op by op (one writer, no reader yet).
+    /// Adds `[start, end) @ seq` to the list and charges it, as the WAL replay
+    /// does op by op (one writer, no reader yet).
     pub(crate) fn insert_range(&self, start: &[u8], end: Option<&[u8]>, seq: Seq) -> Result<()> {
         let cur = self.range_dels();
         let before = cur.as_ref().map_or(0, |f| f.bytes());
@@ -611,11 +604,11 @@ impl Memtable {
     }
 
     /// Calls `f` with the `key_hash` of each distinct user key that has a
-    /// version at or below [`Memtable::max_seq`], in key order (slice 028).
-    /// A flush builds its table's filter from this rather than keep a hash
-    /// per key while it writes: every user key of the memtable keeps a
-    /// version in the table, so these are the table's keys. Walks the map
-    /// under one epoch guard and copies nothing but the previous key.
+    /// version at or below [`Memtable::max_seq`], in key order. A flush builds
+    /// its table's filter from this rather than keep a hash per key while it
+    /// writes: every user key of the memtable keeps a version in the table, so
+    /// these are the table's keys. Walks the map under one epoch guard and
+    /// copies nothing but the previous key.
     pub(crate) fn for_each_key_hash(&self, f: &mut dyn FnMut(u64)) {
         let max_seq = self.max_seq();
         let guard = &epoch::pin();
@@ -645,9 +638,9 @@ impl Memtable {
         MemIter(Cursor::new(Arc::clone(&self.map), b"", max_seq))
     }
 
-    /// Slice MEM-2: the entries of [`Memtable::iter`], lent, for a flush. A
-    /// large value (over 64 KiB) is not copied: [`MemRange::value`] is empty
-    /// for it, and [`MemRange::left_value`] says where it is.
+    /// The entries of [`Memtable::iter`], lent, for a flush. A large value
+    /// (over 64 KiB) is not copied: [`MemRange::value`] is empty for it, and
+    /// [`MemRange::left_value`] says where it is.
     pub(crate) fn flush_range(&self) -> MemRange {
         let mut c = Cursor::new(Arc::clone(&self.map), b"", self.max_seq());
         c.leave_over = RUN_VALUE_MAX;
@@ -656,12 +649,11 @@ impl Memtable {
 }
 
 impl Drop for Memtable {
-    /// Releases the memtable's charge (slice 028): from the memtables
-    /// share, or, once retired (slice 048a), from the reader-held charge,
-    /// which the `retired` field releases as it drops. Cursors that still
-    /// hold the map keep its entries alive a little longer; a long-lived
-    /// reader (`DbIter`) holds the memtable itself, so its entries stay
-    /// charged while it lives.
+    /// Releases the memtable's charge: from the memtables share, or, once
+    /// retired, from the reader-held charge, which the `retired` field
+    /// releases as it drops. Cursors that still hold the map keep its entries
+    /// alive a little longer; a long-lived reader (`DbIter`) holds the
+    /// memtable itself, so its entries stay charged while it lives.
     fn drop(&mut self) {
         let Some(l) = &self.ledger else {
             return;
@@ -678,7 +670,7 @@ impl Drop for Memtable {
 
 /// What [`Memtable::insert`] charges one version: its key and value bytes
 /// (a tombstone's value is empty) and [`ENTRY_OVERHEAD`]. The write path
-/// sums it over a batch before inserting (slice 028).
+/// sums it over a batch before inserting.
 pub(crate) fn entry_charge(key_len: usize, value_len: usize) -> usize {
     key_len
         .saturating_add(value_len)
@@ -716,21 +708,20 @@ impl Memtable {
 /// to [`REFILL`] entries into the buffer by walking level 0, and moves its
 /// position to the last entry read.
 ///
-/// The buffer is flat (slice 019): the keys and values of a refill are
-/// copied end to end into two byte vectors, with one [`Slot`] per entry.
-/// All three are cleared, not freed, on each refill, so once they have
-/// grown to a refill's size, refilling allocates nothing. The current
-/// entry is lent out of them ([`MemRange::key`] and the like) until the
-/// next step.
+/// The buffer is flat: the keys and values of a refill are copied end to end
+/// into two byte vectors, with one [`Slot`] per entry. All three are cleared,
+/// not freed, on each refill, so once they have grown to a refill's size,
+/// refilling allocates nothing. The current entry is lent out of them
+/// ([`MemRange::key`] and the like) until the next step.
 ///
-/// Reverse (slice 048b, R3): a reverse refill re-seeks the same way, to
-/// the last entry strictly before its position (or at or before a seek
-/// key, or the map's last entry), walks back from there through
-/// `Range::next_back` (one O(log n) search per entry: crossbeam's skiplist
-/// has no back links), and copies up to the same number of entries,
-/// doubling from [`FIRST_REFILL`] to [`REFILL`] as forward. Its buffers
-/// grow by the refill's mean entry size rather than [`reserve_for`]'s, so
-/// they stay about a refill's bytes whatever the refill's alignment.
+/// Reverse: a reverse refill re-seeks the same way, to the last entry strictly
+/// before its position (or at or before a seek key, or the map's last entry),
+/// walks back from there through `Range::next_back` (one O(log n) search per
+/// entry: crossbeam's skiplist has no back links), and copies up to the same
+/// number of entries, doubling from [`FIRST_REFILL`] to [`REFILL`] as forward.
+/// Its buffers grow by the refill's mean entry size rather than
+/// [`reserve_for`]'s, so they stay about a refill's bytes whatever the
+/// refill's alignment.
 struct Cursor {
     map: Arc<Map>,
     /// Key bytes of the buffered entries, end to end.
@@ -755,19 +746,18 @@ struct Cursor {
     max_seq: Seq,
     /// Entries the next refill reads at most.
     refill: usize,
-    /// Slice MEM-2: a forward refill leaves a value longer than this in the
-    /// map ([`LEFT`]); `usize::MAX`, but for a flush's cursor.
+    /// A forward refill leaves a value longer than this in the map ([`LEFT`]);
+    /// `usize::MAX`, but for a flush's cursor.
     leave_over: usize,
     /// A refill reached the end of the map (in reverse: its start).
     done: bool,
-    /// Slice 048b (R3): the cursor walks backwards. The buffer then holds
-    /// a reverse refill's entries in the order they are yielded (internal
-    /// order descending), so stepping through it is the same as forward;
-    /// only the refill differs ([`Cursor::fill_rev`]). Set by the reverse
-    /// seeks, cleared by [`Cursor::seek`]. `prev` on a forward cursor
-    /// turns it round by a reverse seek strictly before its current entry
-    /// (`turn_back`); the merge above never steps a cursor the other way,
-    /// it re-seeks.
+    /// The cursor walks backwards. The buffer then holds a reverse refill's
+    /// entries in the order they are yielded (internal order descending), so
+    /// stepping through it is the same as forward; only the refill differs
+    /// ([`Cursor::fill_rev`]). Set by the reverse seeks, cleared by
+    /// [`Cursor::seek`]. `prev` on a forward cursor turns it round by a
+    /// reverse seek strictly before its current entry (`turn_back`); the merge
+    /// above never steps a cursor the other way, it re-seeks.
     rev: bool,
     /// Reverse only, before the first refill: start from the map's last
     /// entry (`seek_to_last`) rather than from `key`.
@@ -788,9 +778,9 @@ struct Slot {
     kind: Kind,
 }
 
-/// Slice MEM-2: the `val_start` of a value left in the map, whose slot's
-/// `val_end` is its length. No range starts there, so the slot's bytes in
-/// the value buffer are none.
+/// The `val_start` of a value left in the map, whose slot's `val_end` is its
+/// length. No range starts there, so the slot's bytes in the value buffer are
+/// none.
 const LEFT: usize = usize::MAX;
 
 impl fmt::Debug for Cursor {
@@ -913,10 +903,9 @@ impl Cursor {
         self.advance()
     }
 
-    /// Slice 048b (R3): turns the cursor to reverse; the next
-    /// [`Cursor::prev`] reaches the last entry whose user key is `<= key`
-    /// (the oldest version of the greatest such key). Keeps the buffers'
-    /// capacity.
+    /// Turns the cursor to reverse; the next [`Cursor::prev`] reaches the last
+    /// entry whose user key is `<= key` (the oldest version of the greatest
+    /// such key). Keeps the buffers' capacity.
     fn seek_rev(&mut self, key: &[u8]) {
         self.seek_back(key, None);
     }
@@ -1150,16 +1139,16 @@ impl Cursor {
         }
     }
 
-    /// Slice 048b (R3): the reverse refill. Reads up to `self.refill`
-    /// entries backwards from the position (skipping those above
-    /// `max_seq`; fewer once [`REFILL_BYTES`] are copied) into the buffer, in the order read (internal order
-    /// descending), and moves the position to the last one read; sets
-    /// `done` if the map's start came first. The position is `(key, 0)`
-    /// inclusive before the first refill of a `seek_rev` (every version of
+    /// The reverse refill. Reads up to `self.refill` entries backwards from
+    /// the position (skipping those above `max_seq`; fewer once
+    /// [`REFILL_BYTES`] are copied) into the buffer, in the order read
+    /// (internal order descending), and moves the position to the last one
+    /// read; sets `done` if the map's start came first. The position is `(key,
+    /// 0)` inclusive before the first refill of a `seek_rev` (every version of
     /// `key`), the map's end for `seek_to_last`, and else strictly before
-    /// `(key, after)`. The skiplist has no back links: each step back is
-    /// one search from the top (crossbeam's `next_back`), `O(log n)`
-    /// (Decision E2). The guard is dropped before returning, as forward.
+    /// `(key, after)`. The skiplist has no back links: each step back is one
+    /// search from the top (crossbeam's `next_back`), `O(log n)`. The guard is
+    /// dropped before returning, as forward.
     fn fill_rev(&mut self) {
         let limit = self.refill;
         self.refill = (limit * 2).min(REFILL);
@@ -1237,15 +1226,15 @@ fn reserve_for(buf: &mut Vec<u8>, len: usize, entries: usize) {
 /// Most bytes a cursor buffer reserves ahead of need: see [`reserve_for`].
 const RESERVE_AHEAD: usize = REFILL_BYTES;
 
-/// Slice 048b: the reverse refill's growth. Makes room in `buf` for `len`
-/// more bytes; if it must grow, for those and for `left` more entries at
-/// the mean size of this refill's `copied` entries and this one, up to
-/// [`RESERVE_AHEAD`] bytes. Unlike [`reserve_for`], where a large value
-/// falls in a refill does not decide how much it reserves (`len` × the
-/// entries left would reserve a refill of large values for one met early
-/// in it), so a reverse walk's buffers grow to about a refill's bytes,
-/// whatever the refills' alignment. Once grown to the largest refill
-/// passed, refilling allocates nothing, as forward.
+/// The reverse refill's growth. Makes room in `buf` for `len` more bytes; if
+/// it must grow, for those and for `left` more entries at the mean size of
+/// this refill's `copied` entries and this one, up to [`RESERVE_AHEAD`] bytes.
+/// Unlike [`reserve_for`], where a large value falls in a refill does not
+/// decide how much it reserves (`len` × the entries left would reserve a
+/// refill of large values for one met early in it), so a reverse walk's
+/// buffers grow to about a refill's bytes, whatever the refills' alignment.
+/// Once grown to the largest refill passed, refilling allocates nothing, as
+/// forward.
 #[inline]
 fn reserve_mean(buf: &mut Vec<u8>, len: usize, copied: usize, left: usize) {
     if buf.capacity() - buf.len() < len {
@@ -1287,29 +1276,29 @@ impl MemRange {
         self.0.skip_user_key()
     }
 
-    /// Slice 048b: the next [`MemRange::prev`] reaches the last entry
-    /// whose user key is `<= key`. No entry is current until then.
+    /// The next [`MemRange::prev`] reaches the last entry whose user key is
+    /// `<= key`. No entry is current until then.
     pub(crate) fn seek_rev(&mut self, key: &[u8]) {
         self.0.seek_rev(key);
     }
 
-    /// Slice 048b: as [`MemRange::seek_rev`], with `< key`.
+    /// As [`MemRange::seek_rev`], with `< key`.
     pub(crate) fn seek_rev_before(&mut self, key: &[u8]) {
         self.0.seek_rev_before(key);
     }
 
-    /// Slice 048b: the next [`MemRange::prev`] reaches the last entry.
+    /// The next [`MemRange::prev`] reaches the last entry.
     pub(crate) fn seek_to_last(&mut self) {
         self.0.seek_to_last();
     }
 
-    /// Slice 048b: steps to the previous entry; false before the first.
+    /// Steps to the previous entry; false before the first.
     pub(crate) fn prev(&mut self) -> bool {
         self.0.prev()
     }
 
-    /// Slice 048b: steps back to the last entry of the greatest user key
-    /// below the current one's; false before the first.
+    /// Steps back to the last entry of the greatest user key below the current
+    /// one's; false before the first.
     pub(crate) fn skip_user_key_back(&mut self) -> bool {
         self.0.skip_user_key_back()
     }
@@ -1344,8 +1333,8 @@ impl MemRange {
         self.0.cur_value()
     }
 
-    /// Slice MEM-2: the current entry's value, if the cursor left it in the
-    /// map (only a [`Memtable::flush_range`] does).
+    /// The current entry's value, if the cursor left it in the map (only a
+    /// [`Memtable::flush_range`] does).
     pub(crate) fn left_value(&self) -> Option<MemValue> {
         let s = self.0.slot().filter(|s| s.val_start == LEFT)?;
         Some(MemValue {
@@ -1356,9 +1345,8 @@ impl MemRange {
         })
     }
 
-    /// Bytes of buffers the cursor holds (slice 048a, P3: a long-lived
-    /// iterator charges them): its flat key, value and slot buffers and
-    /// its position key.
+    /// Bytes of buffers the cursor holds (a long-lived iterator charges them):
+    /// its flat key, value and slot buffers and its position key.
     pub(crate) fn buffer_bytes(&self) -> usize {
         let c = &self.0;
         c.keys.capacity()
@@ -1376,10 +1364,10 @@ impl Iterator for MemRange {
     }
 }
 
-/// Slice MEM-2: a value left in its memtable, by its key and seq. Each read
-/// looks it up again, so nothing borrows the map or holds an epoch guard in
-/// between. Its `Arc` of the map keeps the entry alive, whatever happens to
-/// the memtable, and an entry never changes once inserted.
+/// A value left in its memtable, by its key and seq. Each read looks it up
+/// again, so nothing borrows the map or holds an epoch guard in between. Its
+/// `Arc` of the map keeps the entry alive, whatever happens to the memtable,
+/// and an entry never changes once inserted.
 #[derive(Clone)]
 pub(crate) struct MemValue {
     map: Arc<Map>,
@@ -1446,7 +1434,7 @@ impl Iterator for MemIter {
 #[cfg(test)]
 mod tests;
 
-/// Slice 048b's red tests for the reverse cursor (acceptance §4.5).
+/// Tests of the reverse cursor.
 #[cfg(test)]
 mod rev_tests;
 
@@ -1456,7 +1444,7 @@ mod ruling_tests {
     use super::Memtable;
     use crate::key::{Kind, MAX_SEQ};
 
-    /// Ruling: a tombstone's value argument is ignored and stored empty.
+    /// A tombstone's value argument is ignored and stored empty.
     #[test]
     fn tombstone_value_argument_is_ignored() {
         let m = Memtable::new();
@@ -1467,7 +1455,7 @@ mod ruling_tests {
         assert!(m.approximate_bytes() >= 1);
     }
 
-    /// Ruling: inserting the same (key, seq) twice is a caller bug.
+    /// Inserting the same (key, seq) twice is a caller bug.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "duplicate insert")]
@@ -1477,10 +1465,10 @@ mod ruling_tests {
         m.insert(b"k", 1, Kind::Value, b"b");
     }
 
-    /// Ruling 3 across refills: `iter()` streams through a bounded buffer,
-    /// and inserts made between refills (before, inside and after the
-    /// cursor) never appear, because it filters by the `max_seq` captured
-    /// at the call.
+    /// Snapshot reads across refills: `iter()` streams through a bounded
+    /// buffer, and inserts made between refills (before, inside and after the
+    /// cursor) never appear, because it filters by the `max_seq` captured at
+    /// the call.
     #[test]
     fn iter_ignores_inserts_made_between_refills() {
         use super::REFILL;
@@ -1513,9 +1501,9 @@ mod ruling_tests {
         assert_eq!(got, want);
     }
 
-    /// Slice 019: the lending range cursor skips every version of a key,
-    /// across refills (more versions than a refill holds), lends the same
-    /// entries as the owning iterator, and reuses its buffers on `seek`.
+    /// The lending range cursor skips every version of a key, across refills
+    /// (more versions than a refill holds), lends the same entries as the
+    /// owning iterator, and reuses its buffers on `seek`.
     #[test]
     fn range_cursor_skips_versions_across_refills() {
         use super::REFILL;
@@ -1569,12 +1557,11 @@ mod ruling_tests {
         assert!(!r.skip_user_key());
     }
 
-    /// Slice 019, review 1 (L3): `skip_user_key` on a cursor with a
-    /// `max_seq` (as `iter()` makes), where the last entry a refill reads
-    /// is above `max_seq`, so its position is a different key from the
-    /// current one. The skip must restart after the current key, not after
-    /// the position, or it would also skip the position key's visible
-    /// versions.
+    /// `skip_user_key` on a cursor with a `max_seq` (as `iter()` makes), where
+    /// the last entry a refill reads is above `max_seq`, so its position is a
+    /// different key from the current one. The skip must restart after the
+    /// current key, not after the position, or it would also skip the position
+    /// key's visible versions.
     #[test]
     fn skip_user_key_with_max_seq_restarts_after_the_current_key() {
         use super::{Cursor, FIRST_REFILL};
@@ -1608,8 +1595,8 @@ mod ruling_tests {
         assert!(!c.skip_user_key());
     }
 
-    /// Slice MEM-2: a refill stops at its byte limit in both directions, at
-    /// every size of value around it, and loses or repeats no entry.
+    /// A refill stops at its byte limit in both directions, at every size of
+    /// value around it, and loses or repeats no entry.
     #[test]
     fn refills_stop_at_the_byte_limit_both_ways() {
         use super::REFILL_BYTES;
@@ -1655,9 +1642,8 @@ mod ruling_tests {
         assert!(most < REFILL_BYTES + longest, "{most} B in one refill");
     }
 
-    /// Slice MEM-2: a flush's cursor copies values up to 64 KiB and leaves
-    /// longer ones, each found again at its own version, also once the
-    /// memtable is gone.
+    /// A flush's cursor copies values up to 64 KiB and leaves longer ones,
+    /// each found again at its own version, also once the memtable is gone.
     #[test]
     fn a_flush_range_leaves_large_values() {
         use crate::page::RUN_VALUE_MAX;
@@ -1694,10 +1680,9 @@ mod ruling_tests {
         }
     }
 
-    /// Slice 016: the charge is derived from the
-    /// current types (the key with its inline prefix, the value, and the
-    /// skiplist node's count word and average two-pointer tower), so it
-    /// does not undercount them.
+    /// The charge is derived from the current types (the key with its inline
+    /// prefix, the value, and the skiplist node's count word and average
+    /// two-pointer tower), so it does not undercount them.
     #[test]
     fn entry_overhead_matches_the_size_formula_on_current_types() {
         use std::mem::size_of;
@@ -1714,9 +1699,8 @@ mod ruling_tests {
         }
     }
 
-    /// Review finding 1: every entry costs at least one byte, so a flood of
-    /// empty-key, empty-value entries still grows the estimate and triggers
-    /// a flush.
+    /// Every entry costs at least one byte, so a flood of empty-key,
+    /// empty-value entries still grows the estimate and triggers a flush.
     #[test]
     fn empty_entries_still_count_toward_approximate_bytes() {
         const N: u64 = 1000;
@@ -1731,9 +1715,9 @@ mod ruling_tests {
         );
     }
 
-    /// Review finding 2: a panic while the write lock is held (the
-    /// duplicate-insert `debug_assert`) poisons the lock; the memtable
-    /// recovers the guard, keeps the original entry and accepts new inserts.
+    /// A panic while the write lock is held (the duplicate-insert
+    /// `debug_assert`) poisons the lock; the memtable recovers the guard,
+    /// keeps the original entry and accepts new inserts.
     #[cfg(debug_assertions)]
     #[test]
     fn duplicate_insert_panic_leaves_memtable_usable() {

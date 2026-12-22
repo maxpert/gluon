@@ -1,7 +1,7 @@
-//! Slice 049d §4.6, decision 4: flush's `TooLarge` is unreachable by
-//! construction (`memtable_range_del_bytes` is capped at 16 MiB, far below
-//! `u32` offsets), so a `TooLarge` at flush is a bug: the flush fails and
-//! the store is poisoned as for any failed flush, with no panic.
+//! Flush's `TooLarge` is unreachable by construction
+//! (`memtable_range_del_bytes` is capped at 16 MiB, far below `u32` offsets),
+//! so a `TooLarge` at flush is a bug: the flush fails and the store is
+//! poisoned as for any failed flush, with no panic.
 //!
 //! Reached through the test hook `OFFSET_MAX` (`range_del.rs`), lowered
 //! on this test's thread only (the store is `Background::Inline`, so the

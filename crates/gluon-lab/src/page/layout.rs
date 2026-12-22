@@ -1,5 +1,5 @@
-//! The `GB2` data-page layout (design 03 §1.2, §1.3) and a checked view of
-//! one page for the in-page search (§5.1 stage S8).
+//! The `GB2` data-page layout and a checked view of one page for the in-page
+//! search.
 //!
 //! The view parses the header once. [`PageView::parse`] checks, in constant
 //! time, every header field the search relies on, and that the five section
@@ -9,8 +9,8 @@
 //! (`kend`, `vend`, seq deltas, kind codes) are checked where they are used,
 //! so a corrupt page yields `Corruption`, never a panic.
 //!
-//! [`PageView::validate`] adds the O(n) rules of §1.6 that a page-in from a
-//! file needs (kinds bytes, monotone ends, heads ascending, hints, flags).
+//! [`PageView::validate`] adds the O(n) rules that a page-in from a file needs
+//! (kinds bytes, monotone ends, heads ascending, hints, flags).
 
 use std::cmp::Ordering;
 
@@ -44,7 +44,7 @@ pub(crate) const G_TAGS: usize = 0x40;
 pub(crate) const G_KEND: usize = 0x50;
 pub(crate) const G_KINDS: usize = 0x70;
 
-/// Trailer fields (§1.2).
+/// Trailer fields.
 pub(crate) const T_OBJECT_ID: usize = 0xFE8;
 pub(crate) const T_PAGE_NO: usize = 0xFF0;
 pub(crate) const T_PAGE_TYPE: usize = 0xFF4;
@@ -134,9 +134,9 @@ fn line16(b: &[u8; PAGE_SIZE], at: usize) -> &[u8; 16] {
     line
 }
 
-/// The order-preserving head of `rest` (D01 §6.1), exactly as
-/// `gluon_storage::key::head` computes it, without the variable-length
-/// copy (which compiles to a `memmove` call on the lookup path).
+/// The order-preserving head of `rest`, exactly as `gluon_storage::key::head`
+/// computes it, without the variable-length copy (which compiles to a
+/// `memmove` call on the lookup path).
 #[inline(always)]
 pub(crate) fn head(rest: &[u8]) -> i32 {
     let v = match rest.first_chunk::<4>() {
@@ -206,10 +206,10 @@ pub(crate) struct PageView<'a> {
 }
 
 impl<'a> PageView<'a> {
-    /// Constant-time header checks (§1.6): layout and kind bytes, known
-    /// flags, `1 <= n <= 256`, `seq_w` canonical for the seq range,
-    /// `seq_max <= MAX_SEQ`, `cp_len <= kheap_len`, and section offsets
-    /// equal to the canonical ones, ending at or before `0xFE8`.
+    /// Constant-time header checks: layout and kind bytes, known flags, `1 <=
+    /// n <= 256`, `seq_w` canonical for the seq range, `seq_max <= MAX_SEQ`,
+    /// `cp_len <= kheap_len`, and section offsets equal to the canonical ones,
+    /// ending at or before `0xFE8`.
     #[inline]
     pub fn parse(b: &'a [u8; PAGE_SIZE]) -> Result<Self> {
         if b[0x00] != LAYOUT_GB2 || b[0x01] != KIND_DATA {
@@ -220,7 +220,9 @@ impl<'a> PageView<'a> {
             return Err(corrupt("unknown flags"));
         }
         if flags & FLAG_HAS_OVERFLOW != 0 {
-            return Err(corrupt("overflow values are not supported by the spike"));
+            return Err(corrupt(
+                "overflow values are not supported by this page writer",
+            ));
         }
         let n = usize::from(le16(b, 0x04));
         if !(1..=MAX_ENTRIES).contains(&n) {
@@ -452,7 +454,7 @@ impl<'a> PageView<'a> {
     /// needle's head over the hints and then the group heads (`rank16_i32`),
     /// filters the tie run with tags (`match16_u8`) and verifies the key
     /// bytes (`mismatch`). The run is followed into later groups while it
-    /// fills a group to its end (E-M1).
+    /// fills a group to its end.
     #[inline]
     fn find_key(&self, nd: &Needle<'_>, t: u8, k: &Kernels) -> Result<Option<usize>> {
         let (lt, _) = k.rank16_i32(self.hints(), nd.head);
@@ -535,13 +537,13 @@ impl<'a> PageView<'a> {
         self.walk(0, snapshot)
     }
 
-    /// The O(n) rules of §1.6 for a data page read from a file: kinds bytes
-    /// (known code, head count <= 4, bit 6 zero), `kend` and `vend`
-    /// non-decreasing and inside their heaps, keys at most 1,024 bytes,
-    /// heads ascending, hints and padding lanes, seq deltas in range, and the
-    /// flags `HAS_TOMBSTONE`, `ALL_PLAIN`, and `SAME_KEY` on entry 0 exactly
-    /// when `CONT_PREV`. `UNIQUE_KEYS` is checked against the `SAME_KEY`
-    /// bits of entries 1 and later.
+    /// The O(n) rules for a data page read from a file: kinds bytes (known
+    /// code, head count <= 4, bit 6 zero), `kend` and `vend` non-decreasing
+    /// and inside their heaps, keys at most 1,024 bytes, heads ascending,
+    /// hints and padding lanes, seq deltas in range, and the flags
+    /// `HAS_TOMBSTONE`, `ALL_PLAIN`, and `SAME_KEY` on entry 0 exactly when
+    /// `CONT_PREV`. `UNIQUE_KEYS` is checked against the `SAME_KEY` bits of
+    /// entries 1 and later.
     pub fn validate(&self) -> Result<()> {
         let (mut any_same, mut all_plain, mut tomb) = (false, true, false);
         let (mut kprev, mut vprev, mut hprev) = (self.cp, 0usize, i32::MIN);
@@ -607,8 +609,8 @@ impl<'a> PageView<'a> {
 }
 
 /// Checks the trailer of a page read as `page_no` of an object, and the
-/// page checksum (§1.2). The spike has no store uuid or nonce, so the seed
-/// is fixed (`key_hash`, XXH3-64 with `SEED_TABLE`) and `object_id` is 0.
+/// page checksum. There is no store uuid or nonce, so the seed is fixed
+/// (`key_hash`, XXH3-64 with `SEED_TABLE`) and `object_id` is 0.
 pub(crate) fn verify_trailer(b: &[u8; PAGE_SIZE], page_no: u32) -> Result<()> {
     if le64(b, T_CHECKSUM) != page_checksum(b) {
         return Err(corrupt("checksum mismatch"));
@@ -630,7 +632,7 @@ pub(crate) fn verify_trailer(b: &[u8; PAGE_SIZE], page_no: u32) -> Result<()> {
     Ok(())
 }
 
-/// XXH3-64 over bytes `0x000..0xFF8` (spike seed: see [`verify_trailer`]).
+/// XXH3-64 over bytes `0x000..0xFF8` (for the seed see [`verify_trailer`]).
 pub(crate) fn page_checksum(b: &[u8; PAGE_SIZE]) -> u64 {
     key_hash(&b[..T_CHECKSUM])
 }

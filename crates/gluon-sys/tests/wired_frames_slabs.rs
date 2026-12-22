@@ -1,8 +1,7 @@
-//! Slice 054, §10 rulings R1 and R2 (implementer's tests): the arena
-//! allocates its slabs lazily, one allocation of at most 1 MiB of frames
-//! plus its side table each, as frames are first handed out. The frozen
-//! tests of `wired_frames.rs` read the arena as one region; these check
-//! the same properties per slab ([`WiredFrames::slab_regions`]).
+//! The arena allocates its slabs lazily, one allocation of at most 1 MiB of
+//! frames plus its side table each, as frames are first handed out. The tests
+//! of `wired_frames.rs` read the arena as one region; these check the same
+//! properties per slab ([`WiredFrames::slab_regions`]).
 //!
 //! This binary installs a global allocator that forwards to `System` and
 //! counts, on the thread that armed it, the allocations and their bytes.
@@ -221,10 +220,9 @@ fn slabs_open_one_at_a_time_as_frames_go_out() {
     }
 }
 
-/// Ruling R1 and R2: `new` allocates no slab, and the take that opens a
-/// slab makes one allocation, its frames and side table, within 1 MiB +
-/// [`SLAB_EXTRA`]; the others allocate nothing. Dropping the arena frees
-/// it all.
+/// `new` allocates no slab, and the take that opens a slab makes one
+/// allocation, its frames and side table, within 1 MiB + [`SLAB_EXTRA`]; the
+/// others allocate nothing. Dropping the arena frees it all.
 #[test]
 fn a_slab_is_one_allocation_made_by_the_take_that_needs_it() {
     let _serial = serial();

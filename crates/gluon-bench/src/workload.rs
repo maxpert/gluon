@@ -46,7 +46,7 @@ pub enum Distribution {
     },
 }
 
-/// The run workloads of slice 007 requirement 1.
+/// The run workloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Workload {
     /// 50% read, 50% update.
@@ -122,7 +122,7 @@ impl FromStr for Workload {
     }
 }
 
-/// Parameters of a workload (slice 007 requirement 2).
+/// Parameters of a workload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkloadSpec {
     /// Keys loaded before a run: `key(0..key_count)`.
@@ -216,12 +216,11 @@ impl Iterator for OpStream {
 
 /// The `index`-th key of the key space, `key_size` bytes.
 ///
-/// Decision (the spec left the encoding open): the first 8 bytes are the
-/// big-endian `2 * index`, the rest are zero; for `key_size < 8` the low
-/// `key_size` bytes are kept. Even numbers leave an unused odd number
-/// between neighbours, which is where `readmissing` keys live. Big-endian
-/// makes the keys order-preserving, and the layout is the same on every
-/// platform.
+/// The first 8 bytes are the big-endian `2 * index`, the rest are zero; for
+/// `key_size < 8` the low `key_size` bytes are kept. Even numbers leave an
+/// unused odd number between neighbours, which is where `readmissing` keys
+/// live. Big-endian makes the keys order-preserving, and the layout is the
+/// same on every platform.
 pub fn key(index: u64, key_size: usize) -> Vec<u8> {
     encode(index.saturating_mul(2), key_size)
 }
@@ -430,7 +429,7 @@ pub fn load_ops(spec: &WorkloadSpec, order: LoadOrder) -> OpStream {
 
 /// The `op_count` ops of `workload` under `spec`.
 ///
-/// Decisions the contract left open:
+/// Choices:
 /// - YCSB D's "latest" draws a Zipf rank counted back from the newest key,
 ///   with `theta` from the distribution (0.99 for `Uniform`).
 /// - YCSB E's scan lengths are uniform in `1..=scan_len`, as in YCSB.

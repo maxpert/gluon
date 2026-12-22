@@ -1,4 +1,4 @@
-//! Slice 029, acceptance 6: `raise_nofile_limit`.
+//! `raise_nofile_limit`.
 //!
 //! The helper raises the `RLIMIT_NOFILE` soft limit to the hard limit,
 //! capped on macOS by `kern.maxfilesperproc`, and returns an
@@ -14,8 +14,7 @@
 //!   hard limit; on macOS at most `kern.maxfilesperproc`), and the call
 //!   returns the soft limit in force.
 //!
-//! The return value is read as the soft limit after the call; the slice
-//! gives only its type (see the report's ambiguity note).
+//! The return value is read as the soft limit after the call.
 
 #![cfg(unix)]
 

@@ -1,5 +1,5 @@
-//! Slice 024, `gluon_simd::prefetch_read`: a read prefetch hint that is
-//! safe for any pointer value and never changes memory or results.
+//! `gluon_simd::prefetch_read`: a read prefetch hint that is safe for any
+//! pointer value and never changes memory or results.
 //!
 //! - Every line of a buffer, and each byte of a line, at every offset,
 //!   leaves the buffer's bytes unchanged.

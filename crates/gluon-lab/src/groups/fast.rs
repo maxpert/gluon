@@ -1,25 +1,24 @@
-//! Spike P4: the SIMD read path over `GB2` key pages (design 04 §1.3).
+//! The SIMD read path over `GB2` key pages.
 //!
-//! P3's [`super::Reader`] parses and verifies a whole key page per read and
+//! [`super::Reader`] parses and verifies a whole key page per read and
 //! allocates every key. It is the oracle. This module is the fast path that
-//! P4 times against it:
+//! the `p4` binary times against it:
 //!
 //! - **Point get** ([`get`]): the fence search with `rank16_i32` over the
-//!   first key of every key page (P1's [`FenceIndex`], node-local heads),
-//!   then the in-page search on the key page: `rank16_i32` over the hints
-//!   and over one group's heads, a tag probe with `match16_u8` over that
-//!   group's 16 tags, the head compare, then `mismatch` on the key heap.
-//!   The value is read from the value heap (inline) or from the group's run
-//!   at `rend[i-1]..rend[i]` (key-only pages), and copied into the caller's
-//!   buffer.
+//!   first key of every key page ([`FenceIndex`], node-local heads), then the
+//!   in-page search on the key page: `rank16_i32` over the hints and over one
+//!   group's heads, a tag probe with `match16_u8` over that group's 16 tags,
+//!   the head compare, then `mismatch` on the key heap. The value is read from
+//!   the value heap (inline) or from the group's run at `rend[i-1]..rend[i]`
+//!   (key-only pages), and copied into the caller's buffer.
 //! - **Scan** ([`scan`]): seek, then walk the key pages; decide which
 //!   entries are visible (and pass the filter) from the key pages alone,
 //!   then fetch exactly those values (selective fetch) or whole groups.
 //!
-//! A `GB2` key page is design 03's page with three more columns (`rend`,
-//! `rhash` and the run), so [`KeyView`] is P1's `PageView` with design 04's
-//! section rule ([`Sections`]); the hints, heads, tags, `kend` and `kinds`
-//! lanes are at P1's offsets, and P1's `head` and `cmp_bytes` are reused.
+//! A `GB2` key page is a data page with three more columns (`rend`, `rhash`
+//! and the run), so [`KeyView`] is `PageView` with the key page's section rule
+//! ([`Sections`]); the hints, heads, tags, `kend` and `kinds` lanes are at the
+//! same offsets, and its `head` and `cmp_bytes` are reused.
 //!
 //! Every search takes an explicit [`Kernels`] table: `Kernels::for_level(
 //! SimdLevel::Scalar)` is the scalar version, the oracle of the SIMD one.
@@ -28,10 +27,9 @@
 //! entry.
 //!
 //! Pages come from a [`Src`]: [`MemSrc`] for pages held in memory (cached
-//! frames, as P1: the frames passed verification at page-in, so a lookup
-//! parses the header but does not recompute the checksum), and
-//! `FileSrc` (module `frames`) for pages read from a file through a small
-//! page cache.
+//! frames: the frames passed verification at page-in, so a lookup parses the
+//! header but does not recompute the checksum), and `FileSrc` (module
+//! `frames`) for pages read from a file through a small page cache.
 //!
 //! Corrupt pages give `Error::Corruption`, never a panic: [`PageHead::decode`]
 //! checks in constant time every header field the search relies on and that
@@ -39,15 +37,14 @@
 //! `i < n` is in bounds; values read from the columns are checked where
 //! they are used.
 //!
-//! **Spike P4b** removes the per-operation overheads P4's profiles showed,
-//! on both layouts alike:
+//! **Per-operation overheads** are kept down on both layouts alike:
 //!
 //! - **Decoded views.** A key page's header is decoded and checked once,
 //!   when the page becomes resident: [`ViewSrc::new`] for a fully cached
 //!   table, admission for `FileSrc`. The [`PageView`] (header fields plus a
 //!   copy of the 64-byte hint line, 128 bytes) is kept beside the frame, and
 //!   a lookup builds its [`KeyView`] from it without touching the page's
-//!   header line. [`MemSrc`] keeps P4's parse-per-access path.
+//!   header line. [`MemSrc`] keeps a parse-per-access path.
 //! - **`loc` in one load.** `rend[i-1]` and `rend[i]` (and `vend[i-1]`,
 //!   `vend[i]`) are adjacent, so one 8-byte (4-byte) load gives both ends.
 //! - **Value prefetch.** On a tag match, before the key compare, the value's
@@ -56,8 +53,8 @@
 //!   heap. Only the column the entry's kind uses is prefetched.
 //! - **Lent scan values.** [`scan_lent`] returns each value as a [`VRef`]
 //!   into a resident page when it lies inside one page, and copies only
-//!   values that cross a page boundary. Whole-group fetch no longer copies
-//!   runs out first. [`scan`] is `scan_lent` plus a copy, for the tests.
+//!   values that cross a page boundary. Whole-group fetch does not copy runs
+//!   out first. [`scan`] is `scan_lent` plus a copy, for the tests.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -158,7 +155,7 @@ pub struct PageHead {
 }
 
 /// A resident key page's decoded view: its header and a copy of its hint
-/// line. One 128-byte line, kept beside the frame (P4b).
+/// line. One 128-byte line, kept beside the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(128))]
 pub struct PageView {
@@ -210,12 +207,11 @@ impl PageHead {
         (j < self.run_pages()).then(|| rd64(b, usize::from(self.rhash_off) + 8 * j))
     }
 
-    /// Constant-time header checks (design 04 §1.8 as far as the search
-    /// relies on them): layout and kind bytes, known flags, `1 <= n <= 256`,
-    /// `seq_w` the smallest width for the seq range, `seq_max <= MAX_SEQ`,
-    /// `cp_len <= kheap_len`, `run_pages <= 64` and agreeing with
-    /// `HAS_RUN`, and every section offset equal to the derived one, inside
-    /// the payload.
+    /// Constant-time header checks (as far as the search relies on them):
+    /// layout and kind bytes, known flags, `1 <= n <= 256`, `seq_w` the
+    /// smallest width for the seq range, `seq_max <= MAX_SEQ`, `cp_len <=
+    /// kheap_len`, `run_pages <= 64` and agreeing with `HAS_RUN`, and every
+    /// section offset equal to the derived one, inside the payload.
     #[inline(never)]
     pub fn decode(b: &[u8; PAGE_SIZE]) -> Result<PageHead> {
         if b[H_LAYOUT] != LAYOUT_GB2 || b[H_KIND] != KIND_KEY_PAGE {
@@ -311,8 +307,8 @@ pub struct KeyView<'a> {
 }
 
 impl<'a> KeyView<'a> {
-    /// Decodes the header of `b` and views it (P4's parse-per-access path;
-    /// see [`PageHead::decode`]).
+    /// Decodes the header of `b` and views it (the parse-per-access path; see
+    /// [`PageHead::decode`]).
     #[inline(never)]
     pub fn parse(b: &'a [u8; PAGE_SIZE]) -> Result<Self> {
         let h = PageHead::decode(b)?;
@@ -665,8 +661,8 @@ impl<'a> KeyView<'a> {
                 prefetch_read(b.wrapping_add(self.rend_off + 4 * i));
             }
             // Inline: the `vend` line only. Loading the pair to prefetch the
-            // value too cost an inline get about 25 ns at 100 B (P4b): the
-            // value is on the page already being read.
+            // value too cost an inline get about 25 ns at 100 B: the value is
+            // on the page already being read.
             _ => prefetch_read(b.wrapping_add(self.vend_off + 2 * i)),
         }
     }
@@ -811,11 +807,11 @@ fn kind_of(kb: u8) -> Result<ValueKind> {
 // ───────────────────────────── index ─────────────────────────────
 
 /// What the reader keeps in memory per table: the fence over the key
-/// pages' first keys (P1's [`FenceIndex`], with a copy of the first keys to
-/// settle head ties) and, per key page, its logical page, `run_pages`,
-/// entry count and front region. Design 04 §2.2's fence leaf carries the
-/// page, run and front; the entry count is a lab addition for the scan
-/// planner (2 bytes per key page).
+/// pages' first keys ([`FenceIndex`], with a copy of the first keys to settle
+/// head ties) and, per key page, its logical page, `run_pages`, entry count
+/// and front region. The engine's fence leaf carries the page, run and front;
+/// the entry count is a lab addition for the scan planner (2 bytes per key
+/// page).
 #[derive(Debug)]
 pub struct FastIndex {
     fence: FenceIndex,
@@ -953,8 +949,8 @@ pub trait Src {
     fn want_keys(&mut self, idx: &FastIndex, ords: Range<usize>, whole: bool) -> Result<()>;
     /// The run pages holding bytes `start..end` of the run of the key page
     /// at logical page `key_page`, for each span. Spans are in page order.
-    /// With `rule` (a scan), a source that reads applies design 04 §3.4's
-    /// whole-run rule per group.
+    /// With `rule` (a scan), a source that reads applies the whole-run rule
+    /// per group.
     fn want_values(&mut self, idx: &FastIndex, spans: &[(u32, u32, u32)], rule: bool)
     -> Result<()>;
     /// Pages `first..first + count` of the table (a large extent).
@@ -962,9 +958,9 @@ pub trait Src {
     /// Logical page `p`, which a `want_*` of this operation made resident.
     fn page(&self, p: u32) -> Result<&[u8; PAGE_SIZE]>;
     /// Key page `ord`'s view; a `want_key*` of this operation made it
-    /// resident. The default decodes the header on every call (P4's path,
-    /// kept by [`MemSrc`]); [`ViewSrc`] and `FileSrc` return the view
-    /// decoded when the page became resident.
+    /// resident. The default decodes the header on every call ([`MemSrc`]);
+    /// [`ViewSrc`] and `FileSrc` return the view decoded when the page became
+    /// resident.
     #[inline]
     fn view(&self, idx: &FastIndex, ord: usize) -> Result<KeyView<'_>> {
         let p = idx
@@ -1011,9 +1007,9 @@ impl Src for MemSrc<'_> {
 }
 
 /// A fully cached table with each key page's [`PageView`] decoded once, at
-/// construction (the cached frames' admission). The P4b cached path: a
-/// lookup reads the view line, never the page's header line, and gets the
-/// group's run pages as one slice.
+/// construction (the cached frames' admission). The cached path: a lookup
+/// reads the view line, never the page's header line, and gets the group's run
+/// pages as one slice.
 #[derive(Debug)]
 pub struct ViewSrc<'a> {
     pages: &'a [Page],
@@ -1244,7 +1240,7 @@ fn copy_pages<S: Src>(src: &S, first: u32, len: usize, out: &mut Vec<u8>) -> Res
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fetch {
     /// Decide from the key pages, then fetch exactly the values returned
-    /// (design 04 §3, "selective fetch").
+    /// ("selective fetch").
     Selective,
     /// Read and copy every group the scan spans whole, then pick the
     /// values out of the copy.
@@ -1400,9 +1396,8 @@ fn set_bit(m: &mut Mask, i: usize) {
     m[i / 64] |= 1 << (i % 64);
 }
 
-/// The visibility decision for entries `from..` of `v` (design 04 §3:
-/// visible = the newest version with `seq <= snapshot` of its user key,
-/// and not a tombstone).
+/// The visibility decision for entries `from..` of `v` (visible = the newest
+/// version with `seq <= snapshot` of its user key, and not a tombstone).
 ///
 /// A page whose `seq_max <= snapshot` with `UNIQUE_KEYS`, without
 /// `CONT_PREV` and without `HAS_TOMBSTONE` is all visible from its flags

@@ -1,6 +1,6 @@
-//! Slice 008 (RocksDB half), red tests: the `Engine` abstraction. M0's
-//! `Db` implements it, and `run_engine` / `run_threaded_engine` give what
-//! `run` / `run_threaded` give. (Default features: no RocksDB.)
+//! The `Engine` abstraction. Gluon's `Db` implements it, and `run_engine` /
+//! `run_threaded_engine` give what `run` / `run_threaded` give. (Default
+//! features: no RocksDB.)
 
 use std::sync::Arc;
 

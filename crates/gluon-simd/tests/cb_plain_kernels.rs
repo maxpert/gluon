@@ -1,12 +1,11 @@
-//! Slice CB speed fix (ruling: "branch once per page on the
-//! codec"): K17 split by the page's trailer codec, at every level.
+//! K17 split by the page's trailer codec, so that the branch on the codec is
+//! taken once per page, at every level.
 //!
-//! - `page::value_rules_plain` (codec 0, every index page) is K17 as it
-//!   was before slice CB: codes 2 and 5 are no value class. Checked
-//!   against [`o_plain`], an oracle written from those rules (codes 0, 1,
-//!   3 and 4 only; `all_run` when every code is 4), and against
-//!   `value_rules`: equal, field for field, when no live lane has code 2
-//!   or 5, else `ok` false.
+//! - `page::value_rules_plain` (codec 0, every index page) is K17 without
+//!   packed kinds: codes 2 and 5 are no value class. Checked against
+//!   [`o_plain`], an oracle written from those rules (codes 0, 1, 3 and 4
+//!   only; `all_run` when every code is 4), and against `value_rules`: equal,
+//!   field for field, when no live lane has code 2 or 5, else `ok` false.
 //! - `Kernels::value_rules_codec(page, p, packed)` at every level equals
 //!   the scalar `value_rules_plain` (`packed` false) or `value_rules`
 //!   (`packed` true).
@@ -52,10 +51,10 @@ fn rd32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// K17 before slice CB, from its documented rules: rule 2 takes a step in
-/// `1..=65,536` for code 4 and 0 for every other code; rule 3 knows codes
-/// 0, 1, 3 and 4 only; `FLAG_HAS_RUN` when some code is 4; `all_run` when
-/// every code is 4.
+/// K17 without packed kinds, from its documented rules: rule 2 takes a step in
+/// `1..=65,536` for code 4 and 0 for every other code; rule 3 knows codes 0,
+/// 1, 3 and 4 only; `FLAG_HAS_RUN` when some code is 4; `all_run` when every
+/// code is 4.
 fn o_plain(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let n = usize::from(p.n);
     if n == 0 || n > 256 || usize::from(p.vend_off) + 2 * n > PAYLOAD_END {

@@ -1,4 +1,4 @@
-//! `GB1` data blocks: design §6.3, as amended by the M0 plan, §P3.
+//! `GB1` data blocks.
 //!
 //! Byte layout (all integers little-endian):
 //!
@@ -7,11 +7,11 @@
 //! then, each at the next multiple of 8: seq column, value-end column, key heap, value heap.
 //! ```
 //!
-//! Rules the design left open (slice 002):
+//! Choices:
 //! - unused `kinds` lanes are byte 0;
 //! - the builder ends a block at the end of its value heap (no trailing
-//!   padding); the reader also accepts zero bytes after the value heap
-//!   (guardrail G2, traversal design §13.1), and nothing else;
+//!   padding); the reader also accepts zero bytes after the value heap, and
+//!   nothing else;
 //! - `cp_len` is the common prefix of the first and last key, capped at 65,535;
 //! - `SAME_KEY` is block-local: entry 0 always has it clear.
 //!
@@ -38,7 +38,7 @@ pub const DEFAULT_BLOCK_BYTES: usize = 8 << 10;
 
 /// Largest `cp_len` (a `u16` field).
 const MAX_CP: usize = u16::MAX as usize;
-/// A heap longer than this needs `WIDE` (u32 offsets). D-M16 rule.
+/// A heap longer than this needs `WIDE` (u32 offsets).
 const NARROW_MAX: u64 = u16::MAX as u64;
 
 const LAYOUT_V1: u8 = 0x01;
@@ -508,7 +508,7 @@ impl BlockLayout {
     /// `1 <= n <= 256`, `seq_w` canonical for the seq range, `WIDE` exactly
     /// when a heap exceeds 65,535 bytes, and every section offset equal to
     /// the one canonical layout, ending at or before `data.len()` with only
-    /// zero bytes after the value heap (G2). Then the O(n) kinds check.
+    /// zero bytes after the value heap. Then the O(n) kinds check.
     pub(crate) fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < GROUPS_OFF {
             return Err(corrupt("shorter than header and hints"));
@@ -564,9 +564,8 @@ impl BlockLayout {
         if got != want || want.total > data.len() as u64 {
             return Err(corrupt("section offsets or length do not match the layout"));
         }
-        // Guardrail G2 (traversal design §13.1): bytes after the value heap
-        // are allowed, so page-exact blocks need only a builder change, but
-        // they must be zero.
+        // Bytes after the value heap are allowed, so page-exact blocks need
+        // only a builder change, but they must be zero.
         if data[want.total as usize..].iter().any(|&b| b != 0) {
             return Err(corrupt("non-zero bytes after the value heap"));
         }
@@ -590,10 +589,10 @@ impl BlockLayout {
         })
     }
 
-    /// O(n) over the kinds column (review item 13). Every kinds byte is
-    /// well formed, entry 0 has no `SAME_KEY`, unused lanes are 0, and the
-    /// flags the reader relies on are exact: `UNIQUE_KEYS` iff no `SAME_KEY`
-    /// bit, `ALL_PLAIN` iff every entry is a Value with 4 valid head bytes.
+    /// O(n) over the kinds column. Every kinds byte is well formed, entry 0
+    /// has no `SAME_KEY`, unused lanes are 0, and the flags the reader relies
+    /// on are exact: `UNIQUE_KEYS` iff no `SAME_KEY` bit, `ALL_PLAIN` iff
+    /// every entry is a Value with 4 valid head bytes.
     fn check_kinds(data: &[u8], n: usize, wide: bool, flags: u16) -> Result<()> {
         let (mut any_same, mut all_plain) = (false, true);
         let g = n.div_ceil(16);
@@ -635,12 +634,12 @@ impl BlockLayout {
     }
 
     /// The layout of `data`, a block that [`BlockLayout::parse`] accepted
-    /// before, read back from the header's fixed offsets with no check
-    /// (slice 024): a cached block keeps only its bytes, and a hit reads
-    /// its layout from the header line it touches first anyway. Gives what
-    /// `parse` gave for the same bytes; a `data` shorter than the header is
-    /// an error, never a panic. Callers must hold bytes that `parse`
-    /// accepted and that have not changed since (`table::CachedBlock`).
+    /// before, read back from the header's fixed offsets with no check: a
+    /// cached block keeps only its bytes, and a hit reads its layout from the
+    /// header line it touches first anyway. Gives what `parse` gave for the
+    /// same bytes; a `data` shorter than the header is an error, never a
+    /// panic. Callers must hold bytes that `parse` accepted and that have not
+    /// changed since (`table::CachedBlock`).
     pub(crate) fn from_verified(data: &[u8]) -> Result<Self> {
         if data.len() < GROUPS_OFF {
             return Err(corrupt("shorter than header and hints"));
@@ -672,8 +671,7 @@ impl BlockLayout {
 
     /// Bytes from the block's start to its value heap: every byte a point
     /// read touches besides the value (header, hints, groups, seq and
-    /// value-end columns, key heap). What a cache hit prefetches (slice
-    /// 024, requirement 3).
+    /// value-end columns, key heap). What a cache hit prefetches.
     pub(crate) fn front_len(&self) -> usize {
         self.vheap_off
     }
@@ -873,10 +871,10 @@ impl<'a> BlockReader<'a> {
         })
     }
 
-    /// Entry `i`, for `i < len()`, without allocating (slice 019): its user
-    /// key is assembled into `key` (its capacity is reused), and its value
-    /// is returned as a byte range of the block's data, which is checked to
-    /// lie in the value heap.
+    /// Entry `i`, for `i < len()`, without allocating: its user key is
+    /// assembled into `key` (its capacity is reused), and its value is
+    /// returned as a byte range of the block's data, which is checked to lie
+    /// in the value heap.
     ///
     /// `has_prefix` says that `key` holds a key this call decoded from
     /// this same block, so it already starts with the block's common
@@ -922,9 +920,9 @@ impl<'a> BlockReader<'a> {
         Ok((self.seq(i)?, kind, self.value_range(i)?))
     }
 
-    /// Prefetches the lines of entry `i`'s value (slice 024, requirement
-    /// 3), if prefetch is on; a value range that does not check out is
-    /// skipped here and reported by the read that uses it.
+    /// Prefetches the lines of entry `i`'s value, if prefetch is on; a value
+    /// range that does not check out is skipped here and reported by the read
+    /// that uses it.
     #[inline]
     fn prefetch_value(&self, i: usize) {
         if !crate::table::prefetch_on() {
@@ -1012,8 +1010,8 @@ impl<'a> BlockReader<'a> {
 
     /// Entries `lo..hi` whose head equals `h`; everything before `lo` has a
     /// smaller head and everything from `hi` a larger one. The run may cross
-    /// group boundaries (E-M1); positions are clamped to `n`, which removes
-    /// padding lanes when `h` equals `HEAD_PAD`.
+    /// group boundaries; positions are clamped to `n`, which removes padding
+    /// lanes when `h` equals `HEAD_PAD`.
     fn tie_run(&self, h: i32) -> Result<(usize, usize)> {
         let n = self.layout.n;
         let Some(mut grp) = self.first_group(h)? else {
@@ -1039,8 +1037,8 @@ impl<'a> BlockReader<'a> {
             Err(_) => return Ok(self.layout.n),
         };
         let (mut lo, mut hi) = self.tie_run(nd.head)?;
-        // Binary search by full key inside the tie run (E-M1 fix 1): heads
-        // can degenerate, so the run may be long.
+        // Binary search by full key inside the tie run: heads can degenerate,
+        // so the run may be long.
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if self.cmp_tied(mid, &nd)? == Ordering::Less {
@@ -1054,7 +1052,7 @@ impl<'a> BlockReader<'a> {
 
     /// Index of the first entry whose user key equals `key`, if any. Tags
     /// filter the tie run before any key byte is read; the run is followed
-    /// into later groups while it fills a group to its end (E-M1).
+    /// into later groups while it fills a group to its end.
     fn find_key(&self, nd: &Needle<'_>, hash: u64) -> Result<Option<usize>> {
         let Some(mut grp) = self.first_group(nd.head)? else {
             return Ok(None);
@@ -1072,7 +1070,7 @@ impl<'a> BlockReader<'a> {
                 while m != 0 {
                     let i = base + m.trailing_zeros() as usize;
                     // A tag match is very likely the key: start fetching
-                    // its value before the key compare (slice 024).
+                    // its value before the key compare.
                     self.prefetch_value(i);
                     if self.key_equals(i, nd)? {
                         return Ok(Some(i));
@@ -1110,8 +1108,7 @@ impl<'a> BlockReader<'a> {
                 return Ok(Some(first));
             }
             // A miss is the only answer a forged flag can make wrong, so
-            // check it here (review round 2): the next entry must not
-            // carry the same key.
+            // check it here: the next entry must not carry the same key.
             if first + 1 < self.layout.n && self.key_equals(first + 1, nd)? {
                 return Err(corrupt("UNIQUE_KEYS set on a repeated key"));
             }
@@ -1128,14 +1125,14 @@ impl<'a> BlockReader<'a> {
             }
             if self.kind_byte(i) & SAME_KEY == 0 {
                 // The run ended; on this miss path, confirm that the next
-                // entry really is a different key (review round 2).
+                // entry really is a different key.
                 if self.key_equals(i, nd)? {
                     return Err(corrupt("SAME_KEY missing on a repeated key"));
                 }
                 return Ok(None);
             }
-            // The SAME_KEY bit is cross-checked on the path that uses it
-            // (review item 13): a walked entry must carry the same key.
+            // The SAME_KEY bit is cross-checked on the path that uses it: a
+            // walked entry must carry the same key.
             if !self.key_equals(i, nd)? {
                 return Err(corrupt("SAME_KEY set on a different key"));
             }

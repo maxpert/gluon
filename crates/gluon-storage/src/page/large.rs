@@ -1,5 +1,5 @@
-//! Slice MEM-2: the large region of a table being built (design 04 §1.5),
-//! as a list of extents that `finish` writes in order.
+//! The large region of a table being built, as a list of extents that `finish`
+//! writes in order.
 //!
 //! An extent is one of:
 //!
@@ -166,8 +166,8 @@ impl LargeInput {
     }
 }
 
-/// Slice MEM-2: a large value left in the memtable a flush writes: where it
-/// is, and its directory. Cheap to clone.
+/// A large value left in the memtable a flush writes: where it is, and its
+/// directory. Cheap to clone.
 #[derive(Debug, Clone)]
 pub(crate) struct MemLarge(Arc<MemLargeBody>);
 

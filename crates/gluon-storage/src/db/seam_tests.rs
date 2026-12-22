@@ -1,5 +1,5 @@
-//! Slice TST-3: the interleavings of `Core::pin`, `Db::snapshot` and the
-//! publish that would fail silently, each run by hand at its [`seam`].
+//! The interleavings of `Core::pin`, `Db::snapshot` and the publish that would
+//! fail silently, each run by hand at its [`seam`].
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -203,7 +203,7 @@ fn a_range_delete_is_in_the_memtable_before_it_is_published() {
     check_publish(&db, &b, want, 0);
 }
 
-// Slice RD-1: `compact_all` working one table at a time.
+// `compact_all` working one table at a time.
 
 /// A range delete's bounds, long enough that a compaction holds some hundred.
 fn long_key(i: u64, c: u8) -> Vec<u8> {

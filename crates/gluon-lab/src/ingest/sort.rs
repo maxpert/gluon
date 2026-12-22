@@ -9,10 +9,10 @@
 //!    the **fixed-width prefix**; the index makes every value distinct, so
 //!    the column sorts as plain integers, and among equal prefixes it puts
 //!    later records (higher seqs) first.
-//! 2. **Sort** the column with `slice::sort_unstable`. Slice 057 deleted
-//!    the `gluon_simd::sort` kernel, which measured slower than
-//!    `sort_unstable` (spike P2); the level of [`SealSort::Simd`] no longer
-//!    selects a column sort, so `Simd(_)` and `PrefixStd` are the same sort.
+//! 2. **Sort** the column with `slice::sort_unstable`. A SIMD sort kernel
+//!    measured slower than `sort_unstable`, so the level of [`SealSort::Simd`]
+//!    does not select a column sort, so `Simd(_)` and `PrefixStd` are the same
+//!    sort.
 //! 3. **Fallback.** Records whose prefixes tie are re-sorted by full key,
 //!    then seq descending. A tie run of one record is already placed.
 //!

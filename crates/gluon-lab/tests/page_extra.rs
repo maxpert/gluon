@@ -1,5 +1,4 @@
-//! Spike P1, tests added by the implementer (the red tests in
-//! `page_lookup.rs` are frozen):
+//! More tests of `page`, beside `page_lookup.rs`:
 //!
 //! - deep fence trees (three and more levels), which the red data sets are
 //!   too small to reach, against a `BTreeMap` model at every SIMD level,

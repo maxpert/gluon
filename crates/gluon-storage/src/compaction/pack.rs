@@ -1,60 +1,57 @@
-//! Slice CE (C9b, C9c, C9d, C9e; design 06 §4.2-§4.5, §4.7, §I.4.1): the
-//! packed table writer behind [`super::Output`], shared by flush and
+//! The packed table writer behind [`super::Output`], shared by flush and
 //! compaction.
 //!
 //! An output with compression on hands every entry to a [`Packer`], which
 //! decides per value and adds it to the table builder, in entry order:
 //!
-//! 1. **Prefix (§4.3), dictionary mode only.** The output's first entries
-//!    are buffered whole until they hold [`compress::PREFIX_BYTES`] (keys,
-//!    values and a 16 B header per entry, [`HDR`]), then up to
-//!    [`compress::HELD_OUT_BYTES`] more: the held-out entries. The buffer
-//!    is bounded by the sum: an entry that would pass it ends the buffer
-//!    before it. No group is written before the decision. A large value a
-//!    compaction leaves in its input, or a flush in its memtable, counts whole, though only its reference
-//!    is buffered ([`Prefix::larges`], slice MEM-2).
+//! 1. **Prefix, dictionary mode only.** The output's first entries are
+//!    buffered whole until they hold [`compress::PREFIX_BYTES`] (keys, values
+//!    and a 16 B header per entry, [`HDR`]), then up to
+//!    [`compress::HELD_OUT_BYTES`] more: the held-out entries. The buffer is
+//!    bounded by the sum: an entry that would pass it ends the buffer before
+//!    it. No group is written before the decision. A large value a compaction
+//!    leaves in its input, or a flush in its memtable, counts whole, though
+//!    only its reference is buffered ([`Prefix::larges`]).
 //! 2. **Decision.** The samples are the prefix's candidates (`Value`
-//!    entries above `min_value_bytes` raw and at most 65,536 B: slice CE
-//!    ruling 3), whole, in order. Under 256 KiB of them, or with no
-//!    held-out candidate (a table that ends inside the prefix: the keep
-//!    rule has no evidence, `KeepScore::keep` with `held_out_raw` 0), the
-//!    table gets no dictionary (slot 0). Otherwise `compress::train`, then
-//!    the keep rule (`compress::score_dictionary` on the held-out
-//!    candidates, capped at 256 KiB; the saving scaled to the table's
-//!    expected candidate bytes, [`expected_candidates`]).
-//! 3. **The gate (§4.4), per value, in entry order.** A batch is the
-//!    candidates of one group (key page); batch `k` is in skip mode when
-//!    fewer than 1 in 16 of batch `k − 2`'s attempts packed (batches 0 and
-//!    1 never): it tries only its candidates `0, 8, 16, ..`. A tried
-//!    candidate is packed (`ValueEncoder::pack`: the 12.5% rule and
-//!    verify-after-encode) or stored raw. A value that closes the open
-//!    group is decided again under the new group, where it is candidate
-//!    0 and always tried; if that packs, the open group is closed before
-//!    it (`Table2Builder::close_group`), so a value is always decided
-//!    under the batch of the group that holds it.
+//!    entries above `min_value_bytes` raw and at most 65,536 B), whole, in
+//!    order. Under 256 KiB of them, or with no held-out candidate (a table
+//!    that ends inside the prefix: the keep rule has no evidence,
+//!    `KeepScore::keep` with `held_out_raw` 0), the table gets no dictionary
+//!    (slot 0). Otherwise `compress::train`, then the keep rule
+//!    (`compress::score_dictionary` on the held-out candidates, capped at 256
+//!    KiB; the saving scaled to the table's expected candidate bytes,
+//!    [`expected_candidates`]).
+//! 3. **The gate, per value, in entry order.** A batch is the candidates of
+//!    one group (key page); batch `k` is in skip mode when fewer than 1 in 16
+//!    of batch `k − 2`'s attempts packed (batches 0 and 1 never): it tries
+//!    only its candidates `0, 8, 16, ..`. A tried candidate is packed
+//!    (`ValueEncoder::pack`: the 12.5% rule and verify-after-encode) or stored
+//!    raw. A value that closes the open group is decided again under the new
+//!    group, where it is candidate 0 and always tried; if that packs, the open
+//!    group is closed before it (`Table2Builder::close_group`), so a value is
+//!    always decided under the batch of the group that holds it.
 //! 4. **Placement** by the stored length: the builder's (`add_packed`:
 //!    kind 2 at or under the cutoff, kind 5 above; a raw value as `add`).
 //!
-//! With encode workers ([`compress::EncodePool`], C9c) every candidate is
-//! sent ahead to them as it arrives, in a window of at most `threads ×
+//! With encode workers ([`compress::EncodePool`]) every candidate is sent
+//! ahead to them as it arrives, in a window of at most `threads ×
 //! ENCODE_WINDOW_BYTES` queued bytes; the gate takes the results in entry
 //! order, and a result the skip rule says was not tried is dropped. So the
-//! bytes do not depend on the thread count (§4.5): threads change only the
-//! work wasted in skip mode. A non-candidate value above 65,536 B is
-//! never queued (the window's term holds entries of at most a 64 KiB value
-//! and a 1 KiB key): the window is drained and the value committed from
-//! the caller's bytes, in the same order.
+//! bytes do not depend on the thread count: threads change only the work
+//! wasted in skip mode. A non-candidate value above 65,536 B is never queued
+//! (the window's term holds entries of at most a 64 KiB value and a 1 KiB
+//! key): the window is drained and the value committed from the caller's
+//! bytes, in the same order.
 //!
-//! **The cut (C9d, Q8):** [`Packer::reaches`] answers the compaction's
-//! size rule on stored bytes: `Σ key + stored + 16` over the entries
-//! committed. While the window holds entries their raw size bounds them
-//! from above; only when that bound reaches the cut is the window drained
-//! and the exact size compared, so the cut points are those of an encode
-//! on the job thread. While the prefix is buffered nothing is stored yet:
-//! the buffered entries count raw until that reaches the cut, and from
-//! then on each candidate counts its stored length without a dictionary
-//! (an estimate; exact when the table then ends inside the prefix, since
-//! such a table gets slot 0).
+//! **The cut:** [`Packer::reaches`] answers the compaction's size rule on
+//! stored bytes: `Σ key + stored + 16` over the entries committed. While the
+//! window holds entries their raw size bounds them from above; only when that
+//! bound reaches the cut is the window drained and the exact size compared, so
+//! the cut points are those of an encode on the job thread. While the prefix
+//! is buffered nothing is stored yet: the buffered entries count raw until
+//! that reaches the cut, and from then on each candidate counts its stored
+//! length without a dictionary (an estimate; exact when the table then ends
+//! inside the prefix, since such a table gets slot 0).
 //!
 //! What a packer holds (the prefix buffer, the window, its encoder, the
 //! dictionary) is charged to the background share; `budget::encode_term`
@@ -91,8 +88,8 @@ const ARENA_MIN: usize = 64 << 10;
 /// Bookkeeping a window entry costs besides its key and value.
 const QUEUED_OVERHEAD: usize = 64;
 
-/// How a table writer encodes (design 06 §4.2-§4.5): given to an
-/// [`super::Output`] whose codec is simdlz.
+/// How a table writer encodes: given to an [`super::Output`] whose codec is
+/// simdlz.
 #[derive(Debug, Clone)]
 pub(crate) struct Encode {
     /// `WriteMode::Dictionaries`: a prefix and a per-table dictionary;
@@ -100,10 +97,9 @@ pub(crate) struct Encode {
     pub dictionaries: bool,
     /// `compression.min_value_bytes`.
     pub min_value_bytes: usize,
-    /// The table's expected size, for the keep rule's scaling: slice OPT1
-    /// (CE fold 2), in its unit: `Stored(table_bytes)` for a compaction
-    /// (which cuts on stored bytes), `Raw(memtable_bytes)` for a flush
-    /// ([`keep_rule_t`]).
+    /// The table's expected size, for the keep rule's scaling, in its unit:
+    /// `Stored(table_bytes)` for a compaction (which cuts on stored bytes),
+    /// `Raw(memtable_bytes)` for a flush ([`keep_rule_t`]).
     pub target: TargetSize,
     /// The store's encode workers; `None`: encode on the job's thread.
     pub pool: Option<Arc<EncodePool>>,
@@ -126,8 +122,7 @@ impl Ent<'_> {
     }
 }
 
-/// A gate candidate (§4.3, §4.4 step 2, ruling 3): a `Value` above
-/// `min` raw and at most 65,536 B.
+/// A gate candidate: a `Value` above `min` raw and at most 65,536 B.
 #[inline]
 fn is_candidate(kind: Kind, len: usize, min: usize) -> bool {
     kind == Kind::Value && len > min && len <= MAX_RAW_LEN
@@ -135,7 +130,7 @@ fn is_candidate(kind: Kind, len: usize, min: usize) -> bool {
 
 /// Appends `e` to the prefix buffer.
 fn put_entry(arena: &mut Vec<u8>, e: &Ent<'_>) {
-    // Stored seqs are the original or 0 (a zeroed version, slice 060).
+    // Stored seqs are the original or 0 (a zeroed version).
     let zeroed = e.seq != e.original && e.seq == 0;
     debug_assert!(
         e.seq == e.original || zeroed,
@@ -190,8 +185,7 @@ fn entries(arena: &[u8]) -> impl Iterator<Item = Result<(usize, Ent<'_>)>> + '_ 
     })
 }
 
-/// §4.3 "Scale the saving to the table's expected candidate bytes": the
-/// buffered entries' candidate bytes `cand` when the table ended inside
+/// The buffered entries' candidate bytes `cand` when the table ended inside
 /// the buffer; otherwise scaled from the buffered bytes `buffered` to the
 /// table's expected size `target` (never below `cand`).
 fn expected_candidates(cand: u64, buffered: u64, target: u64, ended: bool) -> u64 {
@@ -202,23 +196,21 @@ fn expected_candidates(cand: u64, buffered: u64, target: u64, ended: bool) -> u6
     u64::try_from(t).unwrap_or(u64::MAX).max(cand)
 }
 
-/// OPT1 (CE fold 2): the unit a table's expected size is given in. A
-/// compaction cuts its output on stored bytes (C9d), so `table_bytes` is
-/// [`TargetSize::Stored`]; a flush writes a memtable, whose size
-/// (`memtable_bytes`) counts raw bytes: [`TargetSize::Raw`].
+/// The unit a table's expected size is given in. A compaction cuts its output
+/// on stored bytes, so `table_bytes` is [`TargetSize::Stored`]; a flush writes
+/// a memtable, whose size (`memtable_bytes`) counts raw bytes:
+/// [`TargetSize::Raw`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetSize {
     Raw(u64),
     Stored(u64),
 }
 
-/// OPT1 (CE fold 2, design 06 §4.3 "Scale the saving to the table's
-/// expected candidate bytes"), red-commit stub: the keep rule's `T`, in
-/// raw candidate bytes, from the buffered entries' candidate bytes `cand`,
-/// their raw size `buffered_raw` and their stored size `buffered_stored`
-/// (both as the cut counts them: `16 + key + value`, the value stored
-/// without a dictionary for `buffered_stored`), and the table's expected
-/// size `target`. The buffered size is taken in `target`'s unit, so a
+/// The keep rule's `T`, in raw candidate bytes, from the buffered entries'
+/// candidate bytes `cand`, their raw size `buffered_raw` and their stored size
+/// `buffered_stored` (both as the cut counts them: `16 + key + value`, the
+/// value stored without a dictionary for `buffered_stored`), and the table's
+/// expected size `target`. The buffered size is taken in `target`'s unit, so a
 /// stored target is not scaled by raw bytes. `cand` when the table ended
 /// inside the buffer, when the buffered size in `target`'s unit is 0, and
 /// never below `cand`.
@@ -236,9 +228,8 @@ pub(crate) fn keep_rule_t(
     expected_candidates(cand, buffered, target, ended)
 }
 
-/// Slice OPT1 (CE fold 1): the last of `samples` that fit
-/// [`compress::HELD_OUT_BYTES`] together, moved out (in order) as the
-/// held-out candidates, and their bytes.
+/// The last of `samples` that fit [`compress::HELD_OUT_BYTES`]
+/// together, moved out (in order) as the held-out candidates, and their bytes.
 fn hold_out_tail<'a>(samples: &mut Vec<&'a [u8]>) -> (Vec<&'a [u8]>, u64) {
     let mut bytes = 0usize;
     let mut from = samples.len();
@@ -249,12 +240,12 @@ fn hold_out_tail<'a>(samples: &mut Vec<&'a [u8]>) -> (Vec<&'a [u8]>, u64) {
     (samples.split_off(from), bytes as u64)
 }
 
-/// Slice OPT1 (CE fold 2): the buffered entries' stored size, `16 + key +
-/// value` each with a candidate's value stored without a dictionary, when
-/// the cut has not measured it ([`Prefix::est`]): their raw size `raw`
-/// with the candidates' `cand` bytes scaled by the held-out candidates'
-/// stored-without-a-dictionary ratio (`score`), so no second encode of the
-/// buffer runs. An estimate, like the cut's.
+/// The buffered entries' stored size, `16 + key + value` each with
+/// a candidate's value stored without a dictionary, when the cut has not
+/// measured it ([`Prefix::est`]): their raw size `raw` with the candidates'
+/// `cand` bytes scaled by the held-out candidates' stored-without-a-dictionary
+/// ratio (`score`), so no second encode of the buffer runs. An estimate, like
+/// the cut's.
 fn stored_estimate(raw: u64, cand: u64, score: &compress::KeepScore) -> u64 {
     if score.held_out_raw == 0 {
         return raw;
@@ -277,8 +268,8 @@ fn estimate(enc: &mut Option<ValueEncoder>, min: usize, e: &Ent<'_>) -> Result<u
     Ok((HDR + e.key.len() + len) as u64)
 }
 
-/// Slice MEM-2: a large value left where it is ([`LargeSource`]) among the
-/// buffered entries. Never a candidate, so only [`Packer::decide`]'s feed needs it.
+/// A large value left where it is ([`LargeSource`]) among the buffered
+/// entries. Never a candidate, so only [`Packer::decide`]'s feed needs it.
 struct BufferedLarge {
     /// Its place: before the arena's entry at this offset.
     at: usize,
@@ -288,11 +279,11 @@ struct BufferedLarge {
     value: LargeSource,
 }
 
-/// The prefix buffer (§4.3).
+/// The prefix buffer.
 struct Prefix {
     /// Entries as [`put_entry`] writes them; at most [`CAP`] bytes.
     arena: Vec<u8>,
-    /// Slice MEM-2: the large values left where they are, in entry order.
+    /// The large values left where they are, in entry order.
     larges: Vec<BufferedLarge>,
     /// `16 + key + value` of each of `larges`: what they would take of the
     /// arena. Every decision counts it ([`Prefix::raw`]), so a table's bytes
@@ -331,7 +322,7 @@ impl Prefix {
     }
 }
 
-/// §4.4: the skip rule's state, per group of the table.
+/// The skip rule's state, per group of the table.
 #[derive(Debug, Default)]
 struct Gate {
     /// The ordinal of the open group the counters are for.
@@ -380,7 +371,7 @@ impl Gate {
     }
 }
 
-/// One entry waiting in the encode-ahead window (C9c).
+/// One entry waiting in the encode-ahead window.
 struct Queued {
     key: Vec<u8>,
     seq: Seq,
@@ -396,7 +387,7 @@ struct Queued {
     raw: u64,
 }
 
-/// The encode-ahead window (C9c, §4.5).
+/// The encode-ahead window.
 struct Window {
     pool: Arc<EncodePool>,
     tx: mpsc::Sender<EncodeDone>,
@@ -410,7 +401,7 @@ struct Window {
     est: u64,
     /// The bound on `bytes`: `threads × ENCODE_WINDOW_BYTES`.
     cap: usize,
-    /// The most `bytes` has been (review finding 1's test).
+    /// The most `bytes` has been (for a test).
     #[cfg(test)]
     peak: usize,
 }
@@ -502,7 +493,7 @@ pub(crate) struct Packer {
     committed: u64,
     /// The prefix buffer's capacity while [`Packer::decide`] feeds its
     /// entries (taken out of `prefix`, still alive): charged until it is
-    /// dropped (review finding 3).
+    /// dropped.
     feeding: usize,
     charge: Charge,
 }
@@ -607,8 +598,8 @@ impl Packer {
         self.feed(b, e)
     }
 
-    /// Slice MEM-2: [`Packer::push`] of a large value left in a
-    /// compaction's input or a flush's memtable: the same decisions, from its length alone.
+    /// [`Packer::push`] of a large value left in a compaction's input or a
+    /// flush's memtable: the same decisions, from its length alone.
     pub(crate) fn push_large(
         &mut self,
         b: &mut Table2Builder<FileSink>,
@@ -656,10 +647,10 @@ impl Packer {
         Ok(())
     }
 
-    /// The compaction's size rule on stored bytes (C9d): whether the
-    /// output's size plus `pending` (the section bytes) reaches
-    /// `table_bytes`. Exact on the entries committed; the window is
-    /// drained only when its raw bound reaches the cut.
+    /// The compaction's size rule on stored bytes: whether the output's size
+    /// plus `pending` (the section bytes) reaches `table_bytes`. Exact on the
+    /// entries committed; the window is drained only when its raw bound
+    /// reaches the cut.
     pub(crate) fn reaches(
         &mut self,
         b: &mut Table2Builder<FileSink>,
@@ -705,8 +696,8 @@ impl Packer {
         Ok(())
     }
 
-    /// §4.3: the dictionary decision over the buffered entries, then the
-    /// entries, in order. `ended`: the table ends with them.
+    /// The dictionary decision over the buffered entries, then the entries, in
+    /// order. `ended`: the table ends with them.
     fn decide(&mut self, b: &mut Table2Builder<FileSink>, ended: bool) -> Result<()> {
         let Some(p) = self.prefix.take() else {
             return Ok(());
@@ -731,11 +722,11 @@ impl Packer {
                 held.push(e.value);
             }
         }
-        // Slice OPT1 (CE fold 1): buffering cut short by an entry that
-        // would pass the buffer (a large value near the 4 MiB mark) leaves
-        // no held-out entry, yet the table goes on: the keep rule's
-        // evidence is then the buffered candidates' last ones, at most
-        // `HELD_OUT_BYTES`, and the rest are the samples.
+        // Buffering cut short by an entry that would pass the
+        // buffer (a large value near the 4 MiB mark) leaves no held-out entry,
+        // yet the table goes on: the keep rule's evidence is then the buffered
+        // candidates' last ones, at most `HELD_OUT_BYTES`, and the rest are
+        // the samples.
         if held.is_empty() && !ended {
             let moved;
             (held, moved) = hold_out_tail(&mut samples);
@@ -806,12 +797,11 @@ impl Packer {
             return self.commit(b, e, None);
         }
         if !candidate && e.value.len() > MAX_RAW_LEN {
-            // Review finding 1: the window's term holds entries of at most
-            // a 64 KiB value and a 1 KiB key. A larger value (up to
-            // `LARGE_VALUE_MAX`, never encoded) is not copied in: the
-            // entries before it are committed first, then it, from the
-            // caller's bytes. The same order as on the job thread, so the
-            // same bytes.
+            // The window's term holds entries of at most a 64 KiB value and a
+            // 1 KiB key. A larger value (up to `LARGE_VALUE_MAX`, never
+            // encoded) is not copied in: the entries before it are committed
+            // first, then it, from the caller's bytes. The same order as on
+            // the job thread, so the same bytes.
             self.drain(b)?;
             return self.commit(b, e, None);
         }
@@ -918,7 +908,7 @@ impl Packer {
         }
     }
 
-    /// Adds `e` to the builder under the gate (§4.4), in entry order.
+    /// Adds `e` to the builder under the gate, in entry order.
     fn commit(
         &mut self,
         b: &mut Table2Builder<FileSink>,
@@ -983,8 +973,8 @@ impl Packer {
 mod tests {
     use super::*;
 
-    /// Slice OPT1 (CE fold 1): a prefix cut short keeps its last
-    /// candidates, up to `HELD_OUT_BYTES`, as the held-out ones.
+    /// A prefix cut short keeps its last candidates, up to
+    /// `HELD_OUT_BYTES`, as the held-out ones.
     #[test]
     fn a_cut_short_prefix_holds_out_its_tail() {
         let a = vec![1u8; 60_000];
@@ -1010,8 +1000,8 @@ mod tests {
         assert_eq!(hold_out_tail(&mut empty), (Vec::new(), 0));
     }
 
-    /// Slice OPT1 (CE fold 2): the stored estimate scales the candidates
-    /// by the held-out ratio and keeps the rest raw.
+    /// The stored estimate scales the candidates by the held-out
+    /// ratio and keeps the rest raw.
     #[test]
     fn the_stored_estimate_scales_only_the_candidates() {
         let score = compress::KeepScore {
@@ -1189,11 +1179,10 @@ mod tests {
         }
     }
 
-    /// Review finding 1: a non-candidate value above 65,536 B fed while
-    /// the window holds entries is not copied into the window (the window
-    /// stays inside its term), and the bytes are those of the job thread.
-    /// Both routes: `feed` (no dictionary) and `decide` (the value is in
-    /// the prefix).
+    /// A non-candidate value above 65,536 B fed while the window holds entries
+    /// is not copied into the window (the window stays inside its term), and
+    /// the bytes are those of the job thread. Both routes: `feed` (no
+    /// dictionary) and `decide` (the value is in the prefix).
     #[test]
     fn a_large_value_behind_the_window_is_not_copied_into_it() {
         let big = 3 << 20;
@@ -1220,8 +1209,8 @@ mod tests {
         }
     }
 
-    /// Review finding 3: while `decide` feeds the buffered entries, the
-    /// prefix buffer is still charged (until it is dropped).
+    /// While `decide` feeds the buffered entries, the prefix buffer is still
+    /// charged (until it is dropped).
     #[test]
     fn the_prefix_buffer_stays_charged_while_it_is_fed() {
         let entries = big_after_small(3 << 20);
@@ -1243,10 +1232,10 @@ mod tests {
         );
     }
 
-    /// OPT1 (CE fold 2): a stored target is scaled by the buffered entries'
-    /// stored size, a raw target by their raw size. At a ratio of 1/3 the
-    /// stored scaling gives three times what scaling a stored target by
-    /// raw bytes gave (the CE review's underestimate).
+    /// A stored target is scaled by the buffered entries' stored size, a raw
+    /// target by their raw size. At a ratio of 1/3 the stored scaling gives
+    /// three times what scaling a stored target by raw bytes would, which is
+    /// an underestimate.
     #[test]
     fn keep_rule_t_scales_a_stored_target_by_stored_bytes() {
         // 4 MB buffered raw, of which 3 MB candidates at about 1/3: 1 MB
@@ -1272,7 +1261,7 @@ mod tests {
         );
     }
 
-    /// OPT1 (CE fold 2): the edges of `T`.
+    /// The edges of `T`.
     #[test]
     fn keep_rule_t_edges() {
         // Ended inside the buffer: the buffered candidates.

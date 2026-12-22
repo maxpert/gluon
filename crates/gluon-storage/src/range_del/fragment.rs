@@ -1,17 +1,17 @@
-//! The fragmenter (design 05 §3.3): pure functions from fragment lists to
-//! a new list. Each leaves its inputs as they were.
+//! The fragmenter: pure functions from fragment lists to a new list. Each
+//! leaves its inputs as they were.
 //!
 //! Every output is built in two passes over the same items: one that
 //! counts the totals ([`Totals`]), one that writes a builder sized exactly
 //! to them, so a list's columns are allocated once and hold no slack.
 //!
-//! `merge` is the one output not bounded by its inputs (review 1, M1):
-//! its counting pass is public ([`merged_totals`], which allocates
-//! nothing), and `merge` refuses, before it allocates, an output above
-//! the caller's byte limit. Its two passes are one sweep ([`merge_into`])
-//! over the inputs' bounds in key order, with a cursor per input, written
-//! to a counter or to the builder; the union of the covering lists is
-//! copied in runs, so the sweep holds no sequence of its own.
+//! `merge` is the one output not bounded by its inputs: its counting pass is
+//! public ([`merged_totals`], which allocates nothing), and `merge` refuses,
+//! before it allocates, an output above the caller's byte limit. Its two
+//! passes are one sweep ([`merge_into`]) over the inputs' bounds in key order,
+//! with a cursor per input, written to a counter or to the builder; the union
+//! of the covering lists is copied in runs, so the sweep holds no sequence of
+//! its own.
 //!
 //! `insert` is a resumable generator ([`InsertGen`]) over a region of one
 //! or more lists. It yields runs of untouched fragments, which the builder
@@ -113,9 +113,9 @@ impl Sink for FragListBuilder {
 ///
 /// When the output would pass `u32::MAX` key bytes or sequences. The
 /// outputs of `prune`, `clip` and `canonical` are bounded by their input
-/// (a list already held in memory, under the caps of design 05 §8), so
-/// this is a budget violation by the caller, not bad input. (`merge` is
-/// not bounded by its inputs and returns `TooLarge` instead.)
+/// (a list already held in memory, under the caps of the options), so this is
+/// a budget violation by the caller, not bad input. (`merge` is not bounded by
+/// its inputs and returns `TooLarge` instead.)
 fn build_with(emit: impl Fn(&mut dyn Sink)) -> FragList {
     let mut t = Totals::default();
     emit(&mut t);
@@ -309,7 +309,7 @@ impl<'a> InsertGen<'a> {
             step: Step::Enter,
         };
         // The first list's searches now, so every copy (the counting
-        // replays) starts past them (§5 bench ruling C3).
+        // replays) starts past them.
         g.enter();
         g
     }
@@ -525,9 +525,9 @@ impl<'a> Splitter<'a> {
     }
 }
 
-/// §3.3: adds `[start, end) @ r`. Returns a new list and leaves `frags` as
-/// it was. `r` goes to the front of every list it joins; gaps inside the
-/// range become fragments `{r}`.
+/// Adds `[start, end) @ r`. Returns a new list and leaves `frags` as it was.
+/// `r` goes to the front of every list it joins; gaps inside the range become
+/// fragments `{r}`.
 ///
 /// Needs `1 <= r <= MAX_SEQ`, `r > frags.max_seq()`, bounds of at most
 /// 1,024 bytes and `start < end` when bounded; otherwise
@@ -632,13 +632,12 @@ impl MergeOut for FragListBuilder {
     }
 }
 
-/// §3.3's merge, piece by piece, into `out`. The bounds are every start
-/// and end of every input, visited in order without collecting them: the
-/// next bound is the least edge above the current one over the inputs'
-/// current fragments. A piece `[b, next)` that some input covers gets the
-/// descending union of the covering lists ([`union_into`]). Every edge
-/// is a bound, so an input's fragment covers all of a piece or none of
-/// it. Allocates nothing.
+/// The merge, piece by piece, into `out`. The bounds are every start and end
+/// of every input, visited in order without collecting them: the next bound is
+/// the least edge above the current one over the inputs' current fragments. A
+/// piece `[b, next)` that some input covers gets the descending union of the
+/// covering lists ([`union_into`]). Every edge is a bound, so an input's
+/// fragment covers all of a piece or none of it. Allocates nothing.
 pub(super) fn merge_into<'a>(
     lists: &[&'a FragList],
     cur: &mut impl Cursors,
@@ -751,9 +750,8 @@ fn only<'a>(lists: &[&'a FragList]) -> Option<&'a FragList> {
 }
 
 /// The totals of [`merge`]'s output (fragments, sequences, key bytes),
-/// counted without building it and without allocating (review 1, M1). The
-/// counts saturate rather than overflow; a saturated count does not
-/// [`Totals::fits`].
+/// counted without building it and without allocating. The counts saturate
+/// rather than overflow; a saturated count does not [`Totals::fits`].
 ///
 /// A merge is not bounded by its inputs: one fragment of `F` sequences
 /// merged with `M` small fragments inside it gives about `2·F·M`
@@ -768,21 +766,20 @@ pub fn merged_totals(lists: &[&FragList]) -> Totals {
     t
 }
 
-/// §3.3: splits at every boundary of every input; each piece's list is the
+/// Splits at every boundary of every input; each piece's list is the
 /// descending union of the lists that cover it. Inputs may overlap in key
 /// range. Sequences are unique across them in use; a repeated one is kept
 /// once. Leaves its inputs as they were.
 ///
-/// Bounded (review 1, M1): it counts the output first ([`merged_totals`])
-/// and returns [`FragError::TooLarge`], before it allocates anything, when
-/// the output's columns (`FragList::column_bytes` of those totals, the
-/// fence not included) would pass `limit_bytes`, or when the output would
-/// pass `u32` offsets ([`Totals::fits`]). Otherwise it builds the list in
-/// one allocation per block sized to those totals, then the fence; it
-/// holds no copy of a sequence or bound, so its peak heap is its output
-/// plus what `FenceIndex::build` uses while it runs. 049e charges
-/// `merged_totals` to its budget before it calls `merge`, and passes what
-/// it charged as `limit_bytes`.
+/// Bounded: it counts the output first ([`merged_totals`]) and returns
+/// [`FragError::TooLarge`], before it allocates anything, when the output's
+/// columns (`FragList::column_bytes` of those totals, the fence not included)
+/// would pass `limit_bytes`, or when the output would pass `u32` offsets
+/// ([`Totals::fits`]). Otherwise it builds the list in one allocation per
+/// block sized to those totals, then the fence; it holds no copy of a sequence
+/// or bound, so its peak heap is its output plus what `FenceIndex::build` uses
+/// while it runs. The compaction charges `merged_totals` to its budget before
+/// it calls `merge`, and passes what it charged as `limit_bytes`.
 pub fn merge(lists: &[&FragList], limit_bytes: u64) -> std::result::Result<FragList, FragError> {
     let t = merged_totals(lists);
     if !t.fits() || t.column_bytes() > limit_bytes {
@@ -790,7 +787,7 @@ pub fn merge(lists: &[&FragList], limit_bytes: u64) -> std::result::Result<FragL
     }
     if let Some(one) = only(lists) {
         // A flat output keeps its fence above 16, even when its one input
-        // is a `MemFrags` leaf, which has none (D1).
+        // is a `MemFrags` leaf, which has none.
         return Ok(one.clone().into_flat());
     }
     let mut b = t.builder();
@@ -798,9 +795,9 @@ pub fn merge(lists: &[&FragList], limit_bytes: u64) -> std::result::Result<FragL
     Ok(b.finish())
 }
 
-/// §3.3: keeps every sequence above `oldest` and the newest at or below it,
-/// which is dropped too where `drop_floor(start, end)` holds; drops
-/// fragments left empty. The output need not be canonical.
+/// Keeps every sequence above `oldest` and the newest at or below it, which is
+/// dropped too where `drop_floor(start, end)` holds; drops fragments left
+/// empty. The output need not be canonical.
 ///
 /// `drop_floor` is called once per fragment that holds a sequence at or
 /// below `oldest`, in key order (a flush passes `|_, _| false`).
@@ -831,9 +828,8 @@ pub fn prune(
     })
 }
 
-/// §3.3: the parts inside `[lo, hi)`; `None` is unbounded on that side. A
-/// fragment that spans a bound is cut there, and each piece keeps the
-/// whole list.
+/// The parts inside `[lo, hi)`; `None` is unbounded on that side. A fragment
+/// that spans a bound is cut there, and each piece keeps the whole list.
 pub fn clip(frags: &FragList, lo: Option<&[u8]>, hi: Option<&[u8]>) -> FragList {
     build_with(|sink| {
         for i in 0..frags.len() {
@@ -850,7 +846,7 @@ pub fn clip(frags: &FragList, lo: Option<&[u8]>, hi: Option<&[u8]>) -> FragList 
     })
 }
 
-/// §3.3: merges touching fragments with equal lists. Idempotent.
+/// Merges touching fragments with equal lists. Idempotent.
 pub fn canonical(frags: &FragList) -> FragList {
     build_with(|sink| {
         let n = frags.len();

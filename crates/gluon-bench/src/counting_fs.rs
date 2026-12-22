@@ -8,8 +8,8 @@
 //!   whatever its length (zero included); **read bytes** add `buf.len()`.
 //!   Likewise one read op of `len` bytes per successful
 //!   `ReadableFile::read_block`, which is forwarded as is, so the inner
-//!   file's aligned block buffers reach the engine uncopied (slice 015).
-//!   `Fs::read_all` is one read op of the file's length.
+//!   file's aligned block buffers reach the engine uncopied. `Fs::read_all` is
+//!   one read op of the file's length.
 //! - One **write op** per successful `WritableFile::append` call, whatever
 //!   its length; **write bytes** add `data.len()`.
 //! - **syncs** count successful `WritableFile::sync` and `Fs::sync_file`
@@ -18,10 +18,10 @@
 //!   `open`, `rename`, `remove`, `list`, `exists`, `create_dir_all`) count
 //!   nothing.
 //! - Clones share one set of counters.
-//! - Slice 047 (H): read and write ops and bytes go to per-thread stripes
-//!   (one cache line each, a thread's slot fixed at its first count), and
-//!   `counts` sums them: no read shares a counter's line with another
-//!   thread's, and the counts stay exact.
+//! - Read and write ops and bytes go to per-thread stripes (one cache line
+//!   each, a thread's slot fixed at its first count), and `counts` sums them:
+//!   no read shares a counter's line with another thread's, and the counts
+//!   stay exact.
 
 use std::cell::Cell;
 use std::io;
@@ -75,7 +75,7 @@ struct Stripe {
 /// The engine reads synchronously on the calling thread, so the change
 /// across one `get` or `scan` is exactly what that query read, and a flush
 /// or compaction that runs inline in a `put` shows only on the writer's
-/// thread (review 1, M1). Diff two calls; the absolute value means nothing.
+/// thread. Diff two calls; the absolute value means nothing.
 pub fn thread_read_counts() -> (u64, u64) {
     THREAD_READS.with(Cell::get)
 }
@@ -258,8 +258,8 @@ impl Fs for CountingFs {
     fn lock_existing(&self, path: &Path) -> io::Result<Box<dyn gluon_storage::fs::FileLock>> {
         self.inner.lock_existing(path)
     }
-    /// Slice 046: the device clock of the file system underneath, so the
-    /// engine's I/O controller runs adaptive under the harness too.
+    /// The device clock of the file system underneath, so the engine's I/O
+    /// controller runs adaptive under the harness too.
     fn io_clock(&self) -> Option<Arc<dyn IoClock>> {
         self.inner.io_clock()
     }

@@ -1,5 +1,5 @@
 //! Write-ahead log: segmented, checksummed and chained, in the version 2
-//! format of slice 033.
+//! format (FORMAT.md §4).
 //!
 //! The items are `pub` (in a `#[doc(hidden)]` module) only so that the
 //! integration tests can reach them; they are not part of the public API.
@@ -16,7 +16,7 @@
 //! 0x18 u64 prev segment number (0 = none)
 //! 0x20 u64 prev_end: byte offset where valid records end in the prev segment
 //! 0x28 u64 first_seq expected in this segment
-//! 0x30 u64 store key K (slice FMT-W): the first 8 bytes of the store's UUID
+//! 0x30 u64 store key K: the first 8 bytes of the store's UUID
 //! 0x38 u64 XXH3-64(bytes 0x00..0x38, SEED_WAL)
 //!
 //! RECORD (32-byte header)
@@ -32,13 +32,12 @@
 //! ```
 //!
 //! N is the segment's number, as a u64, taken from its **file name**, never
-//! from the header's bytes (slice 033, review round 1 amendment). It binds
-//! each record to its segment: a stale or copied record of any other
-//! segment (an older inode's bytes read back after a power loss, say) does
-//! not verify, and segment numbers are never reused. A damaged segment
-//! header still leaves its records verifiable. The seal rewrites a segment
-//! under the same number, whole and synced, and nothing is appended to it
-//! after, so its old inode's bytes cannot come back inside it.
+//! from the header's bytes. It binds each record to its segment: a stale or
+//! copied record of any other segment (an older inode's bytes read back after
+//! a power loss, say) does not verify, and segment numbers are never reused. A
+//! damaged segment header still leaves its records verifiable. The seal
+//! rewrites a segment under the same number, whole and synced, and nothing is
+//! appended to it after, so its old inode's bytes cannot come back inside it.
 //!
 //! K is the store's key (`StoreKey`): one random draw per
 //! store, which the manifest and every table footer record too. It binds
@@ -76,7 +75,7 @@
 //!   records go into the next one only after its `create` has returned.
 //! - `append` hands each record to the OS (one append, one flush: one
 //!   `write(2)`) before it returns, so a process crash keeps every appended
-//!   record; a power loss may still lose unsynced ones (slice 014).
+//!   record; a power loss may still lose unsynced ones.
 //! - `sync` makes every record appended so far durable. Any failed write,
 //!   flush or sync poisons the writer: every later call returns
 //!   [`Error::Poisoned`]. Only a sync that returned `Ok` moves the
@@ -91,26 +90,26 @@
 //!   appended to again: its records keep the `synced_end` they were written
 //!   with, and the next segment starts again at `HEADER_LEN`.
 //!
-//! # Newer versions (slice FMT-A)
+//! # Newer versions
 //!
 //! Bytes whose own checksums verify for this segment and that hold
 //! something no build up to this one wrote are a newer build's:
 //! [`Error::UnsupportedVersion`], never a tear, garbage or damage, and
 //! nothing is written, sealed or deleted. That is a segment version other
 //! than 1 and 2, or non-zero segment flags, whatever store key the header
-//! names (slice FMT-W, ruling 3); a record's version, kind or flags; and a
-//! batch op or keyspace. Bytes that do not verify are judged as they always
-//! were, so a torn write is never taken for a newer one.
+//! names; a record's version, kind or flags; and a batch op or keyspace. Bytes
+//! that do not verify are judged as they always were, so a torn write is never
+//! taken for a newer one.
 //!
 //! - Where the reading of a segment stops, the record there must verify
 //!   with its checksum and its link. A record after that one, or under a
 //!   bad header, has no link to check: its checksum, seeded with the
-//!   segment's number and the store's key, decides (ruling 3). A record image inside a record
-//!   that verifies, or whose header does, is never judged.
+//!   segment's number and the store's key, decides. A record image inside a
+//!   record that verifies, or whose header does, is never judged.
 //! - The checksum rule of the segment header and of a record, and the
 //!   offsets of the magic, version and checksum, are the same in every
-//!   later version (ruling 4). The bytes of a record's header that give its
-//!   length and `head_check` are too.
+//!   later version. The bytes of a record's header that give its length and
+//!   `head_check` are too.
 //! - The writer's rule: a feature this build must understand is durable in
 //!   the manifest, by a roll, before the first byte that uses it, and
 //!   opening a store never sets one. So the manifest refuses first; the log
@@ -136,15 +135,14 @@
 //! never appended to: the engine opens a new segment whose `prev_end` is the
 //! recovered end, so bytes past a tear are never read again.
 //!
-//! ## Damage, by proof (slice 033)
+//! ## Damage, by proof
 //!
-//! Slice 030 reports, without changing what is recovered, damage that the
-//! log itself proves was done to synced bytes, so that the engine can
-//! refuse it or keep the evidence: a tail whose first bad record D is
-//! proven synced ([`ChainEnd::damaged`]), and a segment newer than the tail
-//! (or, for the engine, below it and off the chain) whose header is bad
-//! although a record in it proves it synced ([`Chain::damaged`],
-//! [`holds_record`]).
+//! The reader reports, without changing what is recovered, damage that the log
+//! itself proves was done to synced bytes, so that the engine can refuse it or
+//! keep the evidence: a tail whose first bad record D is proven synced
+//! ([`ChainEnd::damaged`]), and a segment newer than the tail (or, for the
+//! engine, below it and off the chain) whose header is bad although a record
+//! in it proves it synced ([`Chain::damaged`], [`holds_record`]).
 //!
 //! The proof is a later record V of the same segment, at an offset greater
 //! than D's, whose `head_check` verifies, whose `synced_end` is above D's
@@ -154,23 +152,23 @@
 //! before V was written, so D's bytes were durable, and a crash cannot have
 //! torn them. When D's own header verifies, its extent is known, and only a
 //! V at or past D's end counts: inside it, V may be the image of a record
-//! in D's own value. From D's end the scan walks framed records (review
-//! round 1, M2): each record whose `head_check` and checksum verify is
-//! tested as V and jumped over whole, so the images in its value are never
-//! candidates; a byte scan takes over only where framing fails. Otherwise D
-//! is a tear and the prefix before it is what the log holds. A segment's
-//! header is synced before any record is appended to it, so any record of
-//! the segment that passes these checks proves a bad header damaged.
+//! in D's own value. From D's end the scan walks framed records: each record
+//! whose `head_check` and checksum verify is tested as V and jumped over
+//! whole, so the images in its value are never candidates; a byte scan takes
+//! over only where framing fails. Otherwise D is a tear and the prefix before
+//! it is what the log holds. A segment's header is synced before any record is
+//! appended to it, so any record of the segment that passes these checks
+//! proves a bad header damaged.
 //!
 //! The scan is linear: each offset gets at most one `head_check` (20 bytes
 //! hashed, after cheaper byte checks), plus at most one repeat at the
-//! offset where the framed walk hands off to the byte scan (re-review
-//! note: framing failed there before any checksum, and the byte scan starts
-//! at that offset), and a body is checksummed only for a
-//! framed record of the walk or for a candidate whose header passes, in one
-//! of two layers of disjoint extents (see `byte_scan`), so the bytes
-//! checksummed are at most twice the segment's length (three times with
-//! crafted or misplaced records that verify but prove nothing).
+//! offset where the framed walk hands off to the byte scan (framing failed
+//! there before any checksum, and the byte scan starts at that offset), and a
+//! body is checksummed only for a framed record of the walk or for a candidate
+//! whose header passes, in one of two layers of disjoint extents (see
+//! `byte_scan`), so the bytes checksummed are at most twice the segment's
+//! length (three times with crafted or misplaced records that verify but prove
+//! nothing).
 //!
 //! Remaining limits, all towards "torn" (the prefix is recovered, as for a
 //! crash) or towards a refusal that a `paranoid_checks = false` open
@@ -188,11 +186,11 @@
 //!   header hides that record's extent, and a byte scan then reaches the
 //!   image). That is a false refusal, never a loss: the image is never
 //!   replayed, as replay follows the link chain. The seeds name the segment
-//!   and the store (slice FMT-W), so images of any other log, such as a
-//!   backup of another store's, and images made from the format's constants
-//!   never verify. What is left is a copy of this same store's segment of
-//!   the same number, written into that segment while it is live and torn
-//!   there, or an image made by someone who has read the store's UUID;
+//!   and the store, so images of any other log, such as a backup of another
+//!   store's, and images made from the format's constants never verify. What
+//!   is left is a copy of this same store's segment of the same number,
+//!   written into that segment while it is live and torn there, or an image
+//!   made by someone who has read the store's UUID;
 //! - a record that starts inside the extents of two candidates checksummed
 //!   before it (each failing) is not seen as a proof; only crafted bytes
 //!   with many overlapping candidates that pass the header checks reach
@@ -215,9 +213,9 @@ use crate::key::{MAX_SEQ, Seq};
 /// Directory of the segments, under the store directory.
 const WAL_DIR: &str = "wal";
 const MAGIC: &[u8; 8] = b"GLUONWAL";
-/// The segment header's version: 2 since slice 033.
+/// The segment header's version: 2.
 const SEGMENT_VERSION: u32 = 2;
-/// The version slice 033 replaced, refused with `InvalidArgument`.
+/// The version before this one, refused with `InvalidArgument`.
 const SEGMENT_VERSION_V1: u32 = 1;
 /// Segment header length; also the offset where an empty segment ends, and
 /// the least `synced_end` a record carries.
@@ -237,13 +235,12 @@ const HEAD_CHECK_AT: usize = 0x14;
 const CHECKSUM_AT: usize = 0x18;
 /// The trailing link.
 const LINK_LEN: usize = 8;
-/// The record header's version: 2 since slice 033.
+/// The record header's version: 2.
 const RECORD_VERSION: u8 = 2;
 const KIND_BATCH: u8 = 1;
 /// The largest record body a writer emits: [`WalWriter::append`] refuses
 /// longer ones, and the engine's batches are capped at it
-/// (`max_batch_bytes`, slice 005). A stored `body_len` above it is a bad
-/// record (slice 033 limits).
+/// (`max_batch_bytes`). A stored `body_len` above it is a bad record.
 pub const MAX_BODY_LEN: usize = crate::db::MAX_BATCH_BYTES;
 /// The longest key of an op in a record: the engine-wide limit
 /// ([`crate::key::MAX_KEY_LEN`], 1 KiB).
@@ -257,10 +254,10 @@ pub const MAX_OPS: u32 = 1 << 20;
 // A body length is a u32 field, and a body's extent fits any usize.
 const _: () = assert!(MAX_BODY_LEN <= u32::MAX as usize);
 
-/// Slice FMT-W: the store key K, which seeds every record checksum of a
-/// store's log: the first 8 bytes of the store's UUID, little-endian. An
-/// engine path makes one from a UUID only; it goes next to the segment
-/// number wherever a log is read or written.
+/// The store key K, which seeds every record checksum of a store's log: the
+/// first 8 bytes of the store's UUID, little-endian. An engine path makes one
+/// from a UUID only; it goes next to the segment number wherever a log is read
+/// or written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StoreKey(u64);
 
@@ -274,15 +271,15 @@ impl StoreKey {
         StoreKey(get_u64(store_uuid, 0))
     }
 
-    /// The first half of the store's UUID (ruling 1).
+    /// The first half of the store's UUID.
     pub(crate) fn uuid_half(self) -> [u8; 8] {
         self.0.to_le_bytes()
     }
 }
 
 /// The seeds of one segment's records, computed once per segment from its
-/// number (from its **file name**, never from its header's bytes; review
-/// round 1 amendment) and its store's key.
+/// number (from its **file name**, never from its header's bytes) and its
+/// store's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seeds {
     /// `SEED_WAL_HEAD ^ N ^ K`, of the `head_check`.
@@ -343,9 +340,9 @@ fn first_seq_in_range(first_seq: Seq) -> bool {
     (1..=MAX_SEQ + 1).contains(&first_seq)
 }
 
-/// Slice FMT-W: the store key the header at the start of `seg` names.
-/// `None` if the header is short or its checksum, magic, version or flags
-/// fail: then nothing says whose the segment is.
+/// The store key the header at the start of `seg` names. `None` if the header
+/// is short or its checksum, magic, version or flags fail: then nothing says
+/// whose the segment is.
 fn header_key(seg: &[u8]) -> Option<StoreKey> {
     let h = seg.get(..HEADER_LEN)?;
     if xxh3(&h[..HEADER_CHECKED], SEED_WAL) != get_u64(h, HEADER_CHECKED)
@@ -392,12 +389,12 @@ fn decode_header(seg: &[u8], number: u64, key: StoreKey) -> Option<SegmentHeader
     valid.then_some(header)
 }
 
-/// Slice FMT-D: `Corruption` if the header at the start of `seg`, which was
-/// read from segment `number`, verifies with `key` and names a `prev` at the
-/// limit of file numbers. No tear leaves one, so the segment is not garbage,
-/// wherever it is. A stored `number` at the limit needs no such check: it is
-/// not the file name's, which is below the limit, so [`decode_header`]
-/// refuses it as it does any other wrong number.
+/// `Corruption` if the header at the start of `seg`, which was read from
+/// segment `number`, verifies with `key` and names a `prev` at the limit of
+/// file numbers. No tear leaves one, so the segment is not garbage, wherever
+/// it is. A stored `number` at the limit needs no such check: it is not the
+/// file name's, which is below the limit, so [`decode_header`] refuses it as
+/// it does any other wrong number.
 fn refuse_prev(seg: &[u8], number: u64, key: StoreKey) -> Result<()> {
     if header_key(seg) != Some(key) {
         return Ok(());
@@ -409,11 +406,11 @@ fn refuse_prev(seg: &[u8], number: u64, key: StoreKey) -> Result<()> {
     .map_err(Error::corruption)
 }
 
-/// Slice 033: `InvalidArgument` naming the WAL version if `seg` (read from
-/// segment `number`) starts with a WAL version 1 header: its magic, its
-/// version 1 and its checksum verify. There is no migration (formats are
-/// unfrozen), and such a segment is refused wherever recovery reads it,
-/// never taken for garbage or damage.
+/// `InvalidArgument` naming the WAL version if `seg` (read from segment
+/// `number`) starts with a WAL version 1 header: its magic, its version 1 and
+/// its checksum verify. There is no migration (formats are unfrozen), and such
+/// a segment is refused wherever recovery reads it, never taken for garbage or
+/// damage.
 fn refuse_v1(seg: &[u8], number: u64) -> Result<()> {
     let Some(h) = seg.get(..HEADER_LEN) else {
         return Ok(());
@@ -430,14 +427,13 @@ fn refuse_v1(seg: &[u8], number: u64) -> Result<()> {
     Ok(())
 }
 
-/// Slice FMT-A: what a newer build wrote in the segment header at the start
-/// of `seg`, whose magic and checksum verify: a version no build up to this
-/// one wrote, or, under version 2, a non-zero flag, whatever store key it
-/// names (slice FMT-W, ruling 3). The
-/// checksum rule and the offsets of the magic, the version and the checksum
-/// are frozen for every later version (ruling 4). `None` for a header that
-/// does not verify, a version 1 one ([`refuse_v1`]), and any other rule a
-/// version 2 header breaks.
+/// What a newer build wrote in the segment header at the start of `seg`, whose
+/// magic and checksum verify: a version no build up to this one wrote, or,
+/// under version 2, a non-zero flag, whatever store key it names. The checksum
+/// rule and the offsets of the magic, the version and the checksum are frozen
+/// for every later version. `None` for a header that does not verify, a
+/// version 1 one ([`refuse_v1`]), and any other rule a version 2 header
+/// breaks.
 fn newer_header(seg: &[u8]) -> Option<Unknown> {
     let h = seg.get(..HEADER_LEN)?;
     if &h[..8] != MAGIC || xxh3(&h[..HEADER_CHECKED], SEED_WAL) != get_u64(h, HEADER_CHECKED) {
@@ -463,8 +459,8 @@ fn newer_header(seg: &[u8]) -> Option<Unknown> {
     }
 }
 
-/// Slice FMT-A: what a newer build wrote in a record's header `h` (at least
-/// 8 bytes): its version, kind or flags. Only for a record that verifies.
+/// What a newer build wrote in a record's header `h` (at least 8 bytes): its
+/// version, kind or flags. Only for a record that verifies.
 fn unknown_header(h: &[u8]) -> Option<Unknown> {
     let (version, kind, flags) = (h[4], h[5], get_u16(h, 6));
     let (what, found, supported) = if version != RECORD_VERSION {
@@ -525,8 +521,8 @@ fn create_segment(
     Ok((file, checksum))
 }
 
-/// Slice MEM-2: the most a writer's record buffer holds between records: a
-/// longer one is freed once its record is written.
+/// The most a writer's record buffer holds between records: a longer one is
+/// freed once its record is written.
 const KEPT_BUFFER: usize = 1 << 20;
 
 /// Records up to this long are not charged: a write of small values does
@@ -534,7 +530,7 @@ const KEPT_BUFFER: usize = 1 << 20;
 /// leave uncounted.
 const UNCHARGED_RECORD: usize = 64 << 10;
 
-/// Slice MEM-2: the record buffer's charge to the memtables share, for one
+/// The record buffer's charge to the memtables share, for one
 /// [`WalWriter::append`]; released on drop.
 ///
 /// It can neither fail nor stall a write, whatever it takes the share to:
@@ -585,14 +581,14 @@ pub struct WalWriter {
     link: u64,
     /// The seq the next record must have.
     next_seq: Seq,
-    /// Slice 033: the offset through which a completed sync made the
-    /// current segment durable (`HEADER_LEN` before its first one), which
-    /// each record carries as its `synced_end`.
+    /// The offset through which a completed sync made the current segment
+    /// durable (`HEADER_LEN` before its first one), which each record carries
+    /// as its `synced_end`.
     synced_end: u64,
     /// Reused for every record, so that each one is a single `append`.
     /// Between records it holds at most [`KEPT_BUFFER`] bytes.
     buf: Vec<u8>,
-    /// Slice MEM-2: the store's ledger, for [`BufferCharge`].
+    /// The store's ledger, for [`BufferCharge`].
     ledger: Option<Arc<Ledger>>,
     poisoned: bool,
 }
@@ -660,15 +656,15 @@ impl WalWriter {
         })
     }
 
-    /// Slice MEM-2: charges the record buffer to `ledger`'s memtables share
-    /// while a record is in it ([`BufferCharge`]).
+    /// Charges the record buffer to `ledger`'s memtables share while a record
+    /// is in it ([`BufferCharge`]).
     pub(crate) fn charged(mut self, ledger: Arc<Ledger>) -> Self {
         self.ledger = Some(ledger);
         self
     }
 
     /// Appends one record and hands it to the OS in one write before
-    /// returning, so a process crash keeps it (slice 014). Not durable until
+    /// returning, so a process crash keeps it. Not durable until
     /// [`WalWriter::sync`] returns: a power loss may still lose it.
     ///
     /// `body` must be a well-formed batch body with at least one op within
@@ -704,8 +700,7 @@ impl WalWriter {
         put_u16(buf, 0); // flags
         put_u64(buf, seq);
         put_u32(buf, synced_end);
-        // Bound to this segment by its number (review round 1 amendment) and
-        // to this store by its key (slice FMT-W).
+        // Bound to this segment by its number and to this store by its key.
         let head = head_check(buf, self.seeds);
         put_u32(buf, head);
         let checksum = record_checksum(&buf[..CHECKSUM_AT], body, self.seeds);
@@ -715,7 +710,7 @@ impl WalWriter {
         put_u64(buf, link);
 
         // One append and one flush: the record reaches the OS in one write
-        // before this returns, so a process crash keeps it (slice 014).
+        // before this returns, so a process crash keeps it.
         let r = self.file.append(buf).and_then(|()| self.file.flush());
         let written = buf.len() as u64;
         if buf.capacity() > KEPT_BUFFER {
@@ -777,7 +772,7 @@ impl WalWriter {
                 self.next_seq
             )));
         }
-        // Segment N is durable before N+1 exists (P1 rollover rule).
+        // Segment N is durable before N+1 exists.
         if let Err(e) = self.file.sync() {
             self.poisoned = true;
             return Err(e.into());
@@ -818,16 +813,16 @@ impl WalWriter {
         self.len
     }
 
-    /// Slice 059: the offset through which a completed sync made the
-    /// current segment durable ([`HEADER_LEN`] before its first one): the
-    /// synced end `Db::verify` reads the segment up to.
+    /// The offset through which a completed sync made the current segment
+    /// durable ([`HEADER_LEN`] before its first one): the synced end
+    /// `Db::verify` reads the segment up to.
     pub fn synced_end(&self) -> u64 {
         self.synced_end
     }
 
-    /// Whether a failed write, flush or sync poisoned the writer (slice
-    /// 030, F5: `close` and `sync_wal` still sync a healthy WAL on a store
-    /// that a background step poisoned).
+    /// Whether a failed write, flush or sync poisoned the writer (`close` and
+    /// `sync_wal` still sync a healthy WAL on a store that a background step
+    /// poisoned).
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -903,10 +898,9 @@ fn record_checksum(header: &[u8], body: &[u8], seeds: Seeds) -> u64 {
     xxh3_parts(&[header, body], seeds.record)
 }
 
-/// Slice 031 (red test 5), test builds only: the bytes [`record_checksum`]
-/// has hashed on this thread, and a cap past which it panics, so that a
-/// test can bound a scan's cost without waiting for a quadratic one to
-/// finish.
+/// Test builds only: the bytes [`record_checksum`] has hashed on this thread,
+/// and a cap past which it panics, so that a test can bound a scan's cost
+/// without waiting for a quadratic one to finish.
 #[cfg(test)]
 pub(crate) mod scan_meter {
     use std::cell::Cell;
@@ -987,8 +981,8 @@ struct Bad {
     /// Its checksum verifies: it is a record of this segment, whole, and
     /// something else about it is wrong.
     sound: bool,
-    /// Slice FMT-A: its checksum and its link verify, and it holds
-    /// something this build does not know: a newer build wrote it.
+    /// Its checksum and its link verify, and it holds something this build
+    /// does not know: a newer build wrote it.
     newer: Option<Unknown>,
 }
 
@@ -1008,12 +1002,11 @@ impl From<&'static str> for Bad {
 /// `Err` says why the record is bad.
 ///
 /// `seg` holds the segment's bytes from offset `base` on (0 for a whole
-/// segment; slice 059's verify passes a window of it): `at` and the
-/// offsets returned are the segment's, as the `synced_end` rule needs.
+/// segment; `Db::verify` passes a window of it): `at` and the offsets returned
+/// are the segment's, as the `synced_end` rule needs.
 ///
 /// The `head_check` is checked before anything else, so that a header that
-/// fails it costs no checksum (slice 033, rule 4): its stored length is not
-/// trusted.
+/// fails it costs no checksum: its stored length is not trusted.
 fn parse_record(
     seg: &[u8],
     base: usize,
@@ -1104,8 +1097,7 @@ struct ReadEnd {
     why: Option<&'static str>,
     /// The checksum of the record at `at` verifies (see [`Bad::sound`]).
     sound: bool,
-    /// Slice FMT-A: the record at `at` was written by a newer build (see
-    /// [`Bad::newer`]).
+    /// The record at `at` was written by a newer build (see [`Bad::newer`]).
     newer: Option<Unknown>,
 }
 
@@ -1154,12 +1146,12 @@ fn read_records(
 /// What the bytes past a bad record, or past a bad header, hold.
 #[derive(Debug, Clone, Copy, Default)]
 struct Scan {
-    /// Slice 033: a record that proves the bytes at `covers` synced.
+    /// A record that proves the bytes at `covers` synced.
     proven: bool,
-    /// Slice FMT-A (ruling 3): the first record a newer build wrote. Its
-    /// `head_check` and checksum verify under this segment's seeds; its
-    /// link cannot be checked past the damage. It says more than `proven`:
-    /// the segment is a newer build's, whatever happened to its bytes.
+    /// The first record a newer build wrote. Its `head_check` and checksum
+    /// verify under this segment's seeds; its link cannot be checked past the
+    /// damage. It says more than `proven`: the segment is a newer build's,
+    /// whatever happened to its bytes.
     newer: Option<Unknown>,
 }
 
@@ -1173,25 +1165,24 @@ impl Scan {
     }
 }
 
-/// Slice 033 (rules 2 and 3): what follows the bad record D (`end`) where
-/// the reading of `seg`, the segment with `seeds`, stopped. `proven`: `seg` holds proof that the byte at `covers` had been
-/// synced; with D's offset there, D was damaged after it was written rather
-/// than torn by a crash.
+/// Rules 2 and 3: what follows the bad record D (`end`) where the reading of
+/// `seg`, the segment with `seeds`, stopped. `proven`: `seg` holds proof that
+/// the byte at `covers` had been synced; with D's offset there, D was damaged
+/// after it was written rather than torn by a crash.
 ///
 /// The proof is a later record V as the module docs say: V's `synced_end`
 /// is above D's offset. If D's own header verifies (its `head_check`, and
 /// a length within the limit), D's extent is known and only a V at or past
 /// D's end counts: inside it, V may be the image of a record in D's own
-/// value. From D's end the scan walks framed records (review round 1, M2):
-/// a record whose `head_check` and checksum verify is tested as V and then
-/// jumped over whole, so the record images in its value are never
-/// candidates. From the first offset where framing fails, and from D's
-/// first byte on when D's own header does not verify, it falls back to the
-/// byte scan of [`byte_scan`].
+/// value. From D's end the scan walks framed records: a record whose
+/// `head_check` and checksum verify is tested as V and then jumped over whole,
+/// so the record images in its value are never candidates. From the first
+/// offset where framing fails, and from D's first byte on when D's own header
+/// does not verify, it falls back to the byte scan of [`byte_scan`].
 ///
-/// Slice FMT-A: a record met on the way that a newer build wrote ends the
-/// scan (`newer`), by the same rule for what is a candidate. D itself is
-/// not judged here: the strict read did, with its link.
+/// A record met on the way that a newer build wrote ends the scan (`newer`),
+/// by the same rule for what is a candidate. D itself is not judged here: the
+/// strict read did, with its link.
 ///
 /// Cost: the framed records walked are checksummed once each and are
 /// disjoint, and they end where the byte scan starts; the record where
@@ -1231,10 +1222,10 @@ fn scan_after(seg: &[u8], seeds: Seeds, end: &ReadEnd, covers: usize) -> Scan {
     out
 }
 
-/// Slice FMT-A: reads what stopped the reading of a segment (`end`), up
-/// to the end of `seg`: `UnsupportedVersion` naming `path` if a newer build
-/// wrote the record there or one after it, else whether D's bytes are
-/// proven synced ([`scan_after`]).
+/// Reads what stopped the reading of a segment (`end`), up to the end of
+/// `seg`: `UnsupportedVersion` naming `path` if a newer build wrote the record
+/// there or one after it, else whether D's bytes are proven synced
+/// ([`scan_after`]).
 fn refuse_newer_end(
     seg: &[u8],
     seeds: Seeds,
@@ -1321,15 +1312,15 @@ fn candidate_verifies(seg: &[u8], seeds: Seeds, p: usize, c: Candidate) -> bool 
     record_checksum(&h[..CHECKSUM_AT], body, seeds) == get_u64(h, CHECKSUM_AT)
 }
 
-/// Slice 033 (rules 2 and 4): the records at or after `from` in `seg`,
-/// the segment with `seeds`, found without framing: whether one proves the byte at
-/// `covers` synced ([`proves`]; `min_seq` is the seq the first bad record
-/// should have had) and, slice FMT-A, the first one a newer build wrote.
-/// Either is a candidate ([`candidate_at`]) whose checksum verifies under
-/// the segment's seed. Its link is not checked: the damage may span the
-/// records between. A record of another segment (a stale or copied one)
-/// or of another store never verifies (review round 1, M1; slice FMT-W). `out` is what the caller found
-/// before `from`; a newer record ends the scan, a proof does not.
+/// Rules 2 and 4: the records at or after `from` in `seg`, the segment with
+/// `seeds`, found without framing: whether one proves the byte at `covers`
+/// synced ([`proves`]; `min_seq` is the seq the first bad record should have
+/// had) and the first one a newer build wrote. Either is a candidate
+/// ([`candidate_at`]) whose checksum verifies under the segment's seed. Its
+/// link is not checked: the damage may span the records between. A record of
+/// another segment (a stale or copied one) or of another store never verifies.
+/// `out` is what the caller found before `from`; a newer record ends the scan,
+/// a proof does not.
 ///
 /// A record that starts inside one that verified is an image in its value:
 /// it is never judged newer.
@@ -1346,12 +1337,12 @@ fn candidate_verifies(seg: &[u8], seeds: Seeds, p: usize, c: Candidate) -> bool 
 /// Two layers rather than one so that one long failing candidate (a
 /// misdirected sector, or a damaged length in a forged header) does not
 /// hide the real records inside its claimed extent: the first of them that
-/// verifies goes to the second layer and is the proof (review L4 of slice
-/// 031). A record hidden under two failing candidates is not seen.
+/// verifies goes to the second layer and is the proof. A record hidden under
+/// two failing candidates is not seen.
 ///
-/// Slice FMT-A: a candidate that cannot prove (a newer version, a seq or a
-/// `synced_end` that proves nothing) goes to a third layer of its own, so
-/// it never hides a proof; it adds at most the segment's length once more.
+/// A candidate that cannot prove (a newer version, a seq or a `synced_end`
+/// that proves nothing) goes to a third layer of its own, so it never hides a
+/// proof; it adds at most the segment's length once more.
 fn byte_scan(
     seg: &[u8],
     seeds: Seeds,
@@ -1412,27 +1403,26 @@ fn byte_scan(
     out
 }
 
-/// Slice 030 (ruling 7 and F2), slice 033: whether the segment `seg` (a
-/// whole file, read from segment `number`) holds a record that proves it
-/// synced: a record of this segment (see [`byte_scan`]; seeded with
-/// `number`, from the file name, and the store's `key`) at any offset after the header, with a
-/// seq of at least the header's `first_seq` if the header is valid. Its
-/// link is not checked, and the first record need not be the one: the
-/// damage that broke the header may reach into the records after it.
+/// Whether the segment `seg` (a whole file, read from segment `number`) holds
+/// a record that proves it synced: a record of this segment (see
+/// [`byte_scan`]; seeded with `number`, from the file name, and the store's
+/// `key`) at any offset after the header, with a seq of at least the header's
+/// `first_seq` if the header is valid. Its link is not checked, and the first
+/// record need not be the one: the damage that broke the header may reach into
+/// the records after it.
 ///
 /// A segment's header is synced before any record is appended to it, and
 /// segments are never reused, so a crash leaves at most a header and never
 /// a record behind a bad one: a record there proves the header was damaged
 /// after it was synced (every record's `synced_end` is at least the
 /// header's length). Likewise a first open that never completed wrote no
-/// record (F2). The seeds are the file name's number and the store's key,
-/// never the header's bytes, so a damaged header leaves its records
-/// provable, another store's header over them included.
+/// record. The seeds are the file name's number and the store's key, never the
+/// header's bytes, so a damaged header leaves its records provable, another
+/// store's header over them included.
 ///
-/// Slice FMT-A: `newer` is the header a newer build wrote, or its first
-/// record. Under a valid header the records are read by their links first,
-/// so that the one where the reading stops is judged with its link, as
-/// recovery judges it.
+/// `newer` is the header a newer build wrote, or its first record. Under a
+/// valid header the records are read by their links first, so that the one
+/// where the reading stops is judged with its link, as recovery judges it.
 ///
 /// Cost: as [`byte_scan`]'s, at most twice the segment's length
 /// checksummed (a record that verifies but proves nothing aside).
@@ -1463,13 +1453,12 @@ fn scan_segment(seg: Vec<u8>, number: u64, key: StoreKey) -> Result<Scan> {
     Ok(out)
 }
 
-/// Slice 030 (F2, ruling 1): whether WAL segment `n` of the store in `dir`
-/// holds at least one record (see `scan_segment`). Reads the
-/// whole file, and tells `held` the bytes it holds while it does (then 0),
-/// so that the caller can charge them as it charges the replay's segment
-/// (review round 1); a read error is returned, and a WAL version 1 header
-/// is `InvalidArgument` (slice 033). A segment whose header, or a record in
-/// it, a newer build wrote is `UnsupportedVersion` (slice FMT-A).
+/// Whether WAL segment `n` of the store in `dir` holds at least one record
+/// (see `scan_segment`). Reads the whole file, and tells `held` the bytes it
+/// holds while it does (then 0), so that the caller can charge them as it
+/// charges the replay's segment; a read error is returned, and a WAL version 1
+/// header is `InvalidArgument`. A segment whose header, or a record in it, a
+/// newer build wrote is `UnsupportedVersion`.
 ///
 /// For a log of no store (K = 0); the engine calls `holds_record_keyed`.
 pub fn holds_record(
@@ -1482,8 +1471,8 @@ pub fn holds_record(
 }
 
 /// [`holds_record`] for segment `n` of the store with `key`, stored at
-/// `path`: slice 059c (repair, re-review 2 M1) reads a segment a failed
-/// repair set aside in `lost/`, where its name may carry a `.{k}` suffix.
+/// `path`: repair reads a segment a failed repair set aside in `lost/`, where
+/// its name may carry a `.{k}` suffix.
 pub(crate) fn holds_record_keyed(
     fs: &Arc<dyn Fs>,
     path: &Path,
@@ -1495,10 +1484,10 @@ pub(crate) fn holds_record_keyed(
     Ok(read_charged(fs, path, held, scan)?.unwrap_or(false))
 }
 
-/// Slice FMT-W: whether segment `n`, stored at `path`, is another store's:
-/// its header verifies and names a key other than `key`, and it holds no
-/// record of the store with `key` (one that does is this store's, damaged:
-/// ruling 9). Errors as [`holds_record`]'s.
+/// Whether segment `n`, stored at `path`, is another store's: its header
+/// verifies and names a key other than `key`, and it holds no record of the
+/// store with `key` (one that does is this store's, damaged). Errors as
+/// [`holds_record`]'s.
 pub(crate) fn is_another_stores(
     fs: &Arc<dyn Fs>,
     path: &Path,
@@ -1513,10 +1502,10 @@ pub(crate) fn is_another_stores(
     Ok(read_charged(fs, path, held, scan)?.unwrap_or(false))
 }
 
-/// Slice FMT-W, for a repair that knows no key: the key the header of
-/// segment `n`, stored at `path`, names, and whether the segment holds a
-/// record under it. `None` if its header does not verify as segment `n`'s.
-/// What a newer build wrote is not refused here.
+/// For a repair that knows no key: the key the header of segment `n`, stored
+/// at `path`, names, and whether the segment holds a record under it. `None`
+/// if its header does not verify as segment `n`'s. What a newer build wrote is
+/// not refused here.
 pub(crate) fn segment_key(
     fs: &Arc<dyn Fs>,
     path: &Path,
@@ -1533,12 +1522,12 @@ pub(crate) fn segment_key(
     Ok(read_charged(fs, path, &mut |_| {}, scan)?.flatten())
 }
 
-/// Slice FMT-W (ruling 2), for a store without `CURRENT`, so without a key:
-/// whether segment `n` is longer than its header. A record is written only
-/// after the first `CURRENT` is durable, so such a segment is a store's
-/// that lost it, whatever its bytes still prove. What a newer build wrote,
-/// judged with the key the header names, is `UnsupportedVersion`, and a WAL
-/// version 1 header `InvalidArgument`.
+/// For a store without `CURRENT`, so without a key: whether segment `n` is
+/// longer than its header. A record is written only after the first `CURRENT`
+/// is durable, so such a segment is a store's that lost it, whatever its bytes
+/// still prove. What a newer build wrote, judged with the key the header
+/// names, is `UnsupportedVersion`, and a WAL version 1 header
+/// `InvalidArgument`.
 pub(crate) fn outgrew_its_header(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1595,9 +1584,9 @@ fn scan_whole(bytes: Vec<u8>, path: &Path, n: u64, key: StoreKey) -> Result<bool
     }
 }
 
-/// Slice FMT-A: `UnsupportedVersion` if a newer build wrote WAL segment `n`
-/// (see [`holds_record`]). Anything else about it, a failed read included,
-/// is left to the caller's own reading.
+/// `UnsupportedVersion` if a newer build wrote WAL segment `n` (see
+/// [`holds_record`]). Anything else about it, a failed read included, is left
+/// to the caller's own reading.
 pub(crate) fn refuse_newer_segment(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1611,10 +1600,9 @@ pub(crate) fn refuse_newer_segment(
     }
 }
 
-/// Slice 032 follow-up (ruling 7 below the tail): whether WAL segment `n`
-/// of the store in `dir` has a valid header. Reads the header only; a read
-/// error is returned, and a WAL version 1 header is `InvalidArgument`
-/// (slice 033). For a log of no store (K = 0); the engine calls
+/// Whether WAL segment `n` of the store in `dir` has a valid header. Reads the
+/// header only; a read error is returned, and a WAL version 1 header is
+/// `InvalidArgument`. For a log of no store (K = 0); the engine calls
 /// `header_valid_keyed`.
 pub fn header_valid(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
     header_valid_keyed(fs, dir, n, StoreKey::NONE)
@@ -1655,12 +1643,11 @@ impl HeadRead {
 
 /// Reads segment `n`'s header: none if the file is shorter than a header or
 /// the header is invalid (one that names a key other than `key` included), `InvalidArgument` if it is a WAL
-/// version 1 header (slice 033), and `UnsupportedVersion` if a newer build
-/// wrote it (slice FMT-A), or, with a `prev` at the limit of file numbers,
-/// a record in it; without one that is `Corruption` ([`refuse_prev`]; the
-/// refusal reads the segment whole, uncharged). With `whole`, reads the whole file and
-/// returns its bytes too. The file is closed on return: recovery holds no
-/// file open per segment (slice 028 review, F1).
+/// version 1 header, and `UnsupportedVersion` if a newer build wrote it, or,
+/// with a `prev` at the limit of file numbers, a record in it; without one
+/// that is `Corruption` ([`refuse_prev`]; the refusal reads the segment whole,
+/// uncharged). With `whole`, reads the whole file and returns its bytes too.
+/// The file is closed on return: recovery holds no file open per segment.
 fn read_header(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1715,7 +1702,7 @@ fn read_whole(f: &dyn ReadableFile) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// What [`Chain::replay`] passes its callback, in log order (slice 028).
+/// What [`Chain::replay`] passes its callback, in log order.
 #[derive(Debug)]
 pub enum ReplayEvent<'a> {
     /// A good record: the seq of its op 0 and its batch body.
@@ -1731,10 +1718,10 @@ pub enum ReplayEvent<'a> {
     Held(u64),
 }
 
-/// The WAL chain recovery found, before any record is read (slice 028):
-/// [`find_chain`] reads only the segments' headers, and [`Chain::replay`]
-/// then reads one segment at a time, so recovery holds one segment's bytes
-/// rather than the whole log (DUR-7).
+/// The WAL chain recovery found, before any record is read: [`find_chain`]
+/// reads only the segments' headers, and [`Chain::replay`] then reads one
+/// segment at a time, so recovery holds one segment's bytes rather than the
+/// whole log.
 pub struct Chain {
     fs: Arc<dyn Fs>,
     dir: PathBuf,
@@ -1749,18 +1736,18 @@ pub struct Chain {
     /// Segments at or above the floor with an invalid header or off the
     /// chain, ascending.
     pub garbage: Vec<u64>,
-    /// Slice 030 (ruling 7): the segments of `garbage` newer than the tail
-    /// (all of them without a tail) whose header is invalid but which hold
-    /// a record (see [`holds_record`]): damaged after their header
-    /// was synced, not torn by a crash. Ascending.
+    /// The segments of `garbage` newer than the tail (all of them without a
+    /// tail) whose header is invalid but which hold a record (see
+    /// [`holds_record`]): damaged after their header was synced, not torn by a
+    /// crash. Ascending.
     pub damaged: Vec<u64>,
-    /// Slice 059c (§23): where [`Chain::replay`]'s `Corruption` came from,
-    /// once it has returned one; see [`Chain::replay_stop`].
+    /// Where [`Chain::replay`]'s `Corruption` came from, once it has returned
+    /// one; see [`Chain::replay_stop`].
     stop: Option<ReplayStop>,
 }
 
-/// Where a [`Chain::replay`] that returned `Corruption` stopped (slice
-/// 059c §23, the replay-boundary rule of offline repair).
+/// Where a [`Chain::replay`] that returned `Corruption` stopped (the
+/// replay-boundary rule of offline repair).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplayStop {
     /// A record inside a segment, before its successor's `prev_end`, did
@@ -1782,10 +1769,9 @@ pub struct ChainEnd {
     /// Largest sequence number recovered: the last op seq of every record,
     /// and the tail header's `first_seq - 1`; 0 without a tail.
     pub max_seq: Seq,
-    /// Slice 030 (F3), slice 033: the tail's reading stopped at a record D
-    /// that a later record proves synced (its `synced_end` lies past D's
-    /// offset; see `scan_after`), so D is damaged rather than torn.
-    /// Recovery still stops there.
+    /// The tail's reading stopped at a record D that a later record proves
+    /// synced (its `synced_end` lies past D's offset; see `scan_after`), so D
+    /// is damaged rather than torn. Recovery still stops there.
     pub damaged: bool,
 }
 
@@ -1808,9 +1794,9 @@ pub fn find_chain_charged(
     find_chain_keyed(fs, dir, floor, StoreKey::NONE, held)
 }
 
-/// [`find_chain_charged`] for the log of the store with `key` (slice FMT-W):
-/// a segment whose header names another key is never on the chain. Where
-/// the chain needs it, that is `Corruption` that says so.
+/// [`find_chain_charged`] for the log of the store with `key`: a segment whose
+/// header names another key is never on the chain. Where the chain needs it,
+/// that is `Corruption` that says so.
 pub(crate) fn find_chain_keyed(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1841,8 +1827,8 @@ fn find_chain_inner(
     numbers.dedup();
 
     // The tail: the newest segment with a valid header. Newer ones are
-    // garbage, but the floor segment itself must be valid (decision 11).
-    // Slice 030 (ruling 7): a newer one that holds a record was damaged.
+    // garbage, but the floor segment itself must be valid. A newer one that
+    // holds a record was damaged.
     let mut tail = None;
     let mut damaged = Vec::new();
     for &n in numbers.iter().rev() {
@@ -1945,27 +1931,26 @@ impl Chain {
         self.headers.last().map(|h| h.0.number)
     }
 
-    /// Slice 059c (§23): after [`Chain::replay`] returned `Corruption` of
-    /// its own (not one from its callback, nor an I/O error), whether it
-    /// stopped at a damaged record inside a segment or at a segment
-    /// boundary; `None` otherwise. Read-side only: recovery ignores it.
+    /// After [`Chain::replay`] returned `Corruption` of its own (not one from
+    /// its callback, nor an I/O error), whether it stopped at a damaged record
+    /// inside a segment or at a segment boundary; `None` otherwise. Read-side
+    /// only: recovery ignores it.
     pub(crate) fn replay_stop(&self) -> Option<ReplayStop> {
         self.stop
     }
 
-    /// Slice 030 (F3): reads the tail, as [`Chain::replay`] will, and
-    /// returns whether its reading stops at a damaged record (see
-    /// [`ChainEnd::damaged`]). For a caller that must refuse a damaged
-    /// tail before the replay of the segments below it writes anything.
-    /// `held` is told the bytes it holds, as [`ReplayEvent::Held`] is, and
-    /// 0 when it lets them go. A tail that holds a record a newer build
-    /// wrote is `UnsupportedVersion` (slice FMT-A).
+    /// Reads the tail, as [`Chain::replay`] will, and returns whether its
+    /// reading stops at a damaged record (see [`ChainEnd::damaged`]). For a
+    /// caller that must refuse a damaged tail before the replay of the
+    /// segments below it writes anything. `held` is told the bytes it holds,
+    /// as [`ReplayEvent::Held`] is, and 0 when it lets them go. A tail that
+    /// holds a record a newer build wrote is `UnsupportedVersion`.
     pub fn tail_damaged(&self, mut held: impl FnMut(u64)) -> Result<bool> {
         let Some((header, kept)) = self.headers.last() else {
             return Ok(false);
         };
         let header = *header;
-        // Charged before the read, as the bytes come in (review round 2).
+        // Charged before the read, as the bytes come in.
         let r = match kept {
             Some(b) => {
                 held(b.len() as u64);
@@ -1981,13 +1966,12 @@ impl Chain {
         r
     }
 
-    /// Slice FMT-A: `UnsupportedVersion` if a segment below the tail holds
-    /// a record a newer build wrote, before its successor's `prev_end`
-    /// (the bytes past it are not part of the log). For a caller whose
-    /// replay may write before it reaches that record; with
-    /// [`Chain::tail_damaged`] it covers the chain. Damage is left to the
-    /// replay to report. Reads each segment whole, one at a time, and tells
-    /// `held` its bytes as [`Chain::tail_damaged`] does.
+    /// `UnsupportedVersion` if a segment below the tail holds a record a newer
+    /// build wrote, before its successor's `prev_end` (the bytes past it are
+    /// not part of the log). For a caller whose replay may write before it
+    /// reaches that record; with [`Chain::tail_damaged`] it covers the chain.
+    /// Damage is left to the replay to report. Reads each segment whole, one
+    /// at a time, and tells `held` its bytes as [`Chain::tail_damaged`] does.
     pub fn refuse_newer(&self, mut held: impl FnMut(u64)) -> Result<()> {
         for pair in self.headers.windows(2) {
             let [(header, kept), (next, _)] = pair else {
@@ -2048,15 +2032,14 @@ impl Chain {
     /// before that is `Corruption`. The tail reads until its first bad
     /// record. An error from `on` ends the replay and is returned.
     ///
-    /// Slice FMT-A: where the reading stops at a bad record, that record or
-    /// a later one of the segment that a newer build wrote is
-    /// `UnsupportedVersion`, neither a tear nor damage.
+    /// Where the reading stops at a bad record, that record or a later one of
+    /// the segment that a newer build wrote is `UnsupportedVersion`, neither a
+    /// tear nor damage.
     ///
     /// Each segment is opened again, read whole, and closed before the
-    /// next (slice 028 review, F1): its header must equal the one
-    /// [`find_chain`] read, or the segment changed during recovery
-    /// (`Corruption`). The replay holds one segment's bytes at a time and
-    /// reports them with [`ReplayEvent::Held`].
+    /// next: its header must equal the one [`find_chain`] read, or the segment
+    /// changed during recovery (`Corruption`). The replay holds one segment's
+    /// bytes at a time and reports them with [`ReplayEvent::Held`].
     pub fn replay(
         &mut self,
         mut on: impl FnMut(ReplayEvent<'_>) -> Result<()>,
@@ -2181,31 +2164,29 @@ pub(crate) struct ChainCheck {
     pub records: u64,
     /// Bytes read from the segments.
     pub bytes: u64,
-    /// Slice FMT-A: segments whose header, or the record where their
-    /// reading stopped, a newer build wrote, with that record's offset.
-    /// They are not problems of the bytes, and not in `problem`.
+    /// Segments whose header, or the record where their reading stopped, a
+    /// newer build wrote, with that record's offset. They are not problems of
+    /// the bytes, and not in `problem`.
     pub newer: Vec<(u64, u64, Unknown)>,
 }
 
-/// Slice 059 (`Db::verify`): reads the live chain `segs` (ascending) of the
-/// store with `key` as recovery does, without changing a byte: each segment's header, its link
-/// to the segment before, and its records ([`parse_record`], in order, with
-/// the links and seqs [`read_records`] checks) up to its successor's
-/// `prev_end`, the last one up to `tail_end` (the synced end when the
-/// verify started); a successor's `first_seq` continues the seqs. Each
-/// problem goes to `problem` as `(segment, offset, why)`, and the walk
-/// goes on with the next segment. A segment that cannot be opened is
-/// skipped silently if `live` says the chain no longer holds it (a flush
-/// deleted it).
+/// `Db::verify`: reads the live chain `segs` (ascending) of the store with
+/// `key` as recovery does, without changing a byte: each segment's header, its
+/// link to the segment before, and its records ([`parse_record`], in order,
+/// with the links and seqs [`read_records`] checks) up to its successor's
+/// `prev_end`, the last one up to `tail_end` (the synced end when the verify
+/// started); a successor's `first_seq` continues the seqs. Each problem goes
+/// to `problem` as `(segment, offset, why)`, and the walk goes on with the
+/// next segment. A segment that cannot be opened is skipped silently if `live`
+/// says the chain no longer holds it (a flush deleted it).
 ///
-/// Memory (slice 059 review 1, M1): only `[0, limit)` of a segment is
-/// read, and only through a window of at most `scratch` bytes, which the
-/// caller has charged. A record longer than the window is read alone:
-/// `held` is told its length before it is allocated, and 0 once it is let
-/// go. So the walk holds at most `scratch` plus the longest record (at
-/// most [`MAX_BODY_LEN`] plus its framing, unless a newer build wrote it),
-/// whatever the segments' sizes;
-/// a tail with nothing synced costs one header read.
+/// Memory: only `[0, limit)` of a segment is read, and only through a window
+/// of at most `scratch` bytes, which the caller has charged. A record longer
+/// than the window is read alone: `held` is told its length before it is
+/// allocated, and 0 once it is let go. So the walk holds at most `scratch`
+/// plus the longest record (at most [`MAX_BODY_LEN`] plus its framing, unless
+/// a newer build wrote it), whatever the segments' sizes; a tail with nothing
+/// synced costs one header read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_chain(
     fs: &Arc<dyn Fs>,
@@ -2509,10 +2490,10 @@ fn seal_path(dir: &Path, n: u64) -> PathBuf {
 /// said its records end.
 ///
 /// The engine passes [`Recovered::tail`] as it is, `(number, end)`, so that
-/// the seal can refuse a tail that no longer reads as recovery read it
-/// (decision 16). A bare number is accepted for callers that use the end the
-/// seal returns instead of recovery's; such a caller must check that the two
-/// agree before building on either.
+/// the seal can refuse a tail that no longer reads as recovery read it. A bare
+/// number is accepted for callers that use the end the seal returns instead of
+/// recovery's; such a caller must check that the two agree before building on
+/// either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealTarget {
     /// The tail segment.
@@ -2548,7 +2529,7 @@ impl From<u64> for SealTarget {
 /// after a failed sync such bytes stay readable while a later sync returns
 /// `Ok` without persisting them. A successor's `prev_end` past them would
 /// break the chain behind acknowledged records at the next power loss. So
-/// the seal rewrites the tail (decision 14):
+/// the seal rewrites the tail:
 ///
 /// 1. copy `[0, end)` of the tail, where `end` is where recovery stops in
 ///    it, into a fresh `wal/{n:016x}.seal` (replacing a stray one);
@@ -2559,9 +2540,9 @@ impl From<u64> for SealTarget {
 /// The seal re-reads the tail, and those pages may no longer be the ones
 /// recovery read: pages a failed sync lost can be evicted in between, and
 /// then read back shorter. If the end the seal finds differs from the end
-/// recovery reported, it fails before writing anything (decision 16). The
-/// engine must not go on: it has replayed records that are not durable.
-/// Reopening recovers what is durable and seals that.
+/// recovery reported, it fails before writing anything. The engine must not go
+/// on: it has replayed records that are not durable. Reopening recovers what
+/// is durable and seals that.
 ///
 /// A crash before step 4 leaves either file in place; nothing has been built
 /// on the tail yet, so recovering it again is safe. The cost is one rewrite
@@ -2573,9 +2554,8 @@ pub fn seal_recovered(fs: &Arc<dyn Fs>, dir: &Path, tail: impl Into<SealTarget>)
 }
 
 /// [`seal_recovered`], telling `held` the bytes of the tail it reads whole
-/// before it reads them, and 0 once it lets them go (slice 030 review
-/// round 2), so that the caller can charge them as it charges the
-/// replay's segment.
+/// before it reads them, and 0 once it lets them go, so that the caller can
+/// charge them as it charges the replay's segment.
 pub fn seal_recovered_charged(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -2586,8 +2566,7 @@ pub fn seal_recovered_charged(
 }
 
 /// [`seal_recovered_charged`] for the log of the store with `key`: reads
-/// the tail with it, and copies the header as it is, key included (slice
-/// FMT-W, ruling 8).
+/// the tail with it, and copies the header as it is, key included.
 pub(crate) fn seal_recovered_keyed(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -2658,7 +2637,7 @@ mod tests {
     use crate::batch::WriteBatch;
     use crate::fs::{FileLock, SimFs};
 
-    // Slice FMT-W: the tests below read and write a log of no store.
+    // The tests below read and write a log of no store.
 
     fn encode_header(n: u64, prev: u64, prev_end: u64, first_seq: Seq) -> (Vec<u8>, u64) {
         super::encode_header(n, StoreKey::NONE, prev, prev_end, first_seq)
@@ -2836,10 +2815,9 @@ mod tests {
         }
     }
 
-    /// Slice 030 review round 4, 3: `append` refuses a body over
-    /// `MAX_BODY_LEN`, the cap damage detection trusts, writing nothing and
-    /// staying usable. (The zeroed body is never touched: the length is
-    /// checked first.)
+    /// `append` refuses a body over `MAX_BODY_LEN`, the cap damage detection
+    /// trusts, writing nothing and staying usable. (The zeroed body is never
+    /// touched: the length is checked first.)
     #[test]
     fn append_refuses_a_body_over_the_cap() {
         let sim = SimFs::new();
@@ -2862,9 +2840,8 @@ mod tests {
         w.append(1, b.body()).unwrap();
     }
 
-    /// Slice 030 review round 3, L3: the seal and `Chain::tail_damaged`
-    /// (its unkept branch) charge the tail's whole length before they read
-    /// it, and release it after.
+    /// The seal and `Chain::tail_damaged` (its unkept branch) charge the
+    /// tail's whole length before they read it, and release it after.
     #[test]
     fn whole_tail_reads_are_charged_before_they_happen() {
         let sim = SimFs::new();
@@ -2913,11 +2890,11 @@ mod tests {
         check("seal_recovered_charged");
     }
 
-    /// Slice 059c (§23): [`Chain::replay_stop`] tells a damaged record
-    /// inside a segment from a broken link between two segments: a
-    /// successor's `first_seq` that does not continue the records, or its
-    /// `prev_end` past the segment's end, is `Boundary`; a bad record before
-    /// `prev_end` is `Record`; a clean replay is `None`.
+    /// [`Chain::replay_stop`] tells a damaged record inside a segment from a
+    /// broken link between two segments: a successor's `first_seq` that does
+    /// not continue the records, or its `prev_end` past the segment's end, is
+    /// `Boundary`; a bad record before `prev_end` is `Record`; a clean replay
+    /// is `None`.
     #[test]
     fn replay_stop_tells_a_record_from_a_boundary() {
         // Segment 1 with three records (seqs 1..=3), then segment 2 after
@@ -2971,7 +2948,7 @@ mod tests {
             "first_seq below the records' next seq"
         );
         // One byte past the segment's end: the link repair names after a
-        // chain stop (re-review 7).
+        // chain stop.
         let len_plus_one = {
             let sim = SimFs::new();
             let dir = Path::new("/db");
@@ -2997,11 +2974,10 @@ mod tests {
         );
     }
 
-    /// Review round 2, L1: a segment whose header, when replay reopens it,
-    /// is valid but not the one `find_chain` read (here: another
-    /// `first_seq`) is `Corruption`. A check of validity alone would read
-    /// the tail with the wrong link seed, stop at its first record, and
-    /// silently drop the segment's records.
+    /// A segment whose header, when replay reopens it, is valid but not the
+    /// one `find_chain` read (here: another `first_seq`) is `Corruption`. A
+    /// check of validity alone would read the tail with the wrong link seed,
+    /// stop at its first record, and silently drop the segment's records.
     #[test]
     fn a_segment_whose_header_changes_before_replay_is_corruption() {
         let sim = SimFs::new();
@@ -3049,21 +3025,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Slice 033 (WAL v2), red test 7: cost. The v1 crafted-segment tests of
-    // slice 031 (`scan_after`, `scan_segment` and the meter
-    // over v1 records) are rewritten here for the v2 layout. They reach the
-    // scan only through the public entry points (`find_chain` and
-    // `Chain::tail_damaged`, `holds_record`, `recover`), so that they do not
-    // depend on the scan's internal functions. The segments are built by a
-    // reference encoder written from the specified layout, not by
-    // `WalWriter`.
+    // The scan's cost on crafted segments. The tests reach the scan only
+    // through the public entry points (`find_chain` and `Chain::tail_damaged`,
+    // `holds_record`, `recover`), so that they do not depend on the scan's
+    // internal functions. The segments are built by a reference encoder
+    // written from the specified layout, not by `WalWriter`.
     // -----------------------------------------------------------------------
 
     /// `SEED_WAL` and the `head_check` seed, as the specification and the
     /// golden vectors fix them (literals, so that a changed constant in
-    /// `coding.rs` fails here). Review round 1 amendment: a record of
-    /// segment N (the number of its file) is seeded with `T_SEED_HEAD ^ N`
-    /// and `T_SEED_WAL ^ N`.
+    /// `coding.rs` fails here). A record of segment N (the number of its file)
+    /// is seeded with `T_SEED_HEAD ^ N` and `T_SEED_WAL ^ N`.
     const T_SEED_WAL: u64 = u64::from_le_bytes(*b"GLN-WAL-");
     const T_SEED_HEAD: u64 = u64::from_le_bytes(*b"GLN-WALH");
     /// The v2 record header and the trailing link.
@@ -3182,8 +3154,8 @@ mod tests {
 
     /// The crafted segments' size: the size a segment reaches at the
     /// default options (`wal_segment_bytes`, 64 MiB) in release, 4 MiB in
-    /// debug (slice 033). The 2x bound is the
-    /// same property at either size; the smaller one keeps debug fast.
+    /// debug. The 2x bound is the same property at either size; the smaller
+    /// one keeps debug fast.
     fn default_segment_len() -> usize {
         let full = usize::try_from(crate::db::Options::default().wal_segment_bytes).unwrap();
         assert_eq!(full, 64 << 20, "fixture: the default segment size");
@@ -3204,13 +3176,13 @@ mod tests {
         (r, hashed)
     }
 
-    /// Red test 7: the tail's first record D (at 64) has a header that
-    /// fails its `head_check` (zeros), so its extent is unknown; every 32
-    /// bytes after it a crafted candidate passes the header, `synced_end`
-    /// and seq checks and claims the rest of the 64 MiB segment. Reading
-    /// the tail and deciding damage checksum at most twice the segment's
-    /// length (the meter panics as soon as they pass that). No candidate's
-    /// checksum verifies, so nothing proves damage.
+    /// The tail's first record D (at 64) has a header that fails its
+    /// `head_check` (zeros), so its extent is unknown; every 32 bytes after it
+    /// a crafted candidate passes the header, `synced_end` and seq checks and
+    /// claims the rest of the 64 MiB segment. Reading the tail and deciding
+    /// damage checksum at most twice the segment's length (the meter panics as
+    /// soon as they pass that). No candidate's checksum verifies, so nothing
+    /// proves damage.
     #[test]
     fn v2_damage_scan_checksums_at_most_twice_the_segment_after_a_bad_header() {
         let len = default_segment_len();
@@ -3239,10 +3211,9 @@ mod tests {
         );
     }
 
-    /// Red test 7: the same with D's header intact (its `head_check`
-    /// verifies, a 10-byte body, a wrong checksum), so its extent is known
-    /// and the crafted candidates start at its end, where a proof would
-    /// count.
+    /// The same with D's header intact (its `head_check` verifies, a 10-byte
+    /// body, a wrong checksum), so its extent is known and the crafted
+    /// candidates start at its end, where a proof would count.
     #[test]
     fn v2_damage_scan_checksums_at_most_twice_the_segment_after_a_framed_record() {
         let len = default_segment_len();
@@ -3269,10 +3240,9 @@ mod tests {
         );
     }
 
-    /// Red test 7 (ruling 7's scan): a segment whose header is bad (zeros)
-    /// and whose bytes from 64 on are crafted candidates. `holds_record`
-    /// checksums at most twice its length, and finds no record that proves
-    /// synced bytes.
+    /// The scan's bound: a segment whose header is bad (zeros) and whose bytes
+    /// from 64 on are crafted candidates. `holds_record` checksums at most
+    /// twice its length, and finds no record that proves synced bytes.
     #[test]
     fn v2_holds_record_checksums_at_most_twice_the_segment() {
         let len = default_segment_len();
@@ -3320,14 +3290,12 @@ mod tests {
         assert_eq!(hashed, want, "bytes checksummed by recovery");
     }
 
-    /// Slice 031's frontier exception, rewritten for v2 (red tests 6 and
-    /// 7): a forged v2 record header in a damaged record D's value (its
-    /// `head_check` verifies, its seq and `synced_end` pass, and it claims
-    /// a body that reaches past D's successor V to 16 bytes before the
-    /// segment's end; its checksum is wrong) does not hide V. D's own
-    /// header verifies, so D's extent is known and V, at D's end, with a
-    /// `synced_end` past D, proves the damage. The scan stays within twice
-    /// the segment's length.
+    /// A forged v2 record header in a damaged record D's value (its
+    /// `head_check` verifies, its seq and `synced_end` pass, and it claims a
+    /// body that reaches past D's successor V to 16 bytes before the segment's
+    /// end; its checksum is wrong) does not hide V. D's own header verifies,
+    /// so D's extent is known and V, at D's end, with a `synced_end` past D,
+    /// proves the damage. The scan stays within twice the segment's length.
     #[test]
     fn a_forged_header_in_a_damaged_value_does_not_hide_its_successor() {
         let mut seg = v2_segment_header(1, 0, 0, 1);
@@ -3375,22 +3343,21 @@ mod tests {
         assert!(hashed <= bound, "checksummed {hashed} B");
     }
 
-    /// Slice 031 review, finding L4 (slice 033, red tests 6 and 7): a
-    /// misdirected write. Segment N's sector 0 holds segment M's sector 0:
-    /// M's segment header (so N's header is bad: it names M) and the start
-    /// of M's first record, whose header verifies and whose length claims
-    /// an extent that, in N, covers every one of N's real records that
-    /// starts after sector 0 (`claim_end` at or just before N's end). N's
-    /// real records each carry a `synced_end` at their own offset (each
-    /// was appended after a sync of everything before it), so N holds
-    /// records that prove synced bytes: it is damaged, not garbage. The
-    /// failing candidate's long extent must not hide them, and the scan
-    /// still checksums at most twice N's length.
+    /// A misdirected write. Segment N's sector 0 holds segment M's sector 0:
+    /// M's segment header (so N's header is bad: it names M) and the start of
+    /// M's first record, whose header verifies and whose length claims an
+    /// extent that, in N, covers every one of N's real records that starts
+    /// after sector 0 (`claim_end` at or just before N's end). N's real
+    /// records each carry a `synced_end` at their own offset (each was
+    /// appended after a sync of everything before it), so N holds records that
+    /// prove synced bytes: it is damaged, not garbage. The failing candidate's
+    /// long extent must not hide them, and the scan still checksums at most
+    /// twice N's length.
     ///
     /// (Both can hold here: the one failing candidate costs about N's
     /// length, and the first real record after it, which verifies, ends the
     /// scan. Only crafted input with many overlapping long candidates forces
-    /// a choice between the bound and finding a hidden record; red test 7
+    /// a choice between the bound and finding a hidden record; the test above
     /// pins the bound for that input, which holds no valid record.)
     #[test]
     fn a_misdirected_sector_0_does_not_hide_the_segments_records() {
@@ -3467,14 +3434,13 @@ mod tests {
         }
     }
 
-    /// Review round 1, M2: the framed walk's
-    /// checksums count toward the 2x bound. D (at 64) has an intact header
-    /// and a wrong checksum; from its end, valid records of this segment
-    /// fill half of it, each with a `synced_end` of 64 (not past D: no
+    /// The framed walk's checksums count toward the 2x bound. D (at 64) has an
+    /// intact header and a wrong checksum; from its end, valid records of this
+    /// segment fill half of it, each with a `synced_end` of 64 (not past D: no
     /// proof), so the walk checksums each once and jumps it; then crafted
     /// candidates, every 32 bytes to the end, each claiming the rest. The
-    /// strict read, the walk and the byte scan together checksum at most
-    /// twice the segment's length, and nothing proves D synced.
+    /// strict read, the walk and the byte scan together checksum at most twice
+    /// the segment's length, and nothing proves D synced.
     #[test]
     fn v2_framed_walk_and_byte_scan_checksum_at_most_twice_the_segment() {
         let len = default_segment_len();
@@ -3511,16 +3477,15 @@ mod tests {
         assert!(!damaged.expect("tail_damaged"), "no record proves D synced");
     }
 
-    /// Slice 033 re-review, low finding 1: a power loss cuts the segment
-    /// inside the record R3 that follows the damaged record D, and the
-    /// framed walk from D's end meets R3, whose header verifies but whose
-    /// stored length reaches past the file's end. R1 was synced; D and R3
-    /// (4000-byte values) were appended after it, unsynced, so both carry
-    /// `synced_end` = D's offset and nothing proves D synced. 512 bytes of
-    /// D's body are zeroed and the file ends 1000 bytes into R3. The walk
-    /// must treat R3 as a framing failure (its extent is not in the file)
-    /// and fall back to the byte scan: a tear, not damage, and no panic
-    /// (without the extent check, checksumming R3 sliced past the end).
+    /// A power loss cuts the segment inside the record R3 that follows the
+    /// damaged record D, and the framed walk from D's end meets R3, whose
+    /// header verifies but whose stored length reaches past the file's end. R1
+    /// was synced; D and R3 (4000-byte values) were appended after it,
+    /// unsynced, so both carry `synced_end` = D's offset and nothing proves D
+    /// synced. 512 bytes of D's body are zeroed and the file ends 1000 bytes
+    /// into R3. The walk must treat R3 as a framing failure (its extent is not
+    /// in the file) and fall back to the byte scan: a tear, not damage, and no
+    /// panic (without the extent check, checksumming R3 sliced past the end).
     #[test]
     fn a_framed_record_cut_by_the_files_end_is_a_tear_not_a_panic() {
         let mut seg = v2_segment_header(1, 0, 0, 1);
@@ -3560,12 +3525,11 @@ mod tests {
         assert!(!damaged, "nothing proves D synced: a tear, not damage");
     }
 
-    /// Slice 059 review 1, M1: [`verify_chain`] reads a segment through a
-    /// window of `scratch` bytes (a record longer than it alone, told to
-    /// `held` and let go), and finds what [`read_records`] over the whole
-    /// segment finds: the same records and the same first bad record, for
-    /// the clean segment and for one flipped bit at each of a spread of
-    /// offsets, whatever the window's size.
+    /// [`verify_chain`] reads a segment through a window of `scratch` bytes (a
+    /// record longer than it alone, told to `held` and let go), and finds what
+    /// [`read_records`] over the whole segment finds: the same records and the
+    /// same first bad record, for the clean segment and for one flipped bit at
+    /// each of a spread of offsets, whatever the window's size.
     #[test]
     fn verify_chain_window_matches_whole_segment_read() {
         let sim = SimFs::new();

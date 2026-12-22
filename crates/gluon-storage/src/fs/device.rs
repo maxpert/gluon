@@ -1,5 +1,5 @@
-//! Slice 046 (§5): `SimDevice`, a simulated device's cost curve, shared by
-//! `SimFs` (its virtual clock) and the controller's discrete-event tests
+//! `SimDevice`, a simulated device's cost curve, shared by `SimFs` (its
+//! virtual clock) and the controller's discrete-event tests
 //! (`tests/aio_util/des.rs`).
 //!
 //! Service of an op of `p` pages is `base_ns + ns_per_page × p` on one of
@@ -7,7 +7,7 @@
 //! no cap). `jitter_pct` scales each service by a factor drawn uniformly
 //! from `[1 − j/100, 1 + j/100]` with a `SimRng` seeded by `seed`.
 
-/// A simulated device (§5).
+/// A simulated device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimDevice {
     /// K: ops served at once.
@@ -25,8 +25,8 @@ pub struct SimDevice {
 }
 
 impl SimDevice {
-    /// The fit of the bench disk's evidence table (§5): K = 8, a = 9.3 µs,
-    /// b = 0.29 µs, 235K completions/s, no jitter. Its knee is 3.
+    /// The fit of the bench disk's evidence table: K = 8, a = 9.3 µs, b = 0.29
+    /// µs, 235K completions/s, no jitter. Its knee is 3.
     pub const fn mac() -> SimDevice {
         SimDevice {
             channels: 8,

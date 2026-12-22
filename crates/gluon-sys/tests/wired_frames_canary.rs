@@ -1,6 +1,6 @@
-//! Slice 054, acceptance 6 (canary): **`ArenaDoubleHandout` (a slot is
-//! returned twice) must fail acceptance 1's concurrency case.** Compiled
-//! only with the cfg `gluon_canary`:
+//! Canary: **`ArenaDoubleHandout` (a slot is returned twice) must fail the
+//! concurrency case of `wired_frames.rs`.** Compiled only with the cfg
+//! `gluon_canary`:
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \

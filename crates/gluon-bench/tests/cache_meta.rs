@@ -1,13 +1,12 @@
-//! Slice 021 review: the meta line records the detected I/O alignment
-//! (`io_align_offset`, `io_align_memory`) and the Gluon cache's entry
-//! count (`cache.data_block_entries`, from `Db::cache_entries`).
+//! The meta line records the detected I/O alignment (`io_align_offset`,
+//! `io_align_memory`) and the Gluon cache's entry count
+//! (`cache.data_block_entries`, from `Db::cache_entries`).
 //!
-//! Slice 040: the cache holds table v2 pages, so an entry costs one 4 KiB
-//! page plus `ENTRY_OVERHEAD` plus at most [`HANDLE_SLACK`] bytes for the
-//! page's shared handle (the bound `tests/g3c_cache.rs` checks in
-//! `gluon-storage`), on the buffered `StdFs` and on the uncached one alike:
-//! `usage / entries` checks that end to end. (v1: at most a framed 4 KiB
-//! block plus `ENTRY_OVERHEAD`.)
+//! The cache holds table v2 pages, so an entry costs one 4 KiB page plus
+//! `ENTRY_OVERHEAD` plus at most [`HANDLE_SLACK`] bytes for the page's shared
+//! handle (the bound `tests/g3c_cache.rs` checks in `gluon-storage`), on the
+//! buffered `StdFs` and on the uncached one alike: `usage / entries` checks
+//! that end to end. (v1: at most a framed 4 KiB block plus `ENTRY_OVERHEAD`.)
 
 use std::env;
 use std::fs;

@@ -1,13 +1,13 @@
-//! Spike P2, acceptance 1 to 3.
+//! The ingest path (`ingest`) against a model and the engine.
 //!
 //! 1. **Differential** (`a1_*`). Seeded sequences of puts and deletes with
 //!    seals interleaved, explicit and forced by a full buffer. After every
 //!    seal and at the end, `Ingest::get` on every key and a full
-//!    `Ingest::iter` equal a `BTreeMap` model, and M0 (`Db` on `SimFs`, fed
-//!    the same sequence and flushed at every seal) equals the same model.
-//!    Single probes run between writes. Every frozen run is also checked:
-//!    strictly `(key ascending, seq descending)`, and its pages carry the
-//!    design 03 §1.2 and §1.3 fields that the entries determine.
+//!    `Ingest::iter` equal a `BTreeMap` model, and the engine (`Db` on
+//!    `SimFs`, fed the same sequence and flushed at every seal) equals the
+//!    same model. Single probes run between writes. Every frozen run is also
+//!    checked: strictly `(key ascending, seq descending)`, and its pages carry
+//!    the fields that the entries determine.
 //! 2. **Byte identity** (`a2_*`). `SealSort::Scalar` and `SealSort::Simd`
 //!    at every available level build byte-identical runs.
 //! 3. **Canary** (`a3_*`). `SealSort::PrefixOnlyCanary`, the SIMD sort
@@ -75,14 +75,14 @@ impl Drop for SeedGuard {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
-    /// D01 shape 2: 16 random bytes.
+    /// Shape 2: 16 random bytes.
     Random16,
     /// The `gluon-bench` key: big-endian `2 i` in 8 bytes, then 8 zero
     /// bytes, mostly written in ascending order.
     Sequential16,
-    /// D01 shape 3: `tenant:entity:id`, 48 to 51 bytes. Keys of one tenant
-    /// and entity share at least 39 bytes, so any fixed-width prefix of up
-    /// to 16 bytes past the buffer's common prefix ties.
+    /// Shape 3: `tenant:entity:id`, 48 to 51 bytes. Keys of one tenant and
+    /// entity share at least 39 bytes, so any fixed-width prefix of up to 16
+    /// bytes past the buffer's common prefix ties.
     Tenant,
     /// Empty, `FF` runs, 1,024-byte keys, keys that prefix each other.
     Edge,
@@ -309,10 +309,10 @@ fn lcp(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Checks one frozen run: entry order, entry count, payload within the
-/// buffer capacity, and the page fields design 03 §1.2 and §1.3 fix from
-/// the entries alone. Not checked: the checksum (its seed needs a store
-/// uuid and nonce the spike does not have), heads, hints, tags and key
-/// heap contents (P1 owns the page builder).
+/// buffer capacity, and the page fields that follow from the entries alone.
+/// Not checked: the checksum (its seed needs a store uuid and nonce, which
+/// there are not), heads, hints, tags and key heap contents (`page_lookup.rs`
+/// checks those).
 fn check_run(run: &FrozenRun, capacity: Option<usize>) -> Result<Vec<RunEntry>, String> {
     let id = run.object_id();
     let entries: Vec<RunEntry> = run.iter().collect();
@@ -372,7 +372,7 @@ fn check_pages(run: &FrozenRun, entries: &[RunEntry]) -> Result<(), String> {
     let mut at = 0usize;
     for (pno, p) in bytes.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
         let e = |m: String| Err(format!("run {id} page {pno}: {m}"));
-        // Trailer (§1.2).
+        // Trailer.
         if le64(p, 0xFE8) != id {
             return e(format!("trailer object_id {}", le64(p, 0xFE8)));
         }
@@ -387,7 +387,7 @@ fn check_pages(run: &FrozenRun, entries: &[RunEntry]) -> Result<(), String> {
                 le16(p, 0xFF6)
             ));
         }
-        // Header (§1.3).
+        // Header.
         if p[0x00] != 0x02 || p[0x01] != 0 || p[0x09] != 0 {
             return e(format!(
                 "layout {:#x} kind {} ilevel {}",
@@ -529,17 +529,17 @@ fn check_pages(run: &FrozenRun, entries: &[RunEntry]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 1: the differential run
+// The differential run
 
 /// Whether [`run_differential`] also inspects each frozen run's order and
-/// pages, or only compares `get` and `iter` with the model and M0.
+/// pages, or only compares `get` and `iter` with the model and the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunChecks {
     On,
     Off,
 }
 
-/// One seeded sequence against the model and M0. `Err` names the first
+/// One seeded sequence against the model and the engine. `Err` names the first
 /// disagreement; the caller adds the seed.
 fn run_differential(
     seed: u64,
@@ -724,7 +724,7 @@ fn a1_differential_simd_sort_matches_model_and_m0_at_every_level() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: byte identity
+// Byte identity
 
 fn every_sort() -> Vec<SealSort> {
     std::iter::once(SealSort::Scalar)
@@ -890,14 +890,14 @@ fn a2_every_sort_agrees_on_tie_heavy_buffers() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 3: canary
+// Canary
 
-/// The prefix-only sort must be caught by the acceptance 1 check on key
-/// shape 3, for every seed and at the scalar and best SIMD levels: with the
-/// run checks, and also by `get` and `iter` against the model alone, so the
-/// canary is not caught only by this file's inspection of run order. If
-/// the canary passes, either shape 3 never ties on the prefix the
-/// implementation uses, or the differential check is blind to run order.
+/// The prefix-only sort must be caught by the differential check on key shape
+/// 3, for every seed and at the scalar and best SIMD levels: with the run
+/// checks, and also by `get` and `iter` against the model alone, so the canary
+/// is not caught only by this file's inspection of run order. If the canary
+/// passes, either shape 3 never ties on the prefix the implementation uses, or
+/// the differential check is blind to run order.
 #[test]
 fn a3_canary_prefix_only_sort_fails_the_differential_check_on_shape_3() {
     let ops = ops_per_seed();

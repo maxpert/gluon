@@ -24,9 +24,9 @@ use crate::workload::{Distribution, Workload, WorkloadSpec};
 /// One run, as written to the JSON-lines output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
-    /// Engine measured: `gluon-m0` for this slice.
+    /// Engine measured: `gluon-m0` is Gluon.
     pub engine: String,
-    /// `buffered`: M0 reads through the OS page cache.
+    /// `buffered`: Gluon reads through the OS page cache.
     pub io_mode: String,
     /// [`Workload`]'s name.
     pub workload: String,
@@ -44,7 +44,7 @@ pub struct RunRecord {
     pub distribution: String,
     /// θ for `zipf`, `None` for `uniform`.
     pub zipf_theta: Option<f64>,
-    /// Client threads (1 in M0).
+    /// Client threads.
     pub threads: u64,
     /// Data directory (empty when not on a real file system).
     pub dir: String,

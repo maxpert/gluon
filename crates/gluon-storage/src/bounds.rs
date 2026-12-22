@@ -1,5 +1,4 @@
-//! Table bounds with inclusive, exclusive or unbounded ends (slice 049c,
-//! design 05 §3.4).
+//! Table bounds with inclusive, exclusive or unbounded ends.
 //!
 //! Every comparison of a table's bounds goes through this module, so the
 //! exclusive and unbounded cases are written once: recovery's
@@ -8,7 +7,7 @@
 //! (`overlapping`, `key_range`, the round-robin pointer).
 //!
 //! A table's key set is `[smallest, end)`, where the end is one of:
-//! - `Inclusive`: every key `<= largest` (tag 7, every table today);
+//! - `Inclusive`: every key `<= largest` (tag 7);
 //! - `Exclusive`: every key `< largest` (a range tombstone `[a, m)`);
 //! - `Unbounded`: no upper end; `largest` is empty.
 //!
@@ -69,9 +68,8 @@ impl QueryEnd<'_> {
 
 impl<'a> TableBounds<'a> {
     /// The bounds of a manifest record: tag 7 (`rd` is `None`) is
-    /// `Inclusive`; tag 8's `bound_flags` (slice 049a, design 05 §2.4) is
-    /// 0 `Inclusive`, 1 `Exclusive`, 2 `Unbounded` (the manifest refuses
-    /// any other value).
+    /// `Inclusive`; tag 8's `bound_flags` is 0 `Inclusive`, 1 `Exclusive`, 2
+    /// `Unbounded` (the manifest refuses any other value).
     #[inline]
     pub(crate) fn of(meta: &'a TableMeta) -> TableBounds<'a> {
         let end = match meta.rd.map(|r| r.bound_flags) {
@@ -126,8 +124,8 @@ impl<'a> TableBounds<'a> {
     /// Every key of the table is < k. Inclusive: largest < k; Exclusive: largest <= k; Unbounded: never.
     ///
     /// Written as its own match, not `!below_end(k)`: the inclusive arm is
-    /// then the pre-049c `largest < k` (one `memcmp(largest, k)` whose sign
-    /// is the answer), which the get path's level search runs per probe.
+    /// then a plain `largest < k` (one `memcmp(largest, k)` whose sign is the
+    /// answer), which the get path's level search runs per probe.
     #[inline(always)]
     pub(crate) fn ends_before(&self, k: &[u8]) -> bool {
         match self.kind() {

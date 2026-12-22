@@ -1,8 +1,8 @@
-//! Spike P4: the SIMD read path over `GB2` key pages (`groups::fast`) and
-//! its file source (`groups::frames`), tested differentially.
+//! The SIMD read path over `GB2` key pages (`groups::fast`) and its file
+//! source (`groups::frames`), tested differentially.
 //!
 //! - Gets, at the detected SIMD level and at scalar, from memory and from a
-//!   file through a small page cache, against P3's scalar `Reader::get` on
+//!   file through a small page cache, against the scalar `Reader::get` on
 //!   every table, for hits at every version's seq, misses and edge keys.
 //! - Scans (selective and whole-group fetch, SIMD masks and the
 //!   entry-by-entry oracle, with and without a filter) against the
@@ -10,7 +10,7 @@
 //! - Corrupt key pages give `Ok` or `Corruption`, never a panic.
 //!
 //! `GLUON_P3_SEEDS` / `GLUON_P3_SEED` widen or replay the seeds (shared
-//! with the P3 tests).
+//! with the `groups_*` tests).
 
 mod groups_util;
 
@@ -439,7 +439,7 @@ fn file_source_verifies_pages() {
     }
 }
 
-// ───────────────────────────── P4b ─────────────────────────────
+// ───────────────────────────── decoded views ─────────────────────────────
 //
 // The decoded-view source (`ViewSrc`: headers decoded once, the value
 // prefetched on a tag match), lent scan values (`scan_lent`), per-frame
@@ -676,13 +676,12 @@ fn coalesce_counts_reads_and_pages() {
     assert_eq!(coalesce(alt, 1), (1, 63));
 }
 
-/// Design 04 §3.4's whole-run rule on 4,500 B values (runs of up to 64
-/// pages), 20% of entries qualifying, evenly scattered (P4 cell D):
-/// qualifying values are about 5.5 pages apart and span 2 pages each. At
-/// `g` = 1 nothing coalesces and `p + g × k` is about 0.56 `r`, so the
-/// rule keeps the fetch selective; at `g` = 4 the gaps coalesce into one
-/// slice per run and the rule reads the run whole where the slice misses
-/// at most 4 of its pages. An unfiltered scan
+/// The whole-run rule on 4,500 B values (runs of up to 64 pages), 20% of
+/// entries qualifying, evenly scattered (`p4`'s cell D): qualifying values are
+/// about 5.5 pages apart and span 2 pages each. At `g` = 1 nothing coalesces
+/// and `p + g × k` is about 0.56 `r`, so the rule keeps the fetch selective;
+/// at `g` = 4 the gaps coalesce into one slice per run and the rule reads the
+/// run whole where the slice misses at most 4 of its pages. An unfiltered scan
 /// over whole groups fires at any gap. Results match the model each time.
 #[test]
 fn whole_run_rule_fires_by_the_inequality() {

@@ -32,11 +32,11 @@
 //
 // | Share | Limit | Live bytes | Bounded by |
 // |---|---|---|---|
-// | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (slice 016's estimate), from its first insert until its flush installs (slice 048a: the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; slice MEM-2: the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
+// | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (an estimate), from its first insert until its flush installs (the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
 // | block cache | `block_cache_bytes` | the cache's own charge | the cache |
 // | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
-// | decoder pool (slice CC, C7) | `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), taken from the metadata share's remainder (review round 3, m5) | the same, from the open: the pool is created whole at every open, codec or not | the pool never grows |
-// | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; slice 048a: reader-held bytes | not yet (slice 029): `over` reports an overrun |
+// | decoder pool | `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), taken from the metadata share's remainder (m5) | the same, from the open: the pool is created whole at every open, codec or not | the pool never grows |
+// | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; reader-held bytes | not yet: `over` reports an overrun |
 //
 // # The ledger
 //
@@ -46,11 +46,11 @@
 // its buffers grow. The counters are atomics, so `memory_usage` takes no
 // engine lock.
 //
-// # Reader-held bytes (slice 048a)
+// # Reader-held bytes
 //
 // What a reader holds across calls is charged to the metadata share
-// (ruling 2: through the table cache's make-room path, as `MetaCharge`
-// grows, so the cache evicts rather than let the share pass its limit):
+// (through the table cache's make-room path, as `MetaCharge` grows, so the
+// cache evicts rather than let the share pass its limit):
 //
 // - **retired memtables:** a flushed memtable leaves the memtables share
 //   when the flush installs the version that drops it
@@ -140,9 +140,9 @@ pub struct MemoryUsage {
 // ---------------------------------------------------------------------------
 // The background reserve
 
-/// The measured worst-case entry: a 16-byte key and a 16-byte value
-/// (slice 028). Smaller entries put more keys into
-/// a table of the same size; see [`background_reserve`].
+/// The measured worst-case entry: a 16-byte key and a 16-byte value. Smaller
+/// entries put more keys into a table of the same size; see
+/// [`background_reserve`].
 const TINY_KEY: u64 = 16;
 const TINY_VALUE: u64 = 16;
 
@@ -164,11 +164,10 @@ const WRITE_BUFFER: u64 = MIB;
 /// the merge's current entry, and the manifest edit and the version copy an
 /// install makes.
 ///
-/// Slice MEM-2: the cursor holds at most 64 entries, none of whose values
-/// is over 64 KiB, and stops once it has copied 256 KiB, so under 321 KiB.
-/// Its value buffer may have grown to 512 KiB: it is freed before the
-/// builder's `finish`, whose copy buffer for large values (at most 1 MiB)
-/// takes its place.
+/// The cursor holds at most 64 entries, none of whose values is over 64 KiB,
+/// and stops once it has copied 256 KiB, so under 321 KiB. Its value buffer
+/// may have grown to 512 KiB: it is freed before the builder's `finish`, whose
+/// copy buffer for large values (at most 1 MiB) takes its place.
 const JOB_FIXED: u64 = 512 << 10;
 
 /// Bytes one data block costs a job: the block builder's key and value
@@ -202,9 +201,9 @@ fn flush_base(o: &Options) -> u64 {
         .saturating_add(ilv_held(o))
 }
 
-/// Slice CE (C9a, design 06 §4.7): what one job that builds a table adds
-/// with compression on ([`CompressionOptions::is_on`]); 0 with it off. A
-/// function of the options alone:
+/// What one job that builds a table adds with compression on
+/// ([`CompressionOptions::is_on`]); 0 with it off. A function of the options
+/// alone:
 ///
 /// ```text
 /// encode term = (threads + 1) × ENCODER_CONTEXT_BYTES   the workers' and the job's own context
@@ -218,8 +217,8 @@ fn flush_base(o: &Options) -> u64 {
 ///
 /// The flush and the compaction terms each hold it once (each job has one
 /// output open). A compaction decodes its packed inputs through the
-/// store's decoder pool (slice CC), which is charged at every open, so it
-/// adds nothing here (slice CE ruling 5).
+/// store's decoder pool, which is charged at every open, so it adds nothing
+/// here.
 ///
 /// [`CompressionOptions::is_on`]: crate::compress::CompressionOptions::is_on
 fn encode_term(o: &Options, dict: bool) -> u64 {
@@ -242,9 +241,9 @@ fn encode_term(o: &Options, dict: bool) -> u64 {
     t
 }
 
-/// Slice RPR-2 (design 06 §4.7): the encode term of a repair in `mode`: the
-/// merge encodes on its own thread, so without the workers' contexts and
-/// window. 0 when its outputs (bottommost tables) are not encoded.
+/// The encode term of a repair in `mode`: the merge encodes on its own thread,
+/// so without the workers' contexts and window. 0 when its outputs (bottommost
+/// tables) are not encoded.
 pub(crate) fn repair_encode_term(o: &Options, mode: crate::compress::WriteMode) -> u64 {
     if o.compression.codec_for(true) == crate::compress::Codec::None {
         return 0;
@@ -254,12 +253,11 @@ pub(crate) fn repair_encode_term(o: &Options, mode: crate::compress::WriteMode) 
     encode_term(&o, mode == crate::compress::WriteMode::Dictionaries)
 }
 
-/// IL3 (design 06 §I.4.3): the pages an ILV table builder holds back, as
-/// conservative slack: `(130 + max_back) × 4,096` bytes under
-/// `ValueLayout::Interleaved { max_back }`, 0 under `Runs`. One term per
-/// job: a flush writes one table, a compaction has one output open at a
-/// time. (The builder's buffer is exactly `97 + max_back` pages; the term
-/// is revision 7's first bound, 33 pages over it.)
+/// The pages an ILV table builder holds back, as conservative slack: `(130 +
+/// max_back) × 4,096` bytes under `ValueLayout::Interleaved { max_back }`, 0
+/// under `Runs`. One term per job: a flush writes one table, a compaction has
+/// one output open at a time. (The builder's buffer is exactly `97 + max_back`
+/// pages; the term is revision 7's first bound, 33 pages over it.)
 fn ilv_held(o: &Options) -> u64 {
     match o.value_layout {
         crate::page::ValueLayout::Runs => 0,
@@ -269,13 +267,12 @@ fn ilv_held(o: &Options) -> u64 {
     }
 }
 
-/// The largest derived `memtable_range_del_bytes` (slice 049d): the flush
-/// term's fixed part covers the range tombstone work of a list up to it.
+/// The largest derived `memtable_range_del_bytes`: the flush term's fixed part
+/// covers the range tombstone work of a list up to it.
 const RANGE_DEL_DERIVED_MAX: u64 = 256 << 10;
 
-/// Slice 049d, re-review ruling on the flush term: an upper bound on what
-/// a flush charges for its memtable's range tombstone list
-/// (`db::flush_range_dels`: `compaction::flush_list_bound` of the list's
+/// An upper bound on what a flush charges for its memtable's range tombstone
+/// list (`db::flush_range_dels`: `compaction::flush_list_bound` of the list's
 /// totals) when the list's leaves take at most `list_bytes` bytes
 /// (`MemFrags::bytes()`, which the memtable cap bounds).
 ///
@@ -332,16 +329,15 @@ fn compaction_base(o: &Options) -> u64 {
         .saturating_add(ilv_held(o))
 }
 
-/// The most distinct keys a compaction output holds (slice 028 review,
-/// F6): `table_bytes / 48 + 1`, what an output cut at `table_bytes` holds
-/// of the measured worst case (16-byte keys and values, 48 bytes an entry
-/// by the cut's estimate), and at least one hash chunk (8192 keys). An
-/// output is cut at this many keys too, so that entries smaller than that
-/// keep the output's filter hashes within the reserve's hash term. The
-/// hashes are allocated a chunk at a time, so a cut below one chunk would
-/// free nothing. For entries of 48 estimated bytes or more the size cut
-/// comes first, and so does it for any output below 8192 keys: the cut
-/// points are unchanged for them.
+/// The most distinct keys a compaction output holds: `table_bytes / 48 + 1`,
+/// what an output cut at `table_bytes` holds of the measured worst case
+/// (16-byte keys and values, 48 bytes an entry by the cut's estimate), and at
+/// least one hash chunk (8192 keys). An output is cut at this many keys too,
+/// so that entries smaller than that keep the output's filter hashes within
+/// the reserve's hash term. The hashes are allocated a chunk at a time, so a
+/// cut below one chunk would free nothing. For entries of 48 estimated bytes
+/// or more the size cut comes first, and so does it for any output below 8192
+/// keys: the cut points are unchanged for them.
 pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
     (table_bytes / TINY_OUTPUT_ENTRY)
         .saturating_add(1)
@@ -414,10 +410,9 @@ pub fn reserve_terms(o: &Options) -> (u64, u64) {
     (flush_reserve(o), compaction_reserve(o))
 }
 
-/// Slice CE (C9a, design 06 §4.7 "The minimum-budget fallback", step 2):
 /// [`reserve_terms`] without the dictionary terms (the prefix buffer, the
-/// `EncoderDict`, the trainer): the terms of a store opened in
-/// no-dictionary mode. Equal to [`reserve_terms`] with compression off.
+/// `EncoderDict`, the trainer): the terms of a store opened in no-dictionary
+/// mode. Equal to [`reserve_terms`] with compression off.
 #[doc(hidden)]
 pub fn reserve_terms_no_dictionary(o: &Options) -> (u64, u64) {
     (
@@ -426,8 +421,8 @@ pub fn reserve_terms_no_dictionary(o: &Options) -> (u64, u64) {
     )
 }
 
-/// Slice CE (C9a, design 06 §4.7): the reserve terms of a store opened in
-/// `mode` (the no-dictionary terms in [`WriteMode::NoDictionary`]).
+/// The reserve terms of a store opened in `mode` (the no-dictionary terms in
+/// [`WriteMode::NoDictionary`]).
 ///
 /// [`WriteMode::NoDictionary`]: crate::compress::WriteMode::NoDictionary
 pub(crate) fn reserve_terms_in(o: &Options, mode: crate::compress::WriteMode) -> (u64, u64) {
@@ -437,12 +432,10 @@ pub(crate) fn reserve_terms_in(o: &Options, mode: crate::compress::WriteMode) ->
     }
 }
 
-/// Slice CE (C9a, design 06 §4.7 "The minimum-budget fallback is
-/// deterministic"): the write mode a store opens in, from the options
-/// alone: `Off` with compression off; `Dictionaries` when the budget holds
-/// the full reserve; `NoDictionary` when it holds the reserve without the
-/// dictionary terms only. ([`Limits::of`] refuses a budget that holds
-/// neither.)
+/// The write mode a store opens in, from the options alone: `Off` with
+/// compression off; `Dictionaries` when the budget holds the full reserve;
+/// `NoDictionary` when it holds the reserve without the dictionary terms only.
+/// ([`Limits::of`] refuses a budget that holds neither.)
 pub(crate) fn write_mode(o: &Options) -> crate::compress::WriteMode {
     use crate::compress::WriteMode;
     if !o.compression.is_on() {
@@ -486,11 +479,10 @@ impl Limits {
     /// over the budget (or over `u64`). The refusal names every share and
     /// its size in bytes.
     ///
-    /// Slice CE (C9a, design 06 §4.7): with compression on, a budget that
-    /// does not hold the full reserve but holds the reserve without the
-    /// dictionary terms opens in no-dictionary mode, its background share
-    /// those terms' sum ([`write_mode`]); one that holds neither is
-    /// refused, naming the budget needed.
+    /// With compression on, a budget that does not hold the full reserve but
+    /// holds the reserve without the dictionary terms opens in no-dictionary
+    /// mode, its background share those terms' sum ([`write_mode`]); one that
+    /// holds neither is refused, naming the budget needed.
     pub(crate) fn of(o: &Options) -> Result<Limits> {
         let full = Limits::split(o, background_reserve(o));
         if full.is_ok() || !o.compression.is_on() || o.memory_budget < MIN_MEMORY_BUDGET {
@@ -530,8 +522,8 @@ impl Limits {
             )));
         }
         let block_cache = o.block_cache_bytes;
-        // Slice CC (C7, review round 3 m5): the decoder pool's fixed term
-        // is taken from what would be the metadata share.
+        // The decoder pool's fixed term is taken from what would be the
+        // metadata share.
         let pool = decoder_pool_bytes(o);
         let refuse = |memtables: Option<u64>| {
             let mem = match memtables {
@@ -561,9 +553,8 @@ impl Limits {
             Some(m) if m >= MIN_METADATA_BYTES => m,
             _ => return refuse(Some(memtables)),
         };
-        // Slice 050, decision 6 (test knob): cap the share at
-        // `min(remainder, value)`, possibly below the floor; the remainder
-        // left over stays unallocated.
+        // A test knob: cap the share at `min(remainder, value)`, possibly
+        // below the floor; the remainder left over stays unallocated.
         let metadata = match o.metadata_limit {
             Some(cap) => metadata.min(cap),
             None => metadata,
@@ -600,10 +591,9 @@ pub(crate) struct Ledger {
     memtables: AtomicU64,
     metadata: AtomicU64,
     background: AtomicU64,
-    /// The most the background share held at once (slice 031).
+    /// The most the background share held at once.
     background_peak: AtomicU64,
-    /// Slice 048a: retired memtables readers still hold, also counted in
-    /// `metadata`.
+    /// Retired memtables readers still hold, also counted in `metadata`.
     reader_memtables: AtomicU64,
     room: Mutex<()>,
     freed: Condvar,
@@ -651,12 +641,11 @@ impl Ledger {
         live > 0 && live.saturating_add(bytes) > self.limits.memtables
     }
 
-    /// The most the memtables may hold when they borrow (slice 028): their
-    /// share plus the metadata share's unused bytes, `memtables + (metadata
-    /// limit - metadata live)`. Never the block cache's or the background
-    /// reserve's, so every live byte stays within the budget. A replay
-    /// ([`Ledger::replay_over`]) and a single batch (refused at write time
-    /// above this, review round 2, L3) borrow it.
+    /// The most the memtables may hold when they borrow: their share plus the
+    /// metadata share's unused bytes, `memtables + (metadata limit - metadata
+    /// live)`. Never the block cache's or the background reserve's, so every
+    /// live byte stays within the budget. A replay ([`Ledger::replay_over`])
+    /// and a single batch (refused at write time above this) borrow it.
     pub(crate) fn memtables_headroom(&self) -> u64 {
         let unused = self
             .limits
@@ -665,9 +654,8 @@ impl Ledger {
         self.limits.memtables.saturating_add(unused)
     }
 
-    /// Whether a WAL replay must flush (slice 028, DUR-7): the memtables,
-    /// with the raw segment the replay holds, are over
-    /// [`Ledger::memtables_headroom`].
+    /// Whether a WAL replay must flush: the memtables, with the raw segment
+    /// the replay holds, are over [`Ledger::memtables_headroom`].
     ///
     /// A replay may borrow the metadata share's slack: the store has only
     /// opened its tables, whose metadata is charged already. The memtables
@@ -688,16 +676,16 @@ impl Ledger {
         self.memtables.fetch_add(bytes, Ordering::AcqRel);
     }
 
-    /// A memtable's drop, or its retirement (slice 048a): releases its
-    /// charge and wakes waiting writers.
+    /// A memtable's drop, or its retirement: releases its charge and wakes
+    /// waiting writers.
     pub(crate) fn release_memtable(&self, bytes: u64) {
         self.memtables.fetch_sub(bytes, Ordering::AcqRel);
         self.wake();
     }
 
-    /// Slice MEM-2: releases a memtables charge taken and released under
-    /// the writer mutex (the WAL record buffer's). A waiting writer holds
-    /// that mutex, so there is none to wake.
+    /// Releases a memtables charge taken and released under the writer mutex
+    /// (the WAL record buffer's). A waiting writer holds that mutex, so there
+    /// is none to wake.
     pub(crate) fn release_unwaited(&self, bytes: u64) {
         self.memtables.fetch_sub(bytes, Ordering::AcqRel);
     }
@@ -731,7 +719,7 @@ impl Ledger {
     }
 
     /// The most the background share has held at once since this ledger
-    /// was made (slice 031: an open's `RecoveryReport::background_peak`).
+    /// was made (an open's `RecoveryReport::background_peak`).
     pub(crate) fn background_peak(&self) -> u64 {
         self.background_peak.load(Ordering::Relaxed)
     }
@@ -751,16 +739,15 @@ impl Ledger {
 
     /// Adds `bytes` to `kind` only if `kind`'s live bytes, less the bytes
     /// `pending` counts as freed, stay within `limit` after it: one
-    /// compare-and-swap loop, no lock (slice 048a, review P2:
-    /// [`Charge::try_grow`]). Returns whether it added. The count stays
-    /// exact either way.
+    /// compare-and-swap loop, no lock ([`Charge::try_grow`]). Returns whether
+    /// it added. The count stays exact either way.
     fn add_within(&self, kind: Kind, bytes: u64, limit: u64, pending: &AtomicU64) -> bool {
         let c = self.counter(kind);
         loop {
             // The live count first, then `pending` (as `make_room` reads
             // them): a charge's drop lowers `pending` before its live
             // bytes, so bytes freed in between count as live, never as
-            // freed twice (review P2 (b)).
+            // freed twice.
             let cur = c.load(Ordering::SeqCst);
             seam();
             let less = pending.load(Ordering::SeqCst);
@@ -785,15 +772,14 @@ impl Ledger {
         }
     }
 
-    /// Slice 048a: the retired memtables readers still hold, part of the
-    /// metadata share's live bytes.
+    /// The retired memtables readers still hold, part of the metadata share's
+    /// live bytes.
     pub(crate) fn reader_memtables(&self) -> u64 {
         self.reader_memtables.load(Ordering::Acquire)
     }
 
-    /// Slice 048a (P4): whether a new long-lived reader must be refused:
-    /// the retired memtables readers hold are at or above the memtables
-    /// share's limit.
+    /// Whether a new long-lived reader must be refused: the retired memtables
+    /// readers hold are at or above the memtables share's limit.
     pub(crate) fn readers_at_cap(&self) -> bool {
         self.reader_memtables() >= self.limits.memtables
     }
@@ -844,10 +830,9 @@ impl Charge {
 
     /// Grows the charge to `bytes` only if its share's live bytes, less
     /// the bytes `pending` counts as freed, stay within `limit` after the
-    /// growth (slice 048a, review P2: `MetaCharge`'s growth without the
-    /// cache lock when the share has room). Returns whether it grew; if
-    /// not, nothing changed. A charge at or above `bytes` is set as
-    /// [`Charge::set`] would.
+    /// growth (`MetaCharge`'s growth without the cache lock when the share has
+    /// room). Returns whether it grew; if not, nothing changed. A charge at or
+    /// above `bytes` is set as [`Charge::set`] would.
     pub(crate) fn try_grow(&mut self, bytes: u64, limit: u64, pending: &AtomicU64) -> bool {
         if bytes <= self.bytes {
             self.set(bytes);
@@ -869,9 +854,8 @@ impl Charge {
     /// nothing is left to evict (`TableCache::make_room`). The growth is
     /// then added with [`Charge::try_grow`]'s check, so the share is never
     /// over its limit, not even for a moment, while something could be
-    /// evicted (slice 048a, merge-gate ruling). If a lock-free growth
-    /// elsewhere took the room first, the check fails and room is made
-    /// again (review P2 (a)). Only with nothing left to evict is the
+    /// evicted. If a lock-free growth elsewhere took the room first, the check
+    /// fails and room is made again. Only with nothing left to evict is the
     /// growth charged regardless (tables held or pinned past the share).
     pub(crate) fn grow_locked(
         &mut self,
@@ -895,9 +879,9 @@ impl Charge {
 }
 
 /// A point where a unit test runs a step of another thread by hand
-/// (slice 048a, review P2: the racy interleavings of the lock-free
-/// growth). Nothing outside unit tests. Slice 050 (048a merge): the table
-/// cache's fit checks reach it too, between a decision and its charge.
+/// (the racy interleavings of the lock-free growth). Nothing outside unit
+/// tests. The table cache's fit checks reach it too, between a decision and
+/// its charge.
 #[inline(always)]
 pub(crate) fn seam() {
     #[cfg(test)]
@@ -905,16 +889,15 @@ pub(crate) fn seam() {
 }
 
 /// Runs `f` at the next [`seam`] this thread reaches, once (unit tests
-/// only; slice 050: the table cache's race tests).
+/// only; the table cache's race tests).
 #[cfg(test)]
 pub(crate) fn at_seam(f: impl FnOnce() + 'static) {
     tests::at_seam(f);
 }
 
 /// The most the metadata share's live bytes reached at an addition on this
-/// thread since the last call, which resets it (unit tests only; slice
-/// 050, review T1: a sampler of every moment the share grows, so no window
-/// inside a demotion goes unseen).
+/// thread since the last call, which resets it (unit tests only; a sampler of
+/// every moment the share grows, so no window inside a demotion goes unseen).
 #[cfg(test)]
 pub(crate) fn take_metadata_peak() -> u64 {
     tests::take_metadata_peak()
@@ -925,8 +908,7 @@ impl Drop for Charge {
         // Release: a reader whose load sees this decrement also sees every
         // write before it, such as `MetaCharge::drop` lowering the table
         // cache's pending count, so the freed bytes are never counted
-        // twice (`Ledger::add_within`, `TableCache::make_room`; slice
-        // 048a, P2 re-review).
+        // twice (`Ledger::add_within`, `TableCache::make_room`).
         self.ledger
             .counter(self.kind)
             .fetch_sub(self.bytes, Ordering::Release);
@@ -934,7 +916,7 @@ impl Drop for Charge {
 }
 
 // ---------------------------------------------------------------------------
-// Reader-held charges (slice 048a)
+// Reader-held charges
 
 /// A retired memtable's charge (see "Reader-held bytes" in the module
 /// docs): a metadata charge whose growth makes room in the table cache
@@ -1029,9 +1011,9 @@ mod tests {
         }))
     }
 
-    /// Slice 048a (review P2): `try_grow` adds growth that fits the limit
-    /// (less the bytes counted as pending) with no lock, refuses growth
-    /// that does not and then changes nothing, and keeps the count exact.
+    /// `try_grow` adds growth that fits the limit (less the bytes counted as
+    /// pending) with no lock, refuses growth that does not and then changes
+    /// nothing, and keeps the count exact.
     #[test]
     fn try_grow_fits_or_changes_nothing() {
         let l = ledger();
@@ -1054,12 +1036,12 @@ mod tests {
         assert_eq!(l.live().2, 0);
     }
 
-    /// Review P2 (b): a held charge counted as pending (300 B of the 1,000
-    /// B live) is dropped while a lock-free growth reads the counts: its
-    /// drop lowers `pending`, then the live count (`MetaCharge`'s drop
-    /// order). If the growth read `pending` before the live count, it saw
-    /// the freed bytes twice (in the stale `pending` and gone from live)
-    /// and let 301 B in where only 300 fit.
+    /// A held charge counted as pending (300 B of the 1,000 B live) is dropped
+    /// while a lock-free growth reads the counts: its drop lowers `pending`,
+    /// then the live count (`MetaCharge`'s drop order). If the growth read
+    /// `pending` before the live count, it saw the freed bytes twice (in the
+    /// stale `pending` and gone from live) and let 301 B in where only 300
+    /// fit.
     #[test]
     fn try_grow_never_counts_freed_bytes_twice() {
         let l = ledger();
@@ -1081,12 +1063,12 @@ mod tests {
         assert_eq!(l.live().2, 700);
     }
 
-    /// Review P2 (a): a growth that needs eviction makes room under the
-    /// cache lock while another thread's lock-free growth runs. If room
-    /// were made first and the charge set after, the other growth could
-    /// take that room, and the charge would then push the share past its
-    /// limit while evictable bytes remain (`table_cache`: "`metadata.live`
-    /// never passes the limit while something could be evicted").
+    /// A growth that needs eviction makes room under the cache lock while
+    /// another thread's lock-free growth runs. If room were made first and the
+    /// charge set after, the other growth could take that room, and the charge
+    /// would then push the share past its limit while evictable bytes remain
+    /// (`table_cache`: "`metadata.live` never passes the limit while something
+    /// could be evicted").
     #[test]
     fn grow_locked_keeps_the_share_within_its_limit() {
         let l = ledger();
@@ -1131,11 +1113,9 @@ mod tests {
         drop(other);
     }
 
-    /// Merge gate of slice 048a (`table_cache_metadata::
-    /// metadata_within_share_threads`): no one may observe the share over
-    /// its limit while evictable tables remain, not even inside
-    /// `grow_locked`. Charging first and evicting after opened such a
-    /// window; a sampler at the seam sees it.
+    /// No one may observe the share over its limit while evictable tables
+    /// remain, not even inside `grow_locked`. Charging first and evicting
+    /// after would open such a window; a sampler at the seam sees it.
     #[test]
     fn grow_locked_never_shows_the_share_over_its_limit() {
         let l = ledger();

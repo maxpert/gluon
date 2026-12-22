@@ -1,6 +1,6 @@
-//! Index pages (design 03 §1.3 and §1.6, 04 §1.6): a resealed hostile page through
-//! `parse_index_page`, the tree descent, and (for a page that is a whole one-level index) the
-//! fence of an open table.
+//! Index pages (FORMAT.md §5.7): a resealed hostile page through
+//! `parse_index_page`, the tree descent, and (for a page that is a whole
+//! one-level index) the fence of an open table.
 //!
 //! Input: `[flags, index_levels, page_no (u16), index_first (u16), group_pages (u32),
 //! page bytes 0..0xFE8..]` (missing bytes are zero). The reseal always rewrites the trailer.
@@ -8,9 +8,9 @@
 //! The index region ends at the page, so the page can be the root.
 //!
 //! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`
-//! (or, slice FMT-A, `UnsupportedVersion`); the
-//! children's bounds hold exactly; every level agrees on the verdict and on every answer, and
-//! the lookups agree with a naive scan of the entries.
+//! (or `UnsupportedVersion`); the children's bounds hold exactly; every level
+//! agrees on the verdict and on every answer, and the lookups agree with a
+//! naive scan of the entries.
 #![no_main]
 
 use std::path::Path;

@@ -1,5 +1,4 @@
-//! Slice 027, acceptance 1: the differential round trip (design 04 §1.9,
-//! "Differential").
+//! The differential round trip ("Differential").
 //!
 //! Every key and version goes through `GroupBuilder` and comes back through
 //! `Reader` (`scan`, `group`, `get`) equal to a `BTreeMap` model, across:
@@ -7,11 +6,11 @@
 //! - `C` in {0, 512, 1,024, 2,048} and `O` in {0, 64, 256, `C`};
 //! - value lengths from 0 B to 64 KiB, weighted to the class and page
 //!   boundaries, plus large values over 64 KiB;
-//! - the three key shapes of design 03 (P1's numbering);
+//! - the three key shapes;
 //! - multi-version keys, tombstones, and 300 versions of one key;
-//! - §1.9's edge list: lengths 0, 1, `C`, `C + 1`, 2,048, 2,049, 4,095,
-//!   4,096, 4,097, 65,536 and 65,537, with `C` in {0, 1, 1,024, 2,048} and
-//!   `O` in {0, `C`}, over design 03 §1.8's edge keys.
+//! - edge lengths 0, 1, `C`, `C + 1`, 2,048, 2,049, 4,095, 4,096, 4,097,
+//!   65,536 and 65,537, with `C` in {0, 1, 1,024, 2,048} and `O` in {0, `C`},
+//!   over edge keys.
 //!
 //! Seeds: `GLUON_P3_SEEDS` (default 2) or `GLUON_P3_SEED` to replay one.
 //! Every failure names its seed, or says the data set is fixed.
@@ -41,7 +40,7 @@ fn check_roundtrip(model: &Model, c: usize, o: usize, t: &GroupTable, ctx: &str,
 
     let r = Reader::open(&t.pages, t.meta).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
 
-    // Scan: every entry, in internal order, with the class §1.1 gives it.
+    // Scan: every entry, in internal order, with its class.
     let got = r.scan().unwrap_or_else(|e| panic!("{ctx}: scan: {e}"));
     assert_eq!(
         got.len(),
@@ -167,7 +166,7 @@ fn differential_every_cutoff_shape_and_value_size() {
     }
 }
 
-/// Design 03 §1.8's edge keys with §1.9's edge lengths.
+/// Edge keys with edge lengths.
 fn edge_model(c: usize) -> Model {
     let lens = [
         0usize,
@@ -242,7 +241,7 @@ fn differential_edge_keys_and_lengths() {
 #[test]
 fn differential_every_edge_length_new_and_old_version() {
     // One key per (length, position): the length as the newest version and
-    // as an older one, so both columns of §1.1 are exercised for each.
+    // as an older one, so both limits are exercised for each.
     for c in [0usize, 1, 1024, 2048] {
         for o in [0usize, c] {
             let lens = [

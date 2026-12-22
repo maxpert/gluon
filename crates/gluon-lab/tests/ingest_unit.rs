@@ -1,5 +1,4 @@
-//! Spike P2: the rules behind acceptance 1, one at a time, and flush
-//! (Build 1 to 4).
+//! The rules of the ingest path, one at a time, and flush.
 //!
 //! - Reads during ingest: the active buffer first, then frozen runs newest
 //!   to oldest; a tombstone hides older values; an empty value is a value.
@@ -7,8 +6,8 @@
 //!   `Ingest` seals instead, and no run holds more than the capacity.
 //! - Limits: 1,024-byte keys and 2,048-byte values are accepted, one byte
 //!   more is refused and changes nothing.
-//! - Pages: page breaks that design 03 §1.3 fixes (256 entries per page,
-//!   an entry that does not fit in 4,072 bytes starts a new page).
+//! - Pages: page breaks (256 entries per page, an entry that does not fit in
+//!   4,072 bytes starts a new page).
 //! - Flush: the file holds exactly the run's bytes, written with one append
 //!   and one sync through `Fs`; `Fs` errors are returned, not panics.
 
@@ -355,7 +354,7 @@ fn largest_record_fits_the_smallest_supported_capacity() {
 }
 
 // ---------------------------------------------------------------------------
-// Page breaks (design 03 §1.3 builder rules)
+// Page breaks
 
 fn page_ns(bytes: &[u8]) -> Vec<u16> {
     assert_eq!(bytes.len() % PAGE_SIZE, 0);

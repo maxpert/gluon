@@ -1,8 +1,8 @@
-//! Shared support for slice 035's kernel tests (`tests/g2_*.rs`): the
-//! levels, a seeded generator, an independent oracle per kernel written
-//! from its documented semantics (`gluon_simd::page`), a synthesiser of
-//! key-page column regions for K4, and the named test bodies that
-//! `g2_kernels.rs` runs and `g2_canary.rs` plants bugs under.
+//! Shared support for the page kernel tests (`tests/g2_*.rs`): the levels, a
+//! seeded generator, an independent oracle per kernel written from its
+//! documented semantics (`gluon_simd::page`), a synthesiser of key-page column
+//! regions for K4, and the named test bodies that `g2_kernels.rs` runs and
+//! `g2_canary.rs` plants bugs under.
 //!
 //! Every kernel is checked at every level this CPU supports
 //! (`SimdLevel::available()`) against both its scalar reference
@@ -125,8 +125,8 @@ impl Aligned {
 
 // ───────────────────────────── oracles ─────────────────────────────
 
-/// The stored head of up to 4 key bytes (design 01 §6.1): zero padded,
-/// big-endian, top bit flipped, stored little-endian.
+/// The stored head of up to 4 key bytes: zero padded, big-endian, top bit
+/// flipped, stored little-endian.
 pub fn o_head(bytes: &[u8]) -> [u8; 4] {
     let mut b = [0u8; 4];
     let n = bytes.len().min(4);
@@ -190,8 +190,7 @@ pub fn o_seq_column(seqs: &[u64], base: u64, width: usize) -> Vec<u8> {
     out
 }
 
-/// K15 for a valid `rend` column, one entry at a time (design 04 §3.4's
-/// scalar oracle).
+/// K15 for a valid `rend` column, one entry at a time.
 pub fn o_wanted_pages(select: &[u64; 4], rend: &[u32]) -> u64 {
     let mut want = 0u64;
     let mut prev = 0u32;
@@ -212,7 +211,7 @@ pub fn rend_bytes(rend: &[u32]) -> Vec<u8> {
     rend.iter().flat_map(|r| r.to_le_bytes()).collect()
 }
 
-// Column positions of a GB2 key page (design 04 §1.3).
+// Column positions of a GB2 key page.
 pub const HINTS: usize = 0x40;
 pub const GROUPS: usize = 0x80;
 pub const GROUP: usize = 128;
@@ -240,9 +239,9 @@ fn rd16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-/// K4, written from `gluon_simd::page::validate_groups`'s seven rules,
-/// with design 06 §3.1's rule 1 (slice CB, C3): kind codes 2
-/// (`PackedValue`) and 5 (`PackedRun`) are accepted beside 0, 1, 3 and 4.
+/// K4, written from `gluon_simd::page::validate_groups`'s seven rules: kind
+/// codes 2 (`PackedValue`) and 5 (`PackedRun`) are accepted beside 0, 1, 3
+/// and 4.
 pub fn o_validate_groups(b: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     let n = usize::from(p.n);
     let w = usize::from(p.seq_w);
@@ -267,7 +266,7 @@ pub fn o_validate_groups(b: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     for i in 0..n {
         let k = b[kinds_at(i)];
         let hc = usize::from((k >> 3) & 7);
-        // 1 (codes 2 and 5: slice CB, C3).
+        // 1 (codes 2 and 5).
         if !matches!(k & 7, 0..=5) || k & 0x40 != 0 || hc > 4 {
             return false;
         }
@@ -425,7 +424,7 @@ pub fn synth(rng: &mut Rng, n: usize, seq_w: usize) -> Synth {
     }
     for i in 0..n {
         let same = i >= 1 && d[i] < d[i - 1] && rng.chance(3, 4);
-        // Slice CB (C3): the packed kinds 2 and 5 too.
+        // The packed kinds 2 and 5 too.
         let code = rng.pick(&[0u8, 1, 2, 3, 4, 5]);
         b[kinds_at(i)] = code | (((4 - valids[i]) as u8) << 3) | if same { 0x80 } else { 0 };
         if seq_w > 0 {

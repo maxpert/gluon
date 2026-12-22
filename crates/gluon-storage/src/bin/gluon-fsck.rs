@@ -1,37 +1,35 @@
 //! `gluon-fsck <dir> [--json] [--memory-budget <bytes>] [--memtable-bytes
-//! <bytes>]` (slice 059, spec §2.2): opens the store with
-//! `Options::read_only`, runs `Db::verify` and prints the report. Exit codes:
-//! 0 clean, 1 problems, 2 the store cannot be opened (the open error is
-//! printed to stderr, and with `--json` as `{"error": ...}` on stdout).
+//! <bytes>]`: opens the store with `Options::read_only`, runs `Db::verify` and
+//! prints the report. Exit codes: 0 clean, 1 problems, 2 the store cannot be
+//! opened (the open error is printed to stderr, and with `--json` as
+//! `{"error": ...}` on stdout).
 //!
 //! `gluon-fsck <dir> --repair [--dry-run] [--rebuild-manifest] [--json]`
-//! (slice 059c, spec §2.8) calls `gluon_storage::repair::repair` on the
-//! closed store and prints its report (`RepairReport::to_json` with
-//! `--json`). Exit codes: 0 nothing was lost, 1 the repair succeeded with
-//! losses, 2 it failed (the error printed as above). `--memory-budget` and
-//! `--memtable-bytes` set the options the repair runs with. The others are
-//! the defaults, so the repaired tables are compressed, also those of a
-//! store written with compression off (slice RPR-2).
+//! calls `gluon_storage::repair::repair` on the closed store and prints its
+//! report (`RepairReport::to_json` with `--json`). Exit codes: 0 nothing was
+//! lost, 1 the repair succeeded with losses, 2 it failed (the error printed as
+//! above). `--memory-budget` and `--memtable-bytes` set the options the repair
+//! runs with. The others are the defaults, so the repaired tables are
+//! compressed, also those of a store written with compression off.
 //!
 //! A read-only open cannot flush, so it refuses a WAL tail whose replay
 //! needs more memory than the options give. `--memory-budget` and
 //! `--memtable-bytes` set `Options::memory_budget` and
-//! `Options::memtable_bytes` for the open (review 1, L1), and the open
-//! error of an over-budget replay names them.
+//! `Options::memtable_bytes` for the open, and the open error of an
+//! over-budget replay names them.
 //!
-//! The read-only open writes nothing (slice 032); neither does `verify`.
-//! The JSON is written by hand: no dependency.
+//! The read-only open writes nothing; neither does `verify`. The JSON is
+//! written by hand: no dependency.
 //!
-//! IL9 (design 06 §I.5.2): the text prints one line per table, `table
-//! <file> ilv|runs key_pages=N value_pages=N shared_pages=N
-//! padded_bytes=N map_pages=N`, and a problem line names the first failing
-//! rule of an ILV table (`[I5 key_page=0 page=2]`); the JSON gains
-//! `table_reports` (one object per table, those keys) and, per problem,
-//! `rule`, `key_page` and `page` (`null` when none). No new exit code.
-//! Slice CC (§I.5.2): a table line ends `packed_values=N` (the packed
-//! values verify decoded) and a rule's brackets name ` slot=N` when it has
-//! one (F14, a failed decode); the JSON gains `packed_values` per table
-//! report and `slot` per problem.
+//! The text prints one line per table, `table <file> ilv|runs key_pages=N
+//! value_pages=N shared_pages=N padded_bytes=N map_pages=N`, and a problem
+//! line names the first failing rule of an ILV table (`[I5 key_page=0
+//! page=2]`); the JSON gains `table_reports` (one object per table, those
+//! keys) and, per problem, `rule`, `key_page` and `page` (`null` when none).
+//! No new exit code. A table line ends `packed_values=N` (the packed values
+//! verify decoded) and a rule's brackets name ` slot=N` when it has one (F14,
+//! a failed decode); the JSON gains `packed_values` per table report and
+//! `slot` per problem.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -111,10 +109,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     // A check writes no table, so its budget holds no writer's reserve
-    // beyond the plain table's (slice FLIP1); a repair writes tables with
-    // the default layout and codec. Neither starts a worker thread: the
-    // check opens read-only, and `repair` opens no `Db` and encodes on this
-    // thread, so the default `Background::Threads` has no effect on it.
+    // beyond the plain table's; a repair writes tables with the default layout
+    // and codec. Neither starts a worker thread: the check opens read-only,
+    // and `repair` opens no `Db` and encodes on this thread, so the default
+    // `Background::Threads` has no effect on it.
     let mut opts = if do_repair {
         Options::default()
     } else {
@@ -349,7 +347,7 @@ fn kind_name(k: ProblemKind) -> &'static str {
     }
 }
 
-/// IL9: a rule's name (`I5`, `M1`, `P3`).
+/// A rule's name (`I5`, `M1`, `P3`).
 fn rule_name(r: Rule) -> &'static str {
     match r {
         Rule::I1 => "I1",
@@ -372,7 +370,6 @@ fn rule_name(r: Rule) -> &'static str {
         Rule::P3 => "P3",
         Rule::P4 => "P4",
         Rule::P5 => "P5",
-        // Slice CC (C6).
         Rule::F1 => "F1",
         Rule::F2 => "F2",
         Rule::F3 => "F3",
@@ -393,7 +390,7 @@ fn rule_name(r: Rule) -> &'static str {
     }
 }
 
-/// IL9: a problem's rule for the text, ` [I5 key_page=0 page=2 count=5]`.
+/// A problem's rule for the text, ` [I5 key_page=0 page=2 count=5]`.
 fn rule_text(f: &RuleFault) -> String {
     let mut s = format!(" [{}", rule_name(f.rule));
     for (k, v) in [
@@ -401,7 +398,7 @@ fn rule_text(f: &RuleFault) -> String {
         ("other_key_page", f.other_key_page),
         ("page", f.page),
         ("count", f.count),
-        // Slice CC (§I.5.2): F14's slot, a failed decode's slot.
+        // F14's slot, a failed decode's slot.
         ("slot", f.slot.map(u32::from)),
     ] {
         if let Some(v) = v {
@@ -533,7 +530,7 @@ fn to_json(dir: &std::path::Path, r: &VerifyReport) -> String {
         }
         s.push_str(",\"detail\":");
         push_str(&mut s, &p.detail);
-        // IL9: the rule, its key page and its page.
+        // The rule, its key page and its page.
         s.push_str(",\"rule\":");
         match &p.rule {
             Some(f) => push_str(&mut s, rule_name(f.rule)),
@@ -558,7 +555,7 @@ fn to_json(dir: &std::path::Path, r: &VerifyReport) -> String {
         }
         s.push('}');
     }
-    // IL9 (§I.5.1 item 7): each table's counts.
+    // Each table's counts.
     s.push_str("],\"table_reports\":[");
     for (i, t) in r.table_reports.iter().enumerate() {
         if i > 0 {

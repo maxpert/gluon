@@ -1,24 +1,23 @@
-//! Spike P2: active buffer, SIMD-assisted seal and flush.
+//! Active buffer, SIMD-assisted seal and flush.
 //!
-//! Design reference: design 03 §2 (active buffer, frozen runs, seal, flush).
-//! This is a spike: correct, as `tests/ingest_*.rs` show against a
-//! `BTreeMap` model and against M0, but not durable. No WAL, no recovery.
+//! An experiment: correct, as `tests/ingest_*.rs` show against a `BTreeMap`
+//! model and against the engine, but not durable. No WAL, no recovery.
 //!
-//! # Seams (fixed by the red tests)
+//! # Seams (the tests use them)
 //!
 //! - [`ActiveBuffer`]: a fixed-capacity append arena with an index for point
 //!   reads. Capacity is a constructor parameter, in arena bytes.
 //! - [`ActiveBuffer::seal`]: sorts the records by `(key ascending, seq
-//!   descending)` with the sort named by [`SealSort`], and emits design 03
-//!   §1.3 `GB2` data pages into a [`FrozenRun`] held in memory.
+//!   descending)` with the sort named by [`SealSort`], and emits `GB2` data
+//!   pages into a [`FrozenRun`] held in memory.
 //! - [`FrozenRun::iter`]: the run's entries in page order.
 //! - [`flush`]: writes a run's pages to a file through `Fs`, with one
 //!   append and one sync.
 //! - [`Ingest`]: the active buffer plus the frozen runs, newest first.
 //!   `get` checks the active buffer, then the frozen runs newest to oldest.
 //!
-//! P1 owns the `GB2` page builder in `crate::page`. Until it is merged, this
-//! module carries its own minimal page writer (slice file, "Reads").
+//! This module carries its own minimal page writer, apart from the one in
+//! `crate::page`.
 
 mod buffer;
 mod flush;
@@ -36,15 +35,15 @@ pub use buffer::ActiveBuffer;
 pub use flush::{flush, flush_many, read_runs};
 pub use run::{FrozenRun, RunEntry, RunIter};
 
-/// Bytes in a page (design 03 §1.1).
+/// Bytes in a page.
 pub const PAGE_SIZE: usize = 4096;
 
-/// Largest key, in bytes (design 03 §0.1, format constant).
+/// Largest key, in bytes (format constant).
 pub const MAX_KEY_LEN: usize = 1024;
 
-/// Largest value this spike accepts, in bytes: the inline limit of design
-/// 03 §1.3. Overflow values (§1.4) are out of scope for P2, so a longer
-/// value is rejected rather than moved to an overflow extent.
+/// Largest value accepted, in bytes: the inline limit. Overflow values are out
+/// of scope, so a longer value is rejected rather than moved to an overflow
+/// extent.
 pub const MAX_VALUE_LEN: usize = 2048;
 
 /// Why a write was refused. A refused write changes nothing.
@@ -71,23 +70,22 @@ pub enum Lookup<'a> {
 /// How [`ActiveBuffer::seal`] orders records.
 ///
 /// Every variant except the canary must produce byte-identical runs for the
-/// same buffer contents (acceptance 2).
+/// same buffer contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealSort {
     /// A plain comparison sort on full keys, then seq descending. No SIMD,
     /// no prefixes: the oracle.
     Scalar,
     /// The sort on fixed-width key prefixes, falling back to a full-key
-    /// comparison on prefix ties. Since slice 057 the column is sorted by
-    /// `slice::sort_unstable` at every level (the `gluon-simd` sort kernel
-    /// was deleted), so this is [`SealSort::PrefixStd`]; the level is kept
-    /// so existing callers and saved spike results keep their names.
+    /// comparison on prefix ties. The column is sorted by
+    /// `slice::sort_unstable` at every level, so this is
+    /// [`SealSort::PrefixStd`]; the level is kept so existing callers and
+    /// saved results keep their names.
     Simd(SimdLevel),
-    /// **Canary only** (acceptance 3). Exactly [`SealSort::Simd`] with the
-    /// full-key fallback removed: records whose prefixes tie stay in
-    /// whatever order the prefix pass leaves them. It must still build a
-    /// run without panicking; the differential test must then catch the
-    /// misordered run on key shape 3.
+    /// **Canary only**. Exactly [`SealSort::Simd`] with the full-key fallback
+    /// removed: records whose prefixes tie stay in whatever order the prefix
+    /// pass leaves them. It must still build a run without panicking; the
+    /// differential test must then catch the misordered run on key shape 3.
     #[doc(hidden)]
     PrefixOnlyCanary(SimdLevel),
     /// **Benchmark comparator.** The prefix sort with the column sorted by
@@ -200,7 +198,7 @@ impl Ingest {
     /// Removes every frozen run and returns them oldest first: the order a
     /// flush writes them in. After this, reads no longer see their entries.
     ///
-    /// For the P2 benchmark, which flushes runs and then drops them. The
+    /// For the `p2` benchmark, which flushes runs and then drops them. The
     /// engine would install each flushed run as a table instead.
     #[doc(hidden)]
     pub fn take_frozen(&mut self) -> Vec<FrozenRun> {
@@ -215,7 +213,7 @@ impl Ingest {
     ///
     /// A k-way merge that trusts each source's order: the active buffer
     /// sorted with this store's [`SealSort`], then every run in page order.
-    /// Not a hot path in P2 (P3 measures scans).
+    /// Not a hot path here (`p3` measures scans).
     pub fn iter(&self) -> IngestIter<'_> {
         let active: Vec<RunEntry> = sort::seal_order(&self.active, self.sort)
             .into_iter()

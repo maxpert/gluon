@@ -1,11 +1,10 @@
-//! Slice 035 (G2), acceptance 5: one planted bug per kernel, each caught
-//! by a named test. These are the kernels of `gluon_simd::page`; the K2
-//! and K3 canaries are page-level and live in
-//! `gluon-storage/tests/g2_canary.rs`.
+//! One planted bug per kernel, each caught by a named test. These are the
+//! kernels of `gluon_simd::page`; the K2 and K3 canaries are page-level and
+//! live in `gluon-storage/tests/g2_canary.rs`.
 //!
-//! Compiled only with the cfg `gluon_canary` (as G1's canaries), which the
-//! implementer wires into `gluon_simd::page::canary::{Canary, plant}`; a
-//! planted bug applies to the planting thread only:
+//! Compiled only with the cfg `gluon_canary`, wired into
+//! `gluon_simd::page::canary::{Canary, plant}`; a planted bug applies to the
+//! planting thread only:
 //!
 //! ```sh
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \

@@ -1,27 +1,26 @@
-//! Spike P3 (slice 027): `GB2` key pages with page groups, design 04 §1.
+//! `GB2` key pages with page groups (FORMAT.md §5.4 to §5.6).
 //!
 //! A **group** is one key page (a `GB2` page of kind 0 with the common
 //! trailer) and the run pages that follow it: raw 4,096-byte pages that hold
-//! the group's `RunValue` bytes back to back (§1.2). Values over 65,536 bytes
-//! live in the **large region** after the group region (§1.5).
+//! the group's `RunValue` bytes back to back. Values over 65,536 bytes live in
+//! the **large region** after the group region.
 //!
-//! The builder and reader follow design 04 §1.3 to §1.5 byte for byte, so
-//! G1 can reuse them as an oracle. The code is correct, not durable: the
+//! The builder and reader follow the format byte for byte, so the engine's
+//! tests can use them as an oracle. The code is correct, not durable: the
 //! table lives in memory as a `Vec<Page>`, there is no footer page and no
-//! index pages. [`TableMeta`] carries what the footer would (§1.6), and
-//! [`GroupRef`] what index level 0 and the fence leaf would (§1.6, §2.2).
+//! index pages. [`TableMeta`] carries what the footer would, and [`GroupRef`]
+//! what index level 0 and the fence leaf would.
 //!
-//! Lab choices the spec leaves open (see the slice's report):
+//! Lab choices:
 //!
-//! - The object seed of the key-page trailer (design 03 §1.2) uses a zero
-//!   `store_uuid` and `origin_shard` 0, with the `object_id` and `nonce` of
-//!   [`TableMeta`].
-//! - The key heap does not repeat the head bytes (design 01 §6.1).
+//! - The object seed of the key-page trailer uses a zero `store_uuid` and
+//!   `origin_shard` 0, with the `object_id` and `nonce` of [`TableMeta`].
+//! - The key heap does not repeat the head bytes.
 //! - Unused lanes of the `kinds` line are 0.
 //!
-//! Spike P4 adds the timed read path: [`fast`] (SIMD get and scan over key
-//! pages, P3's [`Reader`] as the oracle) and [`frames`] (the same over a
-//! file through a small page cache).
+//! The timed read path: [`fast`] (SIMD get and scan over key pages, [`Reader`]
+//! as the oracle) and [`frames`] (the same over a file through a small page
+//! cache).
 
 mod builder;
 pub mod fast;
@@ -40,31 +39,31 @@ pub use crate::page::{PAGE_SIZE, PAYLOAD_END, Page};
 use gluon_storage::{Error, Result};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
-/// Largest allowed inline cutoff `C` (`INLINE_LIMIT`, §1.1).
+/// Largest allowed inline cutoff `C` (`INLINE_LIMIT`).
 pub const INLINE_LIMIT: usize = 2048;
-/// Longest `RunValue`, and the largest step of `rend` (§1.1, §1.8).
+/// Longest `RunValue`, and the largest step of `rend`.
 pub const RUN_VALUE_MAX: usize = 65_536;
-/// Longest value of any class (§1.1).
+/// Longest value of any class.
 pub const LARGE_VALUE_MAX: usize = 67_108_864;
-/// Most run pages in one group (§1.2).
+/// Most run pages in one group.
 pub const MAX_RUN_PAGES: usize = 64;
-/// Longest run of one group: `MAX_RUN_PAGES × 4,096` (§1.3).
+/// Longest run of one group: `MAX_RUN_PAGES × 4,096`.
 pub const MAX_RUN_BYTES: usize = MAX_RUN_PAGES * PAGE_SIZE;
-/// Bytes in one segment of a large value (§1.5, design 03 §1.4).
+/// Bytes in one segment of a large value.
 pub const SEGMENT_SIZE: usize = 65_536;
-/// Directory entries in one large directory page (§1.5, design 03 §1.4).
+/// Directory entries in one large directory page.
 pub const DIR_ENTRIES: usize = 509;
 
-/// `SEED_FILE` of `gluon-storage`'s `coding.rs`: run-page hashes (§1.2),
-/// large directories and references (§1.5), and object seeds.
+/// `SEED_FILE` of `gluon-storage`'s `coding.rs`: run-page hashes, large
+/// directories and references, and object seeds.
 pub const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 
-/// `page_type` of a key page in the trailer (design 03 §1.2: 1 data).
+/// `page_type` of a key page in the trailer (1 data).
 pub const PAGE_TYPE_DATA: u8 = 1;
-/// `page_type` of a large directory page (design 04 §0.1, design 03 §1.2).
+/// `page_type` of a large directory page.
 pub const PAGE_TYPE_LARGE_DIR: u8 = 5;
 
-/// The value class of an entry: bits 0-2 of its `kinds` byte (§1.3).
+/// The value class of an entry: bits 0-2 of its `kinds` byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ValueKind {
@@ -80,7 +79,7 @@ pub enum ValueKind {
 }
 
 /// The writer's cutoffs `(C, O)`: `inline_value_max` and
-/// `old_version_inline_max` (§1.1), with `O ≤ C ≤ 2,048`.
+/// `old_version_inline_max`, with `O ≤ C ≤ 2,048`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cutoffs {
     inline_max: u16,
@@ -89,7 +88,7 @@ pub struct Cutoffs {
 
 impl Cutoffs {
     /// `InvalidArgument` when `inline_max > 2,048` or
-    /// `old_inline_max > inline_max` (§1.1, "Range").
+    /// `old_inline_max > inline_max` ("Range").
     pub fn new(inline_max: usize, old_inline_max: usize) -> Result<Cutoffs> {
         if inline_max > INLINE_LIMIT {
             return Err(Error::InvalidArgument(format!(
@@ -118,8 +117,8 @@ impl Cutoffs {
         usize::from(self.old_inline_max)
     }
 
-    /// The class §1.1 gives a `Value` entry of `len` bytes; `same_key` is
-    /// its `SAME_KEY` bit (it is an older version of its key in the table).
+    /// The class of a `Value` entry of `len` bytes; `same_key` is its
+    /// `SAME_KEY` bit (it is an older version of its key in the table).
     /// `InvalidArgument` when `len > 67,108,864`.
     pub fn class(&self, len: usize, same_key: bool) -> Result<ValueKind> {
         if len > LARGE_VALUE_MAX {
@@ -148,13 +147,13 @@ impl Cutoffs {
     }
 }
 
-/// What a table's footer would record for the reader (design 04 §1.6).
+/// What a table's footer would record for the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableMeta {
     pub object_id: u64,
     pub nonce: u64,
     /// The `(C, O)` the table was built with; the parser checks every kind
-    /// against them (§1.8).
+    /// against them.
     pub cutoffs: Cutoffs,
     /// `G`, the number of groups.
     pub key_pages: u32,
@@ -164,8 +163,7 @@ pub struct TableMeta {
     pub large_pages: u32,
 }
 
-/// What index level 0 and the fence leaf hold for one key page
-/// (design 04 §1.6, §2.2).
+/// What index level 0 and the fence leaf hold for one key page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupRef {
     /// Logical page of the key page.
@@ -190,10 +188,10 @@ pub struct GroupTable {
     pub fence: Vec<GroupRef>,
 }
 
-/// The object seed of design 03 §1.2 with a zero `store_uuid` and
+/// The object seed (FORMAT.md §5.1) with a zero `store_uuid` and
 /// `origin_shard` 0: XXH3-64 of `[0; 16] ‖ 0u32 ‖ object_id ‖ nonce`
-/// (little-endian) with `SEED_FILE`. Key pages and large directory pages
-/// carry `XXH3-64(page[0x000..0xFF8], object_seed)` in their trailer.
+/// (little-endian) with `SEED_FILE`. Key pages and large directory pages carry
+/// `XXH3-64(page[0x000..0xFF8], object_seed)` in their trailer.
 pub fn object_seed(object_id: u64, nonce: u64) -> u64 {
     let mut b = [0u8; 36];
     // store_uuid (16 zero bytes) and origin_shard (u32 0) stay zero.

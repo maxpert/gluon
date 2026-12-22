@@ -1,35 +1,33 @@
-//! Spike P1 acceptance tests.
+//! Point lookups over pages (`page`).
 //!
 //! - **A1, differential `get`:** `t1_*`. The page path equals a `BTreeMap`
-//!   model and M0 `Table::get` for every probe and snapshot, with several
-//!   versions per key, over key shapes 1 to 3 and over edge-case key sets.
+//!   model and the engine's `Table::get` for every probe and snapshot, with
+//!   several versions per key, over key shapes 1 to 3 and over edge-case key
+//!   sets.
 //! - **A2, kernel agreement:** `t2_*`. Every available SIMD level returns
 //!   exactly what the scalar path returns, for the fence search, `get`, and
 //!   the in-page search started on the located page and its neighbours.
 //! - **A3, canary:** `t3_*`. A fence search one page late must fail the A1
 //!   model check.
-//! - **Build item 1, the §1 layout:** `t4_*`. The header, columns, heaps and
-//!   trailer fields that design 03 §1.2 and §1.3 fix, checked byte by byte
-//!   where the spec is unambiguous.
+//! - **Layout:** `t4_*`. The header, columns, heaps and trailer fields,
+//!   checked byte by byte.
 //!
-//! Key shapes follow the slice's numbering: 1 random 16 B, 2 sequential,
-//! 3 `tenant:entity:id`. (D01 §11.1 numbers them differently.)
+//! Key shapes: 1 random 16 B, 2 sequential, 3 `tenant:entity:id`.
 //!
 //! Seeds: `GLUON_P1_SEEDS` sets how many seeds the randomized tests run
 //! (default [`DEFAULT_SEEDS`]); `GLUON_P1_SEED` replays one seed. Every
 //! failure message names its seed, or says the data set is fixed.
 //!
-//! Spec gaps, recorded rather than guessed:
-//! - Whether the key heap repeats the 4 head bytes (D01 §6.1 says it does
-//!   not; design 03 §1.3 does not say). Only the heap's prefix bytes, its
-//!   length's role in the offsets, and `kend`'s last used and unused lanes
-//!   are checked.
+//! Points the format rules leave open:
+//! - Whether the key heap repeats the 4 head bytes. Only the heap's prefix
+//!   bytes, its length's role in the offsets, and `kend`'s last used and
+//!   unused lanes are checked.
 //! - `kinds` bytes of unused lanes are not stated for `GB2`; not checked.
 //! - `UNIQUE_KEYS` on a page with `CONT_PREV` set (does entry 0 "share" a key
 //!   with the previous page?) is not stated; checked only when `CONT_PREV` is
 //!   clear.
 //! - The trailer's `object_id` and checksum need an object seed (store uuid,
-//!   shard, nonce) the spike does not have; not checked.
+//!   shard, nonce), which there is not; not checked.
 //! - A fence search one page *early* may be harmless if the in-page search
 //!   scans forward; only one page *late* is required to fail (A3).
 //! - Whether `finish` on an empty builder is an error is not stated; untested.
@@ -79,7 +77,7 @@ fn levels() -> Vec<&'static Kernels> {
 // ───────────────────────────── model ─────────────────────────────
 
 /// What a lookup returns, owned: `(seq, kind, value)` of the newest visible
-/// version, tombstones included (as M0 `Table::get` returns them).
+/// version, tombstones included (as the engine's `Table::get` returns them).
 type Got = Option<(Seq, Kind, Vec<u8>)>;
 
 fn own(f: Option<Found<'_>>) -> Got {
@@ -309,7 +307,7 @@ impl ShapeGen {
 /// Random versions for `key`: usually one, sometimes up to 6, now and then
 /// 10 to 60 (which spans pages at 100-byte values). Seqs are distinct and
 /// inside `[base, base + spread]`; about 15% are tombstones. Values are
-/// mostly 100 bytes (the slice's value size), sometimes 0 to 300 or 2,047.
+/// mostly 100 bytes, sometimes 0 to 300 or 2,047.
 fn put_versions(model: &mut Model, rng: &mut SimRng, key: &[u8], base: Seq, spread: u64) {
     let versions = match rng.below(100) {
         0..=69 => 1,
@@ -362,9 +360,9 @@ fn random_dataset(seed: u64, shape: Shape) -> Dataset {
     Dataset { ctx, model, probes }
 }
 
-/// One user key with 300 versions spanning many pages (design 03 §1.8), a
-/// second such key made of `FF` bytes (its head equals the padding value),
-/// and short neighbours on both sides.
+/// One user key with 300 versions spanning many pages, a second such key made
+/// of `FF` bytes (its head equals the padding value), and short neighbours on
+/// both sides.
 fn many_versions_dataset(seed: u64) -> Dataset {
     let mut rng = SimRng::new(seed ^ 0x3000_5031);
     let ctx = format!("seed {seed} many-versions (replay with GLUON_P1_SEED={seed})");
@@ -512,7 +510,7 @@ fn build_pages(ds: &Dataset) -> PageSet {
         .unwrap_or_else(|e| panic!("{}: PageBuilder::finish: {e}", ds.ctx))
 }
 
-/// The same entries as an M0 table on `SimFs`, default options.
+/// The same entries as an engine table on `SimFs`, default options.
 struct M0 {
     fs: Arc<dyn Fs>,
     path: PathBuf,
@@ -600,7 +598,8 @@ fn check_against_model(
     Ok(checked)
 }
 
-/// The A1 M0 check: the page path equals M0 `Table::get` at the same level.
+/// The A1 engine check: the page path equals the engine's `Table::get` at the
+/// same level.
 fn check_against_m0(ds: &Dataset, set: &PageSet, table: &Table, k: &'static Kernels) {
     for p in &ds.probes {
         for &s in &p.snaps {
@@ -697,7 +696,8 @@ fn check_kernel_agreement(ds: &Dataset) {
 
 // ───────────────────────────── A1: differential ─────────────────────────────
 
-/// A1: shapes 1 to 3, seeded, against the model and M0, at every level.
+/// A1: shapes 1 to 3, seeded, against the model and the engine, at every
+/// level.
 #[test]
 fn t1_differential_get_matches_model_and_m0() {
     for seed in seeds() {
@@ -723,7 +723,7 @@ fn t1_differential_many_versions_span_pages() {
     }
 }
 
-/// A1: fixed edge keys (empty, `00`/`FF` runs, prefixes, 1,024-byte keys,
+/// Fixed edge keys (empty, `00`/`FF` runs, prefixes, 1,024-byte keys,
 /// 2,047-byte values, the 256-entry cap) and the smallest sets.
 #[test]
 fn t1_differential_edge_keys() {
@@ -827,7 +827,7 @@ fn t3_canary_fence_one_page_late_fails_differential() {
     }
 }
 
-// ───────────────────────────── build item 1: the §1 layout ─────────────────────────────
+// ───────────────────────────── the layout ─────────────────────────────
 
 fn le16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -849,7 +849,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// D01 §6.1: the stored head of `rest`, in file order.
+/// The stored head of `rest`, in file order.
 fn stored_head(rest: &[u8]) -> [u8; 4] {
     let mut b = [0u8; 4];
     let valid = rest.len().min(4);
@@ -884,8 +884,8 @@ fn zeros(b: &[u8], from: usize, to: usize, what: &str, ctx: &str) {
     );
 }
 
-/// Every header, column, heap and trailer field of design 03 §1.2 and §1.3
-/// that the spec fixes, for every page of `set`.
+/// Every header, column, heap and trailer field that the format fixes, for
+/// every page of `set`.
 fn check_layout(ds: &Dataset, set: &PageSet) {
     let entries = ds.model.entries();
     let pages = set.pages();
@@ -1081,7 +1081,7 @@ fn check_layout(ds: &Dataset, set: &PageSet) {
             "{ctx}: value heap"
         );
 
-        // Trailer (§1.2): page_no, page_type 1 (data), codec 0, reserved 0.
+        // Trailer: page_no, page_type 1 (data), codec 0, reserved 0.
         assert_eq!(le32(b, 0xFF0) as usize, i, "{ctx}: page_no");
         assert_eq!(b[0xFF4], 1, "{ctx}: page_type");
         assert_eq!(b[0xFF5], 0, "{ctx}: codec");
@@ -1089,7 +1089,7 @@ fn check_layout(ds: &Dataset, set: &PageSet) {
     }
 }
 
-/// Build item 1: pages carry the §1.3 data-page layout and the §1.2 trailer.
+/// Pages carry the data-page layout and the trailer.
 #[test]
 fn t4_pages_have_gb2_layout() {
     check_layout(&edge_dataset(), &build_pages(&edge_dataset()));

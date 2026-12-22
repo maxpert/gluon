@@ -1,14 +1,14 @@
-//! Slice 054: shared helpers for `tests/wired_frames*.rs` (the arena's
-//! tests in `gluon-sys`).
+//! Shared helpers for `tests/wired_frames*.rs` (the arena's tests in
+//! `gluon-sys`).
 //!
-//! # The interface under test (slice 054, `gluon_sys`)
+//! # The interface under test (`gluon_sys`)
 //!
 //! ```text
 //! WiredFrames::new(frames, wire) -> io::Result<WiredFrames>
 //!                                   frames of 4 KiB in slabs of at most 1 MiB
 //!                                   (256 frames), each 16 KiB-aligned and
 //!                                   allocated by the take that first needs it
-//!                                   (§10 ruling R1: no slab at `new`);
+//!                                   (no slab at `new`);
 //!                                   wire: mlock each slab as it opens (macOS only)
 //! WiredFrames::capacity(), available(), frames_out()
 //! WiredFrames::take() -> Option<WiredFrame>
@@ -144,7 +144,7 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Acceptance 1, the concurrency case: `threads` threads take and return
+/// The concurrency case: `threads` threads take and return
 /// frames of one arena of `frames` frames, `iters` steps each, chosen by
 /// `seed`. Each thread holds up to `hold` frames at once; `frames` below
 /// `threads × hold` makes takes meet an exhausted arena under contention.

@@ -1,28 +1,24 @@
-//! A minimal `GB2` data-page writer and reader (design 03 §1.2, §1.3).
+//! A minimal `GB2` data-page writer and reader.
 //!
-//! P1 owns the real page builder (`crate::page`); until it is merged this
-//! module writes and reads pages for P2 (slice file, "Reads"). It writes
-//! every byte the design fixes:
+//! `crate::page` has the full page builder; this one serves the ingest path.
+//! It writes:
 //!
-//! - header, hints, groups (heads after the page's common prefix per D01
-//!   §6.1, tags from the key hash, key ends, kinds with the head-count and
-//!   `SAME_KEY` bits), the seq column, the value-end column (relative to
-//!   the value heap), the key heap (`cp_len` prefix bytes, then each key's
-//!   whole suffix `key[cp_len..]`, head bytes included, as the red tests
-//!   fix `kheap_len`), the value heap, zeros elsewhere;
-//! - the trailer, with the checksum seeded by `object_seed` (§1.2). The
-//!   spike has no store uuid, shard or nonce, so those inputs are zero.
+//! - header, hints, groups (heads after the page's common prefix, tags from
+//!   the key hash, key ends, kinds with the head-count and `SAME_KEY` bits),
+//!   the seq column, the value-end column (relative to the value heap), the
+//!   key heap (`cp_len` prefix bytes, then each key's whole suffix
+//!   `key[cp_len..]`, head bytes included), the value heap, zeros elsewhere;
+//! - the trailer, with the checksum seeded by `object_seed`. There is no store
+//!   uuid, shard or nonce, so those inputs are zero.
 //!
 //! Builder rules: a page closes when the next entry does not fit in 4,072
 //! bytes, when `n` would pass 256, or (tie rule) when the next entry would
 //! shorten `cp_len` by more than 4 bytes and the page already holds 16
 //! entries. `cp_len` is the common prefix of every key in the page; for
-//! sorted entries that is the common prefix of the first and last key, as
-//! §1.3 says, and for the canary's misordered entries it keeps every key
-//! decodable.
+//! sorted entries that is the common prefix of the first and last key, and for
+//! the canary's misordered entries it keeps every key decodable.
 //!
-//! Scalar on purpose: P2 measures the seal's sort. The page-build kernels
-//! (K10 to K13) belong to P1 and M2.
+//! Scalar on purpose: `p2` measures the seal's sort, not the page build.
 
 use std::cmp::Ordering;
 
@@ -61,7 +57,7 @@ fn seq_width(diff: u64) -> usize {
     }
 }
 
-/// Section offsets of a page, derived from its counts (§1.3 builder rules).
+/// Section offsets of a page, derived from its counts (the builder's rules).
 #[derive(Debug, Clone, Copy)]
 struct Layout {
     seq_off: usize,
@@ -95,7 +91,8 @@ impl Layout {
     }
 }
 
-/// The object seed of §1.2 with a zero store uuid, shard 0 and nonce 0.
+/// The object seed (FORMAT.md §5.1) with a zero store uuid, shard 0 and
+/// nonce 0.
 fn object_seed(object_id: u64) -> u64 {
     let mut b = [0u8; 36];
     b[20..28].copy_from_slice(&object_id.to_le_bytes());

@@ -1,5 +1,4 @@
-//! Slice 048b, acceptance §4.6: the merge in reverse (R1, R2). Written
-//! before the code.
+//! The merge in reverse.
 //!
 //! # The interface under test (as the tests need it)
 //!

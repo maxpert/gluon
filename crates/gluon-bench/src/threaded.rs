@@ -1,5 +1,5 @@
 //! The multi-threaded runner: N reader threads and M writer threads over
-//! one `Db` (slice 007 requirement 5, acceptance criterion 5).
+//! one `Db`.
 //!
 //! Contract (pinned by `tests/threaded.rs`):
 //!
@@ -177,8 +177,8 @@ impl ThreadedDetail {
     }
 }
 
-/// Seed offset of the writer's own op stream (review 1, H3): without it the
-/// writer replays the readers' random draws and writes the keys they read.
+/// Seed offset of the writer's own op stream: without it the writer replays
+/// the readers' random draws and writes the keys they read.
 pub const WRITER_SEED_XOR: u64 = 0x5752_4954_4552_5EED;
 
 /// `count` puts for a writer: `fillrandom` over `spec`'s key space with its
@@ -294,16 +294,16 @@ fn sum(into: &mut OpCounts, c: &OpCounts) {
 /// Runs `reads` on `threads.readers` threads and `writes` on
 /// `threads.writers` threads, concurrently, against `db`.
 ///
-/// Decisions: threads are scoped (`std::thread::scope`), so none outlives
-/// the call; if a thread fails, the others still run their shares and the
-/// first error (readers first, then writers, by index) is returned; a
-/// panicking thread is reported as an I/O error.
+/// Threads are scoped (`std::thread::scope`), so none outlives the call; if a
+/// thread fails, the others still run their shares and the first error
+/// (readers first, then writers, by index) is returned; a panicking thread is
+/// reported as an I/O error.
 ///
-/// **Pacing** (review 1, H1): writer op `k` of a share of `S` ops does not
-/// start until the readers have done `k / S` of their ops, so the writer is
-/// active across the whole reader window at the workload's write ratio,
-/// whatever the reader count. Pacing only delays: every writer still runs
-/// its whole share, and the final state does not change.
+/// **Pacing**: writer op `k` of a share of `S` ops does not start until the
+/// readers have done `k / S` of their ops, so the writer is active across the
+/// whole reader window at the workload's write ratio, whatever the reader
+/// count. Pacing only delays: every writer still runs its whole share, and the
+/// final state does not change.
 pub fn run_threaded(
     db: &Db,
     reads: Vec<Op>,

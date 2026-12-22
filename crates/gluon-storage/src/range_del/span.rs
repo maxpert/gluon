@@ -1,12 +1,11 @@
-//! The span cursor (slice 049d, design 05 §5.4, §5.6, §5.7): the range
-//! tombstones a scan honours, by source.
+//! The span cursor: the range tombstones a scan honours, by source.
 //!
 //! `Db::scan`, `scan_at` and `DbIter` build one beside their merge when
-//! §5.1's checks say tombstones may exist, and ask it, for each user key
-//! they resolve, the newest covering sequence at or below their snapshot
-//! ([`SpanCursor::seq_at`]). A key whose newest visible version is older
-//! than that sequence is dead, whatever its kind. With no tombstone
-//! anywhere no cursor is built.
+//! their checks say tombstones may exist, and ask it, for each user key they
+//! resolve, the newest covering sequence at or below their snapshot
+//! ([`SpanCursor::seq_at`]). A key whose newest visible version is older than
+//! that sequence is dead, whatever its kind. With no tombstone anywhere no
+//! cursor is built.
 //!
 //! # Sources
 //!
@@ -19,16 +18,15 @@
 //!   `ArcSwapOption` guard, so its setup writes no shared count; one that
 //!   outlives the call (`DbIter`) owns an `Arc` ([`MemHeld`]);
 //! - an L0 table with fragments: its `Arc<FragList>`;
-//! - a level with marked tables (`Version::rd_tables`): the level itself
-//!   (§5.7). A level's span at `k` comes from the manifest bounds and one
-//!   marked table, never from the level's point cursor: the marked table
-//!   whose extended bounds contain `k` is loaded through the table cache
-//!   and its list answers; with none, the span is a gap with sequence 0
-//!   that runs to the next marked table. An unmarked table is never loaded
-//!   here, and a marked one only once a key inside its bounds is asked. The
-//!   source holds one list at a time, and keeps it alive if the table cache
-//!   evicts its table (its bytes count in the reader-held charge,
-//!   [`SpanCursor::held_bytes`]).
+//! - a level with marked tables (`Version::rd_tables`): the level itself. A
+//!   level's span at `k` comes from the manifest bounds and one marked table,
+//!   never from the level's point cursor: the marked table whose extended
+//!   bounds contain `k` is loaded through the table cache and its list
+//!   answers; with none, the span is a gap with sequence 0 that runs to the
+//!   next marked table. An unmarked table is never loaded here, and a marked
+//!   one only once a key inside its bounds is asked. The source holds one list
+//!   at a time, and keeps it alive if the table cache evicts its table (its
+//!   bytes count in the reader-held charge, [`SpanCursor::held_bytes`]).
 //!
 //! # Spans
 //!
@@ -37,8 +35,8 @@
 //! lists it holds, so nothing is copied. A key still inside the span is
 //! answered by two compares; one outside it is located again by search.
 //! So the cursor serves forward and reverse walks and direction switches
-//! alike, with no repositioning call. The answer is a sequence compare
-//! (§5.4): it does not depend on the source-order invariant.
+//! alike, with no repositioning call. The answer is a sequence compare: it
+//! does not depend on the source-order invariant.
 
 use std::sync::Arc;
 
@@ -138,7 +136,7 @@ impl Cached {
     }
 }
 
-/// A level's fragment source (§5.7).
+/// A level's fragment source.
 #[derive(Debug)]
 struct LevelSpan {
     version: Arc<Version>,
@@ -270,8 +268,8 @@ fn point_range_holds(h: &Arc<TableHandle>, k: &[u8]) -> Result<bool> {
     Ok(f.entries > 0 && f.smallest.as_slice() <= k && k <= f.largest.as_slice())
 }
 
-/// A memtable's list as a cursor holds it (speed proof, P4: no shared
-/// count is written for a cursor that lives one call).
+/// A memtable's list as a cursor holds it (no shared count is written for a
+/// cursor that lives one call).
 pub(crate) enum MemHeld {
     /// Owned: for a cursor that outlives one call (`DbIter`).
     Owned(Arc<MemFrags>),
@@ -369,7 +367,7 @@ impl SpanCursor {
     /// The newest covering sequence at or below the snapshot of user key
     /// `k`, over every source, and the rank of the newest source that
     /// gives it (0 if none). A key whose newest visible version is below
-    /// it is dead (§5.4).
+    /// it is dead.
     pub(crate) fn seq_at(&mut self, k: &[u8]) -> Result<(Seq, usize)> {
         let s = self.snapshot;
         let mut best = (0, 0);
@@ -394,8 +392,7 @@ impl SpanCursor {
     }
 
     /// The bytes of the lists the level sources hold: a reader holds them
-    /// beyond the table cache's charge (§8), so its reader-held charge
-    /// counts them.
+    /// beyond the table cache's charge, so its reader-held charge counts them.
     pub(crate) fn held_bytes(&self) -> u64 {
         self.sources
             .iter()

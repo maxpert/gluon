@@ -1,6 +1,5 @@
-//! Spike P4 measurement: key-only pages (`C` = 0, every value in the
-//! group's run) against inline pages, with SIMD and at scalar, timed and
-//! profiled.
+//! Key-only pages (`C` = 0, every value in the group's run) against inline
+//! pages, with SIMD and at scalar, timed and profiled.
 //!
 //! ```text
 //! p4 run --keys N --value V --dir DIR [--cells ABCD] [--gb1 1]
@@ -18,13 +17,13 @@
 //! one version per key at `seq = i + 1`, values of exactly `V` pseudo-random
 //! bytes. Gets are uniform random hits at the latest snapshot.
 //!
-//! **P4b**: cached cells read through
-//! `ViewSrc` (headers decoded once, value prefetch), scans lend their
-//! values (`scan_lent`) and the op reads each returned value's length,
-//! first and last byte, and file scans apply the whole-run rule. Flags pick
-//! P4b's subset: `--scan-ns 10,1000`, `--bcd-levels simd`, `--gaps 1,4`.
-//! `p4 calib --dir DIR` times `pread` of 1 to 64 pages on `DIR` and prints
-//! the device's `g` (design 03 §4.5: pages moved in the time of one read).
+//! **Decoded views** (P4b in the output): cached cells read through `ViewSrc`
+//! (headers decoded once, value prefetch), scans lend their values
+//! (`scan_lent`) and the op reads each returned value's length, first and last
+//! byte, and file scans apply the whole-run rule. Flags pick a subset:
+//! `--scan-ns 10,1000`, `--bcd-levels simd`, `--gaps 1,4`. `p4 calib --dir
+//! DIR` times `pread` of 1 to 64 pages on `DIR` and prints the device's `g`
+//! (pages moved in the time of one read).
 //!
 //! Every cell gets one timed run and one profiled run. The timed run is a
 //! warm-up pass (file cells only: the cache starts cold), a pass with no
@@ -295,7 +294,7 @@ struct Harness {
     scratch: PathBuf,
     rows: Vec<String>,
     timer_p50: u64,
-    /// Untimed passes of each cell A; its mean is their median (P4b).
+    /// Untimed passes of each cell A; its mean is their median.
     a_reps: usize,
 }
 
@@ -408,7 +407,7 @@ impl Harness {
             h.record(t.elapsed().as_nanos() as u64);
         }
         // Cell A: more untimed passes over the same ops; the mean reported
-        // is the median of the passes' means (P4b, against machine noise).
+        // is the median of the passes' means (against machine noise).
         let mut means = vec![el.as_nanos() as f64 / ops as f64];
         if cell.starts_with("A ") {
             for _ in 1..self.a_reps {
@@ -624,7 +623,7 @@ impl Args {
 fn build_gb2(n: u64, vlen: usize, c: usize) -> GroupTable {
     let t0 = Instant::now();
     let cut = Cutoffs::new(c, 0).expect("cutoffs");
-    // P3's recommended tie_min_fill (75%); sequential keys rarely meet it.
+    // The tie_min_fill `p3` found best (75%); sequential keys rarely meet it.
     let mut b =
         GroupBuilder::new(cut, 0x5034, 0x4E4F_4E43).with_tie_min_fill(TieMinFill::AtLeast(75));
     let logical = n as usize * (KEY_LEN + vlen);
@@ -644,8 +643,8 @@ fn build_gb2(n: u64, vlen: usize, c: usize) -> GroupTable {
     t
 }
 
-/// Checks the fast path against P3's `Reader::get` and the data, and scans
-/// against the data, on a sample of keys. Panics on any difference.
+/// Checks the fast path against `Reader::get` and the data, and scans against
+/// the data, on a sample of keys. Panics on any difference.
 fn verify_gb2(t: &GroupTable, idx: &FastIndex, n: u64, vlen: usize, levels: &[&'static Kernels]) {
     let t0 = Instant::now();
     let r = Reader::open(&t.pages, t.meta).expect("Reader::open");
@@ -758,8 +757,8 @@ fn check_lent<S: Src>(
 }
 
 /// The scan's consumer: reads every returned value's length, first and
-/// last byte through its lent reference (P4 copied every value instead).
-/// Returns a fold and the value bytes returned.
+/// last byte through its lent reference. Returns a fold and the value bytes
+/// returned.
 #[inline(never)]
 fn consume<S: Src>(so: &ScanOut, src: &S) -> (u64, u64) {
     let (mut acc, mut bytes) = (so.keys.len() as u64, 0u64);
@@ -806,19 +805,18 @@ fn main() {
     }
 }
 
-/// `p4 calib --dir DIR [--mib 512] [--reads 3000]`: the device's `g`
-/// (design 03 §4.5). Times `pread` of 1 to 64 pages at random page-aligned
-/// offsets of a file on `DIR` opened with `F_NOCACHE`, fits
-/// `t(k) = a + b × k` by least squares over the mean times, and prints
-/// `g = a / b`: the pages the device moves in the time one more read costs.
+/// `p4 calib --dir DIR [--mib 512] [--reads 3000]`: the device's `g`. Times
+/// `pread` of 1 to 64 pages at random page-aligned offsets of a file on `DIR`
+/// opened with `F_NOCACHE`, fits `t(k) = a + b × k` by least squares over the
+/// mean times, and prints `g = a / b`: the pages the device moves in the time
+/// one more read costs.
 fn calib(a: &Args) {
     let dir = PathBuf::from(a.get("dir", "/tmp/p4"));
     let mib = a.num("mib", 512) as usize;
     let reads = a.num("reads", 3000) as usize;
     std::fs::create_dir_all(&dir).expect("create --dir");
     // `*.gtb`: StdFs::uncached bypasses the page cache for table files
-    // only. (A first P4b calibration used another name and timed the
-    // buffer cache: see P4b.md.)
+    // only.
     let path = dir.join("p4-calib.gtb");
     let fs = StdFs::uncached();
     let _ = std::fs::remove_file(&path);
@@ -935,8 +933,8 @@ fn run(a: &Args) {
         .collect();
     let key_gaps: Vec<u32> = list("gaps", "1,4").into_iter().map(|x| x as u32).collect();
     let bcd_both = a.get("bcd-levels", "both") == "both";
-    // Cell A's source: the decoded views (P4b), MemSrc's parse per get
-    // (an ablation of the header decode alone), or both.
+    // Cell A's source: the decoded views, MemSrc's parse per get (an ablation
+    // of the header decode alone), or both.
     let a_srcs: Vec<bool> = match a.get("a-src", "view").as_str() {
         "mem" => vec![true],
         "both" => vec![false, true],

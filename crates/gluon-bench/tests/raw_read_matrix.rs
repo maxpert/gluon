@@ -1,7 +1,6 @@
-//! Raw 4 KiB random `pread` matrix (perf investigation 2026-12-15: why
-//! Gluon gains nothing from 4 to 8 readers). Not a correctness test: the
-//! matrix is `#[ignore]`; `raw_read_smoke` runs every mode on a tiny file
-//! set in a few seconds.
+//! Raw 4 KiB random `pread` matrix. Not a correctness test: the matrix is
+//! `#[ignore]`; `raw_read_smoke` runs every mode on a tiny file set in a few
+//! seconds.
 //!
 //! Every read is one 4 KiB-aligned `read_exact_at` into a 4 KiB-aligned
 //! buffer, through the same `ReadableFile` Gluon reads tables with
@@ -21,15 +20,14 @@
 //!   fd table) shows as processes beating threads; a device limit does not.
 //! - `cached`: 2 files, shared fds, plain `StdFs` with the files in the
 //!   page cache: the syscall and VFS path without the disk driver.
-//! - `frame` (the frame-read mechanism bench, 2026-12-15): 2 files, shared
-//!   fds, every buffer mode of `GLUON_RAWREAD_BUFS` (default
-//!   [`FRAME_MODES`]) at every thread count, `GLUON_RAWREAD_PASSES`
-//!   (default 3) passes. Within a pass the modes of one thread count run
-//!   back to back, the list rotated by one per pass, so drift (load, the
-//!   RAM disk helper's core) spreads over every mode.
-//!   After each read the reader reads every byte of the frame, as the
-//!   engine verifies every page it reads; `GLUON_RAWREAD_VERIFY=0` drops
-//!   that (the cells print as group `frame_noverify`).
+//! - `frame`: 2 files, shared fds, every buffer mode of `GLUON_RAWREAD_BUFS`
+//!   (default [`FRAME_MODES`]) at every thread count, `GLUON_RAWREAD_PASSES`
+//!   (default 3) passes. Within a pass the modes of one thread count run back
+//!   to back, the list rotated by one per pass, so drift (load, the RAM disk
+//!   helper's core) spreads over every mode. After each read the reader reads
+//!   every byte of the frame, as the engine verifies every page it reads;
+//!   `GLUON_RAWREAD_VERIFY=0` drops that (the cells print as group
+//!   `frame_noverify`).
 //!
 //! Buffer modes (the destination of each read):
 //!
@@ -39,9 +37,8 @@
 //! - `fresh`: a new zeroed 4 KiB-aligned box per read (the allocator hands
 //!   back the one just freed: a hot buffer the reader zeroes).
 //! - `uninit`: a new uninitialised 4 KiB-aligned `AlignedBuf::for_read`
-//!   per read, `pread` into it, `finish`: the read Gluon issued before
-//!   slice 044a (`AlignedReadable::read_aligned`), without its copy. Uses
-//!   its own `F_NOCACHE` descriptors (macOS).
+//!   per read, `pread` into it, `finish`: an `AlignedReadable::read_aligned`,
+//!   without its copy. Uses its own `F_NOCACHE` descriptors (macOS).
 //! - `pool`: 2,048 frames (8 MiB, as the 8 MiB block cache's frames), each
 //!   in a `Mutex`; a read takes a random free one (`try_lock`).
 //! - `ring<N>[s16][touch1|touch|pfw][mlock][copy]`: `N` frames in all,
@@ -55,16 +52,16 @@
 //!   reader's cache); `pfw` hints a store prefetch of every line instead
 //!   (aarch64 `prfm pstl1keep`; nothing elsewhere); `mlock` wires the
 //!   regions for the cell; `copy` reads into the thread's own hot
-//!   16 KiB-aligned scratch page and copies it into the frame (the read
-//!   path before slice 045: the reader, not the read, writes the frame).
+//!   16 KiB-aligned scratch page and copies it into the frame (the reader, not
+//!   the read, writes the frame).
 //! - `fifo<N>[touch1|touch|pfw][copy]`: `N` boxed frames (`Box<Frame>`, as
 //!   `CachedPage` holds them) in one shared queue: a read takes the
 //!   oldest, reads into it and puts it back last. The engine's steady
 //!   state at an all-miss workload: a miss reads into the frame the cache
 //!   just evicted, the least recently filled, whichever thread filled it.
 //!
-//! Property modes (the frame-read property bench, 2026-12-15;
-//! [`PROPERTY_MODES`]): each changes one thing of a mode above.
+//! Property modes ([`PROPERTY_MODES`]): each changes one thing of a mode
+//! above.
 //!
 //! - `packeds16`: `packed`'s one allocation, but each thread's buffer at
 //!   the start of a 16 KiB VM page of its own: no two threads' buffers
@@ -197,7 +194,7 @@ const STAGED_MODES: &[&str] = &[
 ];
 
 /// The property modes (see the module notes) and the references each is
-/// compared with: the plan's default list.
+/// compared with: the default list.
 const PROPERTY_MODES: &[&str] = &[
     "isolated",
     "packed",

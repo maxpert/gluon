@@ -1,19 +1,18 @@
-//! Slice 049c, acceptance §4: table bounds with inclusive, exclusive and
-//! unbounded ends (design 05 §3.4). Written before the code.
+//! Table bounds with inclusive, exclusive and unbounded ends.
 //!
-//! - §4.1 `fixed_*`: the helper on fixed cases, `smallest = b`,
-//!   `largest = m` (empty for `Unbounded`), for each end kind.
-//! - §4.2 `model_*`: the level helpers over synthetic levels, against a
-//!   brute-force oracle over the key universe: every byte string of length
-//!   0 to 3 over `{00, 61, 62, FF}` (85 keys). A synthetic table's key set
-//!   is the universe keys `k` with `smallest <= k` and `k` before the end.
-//!   Every bound and every query start is a universe key, so the universe
-//!   decides overlap and order exactly: the least key of an intersection
-//!   of two ranges is the greater of their starts, a universe key.
-//! - §4.3 `inclusive_equals_today`: on tag 7 bounds (`Inclusive`), each
-//!   helper against a literal copy of the expression it replaces.
-//! - §4.4 `canary_*` (`--cfg gluon_canary`): each planted bug fails the
-//!   named tests, which pass with nothing planted.
+//! - `fixed_*`: the helper on fixed cases, `smallest = b`, `largest = m`
+//!   (empty for `Unbounded`), for each end kind.
+//! - `model_*`: the level helpers over synthetic levels, against a brute-force
+//!   oracle over the key universe: every byte string of length 0 to 3 over
+//!   `{00, 61, 62, FF}` (85 keys). A synthetic table's key set is the universe
+//!   keys `k` with `smallest <= k` and `k` before the end. Every bound and
+//!   every query start is a universe key, so the universe decides overlap and
+//!   order exactly: the least key of an intersection of two ranges is the
+//!   greater of their starts, a universe key.
+//! - `inclusive_equals_today`: on tag 7 bounds (`Inclusive`), each helper
+//!   against a literal copy of the expression it replaces.
+//! - `canary_*` (`--cfg gluon_canary`): each planted bug fails the named
+//!   tests, which pass with nothing planted.
 //!
 //! Seeds: `GLUON_BOUNDS_SEEDS` (default 200); `GLUON_BOUNDS_SEED=n` replays
 //! one. A seeded failure names its seed and the level.
@@ -128,7 +127,7 @@ fn holds(t: &Syn, k: &[u8]) -> bool {
         }
 }
 
-/// The oracle's validity rule (slice §2, `is_valid`).
+/// The oracle's validity rule (`is_valid`).
 fn valid(t: &Syn) -> bool {
     match t.end {
         End::Inclusive => t.smallest <= t.largest,
@@ -266,8 +265,7 @@ fn gen_query(rng: &mut SimRng, u: &[Vec<u8>], lo_empty: bool, kind: End) -> Q {
     } else {
         rng.below(u.len() as u64) as usize
     };
-    // Non-empty queries only (see the report): an inclusive `hi >= lo`, an
-    // exclusive `hi > lo`.
+    // Non-empty queries only: an inclusive `hi >= lo`, an exclusive `hi > lo`.
     let kind = if kind == End::Exclusive && lo_i == last {
         End::Inclusive
     } else {
@@ -316,7 +314,7 @@ fn end_rank(t: &Syn) -> (u8, Vec<u8>, u8) {
 }
 
 // ---------------------------------------------------------------------------
-// §4.1: the helper, fixed cases.
+// The helper, fixed cases.
 // ---------------------------------------------------------------------------
 
 const FF3: &[u8] = &[0xFF, 0xFF, 0xFF];
@@ -433,8 +431,8 @@ fn fixed_overlaps() {
     }
 }
 
-/// `before`, slice §4.1 `touching_exclusive_neighbours`: `[b, m)` is before
-/// `[m, z]`; `[b, m]` is not; `Unbounded` is before nothing.
+/// `before` (`touching_exclusive_neighbours`): `[b, m)` is before `[m, z]`;
+/// `[b, m]` is not; `Unbounded` is before nothing.
 #[test]
 fn fixed_touching_exclusive_neighbours() {
     let [i, e, n] = fixed_tables();
@@ -579,7 +577,7 @@ fn fixed_union() {
     assert!(Bounds::union(std::iter::empty::<TableBounds<'_>>()).is_none());
 }
 
-/// `TableBounds::of` borrows a tag 7 record's bounds, inclusive (049c);
+/// `TableBounds::of` borrows a tag 7 record's bounds, inclusive;
 /// `Bounds::as_bounds` and `query_end` keep the end kind.
 #[test]
 fn fixed_of_and_owned() {
@@ -692,7 +690,7 @@ fn fixed_level_edges() {
 }
 
 // ---------------------------------------------------------------------------
-// §4.2: the model over synthetic levels.
+// The model over synthetic levels.
 // ---------------------------------------------------------------------------
 
 const SALT_LEVEL: u64 = 0x049c_0000_0000_0001;
@@ -750,8 +748,8 @@ fn model_level_check() {
             m[i].largest = Vec::new();
             expect_err(&m, i, "unbounded table not last", seed, &level);
         }
-        // Each invalid table of §4.1, at any position (smallest kept or
-        // raised, so the pair before stays in order).
+        // Each invalid table, at any position (smallest kept or raised, so the
+        // pair before stays in order).
         let i = rng.below(n as u64) as usize;
         let s = level[i].smallest.clone();
         let mut m = level.clone();
@@ -1021,12 +1019,12 @@ fn model_union() {
     }
 }
 
-/// The compaction pointer (slice §4.2): after compacting table `i`,
-/// `next_after` is `i + 1`, and 0 after the last; design 05 §3.4's case
-/// (table `i` ends at `m` exclusive, table `i + 1` starts at `m`) included.
+/// The compaction pointer: after compacting table `i`, `next_after` is `i +
+/// 1`, and 0 after the last; the case of touching tables (table `i` ends at
+/// `m` exclusive, table `i + 1` starts at `m`) included.
 #[test]
 fn model_pointer_visits_touching_neighbour() {
-    // §3.4's fixed case: today's `smallest > m` would skip table 2.
+    // A fixed case: a plain `smallest > m` would skip table 2.
     let level = [
         incl(b"\x00", b"\x00a"),
         excl(b"a", b"m"),
@@ -1117,7 +1115,7 @@ fn model_pointer_visits_touching_neighbour() {
 }
 
 // ---------------------------------------------------------------------------
-// §4.3: equivalence on today's bounds (tag 7, `Inclusive`).
+// Equivalence on tag 7 bounds (`Inclusive`).
 // ---------------------------------------------------------------------------
 
 fn meta(number: u64, smallest: &[u8], largest: &[u8]) -> TableMeta {
@@ -1178,7 +1176,7 @@ fn gen_tag7_table(rng: &mut SimRng, u: &[Vec<u8>], number: u64, inverted: bool) 
     }
 }
 
-/// Literal copies of the expressions the helpers replace (base `366e08c`).
+/// Literal copies of the expressions the helpers replace.
 mod today {
     use crate::manifest::TableMeta;
 
@@ -1419,7 +1417,7 @@ fn corrupt_record(n: u64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// §4.4: canaries (`--cfg gluon_canary`).
+// Canaries (`--cfg gluon_canary`).
 // ---------------------------------------------------------------------------
 
 /// `test` passes with nothing planted and fails with `c` planted.
@@ -1437,8 +1435,7 @@ fn must_fail(c: crate::page::canary::Canary, name: &str, test: fn()) {
 
 /// `ExclusiveAsInclusive` must fail `touching_exclusive_neighbours` and the
 /// model tests that go through `TableBounds` (`model_union` is not one:
-/// the bug sits in `TableBounds`, and the union is `Bounds`'s; see the
-/// report).
+/// the bug sits in `TableBounds`, and the union is `Bounds`'s).
 #[cfg(gluon_canary)]
 #[test]
 fn canary_exclusive_as_inclusive() {

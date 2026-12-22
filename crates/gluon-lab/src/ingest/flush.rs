@@ -1,4 +1,4 @@
-//! Flush (design 03 §2.3): a frozen run's pages to a file, unchanged.
+//! Flush: a frozen run's pages to a file, unchanged.
 
 use std::io;
 use std::path::Path;
@@ -11,7 +11,7 @@ use super::{FrozenRun, PAGE_SIZE};
 /// and one sync, both through `fs`. The file then holds exactly
 /// [`FrozenRun::bytes`]. Any `Fs` error is returned; nothing panics.
 ///
-/// Not durable in the engine's sense: the spike does not sync the directory.
+/// Not durable in the engine's sense: it does not sync the directory.
 pub fn flush(run: &FrozenRun, fs: &dyn Fs, path: &Path) -> io::Result<()> {
     let mut file = fs.create(path)?;
     file.append(run.bytes())?;
@@ -36,9 +36,9 @@ const FOOTER: usize = 16;
 ///
 /// One `append` per run plus one for the directory and footer, then one
 /// file sync and one `sync_dir` of the parent: the per-flush durability
-/// steps of M0's table write (the spike writes no manifest). A run's pages
-/// keep their own object id and page numbers, so [`read_runs`] can verify
-/// each page. Any `Fs` error is returned.
+/// steps of the engine's table write (but no manifest). A run's pages keep
+/// their own object id and page numbers, so [`read_runs`] can verify each
+/// page. Any `Fs` error is returned.
 pub fn flush_many(runs: &[FrozenRun], fs: &dyn Fs, path: &Path) -> io::Result<()> {
     let mut tail = Vec::with_capacity(runs.len() * DIR_ENTRY + FOOTER);
     let mut first = 0u64;

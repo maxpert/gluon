@@ -1,5 +1,4 @@
-//! Merging iteration over memtables and tables (slice 005, m0-plan §P5;
-//! slice 019).
+//! Merging iteration over memtables and tables.
 //!
 //! A [`MergingIter`] merges sorted sources (memtables, single tables, and
 //! levels of non-overlapping tables) into one stream in internal order:
@@ -7,14 +6,13 @@
 //! both read through it; a scan then keeps, per user key, the newest version
 //! at or below its snapshot and skips tombstones.
 //!
-//! - **Lending sources (slice 019).** A source does not hand out owned
-//!   entries. It steps ([`Source::advance`]) and lends its current entry:
-//!   the user key from a buffer the source owns and reuses (a table
-//!   iterator decodes the key into it; a memtable cursor copies a refill's
-//!   entries into flat buffers), the value straight from the cached block
-//!   or the memtable cursor's buffer. A scan copies only the pairs it
-//!   returns; hidden, shadowed and deleted entries are passed over in
-//!   place, and nothing is allocated per entry.
+//! - **Lending sources.** A source does not hand out owned entries. It steps
+//!   ([`Source::advance`]) and lends its current entry: the user key from a
+//!   buffer the source owns and reuses (a table iterator decodes the key into
+//!   it; a memtable cursor copies a refill's entries into flat buffers), the
+//!   value straight from the cached block or the memtable cursor's buffer. A
+//!   scan copies only the pairs it returns; hidden, shadowed and deleted
+//!   entries are passed over in place, and nothing is allocated per entry.
 //! - **Prefix-keyed selection.** The merge keeps one [`Head`] per source:
 //!   its current key's 8-byte big-endian prefix ([`key_prefix`]), the key's
 //!   length and the seq. Two heads compare by prefix first; on a tie, by
@@ -28,18 +26,17 @@
 //!   [`LINEAR_MAX_SOURCES`] sources (measured: 1) a linear pass over the
 //!   heads instead. Both pick the least head under the same total order,
 //!   so they agree exactly.
-//! - **Reverse (slice 048b, R1, R2).** A merge positioned by
-//!   [`MergingIter::seek_rev`] or [`MergingIter::seek_rev_before`] yields
-//!   internal keys in reverse: user key descending, then seq ascending. The
-//!   selection is the same loser tree (or linear pass) over the same heads,
-//!   with the order reversed by a const generic on the compare, so the
-//!   forward path compiles to the code it was. A merge does not turn
-//!   round in place: a direction change is a re-seek of every source
-//!   (`DbIter` does it, R5). Each source steps back on its own: a memtable
-//!   cursor by reverse refills, a table by its key pages backwards (and a
-//!   shell by its index level 0 pages backwards), a level by its tables
-//!   from last to first. v1 tables are forward only: a reverse seek over
-//!   one is `InvalidArgument`.
+//! - **Reverse.** A merge positioned by [`MergingIter::seek_rev`] or
+//!   [`MergingIter::seek_rev_before`] yields internal keys in reverse: user
+//!   key descending, then seq ascending. The selection is the same loser tree
+//!   (or linear pass) over the same heads, with the order reversed by a const
+//!   generic on the compare, so the forward path compiles to the code it was.
+//!   A merge does not turn round in place: a direction change is a re-seek of
+//!   every source (`DbIter` does it). Each source steps back on its own: a
+//!   memtable cursor by reverse refills, a table by its key pages backwards
+//!   (and a shell by its index level 0 pages backwards), a level by its tables
+//!   from last to first. v1 tables are forward only: a reverse seek over one
+//!   is `InvalidArgument`.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -95,7 +92,7 @@ pub(crate) const LINEAR_MAX_SOURCES: usize = 1;
 pub(crate) enum Source<'a> {
     /// A memtable, streamed from its range cursor.
     Mem(MemRange),
-    /// One table v2 (slice 040).
+    /// One table v2.
     Table(TableSource<'a>),
     /// A level of non-overlapping tables sorted by key, read one at a time.
     Level(LevelIter<'a>),
@@ -115,9 +112,9 @@ impl fmt::Debug for Source<'_> {
     }
 }
 
-/// Slice 059b: where a merge's step failed: the source's index (newest
-/// first, as the merge lists them) and, for a level source, the file
-/// number of the table it was reading, or loading, when the step failed.
+/// Where a merge's step failed: the source's index (newest first, as the merge
+/// lists them) and, for a level source, the file number of the table it was
+/// reading, or loading, when the step failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Fault {
     pub source: usize,
@@ -125,11 +122,11 @@ pub(crate) struct Fault {
 }
 
 impl<'a> Source<'a> {
-    /// Slice 059b: the [`Fault`] of a step of this source (source `i`) that
-    /// just failed. A level source's table is the one it reads (`next - 1`
-    /// while `live`: a step within it failed) or the one it was loading
-    /// (`next`: `LevelIter::open` failed before it moved `next` on). Read
-    /// only on an error path.
+    /// The [`Fault`] of a step of this source (source `i`) that just failed. A
+    /// level source's table is the one it reads (`next - 1` while `live`: a
+    /// step within it failed) or the one it was loading (`next`:
+    /// `LevelIter::open` failed before it moved `next` on). Read only on an
+    /// error path.
     pub(crate) fn fault(&self, i: usize) -> Fault {
         let table = match self {
             Source::Level(l) => {
@@ -156,8 +153,8 @@ impl<'a> Source<'a> {
     /// Positions the source so that the next step reaches its first entry
     /// whose user key is `>= key`. No entry is current until then. Any
     /// source can be moved so on its own, forward or back, at any time
-    /// (slice 048a: [`MergingIter::seek`] moves them all; a range
-    /// tombstone's skip-to-key would move one, then replay the selection).
+    /// ([`MergingIter::seek`] moves them all; a range tombstone's skip-to-key
+    /// would move one, then replay the selection).
     fn seek(&mut self, key: &[u8]) -> Result<()> {
         match self {
             Source::Mem(m) => {
@@ -194,10 +191,10 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Slice 048b (R2): positions the source so that the next
-    /// [`Source::prev`] reaches its last entry whose user key is `<= key`
-    /// (its last entry if `None`). No entry is current until then.
-    /// `InvalidArgument` on a forward-only source (`V1`).
+    /// Positions the source so that the next [`Source::prev`] reaches its last
+    /// entry whose user key is `<= key` (its last entry if `None`). No entry
+    /// is current until then. `InvalidArgument` on a forward-only source
+    /// (`V1`).
     fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         match self {
             Source::Mem(m) => {
@@ -252,8 +249,7 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Slice 048b (R5, ruling R6): the next read starts again at one group
-    /// (a direction switch).
+    /// The next read starts again at one group (a direction switch).
     fn restart_read_ahead(&mut self) {
         match self {
             Source::Table(t) => t.it.restart_read_ahead(),
@@ -315,8 +311,8 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Bytes of buffers the source holds (slice 048a, P3): its read-ahead
-    /// and entry buffers, or its memtable cursor's.
+    /// Bytes of buffers the source holds: its read-ahead and entry buffers, or
+    /// its memtable cursor's.
     #[inline]
     fn held_bytes(&self) -> usize {
         match self {
@@ -327,10 +323,9 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// The current entry's value, valid until the next step. Slice CD fix
-    /// round (finding 1): a table's packed value is decoded on the first
-    /// call for the entry; `Corruption` if that fails (never its stored
-    /// bytes).
+    /// The current entry's value, valid until the next step. A table's packed
+    /// value is decoded on the first call for the entry; `Corruption` if that
+    /// fails (never its stored bytes).
     #[inline]
     pub(crate) fn value(&self) -> Result<&[u8]> {
         match self {
@@ -347,10 +342,10 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Slice MEM-2: a compaction input's current entry, when its value is
-    /// large: where the table holds it. Its [`Source::value`] is then
-    /// empty: a compaction asks here about a `Value` that reads as empty.
-    /// `None` for any other entry, and for a user scan's.
+    /// A compaction input's current entry, when its value is large: where the
+    /// table holds it. Its [`Source::value`] is then empty: a compaction asks
+    /// here about a `Value` that reads as empty. `None` for any other entry,
+    /// and for a user scan's.
     pub(crate) fn large_input(&self) -> Result<Option<LargeInput>> {
         match self {
             Source::Table(t) => t.it.large_input(),
@@ -359,8 +354,8 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Slice CD fix round: the current entry's packed value, not decoded
-    /// (`None` for a raw one or a memtable's).
+    /// The current entry's packed value, not decoded (`None` for a raw one or
+    /// a memtable's).
     #[inline]
     pub(crate) fn packed(&self) -> Option<PackedRef<'_>> {
         match self {
@@ -372,63 +367,59 @@ impl<'a> Source<'a> {
 }
 
 /// A reverse call on `Source::V1`, the `scan_sources` test hook's
-/// forward-only v1 table (slice 048b, R2).
+/// forward-only v1 table.
 #[cold]
 fn forward_only() -> Error {
     Error::InvalidArgument("a v1 table source is forward-only: no reverse iteration".into())
 }
 
-/// A table source's current entry (slice 040). `Table2Iter` lends each
-/// entry only until its next step, while the merge reads a source's entry
-/// after other sources step, so the entry is copied into these buffers,
-/// which the source owns and reuses: no allocation per entry once they
-/// have grown to the largest key and value.
+/// A table source's current entry. `Table2Iter` lends each entry only until
+/// its next step, while the merge reads a source's entry after other sources
+/// step, so the entry is copied into these buffers, which the source owns and
+/// reuses: no allocation per entry once they have grown to the largest key and
+/// value.
 ///
-/// Slice CD fix round (review finding 1, design 06 §5.2 "Scans and
-/// iterators", §5.5): a packed value (kinds 2 and 5) is **decoded lazily**.
-/// As the source steps onto it, the decoded buffer is grown to the value's
-/// raw length (read from its varint), so the charge taken at the step
-/// covers it. Slice OPT1 (speed item 1): its stored bytes are not copied:
-/// the source's own table iterator lends them again where they lie (the
-/// read-ahead buffer or a cached page, already charged), as it has not
-/// moved since the step (only this source's step moves it, and that
-/// replaces the entry; [`TableIt::lent`]); the decode itself runs on the
-/// first [`Current::value`] for the
-/// entry, through the table's dictionary and a pool context checked out
-/// for that decode alone. A hidden version, one passed in place, or one
-/// whose value is never read is never decoded. A key-only scan copies
-/// nothing.
+/// A packed value (kinds 2 and 5) is **decoded lazily**. As the source steps
+/// onto it, the decoded buffer is grown to the value's raw length (read from
+/// its varint), so the charge taken at the step covers it. Its stored bytes
+/// are not copied: the source's own table iterator lends them again where they
+/// lie (the read-ahead buffer or a cached page, already charged), as it has
+/// not moved since the step (only this source's step moves it, and that
+/// replaces the entry; [`TableIt::lent`]); the decode itself runs on the first
+/// [`Current::value`] for the entry, through the table's dictionary and a pool
+/// context checked out for that decode alone. A hidden version, one passed in
+/// place, or one whose value is never read is never decoded. A key-only scan
+/// copies nothing.
 #[derive(Debug)]
 struct Current {
     key: Vec<u8>,
     seq: Seq,
     kind: Kind,
-    /// A raw value's bytes (empty while `packed`: slice OPT1, the stored
-    /// bytes are lent by the source's iterator).
+    /// A raw value's bytes (empty while `packed`: the stored bytes are lent by
+    /// the source's iterator).
     value: Vec<u8>,
-    /// Slice CD fix round: `value` holds a packed value's stored bytes,
-    /// decoded into `lazy` on the first read of the value.
+    /// `value` holds a packed value's stored bytes, decoded into `lazy` on the
+    /// first read of the value.
     packed: bool,
     /// The packed value's dictionary slot.
     dict: u16,
     /// The packed value's decode.
     lazy: Lazy,
-    /// Slice CD: the table being read, when it has a codec (its
-    /// dictionaries and the store's decoder pool decode its packed
-    /// values); `None` for a codec-0 table, whose packed entry (there is
-    /// none in a table that parses) is `Corruption` when its value is
-    /// read.
+    /// The table being read, when it has a codec (its dictionaries and the
+    /// store's decoder pool decode its packed values); `None` for a codec-0
+    /// table, whose packed entry (there is none in a table that parses) is
+    /// `Corruption` when its value is read.
     codec: Option<Arc<LoadedTable>>,
-    /// Slice CD: a key-only scan (`IterOptions::keys_only`): a packed
-    /// value is not copied and reads as empty.
+    /// A key-only scan (`IterOptions::keys_only`): a packed value is not
+    /// copied and reads as empty.
     keys_only: bool,
 }
 
 impl Current {
     /// The key buffer starts at the largest key (`MAX_KEY_LEN`, 1 KiB), so
     /// it never grows: hidden entries with longer keys than the visible
-    /// ones cost no allocation (slice 019's scan bound). The value buffer
-    /// grows to the largest value the source passes.
+    /// ones cost no allocation. The value buffer grows to the largest value
+    /// the source passes.
     fn new(keys_only: bool) -> Current {
         Current {
             key: Vec::with_capacity(crate::key::MAX_KEY_LEN),
@@ -443,10 +434,10 @@ impl Current {
         }
     }
 
-    /// Slice CD: the table the source reads from now (`t`), kept when it
-    /// has a codec. A packed entry of the table before (never read before
-    /// the next step) can no longer decode: it would fail, never decode
-    /// under the new table's dictionary.
+    /// The table the source reads from now (`t`), kept when it has a codec. A
+    /// packed entry of the table before (never read before the next step) can
+    /// no longer decode: it would fail, never decode under the new table's
+    /// dictionary.
     fn reading(&mut self, t: &Arc<LoadedTable>) {
         self.codec = (t.table().footer().codec.codec_mask != 0).then(|| Arc::clone(t));
         if self.packed {
@@ -462,8 +453,8 @@ impl Current {
         self.key.capacity() + self.value.capacity() + self.lazy.room
     }
 
-    /// Copies entry `e`. Slice CD fix round (finding 1): a packed value
-    /// (kinds 2 and 5) is set up for a lazy decode instead (out of line).
+    /// Copies entry `e`. A packed value (kinds 2 and 5) is set up for a lazy
+    /// decode instead (out of line).
     #[inline]
     fn set(&mut self, e: &EntryRef<'_>) -> Result<()> {
         if crate::table2::is_packed(e.kind) {
@@ -481,9 +472,9 @@ impl Current {
     }
 
     /// [`Current::set`] for a packed value: the decoded buffer grown to its
-    /// raw length, its stored bytes left where the iterator lends them
-    /// (slice OPT1); no decode (see the type's docs). A key-only scan
-    /// sets up nothing: its value reads as empty.
+    /// raw length, its stored bytes left where the iterator lends them; no
+    /// decode (see the type's docs). A key-only scan sets up nothing: its
+    /// value reads as empty.
     #[cold]
     #[inline(never)]
     fn set_packed(&mut self, e: &EntryRef<'_>) {
@@ -542,8 +533,8 @@ impl Current {
     }
 }
 
-/// Slice CD fix round: decodes `stored`, a packed value of slot `dict` of
-/// `table` (`None`: a table with no codec), into `out`.
+/// Decodes `stored`, a packed value of slot `dict` of `table` (`None`: a table
+/// with no codec), into `out`.
 pub(crate) fn unpack(
     table: Option<&LoadedTable>,
     dict: u16,
@@ -561,10 +552,9 @@ pub(crate) fn unpack(
     }
 }
 
-/// Slice CD fix round: a source's current packed entry, not decoded: its
-/// stored bytes, its table (`None`: one with no codec) and its slot. The
-/// reverse resolver copies it into its saved entry instead of decoding
-/// every visible version it passes.
+/// A source's current packed entry, not decoded: its stored bytes, its table
+/// (`None`: one with no codec) and its slot. The reverse resolver copies it
+/// into its saved entry instead of decoding every visible version it passes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PackedRef<'s> {
     pub stored: &'s [u8],
@@ -572,12 +562,11 @@ pub(crate) struct PackedRef<'s> {
     pub dict: u16,
 }
 
-/// Slice CD fix round (review finding 1): one packed value's decode, made
-/// on the first read of the value, through `&self` (the lending
-/// iterators' `value()` takes `&self`): a [`OnceCell`] holds the decoded
-/// buffer, or the failure. [`Lazy::reset`] (`&mut`, at the step) takes the
-/// last decode's buffer back for the next value and grows it to that
-/// value's raw length, so the decode allocates nothing and the charge
+/// One packed value's decode, made on the first read of the value, through
+/// `&self` (the lending iterators' `value()` takes `&self`): a [`OnceCell`]
+/// holds the decoded buffer, or the failure. [`Lazy::reset`] (`&mut`, at the
+/// step) takes the last decode's buffer back for the next value and grows it
+/// to that value's raw length, so the decode allocates nothing and the charge
 /// taken at the step covers it.
 ///
 /// [`OnceCell`]: std::cell::OnceCell
@@ -595,7 +584,7 @@ pub(crate) struct Lazy {
 impl Lazy {
     /// Ready for a new packed value whose stored bytes are `stored`: the
     /// last decode's buffer kept and grown to the value's room (its varint;
-    /// nothing on an F6 failure, which the decode reports).
+    /// nothing on a bad raw length, which the decode reports).
     pub(crate) fn reset(&mut self, stored: &[u8]) {
         let spare = self.spare.get_mut();
         if let Some(Some(v)) = self.done.take() {
@@ -649,9 +638,9 @@ fn failed_before() -> Error {
     Error::corruption("a packed value whose decode failed")
 }
 
-/// A loaded table as its iterator's owner (slice 040 review, M1): the
-/// iterator holds the table, and so its metadata charge, for its own life
-/// and no longer, so a source that moves on from a table lets it go.
+/// A loaded table as its iterator's owner: the iterator holds the table, and
+/// so its metadata charge, for its own life and no longer, so a source that
+/// moves on from a table lets it go.
 pub(crate) struct Held(Arc<LoadedTable>);
 
 impl Borrow<Table2> for Held {
@@ -661,29 +650,28 @@ impl Borrow<Table2> for Held {
     }
 }
 
-/// A table v2 iterator (slice 040): through the block cache, which it
-/// fills (a user scan: hits verify nothing, a miss reads ahead, verifies
-/// and inserts the group it reaches), or straight from the file
-/// (compaction, which must not fill the cache; a user scan of a store
-/// with no cache), reading ahead and verifying every group it reaches. It
-/// owns its table ([`Held`]) and its view of the cache.
+/// A table v2 iterator: through the block cache, which it fills (a user scan:
+/// hits verify nothing, a miss reads ahead, verifies and inserts the group it
+/// reaches), or straight from the file (compaction, which must not fill the
+/// cache; a user scan of a store with no cache), reading ahead and verifying
+/// every group it reaches. It owns its table ([`Held`]) and its view of the
+/// cache.
 pub(crate) enum TableIt<'a> {
     Cached(Table2Iter<'a, CacheRef<'a>, Held, CacheRef<'a>>),
     Direct(Table2Iter<'a, PageCache, Held, PageCache>),
 }
 
-/// How a merge's table iterators read (slice 041).
+/// How a merge's table iterators read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reads {
     /// A user scan: adaptive read-ahead (one group, then doubling up to
     /// `READAHEAD_PAGES`), through the cache if there is one.
     Scan,
-    /// An engine scan of at most this many entries (ruling R1): adaptive,
-    /// each source's reads sized from what the limit still asks for.
+    /// An engine scan of at most this many entries: adaptive, each source's
+    /// reads sized from what the limit still asks for.
     Hinted(usize),
-    /// Compaction: reads of this many pages (`P_c`, slice 046; at most
-    /// `READAHEAD_PAGES`) from the first, from the file (its inputs are
-    /// read in order, whole).
+    /// Compaction: reads of this many pages (`P_c`; at most `READAHEAD_PAGES`)
+    /// from the first, from the file (its inputs are read in order, whole).
     Direct(u64),
 }
 
@@ -697,8 +685,8 @@ impl<'a> TableIt<'a> {
         reads: Reads,
         ra: ReadAhead,
     ) -> TableIt<'a> {
-        // Slice OPT1 (§I.6 `Db::stats`): the store's read counters, which
-        // only an ILV table's scan events count into.
+        // For `Db::stats`: the store's read counters, which only an ILV
+        // table's scan events count into.
         let stats = if t.table().is_ilv() {
             t.read_stats().cloned()
         } else {
@@ -730,7 +718,7 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Bytes of buffers the iterator holds (slice 048a, P3).
+    /// Bytes of buffers the iterator holds.
     #[inline]
     fn held_bytes(&self) -> usize {
         match self {
@@ -739,9 +727,9 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice OPT1 (speed item 1): the stored bytes of the packed entry the
-    /// last step copied into the source's [`Current`], lent from the
-    /// iterator while it has not moved since ([`Table2Iter::lent_value`]).
+    /// The stored bytes of the packed entry the last step copied into the
+    /// source's [`Current`], lent from the iterator while it has not moved
+    /// since ([`Table2Iter::lent_value`]).
     #[inline]
     fn lent(&self) -> Option<&[u8]> {
         match self {
@@ -750,7 +738,7 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice MEM-2: [`Source::large_input`] of the entry last stepped to.
+    /// [`Source::large_input`] of the entry last stepped to.
     #[inline]
     fn large_input(&self) -> Result<Option<LargeInput>> {
         match self {
@@ -821,8 +809,8 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice 048b: positions after the last entry whose user key is
-    /// `<= key` ([`Table2Iter::seek_for_prev`]).
+    /// Positions after the last entry whose user key is `<= key`
+    /// ([`Table2Iter::seek_for_prev`]).
     fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
         self.unlend();
         match self {
@@ -831,8 +819,7 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice 048b: positions after the last entry whose user key is
-    /// `< key`.
+    /// Positions after the last entry whose user key is `< key`.
     fn seek_before(&mut self, key: &[u8]) -> Result<()> {
         self.unlend();
         match self {
@@ -841,7 +828,7 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice 048b: positions after the table's last entry (a seek).
+    /// Positions after the table's last entry (a seek).
     fn seek_to_last(&mut self) -> Result<()> {
         self.unlend();
         match self {
@@ -850,8 +837,8 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice 048b: positions after the table's last entry, keeping the
-    /// read size handed over (a level's reverse walk).
+    /// Positions after the table's last entry, keeping the read size handed
+    /// over (a level's reverse walk).
     fn seek_end(&mut self) -> Result<()> {
         self.unlend();
         match self {
@@ -860,7 +847,7 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice 048b: the next read starts again at one group.
+    /// The next read starts again at one group.
     fn restart_read_ahead(&mut self) {
         self.unlend();
         match self {
@@ -869,8 +856,8 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice 048b: steps back to the previous entry, copied into `cur`;
-    /// `Ok(false)` before the first.
+    /// Steps back to the previous entry, copied into `cur`; `Ok(false)` before
+    /// the first.
     #[inline]
     fn step_back(&mut self, cur: &mut Current) -> Result<bool> {
         let e = match self {
@@ -886,9 +873,9 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// Slice 048b: steps back past every entry whose user key is `cur`'s,
-    /// to the last with a smaller one, copied into `cur`; `Ok(false)`
-    /// before the first. Passed entries are compared in place.
+    /// Steps back past every entry whose user key is `cur`'s, to the last with
+    /// a smaller one, copied into `cur`; `Ok(false)` before the first. Passed
+    /// entries are compared in place.
     fn skip_back(&mut self, cur: &mut Current) -> Result<bool> {
         loop {
             let e = match self {
@@ -913,11 +900,11 @@ pub(crate) struct TableSource<'a> {
     cur: Current,
 }
 
-/// The tables a [`LevelIter`] reads (slice 048a, I1): borrowed from a
-/// version the caller pins for the merge's life (compaction, `Db::scan`:
-/// no atomic on their path), or owned through the version itself (a
-/// `DbIter`, which owns its pin and cannot lend from it to its own
-/// fields): one `Arc` increment for the version, not one per table.
+/// The tables a [`LevelIter`] reads: borrowed from a version the caller pins
+/// for the merge's life (compaction, `Db::scan`: no atomic on their path), or
+/// owned through the version itself (a `DbIter`, which owns its pin and cannot
+/// lend from it to its own fields): one `Arc` increment for the version, not
+/// one per table.
 pub(crate) enum LevelTables<'a> {
     Borrowed(&'a [Arc<TableHandle>]),
     Owned(Arc<Version>, usize),
@@ -936,11 +923,10 @@ impl LevelTables<'_> {
 
 /// The tables of one level (L1+), sorted and non-overlapping, read one
 /// after the other. Each table is loaded through the table cache when the
-/// level reaches it (slice 029) and held by its iterator only while the
-/// level reads it (slice 040 review, M1): moving on drops the table it
-/// passed, so a merge holds one table per level, not every table it
-/// passed. Its entries go through one [`Current`], whose buffers carry
-/// over from table to table.
+/// level reaches it and held by its iterator only while the level reads it:
+/// moving on drops the table it passed, so a merge holds one table per level,
+/// not every table it passed. Its entries go through one [`Current`], whose
+/// buffers carry over from table to table.
 pub(crate) struct LevelIter<'a> {
     tables: LevelTables<'a>,
     /// The block cache the tables read through, or `None` to read their
@@ -958,12 +944,12 @@ pub(crate) struct LevelIter<'a> {
 
 impl<'a> LevelIter<'a> {
     /// Points the iterator at table `i`, before its first entry, loading
-    /// the table through the table cache if it is not (slice 029). Returns
-    /// whether there is a table `i`. The table read before is let go
-    /// first, so the level never holds two. Its read-ahead buffer and read
-    /// size go to the next table's iterator (slice 041): a scan across the
-    /// level reuses one buffer, and a sequential scan keeps its read size
-    /// from table to table (a seek starts it again).
+    /// the table through the table cache if it is not. Returns whether there
+    /// is a table `i`. The table read before is let go first, so the level
+    /// never holds two. Its read-ahead buffer and read size go to the next
+    /// table's iterator: a scan across the level reuses one buffer, and a
+    /// sequential scan keeps its read size from table to table (a seek starts
+    /// it again).
     fn open(&mut self, i: usize) -> Result<bool> {
         let ra = self
             .it
@@ -972,7 +958,7 @@ impl<'a> LevelIter<'a> {
             .unwrap_or_default();
         self.live = false;
         let Some(h) = self.tables.get().get(i) else {
-            // Slice CD: the level holds no table past its last.
+            // The level holds no table past its last.
             self.cur.codec = None;
             return Ok(false);
         };
@@ -986,7 +972,7 @@ impl<'a> LevelIter<'a> {
 
     fn seek(&mut self, key: &[u8]) -> Result<()> {
         // The first table that does not end before `key`: every earlier one
-        // ends below it (fence search over table bounds; slice 049c).
+        // ends below it (fence search over table bounds).
         let i = self
             .tables
             .get()
@@ -1040,11 +1026,10 @@ impl<'a> LevelIter<'a> {
         }
     }
 
-    /// Slice 048b (R2): opens the last table whose smallest key is `<=
-    /// key` (the last table if `None`) and positions after its last entry
-    /// whose user key is `<= key`; with no such table the level has
-    /// nothing in reverse. The read-ahead state is handed over by
-    /// [`LevelIter::open`], as forward.
+    /// Opens the last table whose smallest key is `<= key` (the last table if
+    /// `None`) and positions after its last entry whose user key is `<= key`;
+    /// with no such table the level has nothing in reverse. The read-ahead
+    /// state is handed over by [`LevelIter::open`], as forward.
     fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         let tables = self.tables.get();
         let i = match key {
@@ -1105,8 +1090,8 @@ impl<'a> LevelIter<'a> {
         Ok(true)
     }
 
-    /// Slice 048b: steps back to the previous entry, across the level's
-    /// tables; `Ok(false)` before the first.
+    /// Steps back to the previous entry, across the level's tables;
+    /// `Ok(false)` before the first.
     fn prev(&mut self) -> Result<bool> {
         loop {
             if self.live
@@ -1123,9 +1108,9 @@ impl<'a> LevelIter<'a> {
         }
     }
 
-    /// Slice 048b: steps back past every version of the current user key,
-    /// across the level's tables (the key stays in the current entry's
-    /// buffer from table to table, as forward).
+    /// Steps back past every version of the current user key, across the
+    /// level's tables (the key stays in the current entry's buffer from table
+    /// to table, as forward).
     fn skip_user_key_back(&mut self) -> Result<bool> {
         if !self.live {
             return self.prev();
@@ -1146,31 +1131,30 @@ impl<'a> LevelIter<'a> {
     }
 }
 
-/// What one merge reads (slice 040): its L0 tables, loaded when added,
-/// and its levels, whose tables load as the merge reaches them.
+/// What one merge reads: its L0 tables, loaded when added, and its levels,
+/// whose tables load as the merge reaches them.
 ///
 /// - **L0 tables** ([`ReadSet::table`]) are loaded when added: each is its
 ///   own source (L0 tables overlap), which owns it.
 /// - **A level** ([`ReadSet::level`]) is one source that loads each table
-///   when it reaches it and lets it go when it moves on (review M1), so a
-///   short scan loads only the tables it reads and a long one holds one
-///   table of the level at a time.
+///   when it reaches it and lets it go when it moves on, so a short scan loads
+///   only the tables it reads and a long one holds one table of the level at a
+///   time.
 /// - **Through the cache** (a user scan with a block cache): each table's
 ///   iterator reads through its own view of it. Without (compaction; no
 ///   cache) the iterators read their files.
-/// - **Read sizes** (slice 041): a user scan's iterators read adaptively
-///   (one group, then doubling up to `READAHEAD_PAGES` pages), with a
-///   cache or without; an engine scan's ([`ReadSet::scan`]) start at the
-///   hint its limit gives, and every read of a source holds at most the
-///   hint of what the limit still asks for (ruling R1); compaction's read
-///   `READAHEAD_PAGES` pages from the first ([`ReadSet::new`] with
-///   `None`).
+/// - **Read sizes**: a user scan's iterators read adaptively (one group, then
+///   doubling up to `READAHEAD_PAGES` pages), with a cache or without; an
+///   engine scan's ([`ReadSet::scan`]) start at the hint its limit gives, and
+///   every read of a source holds at most the hint of what the limit still
+///   asks for; compaction's read `READAHEAD_PAGES` pages from the first
+///   ([`ReadSet::new`] with `None`).
 pub(crate) struct ReadSet<'a> {
     pages: Option<&'a Pages>,
     reads: Reads,
     tables: Vec<Arc<LoadedTable>>,
     levels: Vec<LevelTables<'a>>,
-    /// Slice CD (C10): a key-only scan: its sources decode no packed value.
+    /// A key-only scan: its sources decode no packed value.
     keys_only: bool,
 }
 
@@ -1192,15 +1176,15 @@ impl<'a> ReadSet<'a> {
         }
     }
 
-    /// Slice CD (C10, `IterOptions::keys_only`): the sources decode no
-    /// packed value (the keys are read as before).
+    /// `IterOptions::keys_only`: the sources decode no packed value (the keys
+    /// are still read).
     pub(crate) fn keys_only(self, keys_only: bool) -> ReadSet<'a> {
         ReadSet { keys_only, ..self }
     }
 
-    /// Compaction's set (slice 046): from the files, in reads of
-    /// `read_pages` pages (`P_c`), within `1..=READAHEAD_PAGES`. Slice
-    /// MEM-2: large values are left unread ([`Source::large_input`]).
+    /// Compaction's set: from the files, in reads of `read_pages` pages
+    /// (`P_c`), within `1..=READAHEAD_PAGES`. Large values are left unread
+    /// ([`Source::large_input`]).
     pub(crate) fn compaction(read_pages: u64) -> ReadSet<'a> {
         ReadSet {
             reads: Reads::Direct(read_pages.clamp(1, READAHEAD_PAGES)),
@@ -1208,9 +1192,9 @@ impl<'a> ReadSet<'a> {
         }
     }
 
-    /// A user scan's set of at most `limit` entries (slice 041): through
-    /// `pages` if the store has a cache, else from the files; adaptive
-    /// reads either way, sized from `limit` (ruling R1).
+    /// A user scan's set of at most `limit` entries: through `pages` if the
+    /// store has a cache, else from the files; adaptive reads either way,
+    /// sized from `limit`.
     pub(crate) fn scan(pages: Option<&'a Pages>, limit: usize) -> ReadSet<'a> {
         ReadSet {
             reads: Reads::Hinted(limit),
@@ -1218,10 +1202,9 @@ impl<'a> ReadSet<'a> {
         }
     }
 
-    /// A long-lived reader's set (slice 048a, `DbIter`): a user scan's
-    /// adaptive reads (one group, then doubling up to `READAHEAD_PAGES`
-    /// pages), with no limit hint, through `pages` if the store has a
-    /// cache, else from the files.
+    /// A long-lived reader's set (`DbIter`): a user scan's adaptive reads (one
+    /// group, then doubling up to `READAHEAD_PAGES` pages), with no limit
+    /// hint, through `pages` if the store has a cache, else from the files.
     pub(crate) fn user(pages: Option<&'a Pages>) -> ReadSet<'a> {
         ReadSet {
             reads: Reads::Scan,
@@ -1241,7 +1224,7 @@ impl<'a> ReadSet<'a> {
     }
 
     /// Adds level `level` of `version` as one source that owns the
-    /// version (slice 048a, I1): for a reader that owns its pin.
+    /// version: for a reader that owns its pin.
     pub(crate) fn owned_level(&mut self, version: &Arc<Version>, level: usize) {
         self.levels
             .push(LevelTables::Owned(Arc::clone(version), level));
@@ -1320,9 +1303,9 @@ impl Head {
 
 /// Merges sources into one stream in internal order.
 ///
-/// `W` (slice 048a, review R2 and P1): a watched merge (a `DbIter`'s)
-/// notes after each step whether the stepped source's buffers grew; an
-/// unwatched one (`Db::scan`, compaction) compiles without that check.
+/// `W`: a watched merge (a `DbIter`'s) notes after each step whether the
+/// stepped source's buffers grew; an unwatched one (`Db::scan`, compaction)
+/// compiles without that check.
 pub(crate) struct MergingIter<'a, const W: bool = false> {
     sources: Vec<Source<'a>>,
     /// One per source.
@@ -1344,11 +1327,10 @@ pub(crate) struct MergingIter<'a, const W: bool = false> {
     /// Watched only: a stepped source's buffers grew since
     /// [`MergingIter::take_grew`].
     grew: bool,
-    /// Slice 048b (R1): the merge runs in reverse (set by the reverse
-    /// seeks, cleared by [`MergingIter::seek`]). Selection then orders by
-    /// the exact reverse of internal order through its own instance of
-    /// the compare (`less::<true>`), so the forward compare carries no
-    /// direction test.
+    /// The merge runs in reverse (set by the reverse seeks, cleared by
+    /// [`MergingIter::seek`]). Selection then orders by the exact reverse of
+    /// internal order through its own instance of the compare
+    /// (`less::<true>`), so the forward compare carries no direction test.
     rev: bool,
 }
 
@@ -1390,9 +1372,9 @@ impl<'a> MergingIter<'a> {
         Self::selection(sources, start, kernels, tree).map_err(|(e, _)| e)
     }
 
-    /// Slice 059b: as [`MergingIter::new`] from the first entry, for a
-    /// compaction: an error names the source whose first step raised it
-    /// ([`Fault`]), so the job can tell which input table it read.
+    /// As [`MergingIter::new`] from the first entry, for a compaction: an
+    /// error names the source whose first step raised it ([`Fault`]), so the
+    /// job can tell which input table it read.
     pub(crate) fn new_attributed(
         sources: Vec<Source<'a>>,
     ) -> std::result::Result<Self, (Error, Fault)> {
@@ -1434,10 +1416,9 @@ impl<'a> MergingIter<'a> {
         Ok(it)
     }
 
-    /// Slice 048b: a merge over `sources` (newest first) positioned
-    /// nowhere: no source is read until the first seek of either kind
-    /// (a `DbIter` whose first call is a reverse seek reads no first
-    /// group of any table).
+    /// A merge over `sources` (newest first) positioned nowhere: no source is
+    /// read until the first seek of either kind (a `DbIter` whose first call
+    /// is a reverse seek reads no first group of any table).
     pub(crate) fn unpositioned(sources: Vec<Source<'a>>) -> Self {
         let k = sources.len();
         let tree = k > LINEAR_MAX_SOURCES;
@@ -1455,8 +1436,7 @@ impl<'a> MergingIter<'a> {
     }
 
     /// This merge, watched (see `W`): a `DbIter`'s, which charges its
-    /// sources' buffers (slice 048a, P3) and recharges after a step in
-    /// which one grew (review R2).
+    /// sources' buffers and recharges after a step in which one grew.
     pub(crate) fn watched(self) -> MergingIter<'a, true> {
         let seen = self.sources.iter().map(Source::held_bytes).collect();
         MergingIter {
@@ -1476,10 +1456,9 @@ impl<'a> MergingIter<'a> {
 impl<'a, const W: bool> MergingIter<'a, W> {
     /// Positions every source at its first entry whose user key is
     /// `>= key` (each source's first entry if `None`), as a new merge over
-    /// the same sources would be (slice 048a: a long-lived iterator's
-    /// seeks). Every source is moved and the selection rebuilt, so a
-    /// merge an error left half-stepped is whole again after this
-    /// succeeds.
+    /// the same sources would be (a long-lived iterator's seeks). Every source
+    /// is moved and the selection rebuilt, so a merge an error left
+    /// half-stepped is whole again after this succeeds.
     pub(crate) fn seek(&mut self, key: Option<&[u8]>) -> Result<()> {
         let key = key.unwrap_or_default();
         self.rev = false;
@@ -1520,8 +1499,8 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         }
     }
 
-    /// Bytes the merge holds (slice 048a, P3): its sources' buffers, and
-    /// its own selection state.
+    /// Bytes the merge holds: its sources' buffers, and its own selection
+    /// state.
     pub(crate) fn held_bytes(&self) -> usize {
         let own = self.sources.capacity() * size_of::<Source<'_>>()
             + self.seen.capacity() * size_of::<usize>()
@@ -1534,10 +1513,10 @@ impl<'a, const W: bool> MergingIter<'a, W> {
 
     /// Whether source `a`'s head sorts before source `b`'s: internal order
     /// (`R` false) or its exact reverse (`R` true: user key descending,
-    /// then seq ascending; slice 048b, R1), exhausted sources last, and the
-    /// lower index first on a full tie. A strict total order, so the
-    /// linear pass and the tree agree. `R` is a const: each direction has
-    /// its own compare, with no test of the direction in it.
+    /// then seq ascending), exhausted sources last, and the lower index first
+    /// on a full tie. A strict total order, so the linear pass and the tree
+    /// agree. `R` is a const: each direction has its own compare, with no test
+    /// of the direction in it.
     #[inline]
     fn less<const R: bool>(&self, a: usize, b: usize) -> bool {
         let (ha, hb) = (self.heads[a], self.heads[b]);
@@ -1679,7 +1658,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
     }
 
     /// Steps the winning source past its entry. Always inlined: it is most
-    /// of a merge loop's body, one call per entry (slice MEM-2).
+    /// of a merge loop's body, one call per entry.
     #[inline(always)]
     pub(crate) fn advance(&mut self) -> Result<()> {
         let Some(w) = self.winner else {
@@ -1728,13 +1707,12 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         Ok(())
     }
 
-    /// Slice 048b (R1, R2): turns the merge to reverse and positions
-    /// every source on its last entry whose user key is `<= key` (each
-    /// source's last entry if `None`); the winner is then the greatest
-    /// entry in internal order among them (user key descending, seq
-    /// ascending). Every source is moved and the selection rebuilt, as
-    /// [`MergingIter::seek`]. `InvalidArgument` on a forward-only source
-    /// (`Source::V1`).
+    /// Turns the merge to reverse and positions every source on its last entry
+    /// whose user key is `<= key` (each source's last entry if `None`); the
+    /// winner is then the greatest entry in internal order among them (user
+    /// key descending, seq ascending). Every source is moved and the selection
+    /// rebuilt, as [`MergingIter::seek`]. `InvalidArgument` on a forward-only
+    /// source (`Source::V1`).
     pub(crate) fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         self.rev = true;
         for i in 0..self.sources.len() {
@@ -1809,9 +1787,8 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         Ok(())
     }
 
-    /// Slice 048b (R5, ruling R6): every table source's next read starts
-    /// again at one group (a `DbIter`'s direction switch, before it
-    /// re-seeks).
+    /// Every table source's next read starts again at one group (a `DbIter`'s
+    /// direction switch, before it re-seeks).
     pub(crate) fn restart_read_ahead(&mut self) {
         for s in &mut self.sources {
             s.restart_read_ahead();
@@ -1857,9 +1834,9 @@ pub(crate) fn scan(
     scan_spanned(sources, snapshot, start, end, limit, None)
 }
 
-/// [`scan`] with range tombstones (slice 049d, design 05 §5.4): `span`, if
-/// any, is asked each key's newest covering sequence; a key whose newest
-/// visible version is below it is dropped.
+/// [`scan`] with range tombstones: `span`, if any, is asked each key's newest
+/// covering sequence; a key whose newest visible version is below it is
+/// dropped.
 pub(crate) fn scan_spanned(
     sources: Vec<Source<'_>>,
     snapshot: Seq,
@@ -1922,7 +1899,7 @@ fn scan_with(
         } else if let Some(sp) = span.as_deref_mut()
             && sp.seq_at(key)?.0 > s.seq()
         {
-            // Slice 049d: the newest visible version is covered.
+            // The newest visible version is covered.
             Step::Drop
         } else {
             match s.kind() {
@@ -1941,7 +1918,7 @@ fn scan_with(
     Ok(out)
 }
 
-/// One source for [`scan_sources`]. Test hook (slice 019); not API.
+/// One source for [`scan_sources`]. Test hook; not API.
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ScanSource {
@@ -1955,10 +1932,9 @@ pub enum ScanSource {
 }
 
 /// [`scan`] over `sources`, listed newest first, with the merge's key
-/// comparisons made through `kernels`. Test hook (slice 019): it lets the
-/// tests build any mix of sources and force a SIMD level. Results must
-/// equal `Db::scan`'s for the same sources and must not depend on
-/// `kernels`. Not API.
+/// comparisons made through `kernels`. Test hook: it lets the tests build any
+/// mix of sources and force a SIMD level. Results must equal `Db::scan`'s for
+/// the same sources and must not depend on `kernels`. Not API.
 #[doc(hidden)]
 pub fn scan_sources(
     sources: Vec<ScanSource>,
@@ -1968,11 +1944,11 @@ pub fn scan_sources(
     limit: usize,
     kernels: &'static gluon_simd::Kernels,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    // Slice 040: the hook's tables are v1 (its tests build them with the
-    // v1 table API, kept as a test oracle), read by the v1 table iterator.
-    // A level's tables are sorted and disjoint, so each is merged as its
-    // own source: no two of them hold the same user key, so the merged
-    // stream is the one a level source gives.
+    // The hook's tables are v1 (its tests build them with the v1 table API,
+    // kept as a test oracle), read by the v1 table iterator. A level's tables
+    // are sorted and disjoint, so each is merged as its own source: no two of
+    // them hold the same user key, so the merged stream is the one a level
+    // source gives.
     let mut out: Vec<Source<'_>> = Vec::with_capacity(sources.len());
     for s in sources {
         match s {
@@ -1988,7 +1964,7 @@ pub fn scan_sources(
     scan_with(sources, snapshot, start, end, limit, kernels, None)
 }
 
-/// Slice 048b's red tests for the reverse merge (acceptance §4.6).
+/// Tests of the reverse merge.
 #[cfg(test)]
 mod rev_tests;
 
@@ -2116,7 +2092,7 @@ mod tests {
                 (b"z", 4, Kind::Value),
             ],
         ];
-        // Slice 040: the level's tables are table v2.
+        // The level's tables are table v2.
         let handles: Vec<Arc<TableHandle>> = tables
             .iter()
             .enumerate()

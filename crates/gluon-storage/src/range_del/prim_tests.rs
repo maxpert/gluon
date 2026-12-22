@@ -1,5 +1,5 @@
-//! Tests for the §5 bench round 2 rulings (C1 to C4): the
-//! loop-free key primitives and the two-half rank of 17 to 32 heads.
+//! Tests of the loop-free key primitives and the two-half rank of 17 to 32
+//! heads.
 //!
 //! - `head_of_matches_a_byte_loop`, `compares_match_slice_order`: every
 //!   key of 0 to 20 bytes over an alphabet with the edge bytes, against

@@ -1,6 +1,6 @@
-//! NEON kernels of the `GB2` page (slice 035). Each is an `unsafe fn` with
-//! `#[target_feature(enable = "neon")]`, for the kernel table only; its
-//! scalar reference and documented semantics are in [`super`].
+//! NEON kernels of the `GB2` page. Each is an `unsafe fn` with
+//! `#[target_feature(enable = "neon")]`, for the kernel table only; its scalar
+//! reference and documented semantics are in [`super`].
 //!
 //! All `unsafe` here is four load and store helpers over fixed-size arrays.
 
@@ -96,14 +96,14 @@ fn movemask(m: uint8x16_t) -> u16 {
 
 // ───────────────────────────── K1 ─────────────────────────────
 //
-// The reference XXH3 NEON layout (D03 §9.2: `umull` pairs per 16 B half):
-// lanes 0 to 5 in three NEON vectors, lanes 6 and 7 in general registers,
-// so the integer pipes take a quarter of the work while the vector pipes
-// take the rest. Per stripe, each lane's contribution `d[i ^ 1] + lo32(d ^
-// k) × hi32(d ^ k)` is formed off the accumulator chain (`umlal` into the
-// swapped data), then added to the accumulator: the chain is one add per
-// stripe, and two accumulator sets halve it again. Vectors 0 and 1 are unzipped together (`uzp1`/`uzp2`) so one
-// pair of instructions yields the low and high halves of four lanes.
+// The reference XXH3 NEON layout (`umull` pairs per 16 B half): lanes 0 to 5
+// in three NEON vectors, lanes 6 and 7 in general registers, so the integer
+// pipes take a quarter of the work while the vector pipes take the rest. Per
+// stripe, each lane's contribution `d[i ^ 1] + lo32(d ^ k) × hi32(d ^ k)` is
+// formed off the accumulator chain (`umlal` into the swapped data), then added
+// to the accumulator: the chain is one add per stripe, and two accumulator
+// sets halve it again. Vectors 0 and 1 are unzipped together (`uzp1`/`uzp2`)
+// so one pair of instructions yields the low and high halves of four lanes.
 
 /// The eight XXH3 accumulators: lanes 0 to 5 as vectors, 6 and 7 scalar.
 #[derive(Clone, Copy)]
@@ -279,8 +279,8 @@ pub(crate) unsafe fn validate_groups(page: &[u8; PAGE_LEN], p: &GroupCheck) -> b
     for gi in 0..g {
         let go = GROUPS_OFF + GROUP_SIZE * gi;
         let kinds = ld(chunk(page, go + G_KINDS));
-        // Rule 1: kind codes 0 to 5 (slice CB: 2 and 5 are the packed
-        // kinds); bit 6 clear; hc at most 4.
+        // Rule 1: kind codes 0 to 5 (2 and 5 are the packed kinds); bit 6
+        // clear; hc at most 4.
         let code = vandq_u8(kinds, seven);
         let hc = vandq_u8(vshrq_n_u8::<3>(kinds), seven);
         bad = vorrq_u8(bad, vcgtq_u8(code, vdupq_n_u8(KIND_PACKED_RUN)));
@@ -650,9 +650,9 @@ fn widen_mask(m: uint16x8_t) -> [uint32x4_t; 2] {
 }
 
 /// K17 ([`super::value_rules`]): the plain pass, which also looks for a
-/// packed kind code; a page with one (slice CB: a codec-1 page) is run
-/// again by the packed pass. A codec-0 page costs the plain pass and one
-/// table lookup per group.
+/// packed kind code; a page with one (a codec-1 page) is run again by the
+/// packed pass. A codec-0 page costs the plain pass and one table lookup per
+/// group.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let (plain, packed) = value_rules_k::<false, true>(page, p);
@@ -675,12 +675,12 @@ pub(crate) unsafe fn value_rules_packed(page: &[u8; PAGE_LEN], p: &ValueCheck) -
     value_rules_k::<true, false>(page, p).0
 }
 
-/// K17's one loop. `PACKED`: codes 2 and 5 are value classes (slice CB,
-/// [`super::value_rules`]); otherwise they break rule 3 and the loop is
-/// `main`'s, op for op ([`super::value_rules_plain`]). `DETECT` (plain
-/// only): the second result is whether a kinds byte of the groups read,
-/// live or not, has code 2 or 5 (a superset of the live lanes, so `false`
-/// means the plain summary is the packed one).
+/// K17's one loop. `PACKED`: codes 2 and 5 are value classes
+/// ([`super::value_rules`]); otherwise they break rule 3 and the loop is
+/// the plain one ([`super::value_rules_plain`]). `DETECT` (plain only): the
+/// second result is whether a kinds byte of the groups read, live or not, has
+/// code 2 or 5 (a superset of the live lanes, so `false` means the plain
+/// summary is the packed one).
 #[inline]
 #[target_feature(enable = "neon")]
 fn value_rules_k<const PACKED: bool, const DETECT: bool>(
@@ -691,7 +691,7 @@ fn value_rules_k<const PACKED: bool, const DETECT: bool>(
         return (ValueSummary::FAIL, false);
     };
     let (c, o) = role_limits(p.role);
-    // Slice 060: a page without a `vend` column reads a zero block.
+    // A page without a `vend` column reads a zero block.
     let (vsrc, vend_off) = vend_source(page, p);
     let rend_off = usize::from(p.rend_off);
     let vheap_off = usize::from(p.vheap_off);
@@ -735,8 +735,8 @@ fn value_rules_k<const PACKED: bool, const DETECT: bool>(
             let is0 = vceqq_u16(code, z16);
             let is1 = vceqq_u16(code, vdupq_n_u16(1));
             let is3 = vceqq_u16(code, vdupq_n_u16(3));
-            // The run values: code 4, and with `PACKED` code 5 (slice CB:
-            // `code & 6 == 4`).
+            // The run values: code 4, and with `PACKED` code 5 (`code & 6 ==
+            // 4`).
             let isrun = if PACKED {
                 vceqq_u16(vandq_u16(code, vdupq_n_u16(6)), vdupq_n_u16(4))
             } else {
@@ -767,10 +767,9 @@ fn value_rules_k<const PACKED: bool, const DETECT: bool>(
                 let rr = [(r0, rp0), (r1, rp1)];
                 let mut sb = [vdupq_n_u32(0); 2];
                 if PACKED {
-                    // Slice CB (F5): a kind 5 step is in `2..=65,535`: a
-                    // step at or under `max(lim, 1)` is bad, and so is one
-                    // above 65,535; a kind 4 step's bounds are `lim` and
-                    // 65,536.
+                    // A kind 5 step is in `2..=65,535`: a step at or under
+                    // `max(lim, 1)` is bad, and so is one above 65,535; a kind
+                    // 4 step's bounds are `lim` and 65,536.
                     let is5 = vceqq_u16(code, vdupq_n_u16(5));
                     let floor = vmaxq_u16(lim, vandq_u16(is5, vdupq_n_u16(1)));
                     let lim32 = [vmovl_u16(vget_low_u16(floor)), vmovl_high_u16(floor)];
@@ -814,9 +813,8 @@ fn value_rules_k<const PACKED: bool, const DETECT: bool>(
             let rule3 = match p.role {
                 ValueRole::Key { .. } if PACKED => {
                     // `vlen` in `vmin..=vmax`: codes 0 and 2 (`code & 5 ==
-                    // 0`) up to `lim`, code 2 from 2 (slice CB, F5, F8);
-                    // code 3 exactly 16; codes 1, 4 and 5 exactly 0. Codes
-                    // 6 and 7 are unknown.
+                    // 0`) up to `lim`, code 2 from 2; code 3 exactly 16; codes
+                    // 1, 4 and 5 exactly 0. Codes 6 and 7 are unknown.
                     let is2 = vceqq_u16(code, vdupq_n_u16(2));
                     let inl = vceqq_u16(vandq_u16(code, vdupq_n_u16(5)), z16);
                     let t16 = vandq_u16(is3, vdupq_n_u16(LARGE_REF_LEN));

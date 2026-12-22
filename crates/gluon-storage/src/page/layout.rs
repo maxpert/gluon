@@ -1,6 +1,5 @@
-//! Byte positions of a key page (design 04 §1.3, design 03 §1.2 and §1.3),
-//! shared by the builder and the parser so that both derive the section
-//! offsets the same way.
+//! Byte positions of a key page, shared by the builder and the parser so that
+//! both derive the section offsets the same way.
 
 use gluon_simd::Kernels;
 
@@ -20,28 +19,26 @@ pub(super) const FLAG_CONT_NEXT: u16 = 1 << 3;
 pub(super) const FLAG_HAS_TOMBSTONE: u16 = 1 << 4;
 pub(super) const FLAG_HAS_LARGE: u16 = 1 << 5;
 pub(super) const FLAG_HAS_RUN: u16 = 1 << 6;
-/// Design 06 §I.2.3 (slice IL1): the key page belongs to an ILV table. It
-/// carries the 8-byte ILV head after `rend` (with `HAS_RUN`), `rhash` has
-/// one entry per covered page, and `run_pages` counts the key page's own
-/// pages. Set exactly when the table's footer has `ILV_TABLE` (rule I1);
-/// never on an index page.
+/// The key page belongs to an ILV table. It carries the 8-byte ILV head after
+/// `rend` (with `HAS_RUN`), `rhash` has one entry per covered page, and
+/// `run_pages` counts the key page's own pages. Set exactly when the table's
+/// footer has `ILV_TABLE` (rule I1); never on an index page.
 pub(super) const FLAG_ILV: u16 = 1 << 7;
-/// Slice 060 (§3): the key page has no `vend` column (`vheap_len` = 0,
-/// every `vend` is 0).
+/// The key page has no `vend` column (`vheap_len` = 0, every `vend` is 0).
 pub(super) const FLAG_NO_VEND: u16 = 1 << 8;
 /// The flag bits an index page may carry (bits 0-6).
 pub(super) const FLAGS_KNOWN: u16 = 0x7F;
-/// The flag bits a key page may carry (bits 0-6, 7 for IL1 and 8 for slice
-/// 060); bit 9 and up are unknown.
+/// The flag bits a key page may carry (bits 0-6, 7 for `ILV` and 8 for
+/// `NO_VEND`); bit 9 and up are unknown.
 pub(super) const FLAGS_KNOWN_KEY: u16 = FLAGS_KNOWN | FLAG_ILV | FLAG_NO_VEND;
 
-/// The newest codec byte any page carries (design 06 §3.1).
+/// The newest codec byte any page carries.
 pub(super) const CODEC_NEWEST: u8 = 1;
 
-/// Slice FMT-A: whether a key or index page whose trailer verifies was
-/// written by a newer build: a layout byte, codec or flag no format version
-/// has used. A known value where it does not belong (`FLAG_ILV` on an index
-/// page, a codec the footer does not name) is damage, not this.
+/// Whether a key or index page whose trailer verifies was written by a newer
+/// build: a layout byte, codec or flag no format version has used. A known
+/// value where it does not belong (`FLAG_ILV` on an index page, a codec the
+/// footer does not name) is damage, not this.
 ///
 /// Run once per page-in, in the parse that hashes the whole page: never on
 /// a page the cache holds, and never per lookup.
@@ -73,11 +70,10 @@ pub(crate) fn newer_error(b: &PageBuf) -> Error {
     .error()
 }
 
-/// Design 06 §I.2.3: bytes of the ILV head at `rend_off + 4n` (`base` u32,
-/// `head` u16, a reserved u16 that is 0).
+/// Bytes of the ILV head at `rend_off + 4n` (`base` u32, `head` u16, a
+/// reserved u16 that is 0).
 pub(super) const ILV_HEAD_LEN: usize = 8;
-/// Design 06 §I.2.2 (`ILV_BACK_MAX`): the format bound on `p − base` when
-/// `head > 0`.
+/// `ILV_BACK_MAX`: the format bound on `p − base` when `head > 0`.
 pub(super) const ILV_BACK_MAX: u32 = 16;
 
 /// `kinds` byte: bits 0-2 the value kind, bits 3-5 `4 − valid head bytes`,
@@ -116,7 +112,7 @@ pub(super) const G_TAGS: usize = 0x40;
 pub(super) const G_KEND: usize = 0x50;
 pub(super) const G_KINDS: usize = 0x70;
 
-/// Trailer fields (design 03 §1.2).
+/// Trailer fields.
 pub(super) const T_OBJECT_ID: usize = 0xFE8;
 pub(super) const T_PAGE_NO: usize = 0xFF0;
 pub(super) const T_PAGE_TYPE: usize = 0xFF4;
@@ -124,7 +120,7 @@ pub(super) const T_CODEC: usize = 0xFF5;
 pub(super) const T_RESERVED: usize = 0xFF6;
 pub(super) const T_CHECKSUM: usize = 0xFF8;
 
-/// Bytes of a large reference in the value heap (§1.5).
+/// Bytes of a large reference in the value heap.
 pub(super) const LARGE_REF_LEN: usize = 16;
 
 /// Stored bytes of an unused head lane or hint: `HEAD_PAD` little-endian.
@@ -163,17 +159,16 @@ pub(super) fn suffix_len(key: &[u8], cp: usize) -> usize {
 }
 
 /// Section offsets of a key page, all derived from seven values, so a page
-/// has exactly one valid layout (§1.3: each section at the next multiple
-/// of 8 after the previous one, in the order seq, `vend`, `rend`, key heap,
-/// value heap, `rhash`).
+/// has exactly one valid layout (each section at the next multiple of 8 after
+/// the previous one, in the order seq, `vend`, `rend`, key heap, value heap,
+/// `rhash`).
 ///
-/// Slice 060 (§3): without a `vend` column (`has_vend` false, a `NO_VEND`
-/// page), `vend_off` is 0 and `vend_end` is `seq_end`, so the next section
-/// starts at the next multiple of 8 after the seq column (or the groups).
+/// Without a `vend` column (`has_vend` false, a `NO_VEND` page), `vend_off` is
+/// 0 and `vend_end` is `seq_end`, so the next section starts at the next
+/// multiple of 8 after the seq column (or the groups).
 ///
-/// IL1 (design 06 §I.2.3): on an ILV page with a run, the 8-byte head
-/// follows `rend` inside its section, and `rhash` has `covered` entries
-/// ([`Sections::derive_ilv`]).
+/// On an ILV page with a run, the 8-byte head follows `rend` inside its
+/// section, and `rhash` has `covered` entries ([`Sections::derive_ilv`]).
 ///
 /// Inputs are bounded by the callers (`n ≤ 256`, lengths ≤ 65,535,
 /// `run_pages` and `rhash_count` ≤ 65,535), so no sum overflows.
@@ -253,11 +248,11 @@ impl Sections {
         }
     }
 
-    /// Design 06 §I.2.3 (rule I3): the sections of an ILV page with a run:
-    /// as [`Sections::derive`] with a run and `rhash_count` entries in
-    /// `rhash` (`covered`), with the 8-byte ILV head counted in the `rend`
-    /// section, whose end is then `rend_off + 4n + 8`. The head is a
-    /// multiple of 8 bytes, so every later section moves by exactly 8.
+    /// Rule I3: the sections of an ILV page with a run: as
+    /// [`Sections::derive`] with a run and `rhash_count` entries in `rhash`
+    /// (`covered`), with the 8-byte ILV head counted in the `rend` section,
+    /// whose end is then `rend_off + 4n + 8`. The head is a multiple of 8
+    /// bytes, so every later section moves by exactly 8.
     ///
     /// The section offsets up to and including the head do not depend on
     /// `rhash_count`, so a parser derives with 0 first, reads `rend[n-1]`
@@ -285,7 +280,7 @@ impl Sections {
         }
     }
 
-    /// Whether the sections fit the payload (close rule 1, §1.4).
+    /// Whether the sections fit the payload (close rule 1).
     pub(super) fn fits(&self) -> bool {
         self.end <= PAYLOAD_END
     }
@@ -304,8 +299,8 @@ impl Sections {
         } else {
             self.rend_off
         };
-        // Without a `vend` column (slice 060) its range is empty at
-        // `seq_end`; the padding after the seq column is the next gap.
+        // Without a `vend` column its range is empty at `seq_end`; the padding
+        // after the seq column is the next gap.
         let vend_start = if self.vend_off == 0 {
             self.seq_end
         } else {
@@ -349,8 +344,8 @@ pub(super) fn wr64(b: &mut PageBuf, at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Writes the common trailer and the object-seeded checksum
-/// (design 03 §1.2), the checksum by K1 at 4,088 bytes.
+/// Writes the common trailer and the object-seeded checksum, the checksum by
+/// K1 at 4,088 bytes.
 pub(super) fn seal(
     b: &mut PageBuf,
     object_id: u64,
@@ -362,8 +357,8 @@ pub(super) fn seal(
     seal_with(b, object_id, page_no, page_type, seed, kernels, 0, 0);
 }
 
-/// [`seal`] with the trailer `codec` and `dict` of a key page (slice CB,
-/// design 06 §3.1): 0 and 0 on every other page.
+/// [`seal`] with the trailer `codec` and `dict` of a key page: 0 and 0 on
+/// every other page.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seal_with(
     b: &mut PageBuf,

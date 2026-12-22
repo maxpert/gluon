@@ -1,7 +1,6 @@
-//! Added by the implementer (not part of the red commit): the benchmark
-//! comparators `SealSort::PrefixStd` and `SealSort::PrefixRadix` build the
-//! same bytes as `SealSort::Scalar`, so the `p2` sort comparison compares
-//! equal work.
+//! The benchmark comparators `SealSort::PrefixStd` and `SealSort::PrefixRadix`
+//! build the same bytes as `SealSort::Scalar`, so the `p2` sort comparison
+//! compares equal work.
 
 use gluon_lab::ingest::{ActiveBuffer, MAX_KEY_LEN, SealSort};
 use gluon_simd::SimdLevel;

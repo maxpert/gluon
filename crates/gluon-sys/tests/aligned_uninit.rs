@@ -1,5 +1,5 @@
-//! Slice 022, requirement 5 and acceptance 5: aligned buffers that are not
-//! zero-filled where their bytes are overwritten anyway.
+//! Aligned buffers that are not zero-filled where their bytes are overwritten
+//! anyway.
 //!
 //! # The API these tests define
 //!
@@ -33,10 +33,9 @@
 //!     because an aligned read at the end of a file comes back short of the
 //!     aligned length.
 //!
-//! This is the slice's first option ("`for_read(len, align)` with a
-//! fill-or-error contract"), widened by `min` so a short read at the end of
-//! a file is not an error, and by `fill_from` so the contract can be
-//! tested without the OS (and under Miri).
+//! `for_read(len, align)` with a fill-or-error contract, widened by `min` so a
+//! short read at the end of a file is not an error, and by `fill_from` so the
+//! contract can be tested without the OS (and under Miri).
 //!
 //! # Running
 //!
@@ -219,7 +218,7 @@ fn copy_from_random_sources() {
     }
 }
 
-/// Live copies do not overlap, and each is `Send` and `Sync` as before.
+/// Live copies do not overlap, and each is `Send` and `Sync`.
 #[test]
 fn copies_are_disjoint_and_can_move_between_threads() {
     let mut bufs: Vec<AlignedBuf> = (0..32)

@@ -15,8 +15,8 @@ const fn seed(s: &[u8; 8]) -> u64 {
 pub const SEED_TABLE: u64 = seed(b"GLNTABLE");
 /// WAL segment headers and records.
 pub const SEED_WAL: u64 = seed(b"GLN-WAL-");
-/// WAL v2 record header check (`head_check`, slice 033): the low 32 bits
-/// of XXH3-64 over the record header's first 20 bytes (`0x00..0x14`).
+/// WAL v2 record header check (`head_check`): the low 32 bits of XXH3-64 over
+/// the record header's first 20 bytes (`0x00..0x14`).
 pub const SEED_WAL_HEAD: u64 = seed(b"GLN-WALH");
 /// Tables, manifest and `CURRENT`.
 pub const SEED_FILE: u64 = seed(b"GLNFILE-");
@@ -170,8 +170,8 @@ mod tests {
     #[test]
     fn seeds_are_ascii() {
         assert_eq!(SEED_WAL.to_le_bytes(), *b"GLN-WAL-");
-        // Slice 033: the WAL v2 `head_check` seed, which the golden vectors
-        // in `tests/wal_v2.rs` pin.
+        // The WAL v2 `head_check` seed, which the golden vectors in
+        // `tests/wal_v2.rs` pin.
         assert_eq!(SEED_WAL_HEAD.to_le_bytes(), *b"GLN-WALH");
     }
 }

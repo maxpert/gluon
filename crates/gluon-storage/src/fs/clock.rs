@@ -1,4 +1,4 @@
-//! Slice 046 (§5): the I/O clock.
+//! The I/O clock.
 //!
 //! [`Fs::io_clock`](super::Fs::io_clock) is the only clock the store reads,
 //! as [`Fs::nonce`](super::Fs::nonce) is its only randomness. `StdFs`

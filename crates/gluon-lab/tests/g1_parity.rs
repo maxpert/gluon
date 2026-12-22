@@ -1,5 +1,5 @@
-//! Slice 034 (G1), acceptance 2: parity with the lab oracle (design 04
-//! §1.8, "The oracle").
+//! Parity of the engine's `GB2` pages (`gluon_storage::page`, G1 below) with
+//! the lab's builder and reader, as the oracle.
 //!
 //! - **Accept and reject.** The same bytes go to the lab reader
 //!   (`gluon_lab::groups::Reader`, driven as `groups_util::read_all`) and to
@@ -18,16 +18,15 @@
 //!   must still be the lab encoder's bytes (`groups_util::encode_key_page`)
 //!   for G1's own partition.
 //! - **Y1 control.** The space harness of `gluon-storage/tests/g1_space.rs`,
-//!   run with the lab builder, lands within its tolerances of P3's K1 (so
-//!   those tolerances hold for the oracle), and G1 builds those cells byte
-//!   for byte as the lab does.
+//!   run with the lab builder, lands within its tolerances of `p3`'s
+//!   experiment K1 (so those tolerances hold for the oracle), and G1 builds
+//!   those cells byte for byte as the lab does.
 //! - **Experiment R1** (`#[ignore]`, a report): G1's builder under rule 5,
-//!   through P3's cold-read model.
+//!   through the lab's cold-read model.
 //!
 //! The lab's `TableMeta` and `GroupRef` stand in for the footer and index
 //! level 0; the walk applies the lab's meta checks itself (`walk::check_meta`),
-//! so the meta cases are judged alike. The footer and index rules proper are
-//! G3's.
+//! so the meta cases are judged alike.
 //!
 //! Seeds: `GLUON_G1_SEEDS` (default 2) or `GLUON_G1_SEED`; fuzz cases per seed
 //! `GLUON_G1_FUZZ` (default 300).
@@ -228,9 +227,8 @@ fn verdicts(c: &Case, full: bool) -> (Result<(), Error>, Result<(), Error>) {
 }
 
 /// The lab's and G1's verdicts on `c` agree: both accept (and read the same
-/// entries) or both reject with `Corruption`. Slice FMT-A: G1 may say
-/// `UnsupportedVersion` if a page is a newer build's; the lab has no such
-/// error.
+/// entries) or both reject with `Corruption`. G1 may say `UnsupportedVersion`
+/// if a page is a newer build's; the lab has no such error.
 #[track_caller]
 fn same_verdict(c: &Case, full: bool, what: &str) -> bool {
     let (lab, g) = verdicts(c, full);
@@ -728,7 +726,7 @@ fn three(keys: [&[u8]; 3], seqs: [Seq; 3]) -> Spec {
     }
 }
 
-/// The review's inline-only encoder with overrides (`groups_review.rs`).
+/// The inline-only encoder with overrides (`groups_review.rs`).
 fn encode_at(spec: &Spec, page_no: u32) -> [u8; PAGE_SIZE] {
     let es = &spec.entries;
     let n = es.len();
@@ -949,8 +947,7 @@ fn review_cases() -> Vec<(String, Case)> {
             one_page(&encode_at(&s, 0), &pa),
         ));
     }
-    // §1.9's case the lab had no fixed test for: a non-zero kinds byte in
-    // an unused lane.
+    // A non-zero kinds byte in an unused lane.
     let mut b = encode_at(&abc, 0);
     b[kinds_at(5)] = 0x04;
     reseal_default(&mut b);
@@ -1266,7 +1263,7 @@ fn entity_model(per: u64, entities: u64, len: usize) -> Model {
 
 #[test]
 fn builder_bytes_equal_the_lab_on_tie_rule_data() {
-    // The lab's tie sweep (groups_review.rs) and P3's round-2 cases.
+    // The lab's tie sweep (groups_review.rs) and its other cases.
     for (per, len, c) in [
         (16u64, 1536usize, 1024usize),
         (47, 1536, 1024),
@@ -1413,8 +1410,9 @@ fn builder_bytes_at_s_positive_are_the_lab_encoders_for_g1s_partition() {
 
 // ───────────────────────────── Y1 control ─────────────────────────────
 
-/// P3's K1 (C = 0 column) for the cells the control checks: value length,
-/// shape (0 random16, 1 sequential16, 2 tenant30 with `per`), per, share.
+/// `p3`'s experiment K1 (C = 0 column) for the cells the control checks: value
+/// length, shape (0 random16, 1 sequential16, 2 tenant30 with `per`), per,
+/// share.
 const K1_C0: [(usize, u8, u64, f64); 27] = [
     (16, 0, 0, 57.0),
     (16, 1, 0, 71.9),
@@ -1504,14 +1502,14 @@ fn y1_model(len: usize, shape: u8, per: u64, mib: u64) -> Model {
     m
 }
 
-/// P3's K1 `GB1`-style column, in the order of [`K1_C0`].
+/// The `GB1`-style column of K1, in the order of [`K1_C0`].
 const K1_GB1: [f64; 27] = [
     78.9, 90.9, 102.8, 87.9, 93.7, 103.3, 90.6, 90.6, 103.1, 93.0, 93.0, 97.8, 90.2, 90.2, 92.6,
     81.7, 81.7, 82.8, 75.8, 75.8, 76.5, 54.8, 54.9, 55.0, 97.4, 97.4, 97.6,
 ];
 
 /// Y1 cell size of the control (that of `g1_space.rs`'s default run), MiB;
-/// `GLUON_Y1_CONTROL_MIB` changes it (128 is P3's).
+/// `GLUON_Y1_CONTROL_MIB` changes it (128 is `p3`'s).
 fn y1_cell_mib() -> u64 {
     env_count("GLUON_Y1_CONTROL_MIB", 2)
 }
@@ -1525,8 +1523,8 @@ fn y1_lab_shares(len: usize, shape: u8, per: u64, mib: u64) -> (f64, f64) {
         .map(|e| e.key.len() + e.value.len())
         .sum();
     let t = lab_build(&m, 0, 0, TieMinFill::AtLeast(75), "y1 C=0");
-    // P3's order of operations (`100 x (useful / stored)`), so that shares
-    // on a .x5 boundary print as P3's did.
+    // `p3`'s order of operations (`100 x (useful / stored)`), so that shares
+    // on a .x5 boundary print the same.
     let c0 = 100.0
         * (useful as f64 / ((t.meta.group_pages + t.meta.large_pages) as usize * PAGE_SIZE) as f64);
     let overflow = len > 2048;
@@ -1562,9 +1560,9 @@ fn y1_control_the_harness_reproduces_k1_with_the_lab_builder() {
         println!(
             "Y1 control {len} B shape {shape}: GB1-style {gb1:.2}% (K1 {k1_gb1}%), C=0 {c0:.2}% (K1 {k1}%)"
         );
-        // At P3's 128 MiB the shares must be K1's to its printed precision.
-        // (0.051, not 0.05: P3.md prints 88.8% for 64 B sequential16 at
-        // C = 0, where P3-raw.txt has 134,217,760 / 151,060,480 = 88.850%.)
+        // At `p3`'s 128 MiB the shares must be K1's to its printed precision.
+        // (0.051, not 0.05: 134,217,760 / 151,060,480 = 88.850% for 64 B
+        // sequential16 at C = 0 is recorded as 88.8%.)
         let exact =
             y1_cell_mib() == 128 && ((gb1 - k1_gb1).abs() > 0.051 || (c0 - k1).abs() > 0.051);
         if exact || (c0 - k1).abs() > tol || (gb1 - k1_gb1).abs() > tol {
@@ -1593,7 +1591,7 @@ fn y1_cells_g1_builds_the_labs_bytes() {
 
 // ───────────────────────────── experiment R1 (report) ─────────────────────────────
 
-/// G1's region as a lab table, so P3's cold-read model can replay it.
+/// G1's region as a lab table, so the cold-read model can replay it.
 fn as_lab_table(g: &g1::GroupRegion, c: usize, o: usize) -> GroupTable {
     GroupTable {
         pages: g.pages.iter().map(page_of).collect(),
@@ -1619,16 +1617,16 @@ fn as_lab_table(g: &g1::GroupRegion, c: usize, o: usize) -> GroupTable {
     }
 }
 
-/// Experiment R1 (design 04 §8): values 16, 64, 100, 128, 256 and 512 B;
-/// key shapes 1 to 3; `R` in {1, 2, 5}; `S` in {0, 128, 256, 512}; at
-/// `C` = 0, `O` = 0, tie 75. Reports the useful share, entries per key page,
-/// key-page bytes over logical bytes, and reads per hit (steady state, the
-/// second half of uniform cold gets, key share 100%) at budgets of 2%, 5%
-/// and 10% of the logical bytes through P3's `ColdReadModel` at device gap
-/// `g = R - 1` (the device whose calibration gave `R`). Cells of
-/// `GLUON_R1_MIB` MiB (default 16), `GLUON_R1_GETS` gets (default 20,000).
+/// Experiment R1: values 16, 64, 100, 128, 256 and 512 B; key shapes 1 to 3;
+/// `R` in {1, 2, 5}; `S` in {0, 128, 256, 512}; at `C` = 0, `O` = 0, tie 75.
+/// Reports the useful share, entries per key page, key-page bytes over logical
+/// bytes, and reads per hit (steady state, the second half of uniform cold
+/// gets, key share 100%) at budgets of 2%, 5% and 10% of the logical bytes
+/// through `ColdReadModel` at device gap `g = R - 1` (the device whose
+/// calibration gave `R`). Cells of `GLUON_R1_MIB` MiB (default 16),
+/// `GLUON_R1_GETS` gets (default 20,000).
 #[test]
-#[ignore = "measurement (R1): run by hand, on a RAM disk"]
+#[ignore = "measurement: run by hand, on a RAM disk"]
 fn r1_report() {
     let mib = env_count("GLUON_R1_MIB", 16);
     let gets = env_count("GLUON_R1_GETS", 20_000);

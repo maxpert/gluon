@@ -1,11 +1,11 @@
-//! Slice 008 (RocksDB half), red tests: the RocksDB reference adapter.
+//! The RocksDB reference adapter.
 //!
 //! Gated behind the cargo feature `rocksdb`, which is off by default, so
 //! the default build and tests never build RocksDB.
 //!
 //! 1. A smoke run of every workload at a tiny size against RocksDB in a
 //!    temp dir; the runner's counts and the store's final contents are
-//!    checked against a `BTreeMap` model, as `harness.rs` does for M0.
+//!    checked against a `BTreeMap` model, as `harness.rs` does for Gluon.
 //! 2. The threaded runner leaves the same final state for 1 and 2 readers.
 //!
 //! Seeds: `GLUON_BENCH_SEED` for one, else `GLUON_BENCH_SEEDS` (default 2).

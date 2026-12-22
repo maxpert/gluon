@@ -1,14 +1,13 @@
-//! Index pages of a table v2 (slice 038; design 03 §1.3 "Index pages",
-//! §1.6 "Index page", design 04 §1.6 "Index level 0", §1.8 "Index level 0").
+//! Index pages of a table v2.
 //!
 //! An index page is a `GB2` page with `kind = 1` and trailer `page_type` 2,
-//! laid out exactly as a key page (§1.3, the same derived section offsets,
-//! zero gaps, `prefix16`, hints, unused lanes, canonical form). Entry *i* is
-//! the last user key of one child, with that child's last sequence number;
-//! entries order by `(separator ascending, last seq descending)`.
+//! laid out exactly as a key page (the same derived section offsets, zero
+//! gaps, `prefix16`, hints, unused lanes, canonical form). Entry *i* is the
+//! last user key of one child, with that child's last sequence number; entries
+//! order by `(separator ascending, last seq descending)`.
 //!
-//! **The index kind rule** (slice 038: "a 2-byte value at `C` < 2"). An
-//! index page is never checked against the table's `(C, O)`:
+//! **The index kind rule** ("a 2-byte value at `C` < 2"). An index page is
+//! never checked against the table's `(C, O)`:
 //!
 //! - every entry's kind code is 0 (`Value`, inline); codes 1, 3 and 4 are
 //!   `Corruption`, and `HAS_TOMBSTONE`, `HAS_LARGE`, `HAS_RUN` are clear,
@@ -28,20 +27,20 @@
 //! **Children.** `ilevel` is the page's level and `aux` the logical page of
 //! its first child.
 //!
-//! - Level 0: child *i* is the key page at `aux + i + Σ run[t]` for `t < i`
-//!   (design 04 §1.6). Consecutive level 0 pages tile the group region:
-//!   `aux[j+1] = aux[j] + n[j] + Σ run` over page *j*; the first `aux` is 0
-//!   and the last page ends at `group_pages`.
+//! - Level 0: child *i* is the key page at `aux + i + Σ run[t]` for `t < i`.
+//!   Consecutive level 0 pages tile the group region: `aux[j+1] = aux[j] +
+//!   n[j] + Σ run` over page *j*; the first `aux` is 0 and the last page ends
+//!   at `group_pages`.
 //! - Level *k* > 0: child *i* is the index page at `aux + i`, which has
 //!   `ilevel = k − 1` and lies in `[index_first, index_first +
 //!   index_pages)`. Consecutive pages of a level tile the level below.
 //!
-//! **Page cuts** (design 04 §1.4, "Index pages follow the same rule with
-//! the same minimum fill"): an index page closes before an entry when the
-//! derived layout with it would pass `0xFE8` (rule 1), when `n` would pass
-//! 256 (rule 2), or by the tie rule at the table's `tie_min_fill` with the
-//! payload and `n` shares (rule 3). Rules 4 and 5 never apply. Levels are
-//! built until one has a single page, the root; `index_levels ≥ 1`.
+//! **Page cuts** ("Index pages follow the same rule with the same minimum
+//! fill"): an index page closes before an entry when the derived layout with
+//! it would pass `0xFE8` (rule 1), when `n` would pass 256 (rule 2), or by the
+//! tie rule at the table's `tie_min_fill` with the payload and `n` shares
+//! (rule 3). Rules 4 and 5 never apply. Levels are built until one has a
+//! single page, the root; `index_levels ≥ 1`.
 
 use gluon_simd::Kernels;
 
@@ -52,10 +51,10 @@ use super::canary::Canary;
 use super::layout::{H_AUX, H_ILEVEL, rd32};
 use super::{GroupRef, KeyPageView, PageBuf, planted};
 
-/// `page_type` of an index page in the trailer (design 03 §1.2).
+/// `page_type` of an index page in the trailer.
 pub const PAGE_TYPE_INDEX: u8 = 2;
 
-/// The header's kind byte of an index page (design 03 §1.3).
+/// The header's kind byte of an index page.
 pub(crate) const KIND_INDEX_PAGE: u8 = 1;
 
 fn corrupt(msg: impl Into<String>) -> Error {
@@ -72,10 +71,9 @@ fn root(ctx: &IndexContext) -> Result<u32> {
         .map_err(|_| corrupt("the index root passes 2^32 pages"))
 }
 
-/// The children of a verified index page at `level`, bounded (design 03
-/// §1.6, design 04 §1.8 "Index level 0"): level 0: `aux + n + Σ run ≤
-/// group_pages`; above: `[aux, aux + n)` inside the index region. Returns
-/// `aux`.
+/// The children of a verified index page at `level`, bounded: level 0: `aux +
+/// n + Σ run ≤ group_pages`; above: `[aux, aux + n)` inside the index region.
+/// Returns `aux`.
 pub(crate) fn check_children(
     v: &KeyPageView<'_>,
     page: &PageBuf,
@@ -221,19 +219,19 @@ pub fn parse_index_page(
     })
 }
 
-/// **Tree descent** (tests until G4): from the root (`index_first +
-/// index_pages − 1`, level `index_levels − 1`), at each page the first
-/// entry whose `(separator, seq)` is at or after `(key, snapshot)` in
-/// internal order names the child; at level 0 that child is the answer, as
-/// a [`GroupRef`] (its logical page, `run`, `front`, separator and seq).
-/// `Ok(None)` when `(key, snapshot)` is after every entry of the root.
+/// **Tree descent** (tests): from the root (`index_first + index_pages − 1`,
+/// level `index_levels − 1`), at each page the first entry whose `(separator,
+/// seq)` is at or after `(key, snapshot)` in internal order names the child;
+/// at level 0 that child is the answer, as a [`GroupRef`] (its logical page,
+/// `run`, `front`, separator and seq). `Ok(None)` when `(key, snapshot)` is
+/// after every entry of the root.
 ///
 /// Every page is read through `fetch(logical page)` and parsed with
 /// [`parse_index_page`] at the level descent expects: the root at
 /// `index_levels − 1`, each child at its parent's level − 1, and a child of
 /// a level *k* > 0 page must lie in the index region. So descent fetches
-/// at most `index_levels` pages and cannot loop, whatever the bytes
-/// (design 03 §1.6). An error from `fetch` is returned as is.
+/// at most `index_levels` pages and cannot loop, whatever the bytes. An error
+/// from `fetch` is returned as is.
 pub fn descend<'p>(
     ctx: &IndexContext,
     fetch: &mut dyn FnMut(u32) -> Result<&'p PageBuf>,

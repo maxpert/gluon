@@ -12,12 +12,12 @@
 //! - [`RunReport::reads_per_query`] is `io.read_ops / (reads + scans)`, and
 //!   `0.0` when the run issued no read or scan.
 //! - The first engine error ends the run with that error.
-//! - Decision (the spec left it open; review 1, M2): [`RunReport::elapsed_ns`]
-//!   is wall time everywhere, here and in [`crate::threaded`]. A lazy op
-//!   stream is pulled 256 ops at a time outside the clock and each chunk is
-//!   executed inside it, so the generator's time is out of `elapsed_ns` (as
-//!   it is in a threaded run, whose ops exist before the start). `cpu_ns`
-//!   is process CPU and does include the generator.
+//! - [`RunReport::elapsed_ns`] is wall time everywhere, here and in
+//!   [`crate::threaded`]. A lazy op stream is pulled 256 ops at a time outside
+//!   the clock and each chunk is executed inside it, so the generator's time
+//!   is out of `elapsed_ns` (as it is in a threaded run, whose ops exist
+//!   before the start). `cpu_ns` is process CPU and does include the
+//!   generator.
 
 use std::time::Instant;
 

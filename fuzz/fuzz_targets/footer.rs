@@ -1,6 +1,6 @@
-//! The footer page (design 03 §1.5, 04 §1.6, 05 §2.2, 06 §3.3 and §I.2.5): a resealed hostile
-//! page through `parse_footer`, then what an open does with its fields before it reads another
-//! page.
+//! The footer page (FORMAT.md §5.2): a resealed hostile page through
+//! `parse_footer`, then what an open does with its fields before it reads
+//! another page.
 //!
 //! Input: `[flags, pages (u32), page bytes 0..0xFE8..]` (missing bytes are zero). The reseal
 //! always rewrites the trailer. With [`FIT`] it also rewrites what is derived from the counts:
@@ -8,9 +8,9 @@
 //! keys, `tcp_len` and the reserved bytes. Its sums wrap at 2^32, as a hostile writer's could.
 //!
 //! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`
-//! (or, slice FMT-A, `UnsupportedVersion`); an
-//! open at every level agrees on the verdict; an accepted page is byte for byte the encoding of
-//! the parsed fields; its sections tile the object; the open charges and reads no more than the
+//! (or `UnsupportedVersion`); an open at every level agrees on the verdict; an
+//! accepted page is byte for byte the encoding of the parsed fields; its
+//! sections tile the object; the open charges and reads no more than the
 //! object's size allows.
 #![no_main]
 
@@ -97,8 +97,8 @@ fn seeds() -> Vec<Vec<u8>> {
     out
 }
 
-/// Feature `plant`: the directory read before F11 bounded `dict_count`, on a page with the
-/// magic and the codec bit.
+/// Feature `plant`: the directory read before `dict_count` is bounded, on a
+/// page with the magic and the codec bit.
 fn planted_directory(b: &PageBuf) {
     if b[..8] == *b"GLUONTB2" && b[0xF1] == 2 {
         for i in 0..usize::from(b[0xF0]) {

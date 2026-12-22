@@ -1,7 +1,7 @@
-//! Benchmark harness for the Gluon storage engine (slice 007).
+//! Benchmark harness for the Gluon storage engine.
 //!
-//! Measures the M0 engine as it stands, through its public API only
-//! (`Db`, `Options`, `WriteBatch`) and the `Fs` trait. Seams:
+//! Measures the engine through its public API only (`Db`, `Options`,
+//! `WriteBatch`) and the `Fs` trait. Seams:
 //!
 //! - [`workload`]: the seeded, deterministic op generator for YCSB A–F,
 //!   `fillrandom`, `readrandom`, `readmissing` and `scanall`, plus the

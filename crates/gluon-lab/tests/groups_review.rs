@@ -1,18 +1,17 @@
-//! Slice 027, review round 1: tests added after the red tests.
+//! More tests of the groups reader, builder and model.
 //!
 //! - **Run cap.** A consistent group of 65 run pages, `rend` matching, that
-//!   only the reader's 64-page cap rejects (finding 4).
-//! - **Reader checks beyond §1.8** that had no test (finding 5), each with a
-//!   page that breaks that one rule and nothing else. The pages come from a
-//!   small encoder for inline-only key pages ([`encode`]), checked against
-//!   the builder's bytes first.
-//! - **Reader checks between pages, and large padding** (finding 6): each
-//!   check the report lists as beyond the spec has a case only it rejects.
-//! - **`tie_min_fill`** (finding 1): `Always` is the default and the spec's
-//!   rule; the other settings follow a greedy oracle written here.
-//! - **Round 2.** `AtLeast(p)` closes pages, each fill clause deciding a
-//!   close on its own (M1); the model reads a run of `g + 1` pages with its
-//!   key page at device gap `g` (M2).
+//!   only the reader's 64-page cap rejects.
+//! - **Reader checks**, each with a page that breaks that one rule and nothing
+//!   else. The pages come from a small encoder for inline-only key pages
+//!   ([`encode`]), checked against the builder's bytes first.
+//! - **Reader checks between pages, and large padding**: each has a case only
+//!   it rejects.
+//! - **`tie_min_fill`**: `Always` is the default; the other settings follow a
+//!   greedy oracle written here.
+//! - `AtLeast(p)` closes pages, each fill clause deciding a close on its own;
+//!   the model reads a run of `g + 1` pages with its key page at device gap
+//!   `g`.
 
 mod groups_util;
 
@@ -99,7 +98,7 @@ impl Spec {
 }
 
 /// Encodes an inline-only key page from `spec` at logical page 0, sealed
-/// for (`OBJECT_ID`, `NONCE`), following design 04 §1.3 with the overrides.
+/// for (`OBJECT_ID`, `NONCE`), with the overrides.
 fn encode(spec: &Spec) -> [u8; PAGE_SIZE] {
     encode_at(spec, 0)
 }
@@ -232,7 +231,7 @@ fn three(keys: [&[u8]; 3], seqs: [Seq; 3]) -> Spec {
     ])
 }
 
-// ───────────────────────────── finding 5: reader checks ─────────────────────────────
+// ───────────────────────────── reader checks ─────────────────────────────
 
 #[test]
 fn check_ilevel_must_be_zero() {
@@ -338,7 +337,7 @@ fn check_cp_len_is_exact() {
     expect_rule(&base, &encode(&s), "cp_len 0 where the keys share 2");
 }
 
-// ───────────────────────────── finding 4: the run cap ─────────────────────────────
+// ───────────────────────────── the run cap ─────────────────────────────
 
 /// Two groups: key page 0 with `lens` as run values under `C` = 1,024 (keys
 /// "a", "b", ...), then key page "z" with one inline value.
@@ -426,7 +425,7 @@ fn a_consistent_group_of_65_run_pages_is_rejected_by_the_cap_only() {
     );
 }
 
-// ───────────────────────────── finding 1: tie_min_fill ─────────────────────────────
+// ───────────────────────────── tie_min_fill ─────────────────────────────
 
 /// Shape 3 keys with `per` ids per entity.
 fn entity_model(per: u64, entities: u64, len: usize) -> Model {
@@ -443,8 +442,8 @@ fn entity_model(per: u64, entities: u64, len: usize) -> Model {
     m
 }
 
-/// The greedy partition of §1.4 with the tie rule gated by `t`: entry
-/// counts per key page.
+/// The greedy partition with the tie rule gated by `t`: entry counts per key
+/// page.
 fn oracle_partition(m: &Model, c: usize, o: usize, t: TieMinFill) -> Vec<usize> {
     let es = oracle_entries(m, c, o);
     let mut out = Vec::new();
@@ -546,7 +545,7 @@ fn tie_min_fill_partitions_match_the_greedy_oracle_and_read_back() {
     assert!(a > off, "16 per entity: Always {a} key pages, Off {off}");
 }
 
-// ───────────────────────────── finding 6: checks across pages ─────────────────────────────
+// ───────────────────────────── checks across pages ─────────────────────────────
 
 fn meta_of(key_pages: u32, group_pages: u32, large_pages: u32, c: usize, o: usize) -> TableMeta {
     TableMeta {
@@ -718,7 +717,7 @@ fn check_large_segment_padding_is_zero_even_with_matching_hashes() {
     );
 }
 
-// ───────────────────────────── round 2, M1: the gated tie rule closes pages ─────────────────────────────
+// ───────────────────────────── the gated tie rule closes pages ─────────────────────────────
 
 /// Which of `AtLeast(p)`'s fill clauses held, `[payload, run, n]`, at each
 /// close that the gated tie rule alone made (no hard rule would have closed).
@@ -823,12 +822,11 @@ fn tie_min_fill_run_clause_closes_at_50_with_key_only_pages() {
     expect_gated_close(&m, 0, 50, 1, "40/entity 4,500 B C=0 AtLeast(50)");
 }
 
-// ───────────────────────────── round 2, M2: the device gap ─────────────────────────────
+// ───────────────────────────── the device gap ─────────────────────────────
 
-/// Design 03 §4.5's gap `g` counts the pages strictly between two reads, so
-/// a cold key page and a run of `g + 1` pages are one read; a run of
-/// `g + 2` pages is not. `CacheConfig::for_device_gap` maps `g` onto the
-/// model's whole-group limit.
+/// The gap `g` counts the pages strictly between two reads, so a cold key page
+/// and a run of `g + 1` pages are one read; a run of `g + 2` pages is not.
+/// `CacheConfig::for_device_gap` maps `g` onto the model's whole-group limit.
 #[test]
 fn model_gap_reads_a_run_of_g_plus_one_whole() {
     for g in [0u32, 1, 4] {

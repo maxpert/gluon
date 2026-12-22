@@ -1,7 +1,6 @@
-//! Slice 023, acceptance 5: `--settle compact` runs Gluon's full
-//! compaction (`Db::compact_all`) and leaves one level; `--settle levels`
-//! keeps the trigger-only settle (`flush` then `compact`). The meta line
-//! records which one ran.
+//! `--settle compact` runs Gluon's full compaction (`Db::compact_all`) and
+//! leaves one level; `--settle levels` keeps the trigger-only settle (`flush`
+//! then `compact`). The meta line records which one ran.
 //!
 //! The store is 20k keys with small tables and level targets, so the
 //! trigger-only shape spans several levels (L1 256 KiB, multiplier 4; it

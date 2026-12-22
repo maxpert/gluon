@@ -1,7 +1,7 @@
-//! Slice 049b, review 1: the `TooLarge` guards, reached through the test
-//! hook `OFFSET_MAX` (`range_del.rs`), which lowers the bound on a list's
-//! key bytes and sequences (`u32::MAX`, its offsets) on this test's thread
-//! only. No test here allocates more than a few KiB.
+//! The `TooLarge` guards, reached through the test hook `OFFSET_MAX`
+//! (`range_del.rs`), which lowers the bound on a list's key bytes and
+//! sequences (`u32::MAX`, its offsets) on this test's thread only. No test
+//! here allocates more than a few KiB.
 //!
 //! - `FragListBuilder::push` refuses a fragment that would take the key
 //!   bytes or the sequences past the bound, with `TooLarge`, and changes
@@ -9,11 +9,10 @@
 //! - `insert` and `MemFrags::insert` return `InvalidArgument` when their
 //!   output (the rewritten leaves, for `MemFrags`) would pass the bound,
 //!   and leave their input as it was; at exactly the bound they succeed.
-//! - Review 1, L2: `MemFrags::to_list` returns `TooLarge` when the flat
-//!   list would pass the bound, though every leaf fits.
-//! - Review 1, M1: `merge` returns `TooLarge` when its output would pass
-//!   the bound, whatever `limit_bytes` says; `merged_totals(..).fits()`
-//!   says so first.
+//! - `MemFrags::to_list` returns `TooLarge` when the flat list would pass the
+//!   bound, though every leaf fits.
+//! - `merge` returns `TooLarge` when its output would pass the bound, whatever
+//!   `limit_bytes` says; `merged_totals(..).fits()` says so first.
 //!
 //! Each bound is tested in both dimensions (key bytes and sequences), at
 //! the bound and one under it.
@@ -246,9 +245,9 @@ fn two_leaves(layers: Seq) -> MemFrags {
     m
 }
 
-/// Review 1, L2: `to_list` returns `TooLarge` when the flat list would
-/// pass the bound, in either dimension, though every leaf fits; at exactly
-/// the bound it gives the flat list.
+/// `to_list` returns `TooLarge` when the flat list would pass the bound, in
+/// either dimension, though every leaf fits; at exactly the bound it gives the
+/// flat list.
 #[test]
 fn to_list_bounds_the_flat_list() {
     for layers in [0, 4] {
@@ -278,10 +277,9 @@ fn to_list_bounds_the_flat_list() {
     }
 }
 
-/// Review 1, M1: `merge` returns `TooLarge` when its output would pass
-/// the bound, in either dimension, however large `limit_bytes` is;
-/// `merged_totals` still counts it, and says it does not fit. At exactly
-/// the bound it gives the merged list.
+/// `merge` returns `TooLarge` when its output would pass the bound, in either
+/// dimension, however large `limit_bytes` is; `merged_totals` still counts it,
+/// and says it does not fit. At exactly the bound it gives the merged list.
 #[test]
 fn merge_bounds_u32_offsets() {
     for name in ["wide", "deep"] {

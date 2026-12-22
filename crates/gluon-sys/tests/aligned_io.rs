@@ -1,14 +1,14 @@
-//! Slice 015 (aligned uncached reads), `gluon-sys` half.
+//! Aligned uncached reads.
 //!
-//! - Acceptance 3: `io_alignment` returns powers of two in 512 B..=64 KiB,
+//! - `io_alignment` returns powers of two in 512 B..=64 KiB,
 //!   for files and directories, and the same value on every call.
 //! - `AlignedBuf`: zero-filled, exactly the length asked for, at an address
 //!   that is a multiple of its alignment; a bad alignment or an oversized
 //!   length is an `InvalidInput` error, never a panic.
 //! - `pread` and `record_preads`: the seam the storage tests use to observe
-//!   every OS read the uncached `StdFs` issues (acceptance 2). A recorded
-//!   call carries the offset, the length asked for and the buffer address;
-//!   only the recording thread's calls are recorded.
+//!   every OS read the uncached `StdFs` issues. A recorded call carries the
+//!   offset, the length asked for and the buffer address; only the recording
+//!   thread's calls are recorded.
 //!
 //! Files live under `GLUON_ALIGNED_TMPDIR` if set, else
 //! `CARGO_TARGET_TMPDIR`.
@@ -47,7 +47,7 @@ fn pattern(n: usize) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// io_alignment (acceptance 3)
+// io_alignment
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod detect {
@@ -211,7 +211,7 @@ fn aligned_buf_is_send_and_sync() {
 }
 
 // ---------------------------------------------------------------------------
-// pread and record_preads (the seam for acceptance 2)
+// pread and record_preads
 
 #[cfg(unix)]
 mod preads {

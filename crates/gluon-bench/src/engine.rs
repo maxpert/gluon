@@ -1,12 +1,12 @@
-//! The store under test, as the runners see it (slice 008).
+//! The store under test, as the runners see it.
 //!
 //! [`Engine`] is what the op executor needs: a point `get`, a `write_batch`
-//! and a `scan` of `start` plus `limit`. M0's [`Db`] implements it; so does
+//! and a `scan` of `start` plus `limit`. Gluon's [`Db`] implements it; so does
 //! the RocksDB reference (`rocksdb_engine`, behind the cargo feature
 //! `rocksdb`). [`IoProbe`] is where a run's I/O counts come from: the
-//! [`CountingFs`] for M0, and RocksDB's own statistics for RocksDB.
+//! [`CountingFs`] for Gluon, and RocksDB's own statistics for RocksDB.
 //!
-//! Decisions (the spec left them open):
+//! Choices:
 //!
 //! - `write_batch` takes borrowed slices, so a one-key write copies nothing
 //!   in the harness; the engine copies as it must.
@@ -24,9 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::counting_fs::{CountingFs, IoCounts};
 
-/// What an engine's block cache holds, and how it charges, at one moment
-/// (slice 013, "cache accounting, side by side"). Fields an engine cannot
-/// report are `None`.
+/// What an engine's block cache holds, and how it charges, at one moment.
+/// Fields an engine cannot report are `None`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CacheReport {
     /// `gluon-clock`, `rocksdb-lru` or `rocksdb-hyperclock`.
@@ -54,14 +53,14 @@ pub struct CacheReport {
     pub index_filter_bytes: Option<u64>,
     /// Engine-specific detail (RocksDB's `block-cache-entry-stats`).
     pub detail: String,
-    /// Gluon's entry cache (slice 025), when it is on: its counters at this
-    /// moment. Its share is carved out of `capacity_bytes`, which is the
-    /// whole cache pool; `usage_bytes` is the page cache's alone.
+    /// Gluon's entry cache, when it is on: its counters at this moment. Its
+    /// share is carved out of `capacity_bytes`, which is the whole cache pool;
+    /// `usage_bytes` is the page cache's alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_cache: Option<EntryCacheReport>,
 }
 
-/// Gluon's entry cache counters (slice 025, design 04 §4): `Db::entry_cache_stats`.
+/// Gluon's entry cache counters: `Db::entry_cache_stats`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntryCacheReport {
     /// The share, `block_cache_bytes × entry_cache_share / 100`.
@@ -89,7 +88,7 @@ pub struct EntryCacheReport {
 /// Gluon's cache accounting for a store in `db_dir` opened with a cache of
 /// `capacity` bytes. The shard count is `cache::shard_count` of the
 /// detected cores and the capacity, as `BlockCache::new` computes it; the
-/// entry count is `Db::cache_entries` (slice 021 review).
+/// entry count is `Db::cache_entries`.
 pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     CacheReport {
@@ -123,14 +122,14 @@ pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport 
     }
 }
 
-/// A Gluon table page (table v2, slice 040).
+/// A Gluon table page (table v2).
 const GTB_PAGE: u64 = gluon_storage::page::PAGE_SIZE as u64;
 
 /// The index and filter bytes of every `*.gtb` table in `db_dir`: what a
-/// Gluon table holds in memory outside the block cache. Slice 040: tables
-/// are table v2, and an open table keeps its pages `[filter_first, footer)`
-/// (the filter and index pages) resident, so this is that span in bytes,
-/// read from each footer, the file's last page.
+/// Gluon table holds in memory outside the block cache. Tables are table v2,
+/// and an open table keeps its pages `[filter_first, footer)` (the filter and
+/// index pages) resident, so this is that span in bytes, read from each
+/// footer, the file's last page.
 ///
 /// The footer names its own identity (object id, nonce, store and shard),
 /// which seeds its checksum, so it is verified with
@@ -205,10 +204,10 @@ pub trait Engine: Send + Sync {
 
     /// Cumulative `(read ops, read bytes)` the calling thread has done
     /// inside this engine's calls, so the runner can tell the reads a query
-    /// made from those of flushes and compactions. M0 reads the
+    /// made from those of flushes and compactions. Gluon reads the
     /// `CountingFs` thread tally; RocksDB reads its per-thread `PerfContext`
-    /// (`block_read_count` and `block_read_byte`). Both count reads that
-    /// reach the file system, whether or not the OS page cache serves them.
+    /// (`block_read_count` and `block_read_byte`). Both count reads that reach
+    /// the file system, whether or not the OS page cache serves them.
     fn thread_reads(&self) -> (u64, u64);
 
     /// The block cache's accounting now. The default reports nothing.
@@ -238,7 +237,7 @@ impl Engine for Db {
     fn write_batch(&self, puts: &[(&[u8], &[u8])]) -> Result<()> {
         match puts {
             [] => Ok(()),
-            // One put is `Db::put`, as the M0 baseline ran it.
+            // One put is `Db::put`.
             [(k, v)] => Db::put(self, k, v).map(|_| ()),
             _ => {
                 let mut b = WriteBatch::new();

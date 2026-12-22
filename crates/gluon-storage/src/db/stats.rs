@@ -1,7 +1,6 @@
-//! Slice OPS-2: the counters behind [`Db::stats`](super::Db::stats) that the
-//! write path and the background work keep, and the public types they are
-//! reported in. The read counters are per reader thread
-//! ([`crate::table2::ReadCounters`]).
+//! The counters behind [`Db::stats`](super::Db::stats) that the write path and
+//! the background work keep, and the public types they are reported in. The
+//! read counters are per reader thread ([`crate::table2::ReadCounters`]).
 //!
 //! # Where each is counted
 //!

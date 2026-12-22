@@ -1,9 +1,8 @@
-//! Slice 060 §4.4:
-//! K17 (`value_rules`) with `vend_off` = 0, "no column, every `vend` is
-//! 0", equals the scalar oracle at every level this CPU has, for every
-//! role and `n` of 1, 15, 16, 17, 255 and 256, with the header bytes
-//! `page[0..512]` random and non-zero (a kernel that reads them as the
-//! column fails). The rules and cases are in `tests/novend_util`.
+//! K17 (`value_rules`) with `vend_off` = 0, "no column, every `vend` is 0",
+//! equals the scalar oracle at every level this CPU has, for every role and
+//! `n` of 1, 15, 16, 17, 255 and 256, with the header bytes `page[0..512]`
+//! random and non-zero (a kernel that reads them as the column fails). The
+//! rules and cases are in `tests/novend_util`.
 //!
 //! The x86 levels (SSE4.2, AVX2) are checked here only on x86 hardware;
 //! on an ARM Mac this runs scalar and NEON.

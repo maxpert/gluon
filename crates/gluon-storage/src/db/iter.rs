@@ -1,4 +1,4 @@
-//! [`DbIter`], the public iterator (slice 048a; slice 048b adds reverse).
+//! [`DbIter`], the public iterator, forward and in reverse.
 //!
 //! # What it holds
 //!
@@ -7,32 +7,30 @@
 //!   reads at: the snapshot's, or `visible` loaded after the version, the
 //!   order and argument of `Core::pin`. It registers no snapshot: the
 //!   pinned version holds every memtable and table that seq needs. It is a
-//!   long-lived pin (P1): a compaction whose inputs it holds defers their
-//!   deletion instead of waiting for it, and a flush retires the memtables
-//!   it holds (P2). So it may live across any writes, flushes and
-//!   compactions, its own thread's included, in every `Background` mode.
+//!   long-lived pin: a compaction whose inputs it holds defers their deletion
+//!   instead of waiting for it, and a flush retires the memtables it holds. So
+//!   it may live across any writes, flushes and compactions, its own thread's
+//!   included, in every `Background` mode.
 //! - **A merge over owned sources** ([`MergingIter`]): the memtable and
 //!   the sealed memtables (each a cursor that owns its map), each L0 table
 //!   (loaded, owned), and each deeper level in its owned form
-//!   ([`ReadSet::owned_level`], I1). The merge is built at the first
-//!   positioning call, so `Db::iter` itself reads nothing and allocates
-//!   nothing per source; later positioning calls re-seek it in place.
-//!   Reads go through the block cache if the store has one, adaptive from
-//!   one group, with no limit hint (`ReadSet::user`).
-//! - **Its buffers' charge** (P3): the read-ahead, entry and cursor
-//!   buffers of its sources and the merge's own state, a metadata charge
-//!   whose growth makes room in the table cache (`MetaCharge`; ruling 2).
-//!   The charge is recomputed
-//!   after every positioning call and every direction switch (048b: a
-//!   switch re-seeks every source), after any `next` in which a source's
-//!   buffer grew, after a `next` that leaves the iterator invalid, and
-//!   every [`CHECK_EVERY`] `next` calls, which catches shrinking (review
-//!   R2). The merge is a watched one (`MergingIter<'_, true>`): after each
-//!   step it compares the stepped source's buffer bytes with the mark of
-//!   the last charge and sets one flag, so a `next` reads one flag rather
-//!   than walking the sources, and `Db::scan`'s unwatched merge carries no
-//!   such check (review P1). The ledger is touched only when the bytes
-//!   changed. Released on drop.
+//!   ([`ReadSet::owned_level`]). The merge is built at the first positioning
+//!   call, so `Db::iter` itself reads nothing and allocates nothing per
+//!   source; later positioning calls re-seek it in place. Reads go through the
+//!   block cache if the store has one, adaptive from one group, with no limit
+//!   hint (`ReadSet::user`).
+//! - **Its buffers' charge**: the read-ahead, entry and cursor buffers of its
+//!   sources and the merge's own state, a metadata charge whose growth makes
+//!   room in the table cache (`MetaCharge`). The charge is recomputed after
+//!   every positioning call and every direction switch (a switch re-seeks
+//!   every source), after any `next` in which a source's buffer grew, after a
+//!   `next` that leaves the iterator invalid, and every [`CHECK_EVERY`] `next`
+//!   calls, which catches shrinking. The merge is a watched one
+//!   (`MergingIter<'_, true>`): after each step it compares the stepped
+//!   source's buffer bytes with the mark of the last charge and sets one flag,
+//!   so a `next` reads one flag rather than walking the sources, and
+//!   `Db::scan`'s unwatched merge carries no such check. The ledger is touched
+//!   only when the bytes changed. Released on drop.
 //! - **Its drop** ([`LongPin`], the last field, so it runs after the pin
 //!   and the sources are gone) releases the charge and ends the
 //!   long-lived pin, with no I/O. It holds the store's core by `Arc`: a
@@ -49,37 +47,35 @@
 //! the first key at or above `upper_bound`. Nothing is copied per entry
 //! beyond what the sources copy.
 //!
-//! # Resolution (reverse, slice 048b)
+//! # Resolution (reverse)
 //!
 //! The merge runs in reverse internal order (user key descending, seq
 //! ascending), so a key's versions arrive oldest first, from every source
 //! and from every key page of a version chain (`CONT_PREV`). The resolver
-//! decides a key only once the merge has passed all its versions (E1,
-//! RocksDB's `PrevInternal`): it copies the key into the **saved entry**
-//! when it reaches it, and, for each version at or below the read seq,
-//! the kind (and a value's bytes) over the saved one, so the saved entry
-//! ends on the newest visible version. A version above the read seq ends
-//! the key: every later one is newer still, so the merge skips the key's
-//! remaining versions in every source (`skip_user_key_back`). When the
-//! merge leaves the key, a saved value makes the iterator valid there
-//! (`key` and `value` lend from the saved entry) and a tombstone, or
-//! nothing visible, goes on to the next smaller key. Resolution stops, and
-//! the iterator becomes invalid, at the first key below `lower_bound`; a
-//! reverse seek at or past `upper_bound` starts below it. `prev` is
-//! resolution from where the last one stopped (the merge already stands
-//! on the next smaller key).
+//! decides a key only once the merge has passed all its versions (as RocksDB's
+//! `PrevInternal` does): it copies the key into the **saved entry** when it
+//! reaches it, and, for each version at or below the read seq, the kind (and a
+//! value's bytes) over the saved one, so the saved entry ends on the newest
+//! visible version. A version above the read seq ends the key: every later one
+//! is newer still, so the merge skips the key's remaining versions in every
+//! source (`skip_user_key_back`). When the merge leaves the key, a saved value
+//! makes the iterator valid there (`key` and `value` lend from the saved
+//! entry) and a tombstone, or nothing visible, goes on to the next smaller
+//! key. Resolution stops, and the iterator becomes invalid, at the first key
+//! below `lower_bound`; a reverse seek at or past `upper_bound` starts below
+//! it. `prev` is resolution from where the last one stopped (the merge already
+//! stands on the next smaller key).
 //!
-//! **Direction switches** (R5, E4) re-seek every source: `prev` after a
-//! forward position saves the current key and seeks every source to its
-//! last entry below it (`seek_rev_before`); `next` after a reverse one
-//! seeks every source forward to the saved key and skips its versions.
-//! Either way the read size restarts at one group (ruling R6). One seek per
-//! source per switch.
+//! **Direction switches** re-seek every source: `prev` after a forward
+//! position saves the current key and seeks every source to its last entry
+//! below it (`seek_rev_before`); `next` after a reverse one seeks every source
+//! forward to the saved key and skips its versions. Either way the read size
+//! restarts at one group. One seek per source per switch.
 //!
 //! The saved key's buffer is 1 KiB (the longest key) from the first
 //! reverse call, and the value's grows to the largest visible value
-//! passed; both are part of the charge (P3), and neither allocates per
-//! entry once grown.
+//! passed; both are part of the charge, and neither allocates per entry once
+//! grown.
 //!
 //! # Errors
 //!
@@ -134,14 +130,14 @@ struct LongPin {
 }
 
 impl Drop for LongPin {
-    /// No I/O (Decision 4): a deferred deletion this pin held up is purged
-    /// by the worker (`Threads`) or the next background step.
+    /// No I/O: a deferred deletion this pin held up is purged by the worker
+    /// (`Threads`) or the next background step.
     fn drop(&mut self) {
         self.core.unpin_long();
     }
 }
 
-/// Slice CD fix round (review finding 1): an iterator's codec state.
+/// An iterator's codec state.
 #[derive(Default)]
 struct Codec {
     /// The saved packed value's table (`None`: one with no codec) and
@@ -168,10 +164,9 @@ struct State<'db> {
     valid: bool,
     /// `next` calls left until the next charge check.
     check_in: u32,
-    /// Slice 048b: positioned by a reverse call. The merge then runs in
-    /// reverse and stands at the first entry past the current key, and
-    /// `key` and `value` lend from the saved entry (see "Resolution
-    /// (reverse)" in the module docs).
+    /// Positioned by a reverse call. The merge then runs in reverse and stands
+    /// at the first entry past the current key, and `key` and `value` lend
+    /// from the saved entry (see "Resolution (reverse)" in the module docs).
     rev: bool,
     /// The saved entry's key: the user key being resolved in reverse, and
     /// once decided the current key. 1 KiB (`MAX_KEY_LEN`) from the first
@@ -180,22 +175,18 @@ struct State<'db> {
     /// The saved entry's value: the newest visible version's value seen so
     /// far, grown to the largest visible value passed.
     saved_value: Vec<u8>,
-    /// Slice CD fix round (review finding 1): the saved value is a packed
-    /// value's stored bytes, decoded on the first `value()` (its table,
-    /// slot and decode in `codec`).
+    /// The saved value is a packed value's stored bytes, decoded on the first
+    /// `value()` (its table, slot and decode in `codec`).
     saved_packed: bool,
     /// The saved buffers' capacities when last charged.
     saved_charged: usize,
-    /// Slice CD fix round: the codec state, made on first need (a packed
-    /// value saved, or a decode failure): boxed, so an iterator over raw
-    /// values stays its size.
+    /// The codec state, made on first need (a packed value saved, or a decode
+    /// failure): boxed, so an iterator over raw values stays its size.
     codec: OnceCell<Box<Codec>>,
-    /// Slice CD (C10, `IterOptions::keys_only`): the sources decode no
-    /// packed value.
+    /// `IterOptions::keys_only`: the sources decode no packed value.
     keys_only: bool,
-    /// Slice 049d (design 05 §5.4, §5.6): the span cursor, built with the
-    /// merge when a range tombstone may exist; `None` otherwise. Boxed, as
-    /// the merge.
+    /// The span cursor, built with the merge when a range tombstone may exist;
+    /// `None` otherwise. Boxed, as the merge.
     span: Option<Box<SpanCursor>>,
 }
 
@@ -210,8 +201,8 @@ impl fmt::Debug for DbIter<'_> {
 }
 
 impl<'db> DbIter<'db> {
-    /// `Db::iter`: refuses bad bounds and, at the cap (P4), refuses at once
-    /// and holds nothing; else takes the pin (see the module docs).
+    /// `Db::iter`: refuses bad bounds and, at the cap, refuses at once and
+    /// holds nothing; else takes the pin (see the module docs).
     pub(super) fn new(arc: &'db Arc<Core>, o: IterOptions<'_>) -> Result<DbIter<'db>> {
         let core: &'db Core = arc;
         if let (Some(lo), Some(hi)) = (o.lower_bound, o.upper_bound)
@@ -232,8 +223,8 @@ impl<'db> DbIter<'db> {
             )));
         }
         // Registered before the version is loaded: a compaction that
-        // waits for readers of an older version stops waiting (P1). From
-        // here `pin` ends it, on every path.
+        // waits for readers of an older version stops waiting. From here `pin`
+        // ends it, on every path.
         core.pin_long();
         let pin = LongPin {
             core: Arc::clone(arc),
@@ -277,7 +268,7 @@ impl<'db> DbIter<'db> {
             return Err(e);
         }
         let r = self.position(None);
-        // Decision 7: one user op per seek-family call.
+        // One user op per seek-family call.
         self.core.gate.op_done(1);
         r
     }
@@ -294,7 +285,7 @@ impl<'db> DbIter<'db> {
 
     /// The next live key. On an unpositioned or exhausted iterator: Ok,
     /// still invalid.
-    // A lending cursor (the spec's name), not an `Iterator`.
+    // A lending cursor, not an `Iterator`.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<()> {
         if let Some(e) = self.sticky() {
@@ -333,7 +324,7 @@ impl<'db> DbIter<'db> {
             return Err(e);
         }
         let r = self.position_rev(None);
-        // Decision 7: one user op per seek-family call.
+        // One user op per seek-family call.
         self.core.gate.op_done(1);
         r
     }
@@ -400,8 +391,8 @@ impl<'db> DbIter<'db> {
         self.state.value()
     }
 
-    /// Slice CD fix round: the sticky decode error, taken (the iterator is
-    /// then invalid and holds no saved entry's decode).
+    /// The sticky decode error, taken (the iterator is then invalid and holds
+    /// no saved entry's decode).
     #[inline]
     fn sticky(&mut self) -> Option<Error> {
         self.state.codec.get_mut()?;
@@ -416,12 +407,11 @@ impl<'db> DbIter<'db> {
         Some(e)
     }
 
-    /// Slice 048b, R5: a direction switch (`turn`: [`State::turn_back`]
-    /// or [`State::turn_forward`]). It re-seeks every source, and a
-    /// re-seek, as a positioning call, notes no growth step by step, so
-    /// the charge is recomputed after it as after a positioning call
-    /// (048a P3; review ruling 5). Out of line: the steady `next` and
-    /// `prev` paths gain no work.
+    /// A direction switch (`turn`: [`State::turn_back`] or
+    /// [`State::turn_forward`]). It re-seeks every source, and a re-seek, as a
+    /// positioning call, notes no growth step by step, so the charge is
+    /// recomputed after it as after a positioning call. Out of line: the
+    /// steady `next` and `prev` paths gain no work.
     #[cold]
     #[inline(never)]
     fn switch(&mut self, turn: fn(&mut State<'db>) -> Result<()>) -> Result<()> {
@@ -448,10 +438,9 @@ impl<'db> DbIter<'db> {
         r
     }
 
-    /// Slice 048b: seeks every source in reverse to `key` (`None`: the
-    /// end), clamped to the upper bound, building the merge if it is not
-    /// built, then resolves in reverse. Any error leaves the iterator
-    /// invalid.
+    /// Seeks every source in reverse to `key` (`None`: the end), clamped to
+    /// the upper bound, building the merge if it is not built, then resolves
+    /// in reverse. Any error leaves the iterator invalid.
     fn position_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         let st = &mut self.state;
         st.valid = false;
@@ -478,8 +467,8 @@ impl<'db> DbIter<'db> {
                 size_of::<MergingIter<'_, true>>().saturating_add(m.held_bytes())
             })
             .saturating_add(st.saved_charged) as u64;
-        // Slice 049d (§8): the level lists the span cursor holds, which the
-        // table cache may have let go.
+        // The level lists the span cursor holds, which the table cache may
+        // have let go.
         if let Some(sp) = st.span.as_mut() {
             sp.take_changed();
         }
@@ -520,8 +509,7 @@ impl<'db> State<'db> {
         self.resolve()
     }
 
-    /// Slice 049d: whether the span cursor's held lists changed since the
-    /// last charge.
+    /// Whether the span cursor's held lists changed since the last charge.
     #[inline]
     fn span_changed(&mut self) -> bool {
         self.span.as_mut().is_some_and(|sp| sp.take_changed())
@@ -554,8 +542,8 @@ impl<'db> State<'db> {
                 m.advance()?;
                 continue;
             }
-            // Slice 049d (design 05 §5.4): the newest visible version,
-            // covered by a newer range tombstone: the key is dead.
+            // The newest visible version, covered by a newer range tombstone:
+            // the key is dead.
             if let Some(sp) = self.span.as_mut()
                 && sp.seq_at(s.key())?.0 > s.seq()
             {
@@ -604,8 +592,7 @@ impl<'db> State<'db> {
         }
     }
 
-    /// Slice CD fix round: the saved packed value, decoded on the first
-    /// call.
+    /// The saved packed value, decoded on the first call.
     #[cold]
     #[inline(never)]
     fn saved_decoded(&self) -> Result<&[u8]> {
@@ -614,8 +601,8 @@ impl<'db> State<'db> {
             .get(|out| crate::iter::unpack(c.table.as_deref(), c.dict, &self.saved_value, out))
     }
 
-    /// Slice CD fix round: a value whose decode failed: the error kept
-    /// (sticky, the first one), and no bytes lent.
+    /// A value whose decode failed: the error kept (sticky, the first one),
+    /// and no bytes lent.
     #[cold]
     #[inline(never)]
     fn failed(&self, e: Error) -> Option<&[u8]> {
@@ -625,7 +612,7 @@ impl<'db> State<'db> {
         None
     }
 
-    /// Slice CD fix round: the codec state, made now if it is not.
+    /// The codec state, made now if it is not.
     #[cold]
     fn codec(&self) -> &Codec {
         self.codec.get_or_init(Box::default)
@@ -647,10 +634,10 @@ impl<'db> State<'db> {
         }
     }
 
-    /// Slice 048b: a reverse seek (see "Resolution (reverse)" in the module
-    /// docs): `key` below the lower bound finds nothing and reads nothing;
-    /// `key` at or above the upper bound (or `None` with an upper bound)
-    /// lands before the upper bound; else on the last entry `<= key`.
+    /// A reverse seek (see "Resolution (reverse)" in the module docs): `key`
+    /// below the lower bound finds nothing and reads nothing; `key` at or
+    /// above the upper bound (or `None` with an upper bound) lands before the
+    /// upper bound; else on the last entry `<= key`.
     fn seek_rev(&mut self, core: &'db Core, key: Option<&[u8]>) -> Result<()> {
         self.rev = true;
         self.saved_ready();
@@ -675,10 +662,9 @@ impl<'db> State<'db> {
         self.resolve_rev()
     }
 
-    /// Slice 048b, R5: `prev` on a forward iterator. The current key is
-    /// saved, every source is re-seeked to its last entry below it
-    /// (`seek_rev_before`; the read size restarts at one group), and
-    /// resolution runs in reverse.
+    /// `prev` on a forward iterator. The current key is saved, every source is
+    /// re-seeked to its last entry below it (`seek_rev_before`; the read size
+    /// restarts at one group), and resolution runs in reverse.
     fn turn_back(&mut self) -> Result<()> {
         self.saved_ready();
         let Some(m) = self.merge.as_mut() else {
@@ -699,9 +685,9 @@ impl<'db> State<'db> {
         self.resolve_rev()
     }
 
-    /// Slice 048b, R5: `next` on a reverse iterator. Every source is
-    /// re-seeked to the current (saved) key, forward, the merge skips that
-    /// key's versions, and resolution runs forward.
+    /// `next` on a reverse iterator. Every source is re-seeked to the current
+    /// (saved) key, forward, the merge skips that key's versions, and
+    /// resolution runs forward.
     fn turn_forward(&mut self) -> Result<()> {
         let Some(m) = self.merge.as_mut() else {
             return Ok(());
@@ -718,9 +704,9 @@ impl<'db> State<'db> {
         self.resolve()
     }
 
-    /// Slice 048b: from the merge's current entry, in reverse, decides
-    /// user keys until one is a visible value at or above the lower bound
-    /// (see "Resolution (reverse)" in the module docs).
+    /// From the merge's current entry, in reverse, decides user keys until one
+    /// is a visible value at or above the lower bound (see "Resolution
+    /// (reverse)" in the module docs).
     fn resolve_rev(&mut self) -> Result<()> {
         self.valid = false;
         let Some(m) = self.merge.as_mut() else {
@@ -737,7 +723,7 @@ impl<'db> State<'db> {
             self.saved_key.clear();
             self.saved_key.extend_from_slice(key);
             // The kind of the newest visible version passed so far, and
-            // its sequence (slice 049d: compared with the cover).
+            // its sequence (compared with the cover).
             let mut newest: Option<Kind> = None;
             let mut newest_seq: Seq = 0;
             loop {
@@ -751,9 +737,8 @@ impl<'db> State<'db> {
                 if newest.is_none() || !planted(Canary::RevKeepsOldest) {
                     let kind = s.kind();
                     if kind == Kind::Value {
-                        // Slice CD fix round (finding 1): a packed version
-                        // is copied as stored, not decoded: only the one
-                        // the key resolves to is, on `value()`.
+                        // A packed version is copied as stored, not decoded:
+                        // only the one the key resolves to is, on `value()`.
                         match s.packed() {
                             Some(p) => {
                                 if self.codec.get().is_none() {
@@ -782,8 +767,7 @@ impl<'db> State<'db> {
                 }
             }
             if newest == Some(Kind::Value) {
-                // Slice 049d (design 05 §5.4): unless a newer range
-                // tombstone covers it.
+                // Unless a newer range tombstone covers it.
                 let covered = match self.span.as_mut() {
                     Some(sp) => sp.seq_at(&self.saved_key)?.0 > newest_seq,
                     None => false,
@@ -804,9 +788,9 @@ impl<'db> State<'db> {
     }
 }
 
-/// Slice CD fix round (finding 1): copies visible version `p` (a packed
-/// value, not decoded) over the saved value: its stored bytes, and its
-/// table (one `Arc` clone when the table changes).
+/// Copies visible version `p` (a packed value, not decoded) over the saved
+/// value: its stored bytes, and its table (one `Arc` clone when the table
+/// changes).
 #[cold]
 #[inline(never)]
 fn save_packed(value: &mut Vec<u8>, table: &mut Option<Arc<LoadedTable>>, p: PackedRef<'_>) {
@@ -834,8 +818,8 @@ fn build<'db>(
     MergingIter::new(sources(core, sv, keys_only)?, start)
 }
 
-/// The sources over `sv`, newest first, unpositioned (slice CD: decoding
-/// no packed value when `keys_only`).
+/// The sources over `sv`, newest first, unpositioned (decoding no packed value
+/// when `keys_only`).
 fn sources<'db>(
     core: &'db Core,
     sv: &Arc<SuperVersion>,

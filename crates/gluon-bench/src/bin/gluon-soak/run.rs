@@ -1316,9 +1316,9 @@ fn monitor(s: &Shared) -> Vec<String> {
 /// reads after its flush is charged to the metadata share, whatever that
 /// has left (`budget.rs`, "Reader-held bytes"). `Db::iter` refuses once
 /// these bytes reach the memtables' share, which keeps them below twice that
-/// share (slice 048a, P4). So metadata has that much more while such a reader
-/// lives, and its own limit when there was none for a tenth of a second (a
-/// point read holds a memtable too, for microseconds).
+/// share. So metadata has that much more while such a reader lives, and its
+/// own limit when there was none for a tenth of a second (a point read holds a
+/// memtable too, for microseconds).
 fn shares(s: &Shared, db: &Db) -> Option<String> {
     let longs = s.longs.load(Ordering::SeqCst);
     let mut u = db.memory_usage();

@@ -1,6 +1,5 @@
-//! Review 1 regression tests: H1 (paced writer, thread spans), H3 (writer
-//! seed), M1 (reads per query exclude compaction), M6 (semaphore waits), L4
-//! (key size), L5 (load average).
+//! Regression tests: paced writer and thread spans, writer seed, reads per
+//! query that exclude compaction, semaphore waits, key size, load average.
 
 use std::env;
 use std::fs as stdfs;
@@ -70,8 +69,6 @@ fn loaded_std(dir: &std::path::Path, s: &WorkloadSpec) -> (Db, CountingFs) {
     (db, io)
 }
 
-// H1 ------------------------------------------------------------------
-
 #[test]
 fn the_writer_is_active_across_the_readers_window() {
     for readers in [1usize, 2, 4] {
@@ -106,8 +103,6 @@ fn the_writer_is_active_across_the_readers_window() {
     }
 }
 
-// H3 ------------------------------------------------------------------
-
 fn keys(ops: &[Op]) -> Vec<Vec<u8>> {
     ops.iter()
         .map(|op| match op {
@@ -134,7 +129,7 @@ fn the_writers_keys_are_not_a_copy_of_the_readers() {
     let same_seed: Vec<Op> = generate(Workload::FillRandom, &s).take(300).collect();
     assert!(
         is_subsequence(&keys(&same_seed), &keys(&reads)),
-        "the premise of the review no longer holds"
+        "the premise of this test no longer holds"
     );
     let writes = writer_stream(&s, 300);
     assert_eq!(writes.len(), 300);
@@ -143,8 +138,6 @@ fn the_writers_keys_are_not_a_copy_of_the_readers() {
         "the writer replays the readers' keys"
     );
 }
-
-// M1 ------------------------------------------------------------------
 
 #[test]
 fn reads_per_query_exclude_compaction_reads() {
@@ -205,8 +198,6 @@ fn threaded_query_reads_exclude_the_writers_compaction() {
     );
     let _ = before;
 }
-
-// M6 ------------------------------------------------------------------
 
 #[test]
 fn a_semaphore_wait_is_a_rwlock_wait_only_under_an_rwlock_context() {

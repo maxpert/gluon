@@ -1,10 +1,9 @@
-//! Slice 054, acceptance 3 (fallback), at the arena: with the test hook
-//! `WiredFrames::fail_mlock(true)` every `mlock` an arena attempts fails.
-//! The arena is still made (an `mlock` failure never fails the open), it
-//! wires nothing and keeps no slab open (§10 ruling R1: a slab that could
-//! not be wired is freed), and it hands out no frame whose slab could not be wired:
-//! `take` returns `None`, and the engine then uses a plain boxed frame
-//! (spec §2.3: "the frame is a plain boxed frame, as today").
+//! The fallback, at the arena: with the test hook
+//! `WiredFrames::fail_mlock(true)` every `mlock` an arena attempts fails. The
+//! arena is still made (an `mlock` failure never fails the open), it wires
+//! nothing and keeps no slab open (a slab that could not be wired is freed),
+//! and it hands out no frame whose slab could not be wired: `take` returns
+//! `None`, and the engine then uses a plain boxed frame.
 //!
 //! The hook is process-wide, so this file is its own test binary and its
 //! tests hold one lock.
@@ -63,7 +62,7 @@ fn an_mlock_failure_wires_nothing_and_hands_out_nothing() {
         assert!(!a.is_wired(), "{ctx}: the arena reports itself wired");
         assert_eq!(a.wired_bytes(), 0, "{ctx}: wired bytes");
         // Slab by slab: none wired, and none opened (a slab that could not
-        // be wired is freed, §10 ruling R1).
+        // be wired is freed).
         let regions = a.slab_regions();
         for (k, r) in regions.iter().enumerate() {
             assert!(

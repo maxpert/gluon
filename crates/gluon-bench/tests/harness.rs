@@ -1,7 +1,7 @@
-//! Slice 007 (bench crate and the M0 baseline): red tests.
+//! The bench crate's harness.
 //!
 //! Pins the public seams of `gluon-bench` (see the module docs in `src/`)
-//! and the slice's acceptance criteria:
+//! and its guarantees:
 //!
 //! 1. A smoke test per workload (`smoke_*`) runs it at a tiny size under
 //!    `SimFs` and checks the runner's result counts against a `BTreeMap`
@@ -544,7 +544,7 @@ fn ycsb_d_reads_favour_the_latest_keys() {
 }
 
 // ---------------------------------------------------------------------------
-// Determinism (criterion 4)
+// Determinism
 
 #[test]
 fn determinism_same_seed_same_ops() {
@@ -612,7 +612,7 @@ fn determinism_same_seed_same_run() {
 }
 
 // ---------------------------------------------------------------------------
-// Counting Fs (criterion 2)
+// Counting Fs
 
 fn p(s: &str) -> PathBuf {
     PathBuf::from(s)
@@ -687,7 +687,7 @@ fn counting_fs_counts_zero_length_calls_as_ops() {
     let mut w = fs.create(&p("/z/f")).unwrap();
     w.append(&[]).unwrap();
     w.append(&[9u8; 3]).unwrap();
-    w.flush().unwrap(); // slice 014: appended bytes reach the OS on flush
+    w.flush().unwrap(); // Appended bytes reach the OS on flush
     let r = fs.open(&p("/z/f")).unwrap();
     r.read_exact_at(3, &mut []).unwrap();
     r.read_exact_at(0, &mut [0u8; 3]).unwrap();
@@ -776,7 +776,7 @@ fn counting_fs_random_scripts_exact() {
                     let (path, w) = &mut writers[i];
                     w.append(&data)
                         .unwrap_or_else(|e| panic!("{ctx}: append: {e}"));
-                    // Slice 014: appended bytes reach the OS on flush.
+                    // Appended bytes reach the OS on flush.
                     w.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
                     shadow.get_mut(&*path).unwrap().extend_from_slice(&data);
                     want.write_ops += 1;
@@ -863,7 +863,7 @@ fn counting_fs_random_scripts_exact() {
 }
 
 // ---------------------------------------------------------------------------
-// Runner smoke tests (criterion 1)
+// Runner smoke tests
 
 /// Loads, flushes, runs `w` and checks the runner against the model.
 fn smoke(w: Workload) {
@@ -1084,7 +1084,7 @@ fn scanall_counts_more_entries_than_one_page() {
 }
 
 // ---------------------------------------------------------------------------
-// Canary (criterion 3)
+// Canary
 
 /// An `Fs` that reads every block twice: each `read_exact_at` calls the
 /// inner file's twice. Everything else is forwarded.
@@ -1528,16 +1528,16 @@ fn binary_rejects_an_unknown_workload_without_panicking() {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 050 (G): the meta line's `table_cache` object
+// The meta line's `table_cache` object
 
-/// Slice 050, acceptance 8: a Gluon `run` records `Db::table_cache_stats`
-/// before and after the timed phase in the meta line's `table_cache`
-/// object (`before`, `after`: every `TableCacheStats` field by its name),
-/// and derives `full_loads_per_op`, `region_bytes_per_op` and
-/// `meta_page_reads_per_op` from the two over the timed ops.
+/// A Gluon `run` records `Db::table_cache_stats` before and after the timed
+/// phase in the meta line's `table_cache` object (`before`, `after`: every
+/// `TableCacheStats` field by its name), and derives `full_loads_per_op`,
+/// `region_bytes_per_op` and `meta_page_reads_per_op` from the two over the
+/// timed ops.
 ///
-/// The shape (where the derived fields live) is this test's reading of
-/// the spec: in the `table_cache` object, beside `before` and `after`.
+/// The shape (where the derived fields live) is this test's choice: in the
+/// `table_cache` object, beside `before` and `after`.
 #[test]
 fn meta_line_records_the_table_cache_object() {
     let root = env::temp_dir().join(format!("gluon-harness-050-{}", std::process::id()));

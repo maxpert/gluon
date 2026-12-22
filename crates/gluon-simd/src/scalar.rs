@@ -33,9 +33,9 @@ pub fn mismatch(a: &[u8], b: &[u8]) -> usize {
         .unwrap_or_else(|| a.len().min(b.len()))
 }
 
-/// Slice 049b: `(lt, le)`, how many of `heads[..n]` are `< needle` and
-/// `<= needle`, compared as unsigned `u64`. Lanes `n..16` are ignored,
-/// whatever they hold. `n <= 16`. Exact for every input, sorted or not.
+/// `(lt, le)`, how many of `heads[..n]` are `< needle` and `<= needle`,
+/// compared as unsigned `u64`. Lanes `n..16` are ignored, whatever they hold.
+/// `n <= 16`. Exact for every input, sorted or not.
 pub fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
     let (mut lt, mut le) = (0u32, 0u32);
     for &h in heads.iter().take(n) {
@@ -45,9 +45,9 @@ pub fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
     (lt, le)
 }
 
-/// Slice 049b: how many elements of `seqs` are `> snapshot`. For a strictly
-/// descending list that is the index of the first element `<= snapshot`
-/// (`seqs.len()` if none). Exact for every input, sorted or not.
+/// How many elements of `seqs` are `> snapshot`. For a strictly descending
+/// list that is the index of the first element `<= snapshot` (`seqs.len()` if
+/// none). Exact for every input, sorted or not.
 pub fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
     seqs.iter().map(|&s| usize::from(s > snapshot)).sum()
 }

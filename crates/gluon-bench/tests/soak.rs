@@ -1,6 +1,6 @@
-//! Slice TST-4: every check of `gluon-soak` fires on a fault planted for it,
-//! and none fires without one. Each test runs the real binary on a small
-//! store for a few seconds.
+//! Every check of `gluon-soak` fires on a fault planted for it, and none fires
+//! without one. Each test runs the real binary on a small store for a few
+//! seconds.
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;

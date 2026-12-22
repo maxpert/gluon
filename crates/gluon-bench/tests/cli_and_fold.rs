@@ -1,6 +1,5 @@
-//! Slice 007, added by the implementer: the `sample` converter behind
-//! `scripts/profile`, and the command line end to end at a tiny size.
-//! (The red tests in `harness.rs` and `threaded.rs` are untouched.)
+//! The `sample` converter behind `scripts/profile`, and the command line end
+//! to end at a tiny size.
 
 use std::env;
 use std::fs;
@@ -32,17 +31,15 @@ Total number in stack (recursive counted multiple, when >=5):
         10 start
 ";
 
-// Slice 057 (§4.1, §4.2). Every pair below is the output of the real
-// `rustc_demangle::demangle(sym)` in `{:#}` form (the hash-free alternate
-// form): paths in an `impl` print as `<path::Type>::method`, generic
-// arguments print as `::<..>`, and a v0 crate disambiguator or a legacy
-// `17h<16 hex>E` hash is dropped. The symbols are the ones in saved profiles
-// (and the gluon-bench sample in
-// `SAMPLE` below). Std's lock slow paths and the legacy `_ZN`
-// forms are not in any saved raw sample (the saved `folded.txt` files hold
-// the old hand-demangled names), so those are built from the same v0 and
-// legacy grammar around the std paths the saved folded profiles show
-// (`std::sys::sync::rwlock::queue::RwLock::*`).
+// Every pair below is the output of the real `rustc_demangle::demangle(sym)`
+// in `{:#}` form (the hash-free alternate form): paths in an `impl` print as
+// `<path::Type>::method`, generic arguments print as `::<..>`, and a v0 crate
+// disambiguator or a legacy `17h<16 hex>E` hash is dropped. The symbols are
+// the ones in saved profiles (and the gluon-bench sample in `SAMPLE` below).
+// Std's lock slow paths and the legacy `_ZN` forms are not in any saved raw
+// sample (the saved `folded.txt` files hold the old hand-demangled names), so
+// those are built from the same v0 and legacy grammar around the std paths the
+// saved folded profiles show (`std::sys::sync::rwlock::queue::RwLock::*`).
 
 /// A v0 symbol of an inherent method: `_R Nv M <impl path> <type> <name>`.
 /// The type `Db` is a back-reference (`B5_`) to the impl path's crate path.
@@ -394,8 +391,8 @@ fn fold_drops_the_paced_writers_sleep() {
     assert_eq!(folded, "Thread;work;pread 4\n");
 }
 
-// Slice 057 (§4.2): lock-wait accounting with the names the real demangler
-// produces. `Mutex::lock_contended` as a v0 symbol now reads
+// Lock-wait accounting with the names the real demangler produces.
+// `Mutex::lock_contended` as a v0 symbol reads
 // `<std::sys::sync::mutex::futex::Mutex>::lock_contended`, which does not
 // contain the old marker substring, so every wait would silently vanish from
 // the profile summaries unless the markers follow.
@@ -517,8 +514,7 @@ fn a_frame_that_only_mentions_a_lock_type_is_not_a_wait() {
     // frame above real work, is not a wait. Neither is a frame generic over
     // a `Mutex`, a `RwLock` or a lock module's path, even above a
     // semaphore park: `RwLock` inside generic arguments is not a rwlock
-    // context (slice 057 review, Low 1: `classify` matches frames with
-    // their generics removed).
+    // context (Low 1: `classify` matches frames with their generics removed).
     let generic_over_mutex =
         "<gluon_storage::cache::Shard<std::sync::poison::mutex::Mutex<u8>>>::get";
     let generic_over_rwlock = "<alloc::sync::Arc<std::sync::poison::rwlock::RwLock<u8>>>::clone";

@@ -1,12 +1,11 @@
-//! The point pipeline (slice 044, design 04 §3.1 to §3.3).
+//! The point pipeline.
 //!
-//! Slice 044a builds the cold `get`: the reader gap `g`
-//! (`point::DEFAULT_READ_GAP_PAGES`, `Options::read_gap_pages`), the
-//! whole-group rule, coalesced run-page reads, the per-thread read
-//! scratch, and the prefetch points P0, P2 and P3. The walk itself is
+//! The cold `get`: the reader gap `g` (`point::DEFAULT_READ_GAP_PAGES`,
+//! `Options::read_gap_pages`), the whole-group rule, coalesced run-page reads,
+//! the per-thread read scratch, and the prefetch points P0 (filter slots), P2
+//! (a key page's front) and P3 (a value). The walk itself is
 //! `Table2::get_value_gap` (it needs the table's private page types); this
-//! module holds what it is built from. Slice 044b adds the staged
-//! `multi_get` and the queue seam (`io.rs`).
+//! module holds what it is built from.
 
 pub(crate) mod point;
 
@@ -19,9 +18,9 @@ pub mod testing {
 
     /// The prefetch hints the v2 point read path issued on this thread so
     /// far, per prefetch point, in debug builds; `None` in release builds
-    /// (as slice 024's `testing::debug_prefetches`). Each count is in
-    /// hints, one per 64-byte line from the span's first byte. Always 0
-    /// more while `GLUON_PREFETCH=0`.
+    /// (as `testing::debug_prefetches`). Each count is in hints, one per
+    /// 64-byte line from the span's first byte. Always 0 more while
+    /// `GLUON_PREFETCH=0`.
     pub fn prefetches() -> Option<Prefetches> {
         super::point::prefetch_counts()
     }
@@ -34,10 +33,9 @@ pub mod testing {
     }
 
     /// Pages copied into cache frames on this thread so far, in debug
-    /// builds; `None` in release builds (slice 045, acceptance 1). A
-    /// single-page read admits the frame it read into (no copy); a
-    /// multi-page read copies each page it admits once, and its
-    /// read-through pages never.
+    /// builds; `None` in release builds. A single-page read admits the frame
+    /// it read into (no copy); a multi-page read copies each page it admits
+    /// once, and its read-through pages never.
     pub fn page_copies() -> Option<u64> {
         super::point::page_copies()
     }

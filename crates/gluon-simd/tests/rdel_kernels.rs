@@ -1,5 +1,5 @@
-//! Slice 049b, acceptance §4.5: the range-tombstone kernels at every
-//! available level against `scalar`, and `scalar` against a plain model.
+//! The range-tombstone kernels at every available level against `scalar`, and
+//! `scalar` against a plain model.
 //!
 //! - `rank16_u64(heads, n, needle) -> (lt, le)`: how many of `heads[..n]`
 //!   are `< needle` and `<= needle`, **unsigned**; lanes `n..16` ignored,
@@ -7,8 +7,7 @@
 //!   top bit: a signed compare (`pcmpgtq`) is wrong there.
 //! - `first_le_u64(seqs, snapshot)`: how many elements are `> snapshot`.
 //!
-//! Every test here is named `rdel_diff_*`: the filter of the Linux
-//! run in the slice's §7 (`rdel_diff`).
+//! Every test here is named `rdel_diff_*`, so that one filter runs them all.
 //!
 //! Cases per property: `PROPTEST_CASES` (default 4,096).
 //!
@@ -221,13 +220,12 @@ fn rdel_diff_rank16_u64_sweep() {
     }
 }
 
-/// §5 bench ruling B2 (`rank16_u64` without the fixed 8-pair loop for
-/// small `n`): every `n` from 0 to 16 at every level, over head sets that
-/// are all equal, that tie in runs, that differ only in the top bit, and
-/// unsorted ones; needles at, around and top-bit-flipped from every head;
-/// lanes `n..16` filled with values that would change the answer if read
-/// (the needle, one below it, 0, `u64::MAX`, the top bit), so an odd `n`
-/// handled as a pair, or a scalar cutoff off by one, shows.
+/// `rank16_u64` over `n` lanes only: every `n` from 0 to 16 at every level,
+/// over head sets that are all equal, that tie in runs, that differ only in
+/// the top bit, and unsorted ones; needles at, around and top-bit-flipped from
+/// every head; lanes `n..16` filled with values that would change the answer
+/// if read (the needle, one below it, 0, `u64::MAX`, the top bit), so an odd
+/// `n` handled as a pair, or a scalar cutoff off by one, shows.
 #[test]
 fn rdel_diff_rank16_u64_every_n() {
     let mut shapes: Vec<(&str, [u64; 16])> = Vec::new();

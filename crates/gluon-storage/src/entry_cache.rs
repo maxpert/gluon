@@ -1,14 +1,13 @@
-//! The entry (hot-key) cache: design 04 §4, slice 025.
+//! The entry (hot-key) cache.
 //!
 //! It caches the store's whole answer for a user key: the value, or the
 //! fact that the key is absent. In memory only; nothing here is a format.
 //!
-//! # Shape (§4.2)
+//! # Shape
 //!
-//! - **Stripes.** M0's cache is split into stripes by hash (the low bits),
-//!   each with its own buckets, ghost set and two byte rings behind a
-//!   `RwLock` (§4.4, "Concurrency in the two engines"). The stamp table is
-//!   shared and lock-free.
+//! - **Stripes.** The cache is split into stripes by hash (the low bits), each
+//!   with its own buckets, ghost set and two byte rings behind a `RwLock`. The
+//!   stamp table is shared and lock-free.
 //! - **Buckets** of 16 ways, 128 bytes each: tags, `meta` (frequency bits,
 //!   atomic, and the ring bit), checks and slots. The probe is one
 //!   `match16_u8` over the tags, then the check lanes of the set bits.
@@ -21,12 +20,11 @@
 //!   stored as low and high byte planes so that one line is probed with
 //!   four `match16_u8` passes.
 //!
-//! # Protocol (§4.4)
+//! # Protocol
 //!
 //! - [`EntryCache::fill`] is the reader's whole protocol: insert `PENDING`
 //!   under the stripe's write lock, run the `FillInserted` hook, load the
-//!   stamp, then go `LIVE` or `DEAD`, all under that lock (M0 holds it from
-//!   the insert to the end of step 3).
+//!   stamp, then go `LIVE` or `DEAD`, all under that lock.
 //! - [`EntryCache::stamp`] and [`EntryCache::kill`] are the writer's steps
 //!   1 and 2 for one key; the `Db` stores every stamp of a batch, then
 //!   kills every key, then publishes.
@@ -36,22 +34,22 @@
 //! # Interface notes
 //!
 //! - `hash` arguments are the `get`'s one hash, `key::key_hash(key)`
-//!   (XXH3-64 with `SEED_TABLE`, §4.1). The unit API takes it as an
-//!   argument so tests can place keys in one bucket on purpose.
-//! - [`Hook`] and [`Point`] are the test seam of §4.8, installed with
+//!   (XXH3-64 with `SEED_TABLE`). The unit API takes it as an argument so
+//!   tests can place keys in one bucket on purpose.
+//! - [`Hook`] and [`Point`] are the test seam, installed with
 //!   [`EntryCache::set_hook`] (`Db::set_entry_cache_hook`).
 //!
-//! # Decisions the design leaves open (see the slice report)
+//! # Choices
 //!
 //! - The stripe of a hash is its low bits; the bucket its multiply-high;
 //!   the ghost line the multiply-high too. A fingerprint is bits 17-31
 //!   of the hash (0 maps to 1, as 0 marks an empty lane) and, in its bit
-//!   15, its origin: set for an absent first miss (B2), clear for a
-//!   probation eviction (slice 051 review ruling).
+//!   15, its origin: set for an absent first miss, clear for a probation
+//!   eviction.
 //! - A ghost hit removes the fingerprint. Probation evictions and absent
-//!   first misses (B2) enter the ghost set; an entry evicted from ring M,
-//!   borrowed or not, does not.
-//! - Slice 051 (§4.5 amendments of 2026-12-14):
+//!   first misses enter the ghost set; an entry evicted from ring M, borrowed
+//!   or not, does not.
+//! - Admission:
 //!   - **Borrow (A).** A fill goes to M when it is a ghost hit, or when S
 //!     cannot place it without evicting and M can place it without
 //!     evicting (`ByteRing::place`: contiguous free bytes, so a wrap gap
@@ -59,22 +57,22 @@
 //!     entry enters M at frequency 0 and is not counted in `ghost_hits`.
 //!     The borrow is checked after the ghost set (a ghost hit consumes its
 //!     fingerprint either way).
-//!   - **Absent on ghost (B2).** Every `None` answer (no version or a
-//!     tombstone) whose fingerprint is not in the ghost set records the
-//!     fingerprint and returns [`Fill::Ghosted`], under the stripe's write
-//!     lock, before any way is chosen: it links, evicts and counts nothing
-//!     (no [`Stats`] field moves). The key's next miss is a ghost hit and
-//!     fills into M. A ghost-hit absent fill that finds its bucket full of
-//!     M entries is dropped and leaves its fingerprint in place.
-//!   - **Origin (review ruling).** An absent fill is a ghost hit on a
-//!     fingerprint of either origin (an untagged one is taken first). A
-//!     value fill is a ghost hit only on an untagged one (a probation
-//!     eviction); an absent-tagged one is removed, and the value goes to
-//!     S (or borrows M) with no ghost hit counted, so a check-then-insert
-//!     (`get` absent, `put`, `get`) does not skip probation.
-//! - An entry promoted from S to M restarts at frequency 0 (ruling 9).
+//!   - **Absent on ghost.** Every `None` answer (no version or a tombstone)
+//!     whose fingerprint is not in the ghost set records the fingerprint and
+//!     returns [`Fill::Ghosted`], under the stripe's write lock, before any
+//!     way is chosen: it links, evicts and counts nothing (no [`Stats`] field
+//!     moves). The key's next miss is a ghost hit and fills into M. A
+//!     ghost-hit absent fill that finds its bucket full of M entries is
+//!     dropped and leaves its fingerprint in place.
+//!   - **Origin.** An absent fill is a ghost hit on a fingerprint of either
+//!     origin (an untagged one is taken first). A value fill is a ghost hit
+//!     only on an untagged one (a probation eviction); an absent-tagged one is
+//!     removed, and the value goes to S (or borrows M) with no ghost hit
+//!     counted, so a check-then-insert (`get` absent, `put`, `get`) does not
+//!     skip probation.
+//! - An entry promoted from S to M restarts at frequency 0.
 //! - A fill whose entry is larger than ring S (it cannot pass probation)
-//!   is [`Fill::TooLarge`] (ruling 6).
+//!   is [`Fill::TooLarge`].
 //! - The M ring walk moves at most [`MAX_MOVES`] entries per allocation;
 //!   past that it evicts the tail entry whatever its frequency, so one
 //!   fill's work stays bounded.
@@ -91,25 +89,25 @@ use gluon_simd::Kernels;
 use crate::error::{Error, Result};
 use crate::key::Seq;
 
-/// Ways per bucket (§4.2).
+/// Ways per bucket.
 pub const WAYS: usize = 16;
-/// Bytes per bucket, and its alignment (§4.2).
+/// Bytes per bucket, and its alignment.
 pub const BUCKET_BYTES: u64 = 128;
-/// Bytes of an entry's header before the key (§4.2).
+/// Bytes of an entry's header before the key.
 pub const ENTRY_HEADER_BYTES: u64 = 32;
-/// Slots in the stamp table, `M = 2^16` (§4.2).
+/// Slots in the stamp table, `M = 2^16`.
 pub const STAMP_SLOTS: usize = 1 << 16;
-/// Bytes of the stamp table: `M` atomic `u64` (§4.6: 512 KiB).
+/// Bytes of the stamp table: `M` atomic `u64` (512 KiB).
 pub const STAMP_TABLE_BYTES: u64 = (STAMP_SLOTS as u64) * 8;
-/// The smallest share when the cache is on (§4.6).
+/// The smallest share when the cache is on.
 pub const MIN_SHARE_BYTES: u64 = 4 << 20;
-/// The largest share, in percent of the cache pool (§4.6).
+/// The largest share, in percent of the cache pool.
 pub const MAX_SHARE_PERCENT: u8 = 50;
-/// The default `entry_cache_max_entry_bytes` (§4.2, §7): a quarter page.
+/// The default `entry_cache_max_entry_bytes`: a quarter page.
 pub const DEFAULT_MAX_ENTRY_BYTES: u32 = 1024;
-/// Frequency saturates here (§4.5).
+/// Frequency saturates here.
 pub const MAX_FREQ: u8 = 3;
-/// Bytes per ghost-set line (§4.5).
+/// Bytes per ghost-set line.
 pub const GHOST_LINE_BYTES: u64 = 64;
 /// Fingerprints per ghost-set line; the 32nd lane holds the cursor.
 const GHOST_LANES: usize = 31;
@@ -121,7 +119,7 @@ const _: () = assert!(size_of::<Bucket>() == BUCKET_BYTES as usize);
 const _: () = assert!(align_of::<Bucket>() == BUCKET_BYTES as usize);
 const _: () = assert!(size_of::<GhostLine>() == GHOST_LINE_BYTES as usize);
 
-// Entry states (§4.2), in the header's `state` byte.
+// Entry states, in the header's `state` byte.
 const PENDING: u8 = 1;
 const LIVE: u8 = 2;
 const DEAD: u8 = 3;
@@ -133,41 +131,41 @@ const META_FREQ: u8 = 0b011;
 const META_M: u8 = 0b100;
 
 /// The bucket tag of `hash`: `1 + (hash >> 56) mod 255`; never 0, which
-/// marks an empty way (§4.2).
+/// marks an empty way.
 #[inline]
 pub fn tag_of(hash: u64) -> u8 {
     (1 + (hash >> 56) % 255) as u8
 }
 
-/// The bucket check of `hash`: bits 32-47 (§4.2).
+/// The bucket check of `hash`: bits 32-47.
 #[inline]
 pub fn check_of(hash: u64) -> u16 {
     (hash >> 32) as u16
 }
 
 /// The bucket of `hash` among `buckets`: `(hash × buckets) >> 64`, a
-/// multiply-high (§4.2).
+/// multiply-high.
 #[inline]
 pub fn bucket_of(hash: u64, buckets: u64) -> u64 {
     ((u128::from(hash) * u128::from(buckets)) >> 64) as u64
 }
 
-/// The stamp-table slot of `hash`: `(hash >> 16) mod M` (§4.2).
+/// The stamp-table slot of `hash`: `(hash >> 16) mod M`.
 #[inline]
 pub fn stamp_slot(hash: u64) -> usize {
     ((hash >> 16) % STAMP_SLOTS as u64) as usize
 }
 
-/// Bytes an entry occupies in its ring: `align8(32 + klen + vlen)` (§4.2).
-/// An `Absent` entry has `vlen = 0`.
+/// Bytes an entry occupies in its ring: `align8(32 + klen + vlen)`. An
+/// `Absent` entry has `vlen = 0`.
 #[inline]
 pub fn entry_bytes(klen: usize, vlen: usize) -> u64 {
     (ENTRY_HEADER_BYTES + klen as u64 + vlen as u64 + 7) & !7
 }
 
 /// The ways of one bucket whose tag and check both match `hash`'s: the
-/// SIMD probe of §4.2 (`match16_u8` over the tags, then the check lanes
-/// of the set bits), with `k`'s kernels. Bit `i` set means way `i`.
+/// SIMD probe (`match16_u8` over the tags, then the check lanes of the set
+/// bits), with `k`'s kernels. Bit `i` set means way `i`.
 #[inline]
 pub fn probe_mask(k: &Kernels, tags: &[u8; WAYS], checks: &[u16; WAYS], hash: u64) -> u16 {
     let mut m = k.match16_u8(tags, tag_of(hash));
@@ -195,15 +193,15 @@ pub fn probe_mask_scalar(tags: &[u8; WAYS], checks: &[u16; WAYS], hash: u64) -> 
     out
 }
 
-/// An entry's state (§4.2). `DEAD` entries are unlinked from their bucket,
-/// so a probe or a peek never returns one.
+/// An entry's state. `DEAD` entries are unlinked from their bucket, so a probe
+/// or a peek never returns one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Pending,
     Live,
 }
 
-/// Which ring an entry is in (§4.5).
+/// Which ring an entry is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ring {
     /// Probation.
@@ -235,20 +233,19 @@ pub enum Fill {
     /// The stamp was above `as_of`, or a writer killed it while `PENDING`:
     /// the entry is `DEAD` and was never `LIVE`.
     Killed,
-    /// The bucket's 16 ways were all live and all in ring M (§4.5).
+    /// The bucket's 16 ways were all live and all in ring M.
     Dropped,
-    /// `entry_bytes(klen, vlen)` is above `max_entry_bytes` (§4.2), the
-    /// key is longer than a `u16` can say, or the entry is larger than
-    /// ring S, so it could never pass probation (ruling 6).
+    /// `entry_bytes(klen, vlen)` is above `max_entry_bytes`, the key is longer
+    /// than a `u16` can say, or the entry is larger than ring S, so it could
+    /// never pass probation.
     TooLarge,
-    /// An absent answer's first miss (§4.5 amendment of 2026-12-14, B2):
-    /// only the key's ghost fingerprint was recorded; nothing was linked
-    /// and nothing evicted. The key's next miss, a ghost hit, fills it
-    /// into ring M.
+    /// An absent answer's first miss: only the key's ghost fingerprint was
+    /// recorded; nothing was linked and nothing evicted. The key's next miss,
+    /// a ghost hit, fills it into ring M.
     Ghosted,
 }
 
-/// How the share is split (§4.6). Totals over every stripe.
+/// How the share is split. Totals over every stripe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub stripes: u32,
@@ -271,8 +268,8 @@ impl Layout {
     }
 }
 
-/// Counters and the charge. None of them is touched by a hit (§4.4: a hit
-/// writes nothing but the frequency bits).
+/// Counters and the charge. None of them is touched by a hit (a hit writes
+/// nothing but the frequency bits).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     /// `block_cache_bytes × share / 100`, or the unit constructor's share.
@@ -287,9 +284,9 @@ pub struct Stats {
     pub killed_fills: u64,
     /// Fills that ended [`Fill::Dropped`].
     pub dropped_fills: u64,
-    /// Entries a writer's kill set `DEAD` (§4.4 step 2).
+    /// Entries a writer's kill set `DEAD`.
     pub kills: u64,
-    /// Stamp stores (§4.4 step 1), one per written key.
+    /// Stamp stores, one per written key.
     pub stamp_stores: u64,
     /// Entries copied from S to M because their frequency was above 0.
     pub promotions: u64,
@@ -299,13 +296,12 @@ pub struct Stats {
     pub evictions: u64,
 }
 
-/// Points on the fill and write paths where the test hook runs (§4.8).
+/// Points on the fill and write paths where the test hook runs.
 ///
 /// The hook may block (a test parks the thread there). So no entry cache
 /// lock is held at `FillResolved`, `WriteStamped` or `WriteKilled`; at
-/// `FillInserted` the stripe's write lock is held (M0 holds it from the
-/// insert to the end of step 3, §4.4). The writer holds the writer mutex
-/// at its two points, as it does across the whole write.
+/// `FillInserted` the stripe's write lock is held. The writer holds the writer
+/// mutex at its two points, as it does across the whole write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Point {
     /// A filling reader resolved its `get` and is about to insert
@@ -313,22 +309,21 @@ pub enum Point {
     FillResolved,
     /// A filling reader inserted `PENDING` and is about to load the stamp.
     FillInserted,
-    /// The writer stored the stamps of its batch (§4.4 step 1) and is
-    /// about to kill (step 2). Reached only with the cache on.
+    /// The writer stored the stamps of its batch and is about to kill (step
+    /// 2). Reached only with the cache on.
     WriteStamped,
     /// The writer finished the kill step, probing or not, and is about to
     /// publish (step 3). Reached only with the cache on.
     WriteKilled,
-    /// Slice 048a (review R1): a compaction found its inputs not
-    /// unreferenced (a long-lived pin was live at its first load of the
-    /// pin count, or the store is poisoned or stopping) and is about to
-    /// decide whether to defer their deletion. Reached only with the cache
-    /// on, on the thread that runs the compaction.
+    /// A compaction found its inputs not unreferenced (a long-lived pin was
+    /// live at its first load of the pin count, or the store is poisoned or
+    /// stopping) and is about to decide whether to defer their deletion.
+    /// Reached only with the cache on, on the thread that runs the compaction.
     CompactionPinsChecked,
-    /// Slice 060 (§4.2.3, a hook point for the stalled reader): a `get`
-    /// with the cache on loaded its read sequence `S` (after `Core::pin`)
-    /// and is about to probe the cache. Reached by every cached `get`, on
-    /// its own thread, in every build.
+    /// A hook point for the stalled reader: a `get` with the cache on loaded
+    /// its read sequence `S` (after `Core::pin`) and is about to probe the
+    /// cache. Reached by every cached `get`, on its own thread, in every
+    /// build.
     GetSeqLoaded,
     /// Canary builds only: a `get` with `Canary::ProbeBeforeLoad` planted
     /// probed the cache and is about to load `S`.
@@ -365,21 +360,21 @@ pub type Hook = Arc<dyn Fn(Point) + Send + Sync>;
 // ---------------------------------------------------------------------------
 // Canaries
 
-/// Planted bugs for the canary tests (design 04 §4.8, ruling 1), compiled
-/// only with `RUSTFLAGS='--cfg gluon_canary'`, as `page::canary`. A planted
-/// bug applies to the calling thread only: plant the writer's bugs on the
-/// writing thread and the reader's on the reading thread.
+/// Planted bugs for the canary tests, compiled only with `RUSTFLAGS='--cfg
+/// gluon_canary'`, as `page::canary`. A planted bug applies to the calling
+/// thread only: plant the writer's bugs on the writing thread and the reader's
+/// on the reading thread.
 #[cfg(gluon_canary)]
 #[doc(hidden)]
 pub mod canary {
     use std::cell::Cell;
 
-    /// One planted bug of §4.8's canary list.
+    /// One planted bug.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Canary {
         /// A fill inserts its entry `LIVE`, releases the stripe lock, runs
         /// the `FillInserted` hook, and only then checks the stamp and
-        /// kills its entry (HC §3.3's protocol, without `PENDING`).
+        /// kills its entry (the protocol without `PENDING`).
         LiveInsert,
         /// The writer skips the stamp stores when the cache holds no entry.
         SkipStampWhenEmpty,
@@ -395,31 +390,26 @@ pub mod canary {
         /// A fill raises its stripe's linked count after its stamp load
         /// (after `Point::CanaryStampLoaded`), not before it: a writer
         /// that stores the stamp in between can find the stripe empty and
-        /// skip the kill (§4.4).
+        /// skip the kill.
         LinkAfterStamp,
-        /// Slice 051 (§4.5 amendment, A): a fill never borrows ring M's
-        /// free bytes; only a ghost hit goes to M (the rule before slice
-        /// 051). Must fail `entry_cache_policy`'s tests 1 and 4.
+        /// A fill never borrows ring M's free bytes; only a ghost hit goes to
+        /// M. Must fail `entry_cache_policy`'s tests 1 and 4.
         NoBorrow,
-        /// Slice 051 (§4.5 amendment, B2): an absent key's first miss
-        /// fills an `Absent` entry in ring S (the rule before slice 051).
-        /// Must fail `entry_cache_policy`'s test 6.
+        /// An absent key's first miss fills an `Absent` entry in ring S. Must
+        /// fail `entry_cache_policy`'s test 6.
         FillAbsentOnFirstMiss,
-        /// Slice 051 (B1): the default filter density, the one
-        /// `Table2Options::default()` gives and so every table a flush or
-        /// compaction writes, is 10,000 millibits per key (the value
-        /// before slice 051). Must fail `filter_density`'s test 5.
+        /// The default filter density, the one `Table2Options::default()`
+        /// gives and so every table a flush or compaction writes, is 10,000
+        /// millibits per key. Must fail `filter_density`'s test 5.
         Density10Bits,
-        /// Slice 051 review: a value fill that finds a fingerprint an
-        /// absent first miss stored is a ghost hit and goes to M (the
-        /// fingerprint's origin is ignored). Must fail
-        /// `entry_cache_policy`'s
+        /// A value fill that finds a fingerprint an absent first miss stored
+        /// is a ghost hit and goes to M (the fingerprint's origin is ignored).
+        /// Must fail `entry_cache_policy`'s
         /// `a_value_fill_after_an_absent_miss_goes_to_probation`.
         AbsentGhostPassesValue,
-        /// Slice 060 (§2.2 row 2, §4.5): a fill whose found version has
-        /// seq 0 (zeroed at the bottom) keeps `vseq = 0` instead of
-        /// `vseq = as_of`. Planted on the filling (reading) thread. Must
-        /// fail `seq0_race` 4.2.3 and `seq0_compaction` 4.1.7.
+        /// A fill whose found version has seq 0 (zeroed at the bottom) keeps
+        /// `vseq = 0` instead of `vseq = as_of`. Planted on the filling
+        /// (reading) thread. Must fail `seq0_race` and `seq0_compaction`.
         Seq0FillsZero,
     }
 
@@ -503,9 +493,9 @@ pub(crate) fn planted(c: Canary) -> bool {
 // ---------------------------------------------------------------------------
 // Structures
 
-/// One bucket (§4.2). `tag`, `check` and `slot` change only under the
-/// stripe's write lock; `meta`'s frequency bits are raised by hits under
-/// the read lock, its ring bit changes only under the write lock.
+/// One bucket. `tag`, `check` and `slot` change only under the stripe's write
+/// lock; `meta`'s frequency bits are raised by hits under the read lock, its
+/// ring bit changes only under the write lock.
 #[repr(C, align(128))]
 struct Bucket {
     tag: [u8; WAYS],
@@ -530,8 +520,8 @@ impl Bucket {
     }
 }
 
-/// One ghost-set line (§4.5): 31 fingerprints in two byte planes, `lo`
-/// and `hi`, lanes 0..31; lane 31 of `lo` holds the FIFO cursor.
+/// One ghost-set line: 31 fingerprints in two byte planes, `lo` and `hi`,
+/// lanes 0..31; lane 31 of `lo` holds the FIFO cursor.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct GhostLine {
@@ -565,8 +555,8 @@ impl GhostLine {
     }
 }
 
-/// The origin bit of a fingerprint: set when an absent first miss (B2)
-/// stored it, clear when a probation eviction did.
+/// The origin bit of a fingerprint: set when an absent first miss stored it,
+/// clear when a probation eviction did.
 const GHOST_ABSENT: u16 = 1 << 15;
 
 /// The ghost fingerprint of `hash` without its origin bit: bits 17-31,
@@ -604,9 +594,9 @@ fn ghost_mask_scalar(line: &GhostLine, fp: u16) -> u32 {
 /// No skipped bytes at the end of a ring.
 const NO_GAP: usize = usize::MAX;
 
-/// A byte ring of entries (§4.2): FIFO, entries contiguous, 8-byte
-/// granular. `used` counts the bytes from `tail` to `head`, with the bytes
-/// skipped at the end when an entry wrapped to 0 (`gap..cap`).
+/// A byte ring of entries: FIFO, entries contiguous, 8-byte granular. `used`
+/// counts the bytes from `tail` to `head`, with the bytes skipped at the end
+/// when an entry wrapped to 0 (`gap..cap`).
 struct ByteRing {
     buf: Box<[u8]>,
     head: usize,
@@ -690,7 +680,7 @@ impl ByteRing {
     }
 }
 
-/// An entry's header (§4.2).
+/// An entry's header.
 #[derive(Debug, Clone, Copy)]
 struct Header {
     hash: u64,
@@ -707,7 +697,7 @@ impl Header {
         entry_bytes(usize::from(self.klen), self.vlen as usize) as usize
     }
 
-    /// Whether a reader at `s` may use the entry (§4.3).
+    /// Whether a reader at `s` may use the entry.
     fn usable(&self, s: Seq) -> bool {
         s >= self.as_of || (self.vseq <= s && s < self.as_of)
     }
@@ -769,7 +759,7 @@ struct Stripe {
 }
 
 /// A stripe and its count of linked entries, which the writer reads with
-/// no lock to skip the kill probe of an empty stripe (§4.4 step 2).
+/// no lock to skip the kill probe of an empty stripe.
 #[repr(align(128))]
 struct StripeSlot {
     /// Entries linked in the stripe's buckets, `PENDING` ones included.
@@ -890,7 +880,7 @@ impl Stripe {
     /// fingerprint it used. An absent fill (`absent`) hits a fingerprint
     /// of either origin, untagged first. A value fill hits only an
     /// untagged one, and removes an absent-tagged one without a hit (the
-    /// review ruling; the `AbsentGhostPassesValue` canary lets it hit).
+    /// `AbsentGhostPassesValue` canary lets it hit).
     fn ghost_take_for(&mut self, k: &Kernels, hash: u64, absent: bool) -> bool {
         let (u, t) = self.ghost_lanes(k, hash);
         let pass = absent || planted(Canary::AbsentGhostPassesValue);
@@ -926,7 +916,7 @@ impl Stripe {
         self.ghost_store(ghost_fp(hash), hash);
     }
 
-    /// Stores `hash`'s fingerprint tagged absent (B2's first miss).
+    /// Stores `hash`'s fingerprint tagged absent.
     fn ghost_put_absent(&mut self, hash: u64) {
         self.ghost_store(ghost_fp(hash) | GHOST_ABSENT, hash);
     }
@@ -940,8 +930,8 @@ impl Stripe {
     }
 
     /// Room for `n` bytes at ring M's head: walks M's tail, moving entries
-    /// with frequency above 0 to the head one lower and evicting the rest
-    /// (§4.5). `None` only if `n` is above the ring.
+    /// with frequency above 0 to the head one lower and evicting the rest.
+    /// `None` only if `n` is above the ring.
     fn alloc_m(&mut self, n: usize, linked: &AtomicU64) -> Option<usize> {
         if n > self.m.cap() {
             return None;
@@ -1002,7 +992,7 @@ impl Stripe {
 
     /// Room for `n` bytes at ring S's head: walks S's tail, copying entries
     /// with frequency above 0 to M's head and evicting the rest into the
-    /// ghost set (§4.5). `None` only if `n` is above the ring.
+    /// ghost set. `None` only if `n` is above the ring.
     fn alloc_s(&mut self, n: usize, linked: &AtomicU64) -> Option<usize> {
         if n > self.s.cap() {
             return None;
@@ -1027,7 +1017,7 @@ impl Stripe {
                             self.m.buf[dst..dst + sz].copy_from_slice(&self.s.buf[off..off + sz]);
                             let b = &mut self.buckets[w.bucket];
                             b.slot[w.way] = (dst / 8) as u32;
-                            // Ruling 9: the frequency restarts at 0 in M.
+                            // The frequency restarts at 0 in M.
                             *b.meta[w.way].get_mut() = META_M;
                             self.c.promotions += 1;
                         }
@@ -1047,7 +1037,7 @@ impl Stripe {
     }
 }
 
-/// The per-stripe sizes of a share (§4.6).
+/// The per-stripe sizes of a share.
 #[derive(Debug, Clone, Copy)]
 struct Plan {
     buckets: u64,
@@ -1056,9 +1046,9 @@ struct Plan {
     ring_m: u64,
 }
 
-/// Splits `share` over `stripes` (§4.6): the stamp table, then 1/8 of the
-/// share for buckets, then per stripe its slot, the ghost set (1/128 of
-/// the ring bytes) and the rings (S 10%, M the rest).
+/// Splits `share` over `stripes`: the stamp table, then 1/8 of the share for
+/// buckets, then per stripe its slot, the ghost set (1/128 of the ring bytes)
+/// and the rings (S 10%, M the rest).
 fn plan(share: u64, stripes: u32) -> Result<(Layout, Plan, u64)> {
     let bad = |m: String| Err(Error::InvalidArgument(m));
     if share < MIN_SHARE_BYTES {
@@ -1119,21 +1109,20 @@ fn plan(share: u64, stripes: u32) -> Result<(Layout, Plan, u64)> {
 }
 
 /// One entry cache: buckets, rings, ghost set and stamp table, all inside
-/// its share (§4.2, §4.6). `Send + Sync`.
+/// its share. `Send + Sync`.
 ///
-/// `repr(C)` (slice 049d, speed proof P1): the fields every probe reads
-/// come first, together, so a probe touches one line of the struct.
+/// `repr(C)`: the fields every probe reads come first, together, so a probe
+/// touches one line of the struct.
 #[repr(C)]
 pub struct EntryCache {
     stripes: Box<[StripeSlot]>,
     stripe_mask: u64,
     kernels: &'static Kernels,
-    /// Slice 049d (design 05 §4.2): the largest sequence of the last range
-    /// delete, stored before it is published. An entry filled before it
-    /// (`as_of < range_epoch`) is not used, and a fill below it dies.
-    /// Beside the fields every probe reads (speed proof, P1): only range
-    /// deletes write it, so the line stays shared in every reader's cache
-    /// and the probe's load costs no extra line.
+    /// The largest sequence of the last range delete, stored before it is
+    /// published. An entry filled before it (`as_of < range_epoch`) is not
+    /// used, and a fill below it dies. Beside the fields every probe reads:
+    /// only range deletes write it, so the line stays shared in every reader's
+    /// cache and the probe's load costs no extra line.
     range_epoch: AtomicU64,
     stamps: Box<[AtomicU64]>,
     max_entry_bytes: u32,
@@ -1181,14 +1170,12 @@ pub(crate) fn check_share(share_bytes: u64) -> Result<()> {
 }
 
 /// [`EntryCache::get`]'s miss for an entry filled before the last range
-/// delete (design 05 §4.2). Rare, and `#[cold]` says so (slice 049d, speed
-/// proof P1): as a plain `return None` the extra branch halved the hit
-/// path's static frequency, and LLVM then left the hit's
+/// delete. Rare, and `#[cold]` says so: as a plain `return None` the extra
+/// branch halved the hit path's static frequency, and LLVM then left the hit's
 /// `RawVecInner::try_allocate_in` (the `to_vec`) and the stripe's
-/// `RwLockReadGuard` drop out of line in `Db::get`, two calls per hit that
-/// `main` inlines. `inline(never)` keeps the call, and so the hint, until
-/// the branch weights are set. (`std::hint::cold_path` needs Rust 1.95;
-/// the MSRV is 1.91.)
+/// `RwLockReadGuard` drop out of line in `Db::get`, two calls per hit.
+/// `inline(never)` keeps the call, and so the hint, until the branch weights
+/// are set. (`std::hint::cold_path` needs Rust 1.95; the MSRV is 1.91.)
 #[cold]
 #[inline(never)]
 fn refused_by_epoch() -> Option<Option<Vec<u8>>> {
@@ -1240,33 +1227,32 @@ impl EntryCache {
         })
     }
 
-    /// Slice 049d (design 05 §4.2), the writer's store: `r` is the largest
-    /// sequence of a range delete batch, stored (sequentially consistent)
-    /// before the batch is published. Monotonic: writes are serialised and
-    /// sequences rise.
+    /// The writer's store: `r` is the largest sequence of a range delete
+    /// batch, stored (sequentially consistent) before the batch is published.
+    /// Monotonic: writes are serialised and sequences rise.
     #[inline]
     pub(crate) fn store_range_epoch(&self, r: Seq) {
         self.range_epoch.store(r, Ordering::SeqCst);
     }
 
-    /// The range epoch (design 05 §4.2), for a fill: sequentially
-    /// consistent, with the stamp loads beside it.
+    /// The range epoch, for a fill: sequentially consistent, with the stamp
+    /// loads beside it.
     #[inline]
     fn range_epoch(&self) -> Seq {
         self.range_epoch.load(Ordering::SeqCst)
     }
 
-    /// The range epoch for a probe (speed proof, P1): an acquire load
-    /// (`ldapr` on arm64, a plain load on x86), not a sequentially
-    /// consistent one (`ldar`, which waits for the thread's earlier
-    /// release stores, such as the last probe's stripe unlock, to drain).
+    /// The range epoch for a probe: an acquire load (`ldapr` on arm64, a plain
+    /// load on x86), not a sequentially consistent one (`ldar`, which waits
+    /// for the thread's earlier release stores, such as the last probe's
+    /// stripe unlock, to drain).
     ///
-    /// Enough for D2: the writer stores the epoch before it publishes
+    /// That is enough: the writer stores the epoch before it publishes
     /// `visible` (a release store), and the reader loaded its `s` from
-    /// `visible` with acquire before this load, in program order. So a
-    /// reader whose `s` includes a range delete sees its epoch here, and
-    /// refuses an entry filled before it. A reader whose `s` is below the
-    /// delete may see either epoch; both answers are right at `s`.
+    /// `visible` with acquire before this load, in program order. So a reader
+    /// whose `s` includes a range delete sees its epoch here, and refuses an
+    /// entry filled before it. A reader whose `s` is below the delete may see
+    /// either epoch; both answers are right at `s`.
     #[inline]
     fn range_epoch_probe(&self) -> Seq {
         self.range_epoch.load(Ordering::Acquire)
@@ -1302,7 +1288,7 @@ impl EntryCache {
         &self.stripes[(hash & self.stripe_mask) as usize]
     }
 
-    /// Installs (`Some`) or removes (`None`) the test hook (§4.8).
+    /// Installs (`Some`) or removes (`None`) the test hook.
     #[doc(hidden)]
     pub fn set_hook(&self, hook: Option<Hook>) {
         let mut g = self.hook.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1328,7 +1314,7 @@ impl EntryCache {
 
     /// A reader at `s` probes for `key`: `Some(Some(v))` a value hit,
     /// `Some(None)` an absent hit, `None` a miss (no entry, or none usable
-    /// at `s` by §4.3). A hit raises the entry's frequency, saturating.
+    /// at `s`). A hit raises the entry's frequency, saturating.
     pub fn get(&self, hash: u64, key: &[u8], s: Seq) -> Option<Option<Vec<u8>>> {
         let slot = self.slot(hash);
         // A miss is always safe: a stripe that looks empty needs no lock.
@@ -1343,9 +1329,8 @@ impl EntryCache {
         if h.state != LIVE || !h.usable(s) {
             return None;
         }
-        // Slice 049d (design 05 §4.2): an entry filled before the last
-        // range delete may be covered by it; the writer names no key, so
-        // the epoch refuses it.
+        // An entry filled before the last range delete may be covered by it;
+        // the writer names no key, so the epoch refuses it.
         if h.as_of < self.range_epoch_probe()
             && !crate::page::planted(crate::page::Canary::ProbeIgnoresEpoch)
         {
@@ -1386,7 +1371,7 @@ impl EntryCache {
         Some((h.as_of, h.vseq, ans))
     }
 
-    /// The reader's fill (§4.4): the answer of a full `get` at `as_of`
+    /// The reader's fill: the answer of a full `get` at `as_of`
     /// (`Some(value)`, or `None` for absent), whose version is `vseq`.
     pub fn fill(
         &self,
@@ -1406,17 +1391,17 @@ impl EntryCache {
         let linked = &slot.linked;
         let mut st = write(slot);
 
-        // B2 (§4.5 amendment): an absent answer's first miss records only
-        // its ghost fingerprint, tagged absent. Checked before the way is
-        // chosen, so it evicts nothing; a ghost hit leaves the fingerprint
-        // for the `ghost_take_for` below, which sends the entry to M.
+        // An absent answer's first miss records only its ghost fingerprint,
+        // tagged absent. Checked before the way is chosen, so it evicts
+        // nothing; a ghost hit leaves the fingerprint for the `ghost_take_for`
+        // below, which sends the entry to M.
         if answer.is_none() && !planted(Canary::FillAbsentOnFirstMiss) && !st.ghost_has(k, hash) {
             st.ghost_put_absent(hash);
             return Fill::Ghosted;
         }
 
         // A way: an empty one, else the key's own older entry, else the
-        // probation entry of lowest frequency (§4.5).
+        // probation entry of lowest frequency.
         let bi = st.bucket_index(hash);
         if st.buckets[bi].free_way().is_none() {
             let victim = st.find(k, hash, key).or_else(|| {
@@ -1435,9 +1420,9 @@ impl EntryCache {
         }
 
         // Its bytes: in M on a ghost hit; in M too, at frequency 0, when S
-        // cannot place them without evicting and M can (the borrow, §4.5
-        // amendment A: nothing is evicted while M has free bytes); else in
-        // S. A borrow is not a ghost hit and is not counted as one.
+        // cannot place them without evicting and M can (the borrow: nothing is
+        // evicted while M has free bytes); else in S. A borrow is not a ghost
+        // hit and is not counted as one.
         let ghost = st.ghost_take_for(k, hash, answer.is_none());
         let to_m = ghost
             || (!planted(Canary::NoBorrow) && st.s.place(n).is_none() && st.m.place(n).is_some());
@@ -1482,9 +1467,9 @@ impl EntryCache {
             b.slot[way] = (at / 8) as u32;
             *b.meta[way].get_mut() = if to_m { META_M } else { 0 };
         }
-        // The linked count rises before the stamp load (§4.4): a writer
-        // stores its stamp, then loads this count, so either it sees the
-        // entry and kills it, or this fill sees its stamp.
+        // The linked count rises before the stamp load: a writer stores its
+        // stamp, then loads this count, so either it sees the entry and kills
+        // it, or this fill sees its stamp.
         let link_late = planted(Canary::LinkAfterStamp);
         if !link_late {
             linked.fetch_add(1, Ordering::SeqCst);
@@ -1506,8 +1491,7 @@ impl EntryCache {
         if link_late {
             linked.fetch_add(1, Ordering::SeqCst);
         }
-        // Slice 049d (design 05 §4.2): or a range delete the fill did not
-        // see.
+        // Or a range delete the fill did not see.
         if stamp.max(self.range_epoch()) > as_of {
             st.unlink(me, linked);
             st.c.killed_fills += 1;
@@ -1528,8 +1512,7 @@ impl EntryCache {
     }
 
     /// The `LiveInsert` canary's end of a fill: the entry went in `LIVE`;
-    /// the stripe lock is released before the hook and the stamp check,
-    /// as HC §3.3's protocol has it.
+    /// the stripe lock is released before the hook and the stamp check.
     fn finish_live_insert(
         &self,
         slot: &StripeSlot,
@@ -1575,7 +1558,7 @@ impl EntryCache {
 
     /// The writer's step 2 for one key: any `PENDING` or `LIVE` entry for
     /// it becomes `DEAD` and is unlinked. Skipped when the key's stripe
-    /// holds no entry, pending ones counted (§4.4).
+    /// holds no entry, pending ones counted.
     pub fn kill(&self, hash: u64, key: &[u8]) {
         let slot = self.slot(hash);
         if slot.linked.load(Ordering::SeqCst) == 0 {
@@ -1690,7 +1673,7 @@ mod tests {
         let mut c = EntryCache::with_stripes(MIN_SHARE_BYTES, 1024, 1).unwrap();
         let st = c.stripes[0].lock.get_mut().unwrap();
         // 32 hashes in line 0 (top bits 0), distinct fingerprints (bits
-        // 17-31 since the slice 051 review; were bits 16-31).
+        // 17-31).
         let hs: Vec<u64> = (1..=32u64).map(|i| i << 17).collect();
         for &h in &hs {
             st.ghost_put(h);
@@ -1703,9 +1686,9 @@ mod tests {
         }
     }
 
-    /// Slice 051, B2: an absent first miss is `Ghosted` and moves no
-    /// counter; a ghost-hit absent fill that finds its bucket full of M
-    /// entries is dropped and keeps its fingerprint for the next miss.
+    /// An absent first miss is `Ghosted` and moves no counter; a ghost-hit
+    /// absent fill that finds its bucket full of M entries is dropped and
+    /// keeps its fingerprint for the next miss.
     #[test]
     fn a_dropped_absent_ghost_hit_keeps_its_fingerprint() {
         let k = gluon_simd::kernels();
@@ -1732,9 +1715,9 @@ mod tests {
         assert_eq!(c.peek(h, &kk), None);
     }
 
-    /// Slice 051 review ruling: a fingerprint's origin decides who may hit
-    /// it. Absent fills hit either origin; value fills only an untagged
-    /// one, and drop an absent-tagged one without a hit.
+    /// A fingerprint's origin decides who may hit it. Absent fills hit either
+    /// origin; value fills only an untagged one, and drop an absent-tagged one
+    /// without a hit.
     #[test]
     fn a_fingerprints_origin_decides_who_hits_it() {
         let k = gluon_simd::kernels();

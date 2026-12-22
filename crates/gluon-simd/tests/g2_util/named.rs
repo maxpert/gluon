@@ -1,7 +1,6 @@
-//! The named test bodies of slice 035's kernel canaries (acceptance 5).
-//! Each is a plain function that panics on failure: `g2_kernels.rs` runs it
-//! as a `#[test]`, and `g2_canary.rs` runs it with one bug planted and
-//! requires it to fail.
+//! The named test bodies of the page kernels' canaries. Each is a plain
+//! function that panics on failure: `g2_kernels.rs` runs it as a `#[test]`,
+//! and `g2_canary.rs` runs it with one bug planted and requires it to fail.
 //!
 //! | Planted bug (`gluon_simd::page::canary::Canary`) | Named test |
 //! |---|---|
@@ -178,8 +177,8 @@ pub fn k4_matches_oracle() {
             for _ in 0..8 {
                 let i = rng.below(n as u64) as usize;
                 for (rule, f) in [
-                    // Slice CB (C3): codes 2 and 5 are valid kinds now; 6 is
-                    // the first code K4 still rejects.
+                    // Codes 2 and 5 are valid kinds now; 6 is the first code
+                    // K4 still rejects.
                     (1usize, "kind code 6"),
                     (1, "kinds bit 6"),
                     (1, "head count 5"),

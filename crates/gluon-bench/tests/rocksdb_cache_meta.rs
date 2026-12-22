@@ -1,6 +1,6 @@
 //! RocksDB's `cache.data_block_entries` meta field is live: after a small
 //! load and a `readrandom` at 1 MiB it is `Some(n)` with `n > 0`, and the
-//! usage is within the capacity (the 2026-12-11b head-to-head had it null).
+//! usage is within the capacity.
 
 #![cfg(feature = "rocksdb")]
 

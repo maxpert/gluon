@@ -1,10 +1,9 @@
-//! The RocksDB reference engine (slice 008, design 03 section 12), behind
-//! the cargo feature `rocksdb`.
+//! The RocksDB reference engine, behind the cargo feature `rocksdb`.
 //!
-//! Slice 013 set the options to a parity table. The code here is the source
-//! of truth for the values.
+//! The options are set to match Gluon's. The code here is the source of truth
+//! for the values.
 //!
-//! Decisions (the slices left them open):
+//! Choices:
 //!
 //! - The block cache is `LRUCache` or `HyperClockCache` (with an automatic
 //!   entry charge), chosen by [`RocksConfig::cache_kind`]; both with
@@ -75,8 +74,8 @@ impl std::str::FromStr for RocksCacheKind {
     }
 }
 
-/// The knobs that vary between runs. `Default` is the slice 013 parity
-/// configuration: direct I/O on, readahead off, a HyperClock cache.
+/// The knobs that vary between runs. `Default` is the configuration that
+/// matches Gluon's: direct I/O on, readahead off, a HyperClock cache.
 #[derive(Debug, Clone)]
 pub struct RocksConfig {
     /// Block cache capacity.
@@ -179,7 +178,7 @@ fn build_options(cfg: &RocksConfig) -> Result<(Options, Options, Cache, Option<C
     o.set_enable_pipelined_write(true);
     // The OS file cache: bypassed for table reads, flush and compaction
     // when `direct_io`, else buffered. Stated either way, so a change of
-    // default cannot move the baseline.
+    // default cannot change the reference numbers.
     o.set_use_direct_reads(cfg.direct_io);
     o.set_use_direct_io_for_flush_and_compaction(cfg.direct_io);
     if !cfg.default_readahead {
@@ -295,7 +294,7 @@ impl RocksEngine {
         Ok(levels)
     }
 
-    /// RocksDB's own statistics dump, for the baseline write-up.
+    /// RocksDB's own statistics dump.
     pub fn statistics(&self) -> String {
         self.opts.get_statistics().unwrap_or_default()
     }

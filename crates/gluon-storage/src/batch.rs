@@ -14,7 +14,7 @@
 // op_count × { u8 op, varint keyspace, varint key_len, [varint value_len], key, [value] }
 //     op: 1 put (has value), 2 delete (no value)
 //   | { u8 op = 3, varint keyspace, varint start_len, varint end_len, start, end }
-//     op: 3 range delete `[start, end)` (slice 049a, design 05 §2.1);
+//     op: 3 range delete `[start, end)`;
 //     `end_len = 0` is no upper bound
 // ```
 //
@@ -35,7 +35,7 @@ use crate::wal::{MAX_BODY_LEN, MAX_OPS};
 
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
-/// Slice 049a: a range delete (design 05 §2.1).
+/// A range delete.
 const OP_RANGE: u8 = 3;
 
 /// An atomic group of writes, committed with [`Db::write`](crate::Db::write).
@@ -45,10 +45,10 @@ const OP_RANGE: u8 = 3;
 pub struct WriteBatch {
     body: Vec<u8>,
     count: u32,
-    /// Slice 049a: a `delete_range` with `end = Some(b"")` was added. No
-    /// key sorts below the empty key, so the range is refused by
-    /// [`WriteBatch::validate`] (`InvalidArgument`); the body cannot say it
-    /// (`end_len = 0` is no upper bound).
+    /// A `delete_range` with `end = Some(b"")` was added. No key sorts below
+    /// the empty key, so the range is refused by [`WriteBatch::validate`]
+    /// (`InvalidArgument`); the body cannot say it (`end_len = 0` is no upper
+    /// bound).
     empty_end: bool,
 }
 
@@ -146,10 +146,9 @@ impl WriteBatch {
     }
 }
 
-/// Slice FMT-A: the first op of `body` a newer build wrote: an op this
-/// build does not know, or a keyspace other than 0 (ruling 5). `None` if
-/// the body is malformed before one, or has none. Only for a body whose
-/// record verifies, once it was refused.
+/// The first op of `body` a newer build wrote: an op this build does not know,
+/// or a keyspace other than 0. `None` if the body is malformed before one, or
+/// has none. Only for a body whose record verifies, once it was refused.
 #[cold]
 pub(crate) fn unknown_op(body: &[u8]) -> Option<Unknown> {
     let mut it = BatchIter::new(body).ok()?;
@@ -180,14 +179,13 @@ pub(crate) fn unknown_op(body: &[u8]) -> Option<Unknown> {
 /// well-formed ops within the key and value limits, and nothing after them.
 /// Returns the op count (which may be 0).
 ///
-/// Slice 033 (WAL v2 limits): the body is at most [`MAX_BODY_LEN`] bytes
-/// and holds at most [`MAX_OPS`] ops, each key at most [`MAX_KEY_LEN`]
-/// (1 KiB) and each value at most [`MAX_VALUE_LEN`] (64 MiB). The body and
-/// op limits are checked first, so an oversized body is refused without
-/// decoding it.
+/// WAL v2 limits: the body is at most [`MAX_BODY_LEN`] bytes and holds at most
+/// [`MAX_OPS`] ops, each key at most [`MAX_KEY_LEN`] (1 KiB) and each value at
+/// most [`MAX_VALUE_LEN`] (64 MiB). The body and op limits are checked first,
+/// so an oversized body is refused without decoding it.
 ///
-/// Slice 049a: op 3's bounds are each at most [`MAX_KEY_LEN`], and a
-/// bounded range has `start < end` (design 05 §2.1); both are limits.
+/// Op 3's bounds are each at most [`MAX_KEY_LEN`], and a bounded range has
+/// `start < end`; both are limits.
 ///
 /// Limits are `InvalidArgument`; malformed bytes are `Corruption`. The WAL
 /// treats either as a bad record.
@@ -239,8 +237,7 @@ pub(crate) fn validate_body(body: &[u8]) -> Result<u32> {
     Ok(count)
 }
 
-/// One decoded operation (slice 049a, decision 4): a point op (1 or 2),
-/// or a range delete (op 3).
+/// One decoded operation: a point op (1 or 2), or a range delete (op 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchOp<'a> {
     Point {
@@ -366,9 +363,9 @@ mod tests {
         assert_eq!(BatchIter::count(b.body()).unwrap(), 3);
     }
 
-    /// Review round 1, decision 8: a count of `u32::MAX` is a count, not the
-    /// iterator's "done" state, so a body that claims it and has no ops is an
-    /// error rather than an empty batch.
+    /// A count of `u32::MAX` is a count, not the iterator's "done" state, so a
+    /// body that claims it and has no ops is an error rather than an empty
+    /// batch.
     #[test]
     fn count_u32_max_is_not_a_sentinel() {
         let body = u32::MAX.to_le_bytes();

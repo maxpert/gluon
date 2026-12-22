@@ -1,9 +1,8 @@
-//! Slice 054, acceptance 1 (the arena's unit tests) and acceptance 2 (the
-//! wired state, in `gluon-sys`): [`WiredFrames`], an arena of 4 KiB frames
-//! in slabs of at most 1 MiB (256 frames), each 16 KiB-aligned, allocated
-//! one at a time as frames are first handed out (§10 ruling R1) and wired
-//! with `mlock` slab by slab on macOS, unwired only when dropped. The tests
-//! read the slabs through `slab_regions()`; a slot is (slab, index).
+//! The arena's unit tests and its wired state: [`WiredFrames`], an arena of 4
+//! KiB frames in slabs of at most 1 MiB (256 frames), each 16 KiB-aligned,
+//! allocated one at a time as frames are first handed out and wired with
+//! `mlock` slab by slab on macOS, unwired only when dropped. The tests read
+//! the slabs through `slab_regions()`; a slot is (slab, index).
 //!
 //! - [`slots_are_distinct_aligned_and_inside_the_region`]
 //! - [`frames_given_back_are_handed_out_again`]
@@ -14,8 +13,8 @@
 //! - macOS: [`frames_handed_out_are_wired_slab_by_slab`],
 //!   [`a_small_arena_is_one_slab`], [`dropping_the_arena_unwires_its_region`],
 //!   [`an_unwired_arena_wires_nothing`], and the oracle's own check
-//!   [`the_oracle_sees_mlock`] (it passes before the slice: it checks
-//!   `vm_wired`, the test oracle, against `mlock` itself).
+//!   [`the_oracle_sees_mlock`] (it checks `vm_wired`, the test oracle, against
+//!   `mlock` itself).
 //! - Other targets: [`frames_are_never_wired_off_macos`] (the arena is
 //!   allocated but not wired; `vm_wired` exists on macOS only, so these
 //!   targets check the arena's own report).
@@ -198,7 +197,7 @@ fn an_exhausted_arena_returns_none() {
 }
 
 /// Zero frames: either an arena that hands out nothing, or an error; never
-/// a panic. (The spec does not say which; the engine never asks for 0.)
+/// a panic. (The engine never asks for 0.)
 #[test]
 fn an_empty_arena_hands_out_nothing() {
     let _serial = serial();
@@ -277,7 +276,7 @@ fn wired(addr: usize, len: usize, ctx: &str) -> bool {
 }
 
 /// The oracle itself: `mlock` makes a range wired, `munlock` unwires it,
-/// and ordinary heap memory is not wired. (Passes before the slice.)
+/// and ordinary heap memory is not wired.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_oracle_sees_mlock() {

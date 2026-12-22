@@ -1,4 +1,4 @@
-//! Point lookups over a set of pages (design 03 §5.1 stages S4 and S8).
+//! Point lookups over a set of pages.
 
 use gluon_storage::Result;
 use gluon_storage::key::{key_hash, tag};
@@ -9,8 +9,8 @@ use super::{FenceIndex, Found, Kernels, Page, Seq};
 /// The pages of one sorted run, held in memory, with their fence index.
 ///
 /// The pages are the builder's output, which is what a page that passed
-/// verification at page-in looks like (design 03 §1.2): lookups parse each
-/// page's header but do not re-verify the checksum.
+/// verification at page-in looks like: lookups parse each page's header but do
+/// not re-verify the checksum.
 #[derive(Debug)]
 pub struct PageSet {
     pub(super) pages: Vec<Page>,
@@ -36,7 +36,8 @@ impl PageSet {
     /// (`page < self.pages().len()`): the newest version of `key` with
     /// `seq <= snapshot`, moving onto later pages where the key's versions
     /// continue (`CONT_NEXT`). The answer is correct when `page` is
-    /// `locate(key)`; a later start page may miss versions (the A3 canary).
+    /// `locate(key)`; a later start page may miss versions (the canary of
+    /// `page_lookup.rs`).
     ///
     /// A page that fails a structural check yields `None`; builder pages
     /// never do (see [`PageSet::try_get_at`] for the error).

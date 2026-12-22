@@ -1,15 +1,14 @@
-//! The group reader: parse rules of design 04 §1.8 for key pages, run
-//! pages and large references, over pages held in memory.
+//! The group reader: the format's rules for key pages, run pages and large
+//! references, over pages held in memory.
 //!
-//! The key-page parser ([`parse_key_page`]) checks every rule of design 03
-//! §1.6 for a data page as amended by design 04 §1.8, in this order: the
-//! trailer and checksum; the header fields; the section offsets, which must
-//! be the derived ones, so every later column read is in bounds; the zero
-//! bytes between and after the sections; then each entry (kinds byte, head,
-//! key end, tag, seq, `vend` and `rend` steps, the class of its length under
-//! `(C, O)`, internal order); then the page-wide rules (hints, unused lanes,
-//! `prefix16`, seq bounds, flags). Nothing is allocated from an unchecked
-//! field.
+//! The key-page parser ([`parse_key_page`]) checks every rule of a key page,
+//! in this order: the trailer and checksum; the header fields; the section
+//! offsets, which must be the derived ones, so every later column read is in
+//! bounds; the zero bytes between and after the sections; then each entry
+//! (kinds byte, head, key end, tag, seq, `vend` and `rend` steps, the class of
+//! its length under `(C, O)`, internal order); then the page-wide rules
+//! (hints, unused lanes, `prefix16`, seq bounds, flags). Nothing is allocated
+//! from an unchecked field.
 
 use std::cmp::Ordering;
 
@@ -65,7 +64,7 @@ fn corrupt(msg: impl Into<String>) -> Error {
     Error::Corruption(format!("GB2 group: {}", msg.into()))
 }
 
-/// A large reference (§1.5), its bounds already checked against the table.
+/// A large reference, its bounds already checked against the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LargeRef {
     pub first_page: u32,
@@ -105,7 +104,7 @@ pub(crate) struct ParsedEntry {
     pub large: Option<LargeRef>,
 }
 
-/// A key page that passed every rule of §1.8.
+/// A key page that passed every rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeyPage {
     pub flags: u16,
@@ -132,8 +131,8 @@ impl KeyPage {
     }
 }
 
-/// Verifies the common trailer (design 03 §1.2): checksum under `seed`,
-/// then `object_id`, `page_no`, `page_type`, codec and reserved.
+/// Verifies the common trailer: checksum under `seed`, then `object_id`,
+/// `page_no`, `page_type`, codec and reserved.
 fn check_trailer(
     b: &[u8; PAGE_SIZE],
     seed: u64,
@@ -170,8 +169,8 @@ fn all_zero(b: &[u8]) -> bool {
 }
 
 /// Parses and verifies the key page `b` at logical page `page_no` of the
-/// table described by `meta` (`seed` is its object seed). Every rule of
-/// §1.8 that one key page can check on its own is applied here.
+/// table described by `meta` (`seed` is its object seed). Every rule that one
+/// key page can check on its own is applied here.
 pub(crate) fn parse_key_page(
     b: &[u8; PAGE_SIZE],
     page_no: u64,
@@ -534,9 +533,9 @@ pub(crate) fn parse_key_page(
 
 /// A reader over one table's pages.
 ///
-/// Every page or meta that breaks a rule of design 04 §1.8 (or the design 03
-/// §1.6 rules it extends) yields `Error::Corruption`, never a panic, and no
-/// allocation or read is sized from an unchecked field.
+/// Every page or meta that breaks a rule of the format yields
+/// `Error::Corruption`, never a panic, and no allocation or read is sized from
+/// an unchecked field.
 #[derive(Debug)]
 pub struct Reader<'a> {
     pages: &'a [Page],
@@ -548,8 +547,8 @@ pub struct Reader<'a> {
     is_key: Vec<bool>,
 }
 
-/// Checks the footer rules of §1.8 that `meta` carries, and that `pages`
-/// holds exactly the group and large regions.
+/// Checks the footer rules that `meta` carries, and that `pages` holds exactly
+/// the group and large regions.
 fn check_meta(pages: &[Page], meta: &TableMeta) -> Result<()> {
     let kp = u64::from(meta.key_pages);
     let gp = u64::from(meta.group_pages);
@@ -573,12 +572,12 @@ fn check_meta(pages: &[Page], meta: &TableMeta) -> Result<()> {
 }
 
 impl<'a> Reader<'a> {
-    /// Checks `meta` (the footer rules of §1.8 that it carries) and that
-    /// `pages.len() = group_pages + large_pages`, then walks the key pages
-    /// from logical page 0 (next key page `p + 1 + run_pages`), verifying
-    /// each key page's trailer and structure, so that the class of every
-    /// page of the group region is known: key page or run page. The walk
-    /// must visit exactly `key_pages` key pages and end at `group_pages`.
+    /// Checks `meta` (the footer rules that it carries) and that `pages.len()
+    /// = group_pages + large_pages`, then walks the key pages from logical
+    /// page 0 (next key page `p + 1 + run_pages`), verifying each key page's
+    /// trailer and structure, so that the class of every page of the group
+    /// region is known: key page or run page. The walk must visit exactly
+    /// `key_pages` key pages and end at `group_pages`.
     pub fn open(pages: &'a [Page], meta: TableMeta) -> Result<Reader<'a>> {
         check_meta(pages, &meta)?;
         let seed = object_seed(meta.object_id, meta.nonce);
@@ -669,8 +668,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The run of the group at `p`: each run page checked against `rhash`,
-    /// the last one's padding checked zero. At most 64 pages (`kp` passed
-    /// §1.8, and `open` checked the run lies inside the group region).
+    /// the last one's padding checked zero. At most 64 pages (`kp` was
+    /// checked, and `open` checked the run lies inside the group region).
     fn read_run(&self, p: u32, kp: &KeyPage) -> Result<Vec<u8>> {
         let mut run = Vec::with_capacity(kp.run_pages as usize * PAGE_SIZE);
         for (j, &want) in kp.rhash.iter().enumerate() {
@@ -697,9 +696,9 @@ impl<'a> Reader<'a> {
         Ok(run)
     }
 
-    /// Reads and verifies one large extent (§1.5): directory pages under
-    /// the object seed, the reference's `check`, each padded segment against
-    /// its directory entry, and zero padding.
+    /// Reads and verifies one large extent: directory pages under the object
+    /// seed, the reference's `check`, each padded segment against its
+    /// directory entry, and zero padding.
     fn read_large(&self, r: &LargeRef) -> Result<Vec<u8>> {
         let segments = r.segments() as usize;
         let start = u64::from(self.meta.group_pages) + u64::from(r.first_page);
@@ -786,10 +785,10 @@ impl<'a> Reader<'a> {
     }
 
     /// The group whose key page is logical page `p`. The key page is
-    /// verified (trailer, §1.8 rules under the table's `(C, O)`); each run
-    /// page is checked against `rhash` and the last one's zero padding; large
-    /// values are read and verified. `Corruption` when `p` is not a key page
-    /// (a run page is never parsed).
+    /// verified (trailer, rules under the table's `(C, O)`); each run page is
+    /// checked against `rhash` and the last one's zero padding; large values
+    /// are read and verified. `Corruption` when `p` is not a key page (a run
+    /// page is never parsed).
     pub fn group(&self, p: u32) -> Result<Group> {
         self.load(p).map(|(_, g)| g)
     }
@@ -823,8 +822,8 @@ impl<'a> Reader<'a> {
 
     /// As [`Reader::group`] for `r.page`, coming through an index or fence
     /// entry: also `Corruption` when the header's `run_pages` differs from
-    /// `r.run` or `ceil(vheap_off / 64)` differs from `r.front` (§1.8,
-    /// "Group position").
+    /// `r.run` or `ceil(vheap_off / 64)` differs from `r.front` ("Group
+    /// position").
     pub fn group_at(&self, r: &GroupRef) -> Result<Group> {
         self.load_at(r).map(|(_, g)| g)
     }

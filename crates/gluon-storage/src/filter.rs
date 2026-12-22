@@ -1,4 +1,4 @@
-//! `GF1` split-block Bloom filter: design §6.5, as amended by m0-plan §P3.
+//! `GF1` split-block Bloom filter.
 //!
 //! ```text
 //! 0x00 u8 layout = 1   0x01 u8 hash = 1 (XXH3-64, SEED_TABLE)   0x02 u16 0
@@ -13,10 +13,10 @@
 use crate::coding::{get_u16, get_u32};
 use crate::error::{Error, Result};
 
-/// Default filter density: 11 bits per key (slice 051, B1).
+/// Default filter density: 11 bits per key.
 pub const DEFAULT_MILLIBITS_PER_KEY: u32 = 11_000;
 
-/// Probe salts, as in the Parquet split-block Bloom filter (design §6.5).
+/// Probe salts, as in the Parquet split-block Bloom filter.
 pub const SALT: [u32; 8] = [
     0x47b6_137b,
     0x4497_4d91,
@@ -79,9 +79,9 @@ pub(crate) fn build_filter_iter(
 }
 
 /// A `GF1` filter being built for a known number of keys, one hash at a
-/// time (slice 028). It sets the bits in the encoded buffer itself, so a
-/// build holds the filter once and no list of hashes; given the same
-/// hashes in any order it makes [`build_filter`]'s bytes.
+/// time. It sets the bits in the encoded buffer itself, so a build holds the
+/// filter once and no list of hashes; given the same hashes in any order it
+/// makes [`build_filter`]'s bytes.
 #[derive(Debug)]
 pub(crate) struct FilterBuilder {
     out: Vec<u8>,
@@ -125,10 +125,10 @@ impl FilterBuilder {
 /// Hashes per chunk of [`HashChunks`]: 64 KiB.
 pub(crate) const HASH_CHUNK: usize = 8192;
 
-/// A table builder's filter hashes, in fixed chunks rather than one `Vec`
-/// (slice 028): the buffer grows by one chunk at a time, so it holds at
-/// most one chunk more than the hashes, never the doubling slack of a
-/// `Vec` nor a reallocation's second copy.
+/// A table builder's filter hashes, in fixed chunks rather than one `Vec`: the
+/// buffer grows by one chunk at a time, so it holds at most one chunk more
+/// than the hashes, never the doubling slack of a `Vec` nor a reallocation's
+/// second copy.
 #[derive(Debug, Default)]
 pub(crate) struct HashChunks {
     chunks: Vec<Vec<u64>>,
@@ -234,8 +234,8 @@ impl<'a> FilterReader<'a> {
 mod tests {
     use super::*;
 
-    /// Slice 028: the one-pass builder, in any hash order, and the chunked
-    /// hash list make `build_filter`'s bytes.
+    /// The one-pass builder, in any hash order, and the chunked hash list make
+    /// `build_filter`'s bytes.
     #[test]
     fn filter_builder_and_hash_chunks_make_build_filters_bytes() {
         for n in [

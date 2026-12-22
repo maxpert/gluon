@@ -1,9 +1,8 @@
-//! Slice 042, acceptance 3: the verification kernels the slice adds, K16
-//! (`order_heads`) and K17 (`value_rules`), against their scalar
-//! references at every level this CPU supports (scalar, NEON here; SSE4.2,
-//! AVX2 on x86-64), and the scalar references against oracles written here
-//! from the documented semantics (`gluon_simd::page`), in the shape of
-//! `g42_kernels.rs`'s harness.
+//! The verification kernels K16 (`order_heads`) and K17 (`value_rules`),
+//! against their scalar references at every level this CPU supports (scalar,
+//! NEON here; SSE4.2, AVX2 on x86-64), and the scalar references against
+//! oracles written here from the documented semantics (`gluon_simd::page`), in
+//! the shape of `g42_kernels.rs`'s harness.
 //!
 //! Inputs: every entry count 0 to 257 (so every tail of a 16-lane group and
 //! of an 8-lane half, and the out-of-range counts), pages placed at every
@@ -201,12 +200,11 @@ fn rd32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// K17 from its documented semantics, with design 06 §3.1's codes (slice
-/// CB, C3): code 2 (`PackedValue`, inline) takes code 0's class rule with
-/// F5's floor (`2 ≤ vlen ≤ lim`) and a `rend` step of 0; code 5
-/// (`PackedRun`) takes code 4's (`vlen = 0`, step above `lim`) with a
-/// `rend` step in `2..=65,535` (F5), sets `HAS_RUN`, and counts as a run
-/// for `all_run` (`code & 6 == 4`).
+/// K17 from its documented semantics: code 2 (`PackedValue`, inline) takes
+/// code 0's class rule with a floor of 2 (`2 ≤ vlen ≤ lim`) and a `rend` step
+/// of 0; code 5 (`PackedRun`) takes code 4's (`vlen = 0`, step above `lim`)
+/// with a `rend` step in `2..=65,535`, sets `HAS_RUN`, and counts as a run for
+/// `all_run` (`code & 6 == 4`).
 fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     let fail = ValueSummary {
         ok: false,
@@ -264,7 +262,7 @@ fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
         let step = r as i64 - rp as i64;
         if ro != 0 {
             ok &= rp <= r && r <= 262_144;
-            // Slice CB (C3, F5): a kind 5 step is in `2..=65,535`.
+            // A kind 5 step is in `2..=65,535`.
             ok &= match code {
                 4 => (1..=65_536).contains(&step),
                 5 => (2..=65_535).contains(&step),
@@ -280,7 +278,7 @@ fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
                 match code {
                     0 => vlen <= lim,
                     1 => vlen == 0,
-                    // Slice CB (C3): code 2 is code 0 with F5's floor.
+                    // Code 2 is code 0 with a floor of 2.
                     2 => (2..=lim).contains(&vlen),
                     3 => vlen == 16,
                     4 | 5 => vlen == 0 && step > lim,

@@ -1,4 +1,4 @@
-//! Slice 027, acceptance 2: hostile pages (design 04 §1.8, §1.9).
+//! Hostile pages.
 //!
 //! Each case breaks one rule, with every checksum and hash recomputed unless
 //! the hash itself is what the case tests, and must give
@@ -6,8 +6,7 @@
 //! `read_all` (open, scan, every group through the fence, gets), so a case
 //! may fail at any of those steps.
 //!
-//! The §1.9 cases that apply to a page reader are covered. The lab has no
-//! index pages and no footer page, so:
+//! The lab has no index pages and no footer page, so:
 //! - the index level 0 cases become [`GroupRef`] cases: `run` and `front`
 //!   bytes that disagree with the key page, and a ref that names a run page;
 //!   overlapping children and the 1- and 3-byte values have no lab

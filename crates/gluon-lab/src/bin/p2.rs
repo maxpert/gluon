@@ -1,4 +1,4 @@
-//! Spike P2 benchmark: the active buffer, seal and flush against M0
+//! Benchmark: the active buffer, seal and flush against the engine's
 //! `Db::write` plus flush.
 //!
 //! ```text
@@ -14,39 +14,39 @@
 //! # Systems
 //!
 //! - `new-simd`: `Ingest` with `SealSort::Simd(best level)`, the prefix sort.
-//!   Since slice 057 its column sort is `sort_unstable` at every level (the
-//!   `gluon-simd` sort kernel was deleted); the names stay so saved results
-//!   keep theirs.
+//!   Its column sort is `sort_unstable` at every level (the `gluon-simd` sort
+//!   kernel was deleted); the names stay so saved results keep theirs.
 //! - `new-simd-scalar`: `SealSort::Simd(Scalar)`: the same prefix sort.
 //! - `new-fullsort`: `SealSort::Scalar`, a comparison sort on full keys.
 //! - `*-onefile` variants of the three: a flush writes all its frozen runs
 //!   into one file (`flush_many`: pages back to back plus a run directory),
-//!   with one file sync and one `sync_dir`, as M0 writes one table per
+//!   with one file sync and one `sync_dir`, as the engine writes one table per
 //!   flush. Without the suffix, each run gets its own file and sync.
-//! - `m0`: M0 `Db` on `StdFs`, with its WAL omitted: WAL segments are
-//!   null files (appends counted, nothing written) and WAL-directory syncs
-//!   do nothing. M0 still encodes each WAL record (header, XXH3 checksum,
-//!   copy into its buffer); only the I/O is gone. M0 cannot switch its WAL
-//!   off without an engine change.
-//! - `m0-wal`: M0 with its real WAL (buffered appends, no per-write sync).
+//! - `m0`: the engine's `Db` on `StdFs`, with its WAL omitted: WAL segments
+//!   are null files (appends counted, nothing written) and WAL-directory syncs
+//!   do nothing. The engine still encodes each WAL record (header, XXH3
+//!   checksum, copy into its buffer); only the I/O is gone. Its WAL has no off
+//!   switch.
+//! - `m0-wal`: the engine with its real WAL (buffered appends, no per-write
+//!   sync).
 //!
 //! # Equal treatment
 //!
 //! - Same op stream (generated outside the timed sections).
-//! - **Same flush points.** Both sides flush when M0's own memtable
+//! - **Same flush points.** Both sides flush when the engine's own memtable
 //!   accounting (key + value + 64 bytes per write, `memtable.rs`
-//!   `ENTRY_OVERHEAD`) since the last flush reaches `--budget` (default
-//!   64 MiB, M0's default `memtable_bytes`). M0 runs with
-//!   `memtable_bytes` = 1 GiB so it never flushes on its own, and the
-//!   driver calls `Db::flush` at those points; compaction is disabled
-//!   (`l0_compaction_trigger` = 1,000,000), since P2 leaves it out.
-//! - The new path seals its active buffer (`--buffer`, default 1 MiB,
-//!   design 03's buffer cap) whenever it is full, inside `put`; a flush
-//!   seals the partial buffer and writes every frozen run, oldest first,
-//!   each to its own file with one append and one sync.
+//!   `ENTRY_OVERHEAD`) since the last flush reaches `--budget` (default 64
+//!   MiB, the engine's default `memtable_bytes`). The engine runs with
+//!   `memtable_bytes` = 1 GiB so it never flushes on its own, and the driver
+//!   calls `Db::flush` at those points; compaction is disabled
+//!   (`l0_compaction_trigger` = 1,000,000), as it is not measured here.
+//! - The new path seals its active buffer (`--buffer`, default 1 MiB) whenever
+//!   it is full, inside `put`; a flush seals the partial buffer and writes
+//!   every frozen run, oldest first, each to its own file with one append and
+//!   one sync.
 //! - Timed: each write call (`put`, or one `WriteBatch` of `--batch` ops
-//!   for M0, `--batch` puts for the new path), and each flush. Seal time
-//!   is the latency of the write calls during which a seal happened, plus
+//!   for the engine, `--batch` puts for the new path), and each flush. Seal
+//!   time is the latency of the write calls during which a seal happened, plus
 //!   the seals at flush.
 
 use std::collections::{BTreeMap, HashSet};
@@ -64,7 +64,7 @@ use gluon_simd::SimdLevel;
 use gluon_storage::fs::{Fs, ReadableFile, StdFs, WritableFile};
 use gluon_storage::{Db, Options, WriteBatch};
 
-/// M0's per-entry estimate (`memtable.rs`, `ENTRY_OVERHEAD`).
+/// The engine's per-entry estimate (`memtable.rs`, `ENTRY_OVERHEAD`).
 const M0_ENTRY_OVERHEAD: usize = 64;
 const KEY_SIZE: usize = 16;
 const VALUE_SIZE: usize = 100;
@@ -112,8 +112,8 @@ enum Workload {
     FillRandom,
     /// `key(0), key(1), ...`.
     FillSeq,
-    /// D01 key shape 3, `tenant-tttt:entity-...:id-dddddddddd` (48 to 51
-    /// bytes), 4 tenants, 3 entities, uniform ids.
+    /// Key shape 3, `tenant-tttt:entity-...:id-dddddddddd` (48 to 51 bytes), 4
+    /// tenants, 3 entities, uniform ids.
     Shape3,
 }
 
@@ -252,7 +252,7 @@ impl Gen {
 }
 
 // ---------------------------------------------------------------------------
-// M0 with its WAL omitted
+// The engine with its WAL omitted
 
 /// `Fs` that turns every file under `<db>/wal/` into a null file and makes
 /// syncs of that directory free. Everything else goes to `inner`.
@@ -581,7 +581,7 @@ fn run_m0(spec: &RunSpec, wal: bool) -> Result<Stats, String> {
         o.memtable_bytes = 1 << 30;
         o.l0_compaction_trigger = 1_000_000;
         o.sync_writes = false;
-        // Slice 028: these shares exceed the 256 MiB default budget.
+        // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;
         o
     };

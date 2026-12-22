@@ -1,24 +1,22 @@
-//! Slice 049b, acceptance §4.1: the column invariants of `FragList` (the
-//! ones the public API does not show) and the SIMD differential tests of
-//! `cover` (`rdel_diff_*`).
+//! The column invariants of `FragList` (the ones the public API does not show)
+//! and the SIMD differential tests of `cover` (`rdel_diff_*`).
 //!
 //! - `heads[i]` is the first 8 bytes of `start(i)[c..]`, big-endian,
 //!   zero-padded, and the fence (exactly when `len() > 16`) is over the
 //!   `start(i)[c..]`, where `c` is 0 or `cp`, the common prefix length of
-//!   the first and last start (§5 bench ruling B1 moves both past `cp`;
-//!   the checks accept either layout, and each column on its own);
-//!   `newest[i] = seqs(i)[0]`;
+//!   the first and last start (both are built past `cp`; the checks accept
+//!   either layout, and each column on its own); `newest[i] = seqs(i)[0]`;
 //! - `column_bytes(len, seq_count, key_bytes) + fence bytes =
 //!   memory_bytes()` for a list built by `FragListBuilder::with_capacity`
 //!   with exact totals (and `memory_bytes()` at least that for every
 //!   list); the exact heap-byte identity is in `tests/rdel_frag_alloc.rs`.
-//! - **§5 bench round 3, ruling D1:** a `MemFrags` leaf carries **no**
-//!   fence at any size (its 17 to 32 starts are ranked by the heads tree's
-//!   two nodes, and a tie across them falls back to the binary search over
-//!   full keys), and its `memory_bytes()` is exactly its `column_bytes`.
-//!   Flat lists (the builder's, `merge`'s, the other fragmenter outputs,
-//!   `to_list`'s) keep the fence exactly above 16 fragments
-//!   (`memtable_leaves_have_no_fence`, and [`Kind`] in every column check).
+//! - A `MemFrags` leaf carries **no** fence at any size (its 17 to 32 starts
+//!   are ranked by the heads tree's two nodes, and a tie across them falls
+//!   back to the binary search over full keys), and its `memory_bytes()` is
+//!   exactly its `column_bytes`. Flat lists (the builder's, `merge`'s, the
+//!   other fragmenter outputs, `to_list`'s) keep the fence exactly above 16
+//!   fragments (`memtable_leaves_have_no_fence`, and [`Kind`] in every column
+//!   check).
 //! - `rdel_diff_cover_every_level`: `cover_with` at each available level
 //!   equals `cover_with(scalar)` and the oracle (a binary search over full
 //!   keys, then a linear scan of the list), at 1, 12, 16, 17, 256 and 4,096
@@ -26,12 +24,11 @@
 //!   snapshot.
 //! - `rdel_diff_memfrags_every_level`: the same for `MemFrags::cover_with`.
 //! - `rdel_diff_cover_shared_prefix` and `rdel_diff_memfrags_shared_prefix`
-//!   (§5 bench ruling B1, heads and fences past the common prefix): the
-//!   same oracle over lists whose starts share a prefix of 0, 1, 7, 8, 9,
-//!   15, 16, 40 and 1,000 bytes, with probes shorter than it, equal to it,
-//!   diverging inside it in both directions and right after it; and over
-//!   `MemFrags` values whose top-level prefix stays, shrinks and covers a
-//!   single leaf.
+//!   (heads and fences past the common prefix): the same oracle over lists
+//!   whose starts share a prefix of 0, 1, 7, 8, 9, 15, 16, 40 and 1,000 bytes,
+//!   with probes shorter than it, equal to it, diverging inside it in both
+//!   directions and right after it; and over `MemFrags` values whose top-level
+//!   prefix stays, shrinks and covers a single leaf.
 //!
 //! Run: `cargo test -p gluon-storage --release --lib range_del::`.
 
@@ -75,8 +72,8 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// `cp` of a list (B1): the common prefix length of its first and last
-/// start, which is that of all its starts (they are sorted); 0 when empty.
+/// `cp` of a list: the common prefix length of its first and last start, which
+/// is that of all its starts (they are sorted); 0 when empty.
 fn list_cp(l: &FragList) -> usize {
     match l.len() {
         0 => 0,
@@ -127,23 +124,23 @@ fn build_plain(p: &Plain) -> FragList {
     b.finish()
 }
 
-/// Which fence rule a list follows (§5 bench round 3, ruling D1).
+/// Which fence rule a list follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     /// A flat list (the builder's, the fragmenter's, `merge`'s,
     /// `to_list`'s): a fence exactly when `len() > FENCE_ABOVE`.
     Flat,
     /// A `MemFrags` leaf: no fence at any size, and `memory_bytes()` is
-    /// exactly its `column_bytes` (D1).
+    /// exactly its `column_bytes`.
     Leaf,
 }
 
-/// The column invariants of §3.1 / §4.1, for a flat list.
+/// The column invariants, for a flat list.
 fn check_columns(l: &FragList, ctx: &str) {
     check_columns_as(l, ctx, Kind::Flat);
 }
 
-/// The column invariants of §3.1 / §4.1 and the fence rule of `kind`.
+/// The column invariants and the fence rule of `kind`.
 fn check_columns_as(l: &FragList, ctx: &str, kind: Kind) {
     let n = l.len();
     let heads = l.test_heads();
@@ -153,7 +150,7 @@ fn check_columns_as(l: &FragList, ctx: &str, kind: Kind) {
     for (i, q) in newest.iter().enumerate() {
         assert_eq!(Some(q), l.seqs(i).first(), "{ctx}: newest[{i}]");
     }
-    // `heads` over `start(i)[c..]` for one `c` in {0, cp} (B1).
+    // `heads` over `start(i)[c..]` for one `c` in {0, cp}.
     let offsets = head_offsets(l);
     assert!(
         offsets
@@ -165,8 +162,8 @@ fn check_columns_as(l: &FragList, ctx: &str, kind: Kind) {
     );
     let fence_bytes = match (l.test_fence(), kind) {
         (Some(f), Kind::Leaf) => panic!(
-            "{ctx}: a MemFrags leaf of {n} fragments has a fence of {} bytes (§5 bench round \
-             3, ruling D1: leaves carry none)",
+            "{ctx}: a MemFrags leaf of {n} fragments has a fence of {} bytes (leaves \
+             carry none)",
             f.memory_bytes()
         ),
         (Some(f), Kind::Flat) => {
@@ -201,13 +198,12 @@ fn check_columns_as(l: &FragList, ctx: &str, kind: Kind) {
         l.memory_bytes()
     );
     if kind == Kind::Leaf {
-        // D1: a leaf is built from its exact totals and holds no fence, so
-        // its charge is its columns.
+        // A leaf is built from its exact totals and holds no fence, so its
+        // charge is its columns.
         assert_eq!(
             l.memory_bytes(),
             cols,
-            "{ctx}: a MemFrags leaf of {n} fragments: memory_bytes vs column_bytes (D1: no \
-             fence)"
+            "{ctx}: a MemFrags leaf of {n} fragments: memory_bytes vs column_bytes (no fence)"
         );
     }
 }
@@ -265,7 +261,7 @@ fn tombs(rng: &mut SimRng, pool: &[Vec<u8>], n: usize) -> Vec<(Vec<u8>, Option<V
         .collect()
 }
 
-/// §4.1: the column invariants hold after every function of §2.
+/// The column invariants hold after every function.
 #[test]
 fn columns_after_every_function() {
     for seed in 0..20u64 {
@@ -314,8 +310,8 @@ fn columns_after_every_function() {
 }
 
 /// A fence exactly above 16 fragments, at each size around it, for flat
-/// lists built by the builder (exact) and by `insert` (D1 keeps it there;
-/// `MemFrags` leaves are in `memtable_leaves_have_no_fence`).
+/// lists built by the builder (exact) and by `insert` (`MemFrags` leaves are
+/// in `memtable_leaves_have_no_fence`).
 #[test]
 fn fence_exactly_above_16() {
     for n in [0usize, 1, 15, 16, 17, 18, 32, 33, 100] {
@@ -342,14 +338,13 @@ fn fence_exactly_above_16() {
     }
 }
 
-/// §5 bench round 3, ruling D1: `MemFrags` leaves carry no fence at any
-/// size, and each leaf's `memory_bytes()` is exactly its `column_bytes`.
-/// The flat lists made from the same fragments keep the fence exactly
-/// above 16: `to_list()`, and `merge` of the leaves (inputs without a
-/// fence, so the output's fence is not inherited). Single leaves of 1 to
-/// 32 fragments (inserted in key order, so no split), values of 33, 100
-/// and 1,000 fragments inserted in shuffled order (leaves split at 33),
-/// and a spanning insert that rewrites every leaf.
+/// `MemFrags` leaves carry no fence at any size, and each leaf's
+/// `memory_bytes()` is exactly its `column_bytes`. The flat lists made from
+/// the same fragments keep the fence exactly above 16: `to_list()`, and
+/// `merge` of the leaves (inputs without a fence, so the output's fence is not
+/// inherited). Single leaves of 1 to 32 fragments (inserted in key order, so
+/// no split), values of 33, 100 and 1,000 fragments inserted in shuffled order
+/// (leaves split at 33), and a spanning insert that rewrites every leaf.
 #[test]
 fn memtable_leaves_have_no_fence() {
     let frag = |i: u64| -> (Vec<u8>, Vec<u8>) {
@@ -561,8 +556,8 @@ fn diff_snaps() -> Vec<Seq> {
     (0..=65).chain([MAX_SEQ - 1, MAX_SEQ]).collect()
 }
 
-/// §4.1 "Every SIMD level": `FragList::cover_with` at each available level
-/// equals `cover_with(scalar)` and the oracle.
+/// `FragList::cover_with` at each available level equals `cover_with(scalar)`
+/// and the oracle.
 #[test]
 fn rdel_diff_cover_every_level() {
     let snaps = diff_snaps();
@@ -600,8 +595,8 @@ fn rdel_diff_cover_every_level() {
     }
 }
 
-/// §4.1: `MemFrags::cover_with` at each available level equals
-/// `cover_with(scalar)` and the oracle over `to_list()`.
+/// `MemFrags::cover_with` at each available level equals `cover_with(scalar)`
+/// and the oracle over `to_list()`.
 #[test]
 fn rdel_diff_memfrags_every_level() {
     let snaps: Vec<Seq> = (0..=200).chain([MAX_SEQ]).collect();
@@ -670,9 +665,9 @@ fn rdel_diff_memfrags_every_level() {
 }
 
 // ---------------------------------------------------------------------------
-// §5 bench ruling B1: heads and fences past the common prefix
+// Heads and fences past the common prefix
 
-/// The shared-prefix lengths B1's tests use: none, around the 8-byte head,
+/// The shared-prefix lengths the tests use: none, around the 8-byte head,
 /// around two heads, long, and near `MAX_KEY_LEN`.
 const PREFIX_LENS: [usize; 9] = [0, 1, 7, 8, 9, 15, 16, 40, 1000];
 
@@ -796,10 +791,10 @@ fn above_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(k)
 }
 
-/// The probes B1 needs, for keys sharing `prefix`: shorter than it (each
-/// of its own prefixes), equal to it, diverging inside it below and above
-/// (with and without a tail), right after it, every start and end with
-/// its neighbours, and the extremes.
+/// The probes for keys sharing `prefix`: shorter than it (each of its own
+/// prefixes), equal to it, diverging inside it below and above (with and
+/// without a tail), right after it, every start and end with its neighbours,
+/// and the extremes.
 fn prefix_probes(rng: &mut SimRng, prefix: &[u8], l: &FragList) -> Vec<Vec<u8>> {
     let p = prefix.len();
     let mut v: Vec<Vec<u8>> = vec![Vec::new(), vec![0xFF; 1024], vec![0x00; 1024]];
@@ -845,9 +840,9 @@ fn prefix_probes(rng: &mut SimRng, prefix: &[u8], l: &FragList) -> Vec<Vec<u8>> 
     v
 }
 
-/// B1: `FragList::cover_with` at every level equals the full-key oracle
-/// on lists whose starts share a prefix of each length in [`PREFIX_LENS`],
-/// at 1, 2, 12, 16 (`rank16_u64`), 17, 64 and 300 (fence) fragments.
+/// `FragList::cover_with` at every level equals the full-key oracle on lists
+/// whose starts share a prefix of each length in [`PREFIX_LENS`], at 1, 2, 12,
+/// 16 (`rank16_u64`), 17, 64 and 300 (fence) fragments.
 #[test]
 fn rdel_diff_cover_shared_prefix() {
     let snaps: Vec<Seq> = (0..=61).chain([MAX_SEQ]).collect();
@@ -884,7 +879,7 @@ fn rdel_diff_cover_shared_prefix() {
     }
 }
 
-/// The leaves' first starts' common prefix: the top level's `cp` (B1).
+/// The leaves' first starts' common prefix: the top level's `cp`.
 fn top_cp(m: &MemFrags) -> usize {
     let lv = m.leaves();
     match lv.len() {
@@ -893,11 +888,11 @@ fn top_cp(m: &MemFrags) -> usize {
     }
 }
 
-/// B1 at the top level: `MemFrags::cover_with` at every level equals the
-/// full-key oracle over `to_list()` while the leaves' first starts share a
-/// prefix that stays (inserts inside it), shrinks (a range diverging below
-/// it inside the prefix, ranges above it that open a new last leaf, a
-/// range with a different first byte), and with a single leaf.
+/// `MemFrags::cover_with` at every level equals the full-key oracle over
+/// `to_list()` while the leaves' first starts share a prefix that stays
+/// (inserts inside it), shrinks (a range diverging below it inside the prefix,
+/// ranges above it that open a new last leaf, a range with a different first
+/// byte), and with a single leaf.
 #[test]
 fn rdel_diff_memfrags_shared_prefix() {
     let snaps: Vec<Seq> = (0..=8)

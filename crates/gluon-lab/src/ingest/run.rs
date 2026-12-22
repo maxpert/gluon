@@ -1,4 +1,4 @@
-//! Frozen runs (design 03 §2.3): sorted `GB2` data pages held in memory.
+//! Frozen runs: sorted `GB2` data pages held in memory.
 
 use gluon_storage::key::Kind;
 
@@ -6,12 +6,11 @@ use super::buffer::Rec;
 use super::page::{self, PageView};
 use super::{Lookup, PAGE_SIZE};
 
-/// A sealed buffer's records as `GB2` data pages (design 03 §1.2, §1.3),
-/// in `(key ascending, seq descending)` order.
+/// A sealed buffer's records as `GB2` data pages, in `(key ascending, seq
+/// descending)` order.
 ///
 /// Besides the pages it keeps one fence per page, the page's last key, for
-/// point reads. Design 03's run also carries a filter and a window column;
-/// P2 does not need them.
+/// point reads.
 #[derive(Debug)]
 pub struct FrozenRun {
     object_id: u64,
@@ -127,7 +126,7 @@ impl FrozenRun {
     /// The newest version of `key` in this run.
     ///
     /// Binary search over the page fences, then over the page's entries.
-    /// Scalar: P1 measures the SIMD in-page search.
+    /// Scalar: `p1` measures the SIMD in-page search.
     pub fn get(&self, key: &[u8]) -> Option<Lookup<'_>> {
         // The first page whose last key is >= key holds key's newest
         // version, if the run has the key at all.

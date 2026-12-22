@@ -1,6 +1,5 @@
-//! `MemFrags` (design 05 §3.2): the memtable's list as leaves of 1 to 32
-//! fragments, each an `Arc<FragList>`, with a search index over the
-//! leaves' first starts.
+//! `MemFrags`: the memtable's list as leaves of 1 to 32 fragments, each an
+//! `Arc<FragList>`, with a search index over the leaves' first starts.
 //!
 //! An insert rewrites only the leaves `[s, e)` meets (a leaf meets it when
 //! its span, first start to last end, overlaps it), or one neighbour when
@@ -10,22 +9,20 @@
 //! only the new leaves' blocks and `Arc`s, the new slice of leaves and the
 //! new top heads column.
 //!
-//! **Leaves carry no fence (§5 bench round 3, ruling D1).** A leaf's at
-//! most 32 starts are ranked by its heads tree's two nodes exactly, so a
-//! head tie across them is settled by a binary search over the tied
-//! starts' full keys; a fence would never be read, and building it was
-//! about a quarter of a disjoint insert at 4,000 fragments. A leaf is
-//! built from its exact totals, so its `memory_bytes()` is its
-//! `column_bytes`. Flat lists made from leaves (`to_list`, `merge`) are
+//! **Leaves carry no fence.** A leaf's at most 32 starts are ranked by its
+//! heads tree's two nodes exactly, so a head tie across them is settled by a
+//! binary search over the tied starts' full keys; a fence would never be read,
+//! and building it was about a quarter of a disjoint insert at 4,000
+//! fragments. A leaf is built from its exact totals, so its `memory_bytes()`
+//! is its `column_bytes`. Flat lists made from leaves (`to_list`, `merge`) are
 //! built by the builder's `finish` and keep the fence above 16.
 //!
-//! **Allocations of an insert (§5 bench rulings C3 and D1).** With `p`
-//! new leaves: `2 + 4 p`: the slice of leaves and the top heads column
-//! (one each), then per new leaf its three blocks (`u64`, `u32`, keys;
-//! none is empty, as a leaf has a fragment) and its `Arc`. A narrow insert
-//! into a leaf with room makes one leaf: 6.
+//! **Allocations of an insert.** With `p` new leaves: `2 + 4 p`: the slice of
+//! leaves and the top heads column (one each), then per new leaf its three
+//! blocks (`u64`, `u32`, keys; none is empty, as a leaf has a fragment) and
+//! its `Arc`. A narrow insert into a leaf with room makes one leaf: 6.
 //!
-//! # The top level (§5 bench rulings B1 and B3)
+//! # The top level
 //!
 //! The index over the leaves is the `FragList` one: `cp`, the common
 //! prefix length of the first and last leaf's first start, and a heads
@@ -39,8 +36,8 @@
 //! recomputed (`n / 16` lanes). When `cp` changes (an insert that changes
 //! the first or last leaf's first start), every head is recomputed.
 //!
-//! Nothing here prunes (§1.3): a reader that loaded an older `visible`
-//! may read a newer value, so every list keeps every sequence.
+//! Nothing here prunes: a reader that loaded an older `visible` may read a
+//! newer value, so every list keeps every sequence.
 
 use std::alloc::Layout;
 use std::sync::Arc;
@@ -92,11 +89,10 @@ fn leaf_head(l: &FragList, cp: usize) -> u64 {
     head_of(l.start(0).get(cp..).unwrap_or_default())
 }
 
-/// §3.2. Immutable: `insert` returns a new value.
+/// Immutable: `insert` returns a new value.
 #[derive(Debug)]
 pub struct MemFrags {
-    /// In key order, disjoint, each of 1 to 32 fragments, without a fence
-    /// (D1).
+    /// In key order, disjoint, each of 1 to 32 fragments, without a fence.
     leaves: Box<[Arc<FragList>]>,
     /// The heads tree over each leaf's first start past `cp`
     /// (`head_lanes(leaves.len())` lanes; see the module docs).
@@ -179,7 +175,7 @@ impl MemFrags {
     /// The new top's heads column and `cp`, for `leaves`: this value's
     /// leaves with `self.leaves[a..b]` replaced by the `parts` leaves at
     /// `leaves[a..a + parts]`. While `cp` stays, the old heads are kept and
-    /// the new leaves' spliced in (B3); else every head is recomputed.
+    /// the new leaves' spliced in; else every head is recomputed.
     fn top_heads(
         &self,
         k: &Kernels,
@@ -286,7 +282,7 @@ impl MemFrags {
 
     /// [`MemFrags::cover`] with the kernels of `k`: the search over the
     /// leaves' first starts (one prefix compare, one `rank16_u64` per
-    /// level of the top heads tree), then §3.1's `cover` in one leaf.
+    /// level of the top heads tree), then [`FragList::cover`] in one leaf.
     /// Allocates nothing.
     pub fn cover_with(&self, k: &Kernels, key: &[u8], snapshot: Seq) -> Seq {
         if self.leaves.is_empty() || snapshot < self.min_seq {
@@ -303,9 +299,9 @@ impl MemFrags {
         &self.leaves
     }
 
-    /// The whole list, flat (049d's flush input), copied leaf by leaf.
+    /// The whole list, flat (the flush's input), copied leaf by leaf.
     /// [`FragError::TooLarge`] when it would pass `u32` offsets
-    /// (`Totals::fits`, review 1, L2).
+    /// (`Totals::fits`).
     pub fn to_list(&self) -> std::result::Result<FragList, FragError> {
         let mut t = Totals::default();
         for l in self.leaves.iter() {

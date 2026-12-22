@@ -1,4 +1,5 @@
-//! Packed values (design 06 §3.1): hostile stored bytes through the engine's decode path.
+//! Packed values (FORMAT.md §6): hostile stored bytes through the engine's
+//! decode path.
 //!
 //! Input: `[flags, raw_len - 2 (u16), block type, payload..]`. The target builds
 //! `varint(raw_len) | 8-byte block header | payload` with a correct `comp_len` and header check
@@ -6,8 +7,8 @@
 //! bits 0-1 the dictionary slot (0 and 3: none), [`VERBATIM`], [`FIT`].
 //!
 //! Checks: no panic and nothing AddressSanitizer reports; every error is `Corruption` (or
-//! `UnsupportedVersion`, slice FMT-A ruling 10: no packed value gives it today); every
-//! level and every decode entry gives the same bytes, or all fail.
+//! `UnsupportedVersion`, which no packed value gives today); every level and
+//! every decode entry gives the same bytes, or all fail.
 #![no_main]
 
 use std::cell::RefCell;
@@ -22,7 +23,8 @@ use gluon_storage::compress::{
 };
 use libfuzzer_sys::fuzz_target;
 
-/// The bytes after the flags are the stored bytes as they are: F6 and the header check.
+/// The bytes after the flags are the stored bytes as they are: the raw length
+/// and the header check.
 const VERBATIM: u8 = 1 << 2;
 /// `raw_len` and the zero tail are set to what the block's sequences ask for, so the block is
 /// accepted unless an offset or a section is bad.

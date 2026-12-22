@@ -1,18 +1,19 @@
-//! Shared support for the slice 027 tests (`tests/groups_*.rs`): seeds, the
-//! `BTreeMap` model, key shapes, data sets, and an independent oracle for the
-//! bytes of design 04 §1.3 to §1.5.
+//! Shared support for `tests/groups_*.rs`: seeds, the `BTreeMap` model, key
+//! shapes, data sets, and an independent oracle for the bytes of FORMAT.md
+//! §5.4 to §5.6.
 //!
-//! The oracle is written from the spec, not from the implementation. It
-//! partitions the entry stream with the §1.4 close rules and encodes every
-//! key page, run page and large extent. Where the spec leaves a byte open the
-//! oracle states the choice it pins; each is listed in the slice report:
+//! The oracle is written from the format rules, not from the implementation.
+//! It partitions the entry stream with the close rules and encodes every key
+//! page, run page and large extent. Where the rules leave a byte open the
+//! oracle states the choice it pins; each is listed here:
 //!
 //! - **Key heap.** `cp_len` prefix bytes, then each key's suffix past its
-//!   head bytes: the head bytes are not repeated (design 01 §6.1). `kend[i]`
-//!   is the end of suffix `i`, counted from the start of the key heap.
+//!   head bytes: the head bytes are not repeated. `kend[i]` is the end of
+//!   suffix `i`, counted from the start of the key heap.
 //! - **Unused lanes** of a group: heads `FF FF FF 7F`, tags 0, `kend` =
-//!   `kheap_len` (design 03 §1.3), and kinds 0 (not stated).
-//! - **Tags** are `tag(key_hash(key))` (`SEED_TABLE`), as M0 and the P1 lab.
+//!   `kheap_len`, and kinds 0 (not stated).
+//! - **Tags** are `tag(key_hash(key))` (`SEED_TABLE`), as in the engine and
+//!   `page`.
 //! - **`UNIQUE_KEYS`** means no entry after entry 0 has `SAME_KEY`.
 //! - **Large `check`** is XXH3-64 with `SEED_FILE` over the directory
 //!   entries as little-endian `u64`s, back to back (`8 × segments` bytes).
@@ -60,8 +61,8 @@ pub const SAME_KEY: u8 = 0x80;
 
 pub const PAD_HEAD: [u8; 4] = [0xFF, 0xFF, 0xFF, 0x7F];
 
-/// The `(C, O)` pairs of the slice: `C` in {0, 512, 1,024, 2,048} and `O`
-/// in {0, 64, 256, `C`}, keeping `O ≤ C`.
+/// The `(C, O)` pairs tested: `C` in {0, 512, 1,024, 2,048} and `O` in {0, 64,
+/// 256, `C`}, keeping `O ≤ C`.
 pub fn cutoff_grid() -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for c in [0usize, 512, 1024, 2048] {
@@ -162,7 +163,7 @@ impl Model {
     }
 }
 
-/// The class design 04 §1.1 gives an entry.
+/// The class of an entry.
 pub fn class(c: usize, o: usize, kind: Kind, len: usize, same_key: bool) -> ValueKind {
     if kind == Kind::Tombstone {
         return ValueKind::Tombstone;
@@ -218,8 +219,8 @@ pub fn own(e: &GroupEntry) -> (Seq, Kind, Vec<u8>) {
 
 // ───────────────────────────── key shapes and data ─────────────────────────────
 
-/// Design 03's key shapes, numbered as in P1: 1 random 16 B, 2 sequential
-/// (big-endian `2i` plus 8 zero bytes), 3 `tenantTTT:entityEEEEE:IIIIIIII`.
+/// Key shapes: 1 random 16 B, 2 sequential (big-endian `2i` plus 8 zero
+/// bytes), 3 `tenantTTT:entityEEEEE:IIIIIIII`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     Random16,
@@ -390,7 +391,7 @@ pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// Design 01 §6.1: the stored head of `rest` as file bytes.
+/// The stored head of `rest` as file bytes.
 pub fn stored_head(rest: &[u8]) -> [u8; 4] {
     let mut b = [0u8; 4];
     let valid = rest.len().min(4);
@@ -412,7 +413,7 @@ pub fn xxh3(b: &[u8], seed: u64) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(b, seed)
 }
 
-/// Design 03 §1.2's object seed with a zero `store_uuid` and shard 0.
+/// The object seed with a zero `store_uuid` and shard 0.
 pub fn seed_of(object_id: u64, nonce: u64) -> u64 {
     let mut b = [0u8; 36];
     b[20..28].copy_from_slice(&object_id.to_le_bytes());
@@ -560,7 +561,7 @@ pub struct Offs {
     pub end: usize,
 }
 
-/// Lays out a key page holding `es` (design 04 §1.3).
+/// Lays out a key page holding `es`.
 pub fn layout(es: &[OEntry]) -> Offs {
     let n = es.len();
     assert!(n >= 1);
@@ -622,7 +623,7 @@ pub fn layout(es: &[OEntry]) -> Offs {
     }
 }
 
-/// Which §1.4 rule closes a page holding `open` before `next`, if any.
+/// Which rule closes a page holding `open` before `next`, if any.
 pub fn close_reason(open: &[OEntry], next: &OEntry) -> Option<&'static str> {
     let mut with: Vec<OEntry> = open.to_vec();
     with.push(next.clone());
@@ -722,7 +723,7 @@ pub fn oracle_table(model: &Model, c: usize, o: usize, object_id: u64, nonce: u6
         }
     }
 
-    // Partition by the §1.4 close rules.
+    // Partition by the close rules.
     let mut partition = Vec::new();
     let mut closed_by = Vec::new();
     let mut start = 0usize;

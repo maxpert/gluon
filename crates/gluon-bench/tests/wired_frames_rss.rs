@@ -1,11 +1,11 @@
-//! Slice 054, acceptance 4 (memory budget): **RSS after open with an empty
-//! cache is within 2 MiB of today's** (slab wiring: the arena wires slab
-//! by slab as the cache fills, so opening a store with a large cache
-//! wires, and makes resident, at most a slab, not the cache's capacity).
+//! Memory budget: **RSS after open with an empty cache is within 2 MiB of an
+//! unwired cache's** (slab wiring: the arena wires slab by slab as the cache
+//! fills, so opening a store with a large cache wires, and makes resident, at
+//! most a slab, not the cache's capacity).
 //!
-//! "Today's" is measured on the same binary with `wire_frames = false`
-//! (the arena unwired, so nothing of it is touched at open). The resident
-//! set is process-wide, so this file is a test binary with one test.
+//! The unwired figure is measured on the same binary with `wire_frames =
+//! false` (the arena unwired, so nothing of it is touched at open). The
+//! resident set is process-wide, so this file is a test binary with one test.
 //! `gluon_bench::process::resident_bytes` reads it on macOS only; other
 //! targets have no reading and no wiring, and skip the test.
 

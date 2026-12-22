@@ -1,10 +1,11 @@
-//! Slice 027: the bytes of design 04 §1.2, §1.3 and §1.5.
+//! The bytes of key pages, run pages and large values.
 //!
 //! - **Byte for byte against the oracle** (`groups_util`): every key page,
 //!   run page and large page, the meta and the fence, over random and fixed
-//!   data sets. This is what makes the lab builder usable by G1 as an oracle.
-//!   The lab format is not persisted, so there is no golden file; G1's golden
-//!   files (`crates/gluon-storage/tests/golden/gb2/`) are out of scope.
+//!   data sets. This is what makes the lab builder usable by `g1_parity.rs` as
+//!   an oracle. The lab format is not persisted, so there is no golden file;
+//!   the engine's golden files (`crates/gluon-storage/tests/golden/gb2/`) are
+//!   out of scope.
 //! - Direct checks of single rules, so a failure names the rule:
 //!   - `rend` is the prefix sum of the `RunValue` lengths, `run_pages =
 //!     ceil(rend[n-1] / 4096)`, and the run holds the values in entry order;
@@ -16,8 +17,8 @@
 //!     `prefix16`; the section offsets and the zeros between sections;
 //!   - the trailer and the object seed;
 //!   - the large extent: directory pages, padded segments, the reference.
-//! - A group is position-independent (§1.2): run pages and segments do not
-//!   depend on the object; only trailers do.
+//! - A group is position-independent: run pages and segments do not depend on
+//!   the object; only trailers do.
 
 mod groups_util;
 

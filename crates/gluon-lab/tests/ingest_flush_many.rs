@@ -1,5 +1,4 @@
-//! Added by the implementer (not part of the red commit): the one-file
-//! flush (`flush_many`) and its reader (`read_runs`).
+//! The one-file flush (`flush_many`) and its reader (`read_runs`).
 //!
 //! - Round trip against a `BTreeMap` model: seeded puts and deletes, runs
 //!   flushed several at a time into one file each, then every file read

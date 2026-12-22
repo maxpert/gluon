@@ -2,7 +2,7 @@
 //!
 //! Model, chosen to be at least as harsh as ext4/XFS on Linux and APFS:
 //!
-//! - **Three byte states** (slice 014, the [`WritableFile`] contract).
+//! - **Three byte states** (the [`WritableFile`] contract).
 //!   [`WritableFile::append`] keeps bytes in the writer: they are in the
 //!   process, invisible to readers and absent from every crash image.
 //!   [`WritableFile::flush`] hands them to the OS as one write;
@@ -14,11 +14,10 @@
 //!   hand-over inside a `sync`) draws a fate: it survives whole, is lost, or
 //!   is torn (each 512-byte sector it touches kept or dropped). The device
 //!   writes a sector from the page cache whole, so each sector keeps a
-//!   prefix of its write history (slice 031, review M1): once one write's
-//!   part of a sector is dropped, every later write's part of that sector
-//!   is dropped too. A later write can survive in sectors of its own while
-//!   an earlier one is lost; the gap reads as zeros. Synced bytes always
-//!   survive.
+//!   prefix of its write history: once one write's part of a sector is
+//!   dropped, every later write's part of that sector is dropped too. A later
+//!   write can survive in sectors of its own while an earlier one is lost; the
+//!   gap reads as zeros. Synced bytes always survive.
 //! - **Failed sync.** A `sync` that fails still hands its bytes over (the
 //!   `write(2)` succeeded), then marks the file's pending writes as lost, as
 //!   Linux does after `EIO`: they stay readable until a crash, a later
@@ -38,33 +37,32 @@
 //!   later power loss of the image can still drop it. Bytes still in a
 //!   writer died with the process: no image has them, and the writer of a
 //!   crashed file system hands nothing over afterwards.
-//! - **Locks** ([`Fs::lock`], slice 026) are a registry of held paths, shared
-//!   by clones. They are process state, not disk state: no file is created,
-//!   and a crash image of either kind starts with none held.
-//! - **Hard links** ([`Fs::hard_link`], slice OPS-4) are a second name of the
-//!   same file: its bytes, and what is durable of them, are shared, also in
-//!   every crash image, and count once in [`SimFs::used_bytes`]. The new
-//!   entry is pending in its own directory, like a create's, and survives a
-//!   power loss whatever became of the first name.
+//! - **Locks** ([`Fs::lock`]) are a registry of held paths, shared by clones.
+//!   They are process state, not disk state: no file is created, and a crash
+//!   image of either kind starts with none held.
+//! - **Hard links** ([`Fs::hard_link`]) are a second name of the same file:
+//!   its bytes, and what is durable of them, are shared, also in every crash
+//!   image, and count once in [`SimFs::used_bytes`]. The new entry is pending
+//!   in its own directory, like a create's, and survives a power loss whatever
+//!   became of the first name.
 //! - **Cross-directory renames** are logged against the target directory
 //!   only, so syncing the target makes one durable. Callers still sync both
 //!   (target first), as a real file system may need.
 //!
-//! Known limits of the model (slice 014 review, L2 and L3); both are milder
-//! than Linux, so a test passing here does not cover them:
+//! Known limits of the model; both are milder than Linux, so a test passing
+//! here does not cover them:
 //!
 //! - **A process crash mid-`write(2)` is all or nothing.** A `flush` (or the
 //!   hand-over inside a `sync`) is one atomic step, so a process crash never
 //!   leaves part of it in the image. On Linux a process killed during a
 //!   large `write(2)` can leave a short prefix of it in the page cache: a
 //!   torn record that recovery must treat as the end of the log.
-//!   [`SimFs::set_partial_process_writes`] (slice 030) models it on demand.
+//!   [`SimFs::set_partial_process_writes`] models it on demand.
 //! - **After a failed sync the bytes stay readable in a `Process` image.**
 //!   The lost writes keep their bytes in `data` until a power loss zeroes
 //!   them. On Linux, after `EIO` the kernel may mark those pages clean and
 //!   evict them, so a reader after a process crash may already see the old
-//!   (or zero) contents instead. [`SimFs::set_evict`] (slice 031) models it
-//!   on demand.
+//!   (or zero) contents instead. [`SimFs::set_evict`] models it on demand.
 //!
 //! A power cut can be scheduled after a number of mutating operations
 //! ([`SimFs::cut_power_after`]); from then on every operation fails, as if the
@@ -73,21 +71,21 @@
 //! [`SimFs::crash`] then returns the image a reboot would see, as a new file
 //! system.
 //!
-//! # Opt-in faults and harsher outcomes (slice 030)
+//! # Opt-in faults and harsher outcomes
 //!
 //! Every item below is off by default, and while off it changes nothing: no
 //! operation count, no draw from any [`SimRng`], no byte of any image. The
 //! three model knobs (zero extension, partial process writes, counted
-//! directory creation), and the capacity of slice 032, carry over to crash
-//! images and [`SimFs::fork`]s;
-//! armed faults, short writes, a scheduled cut and `set_fail_syncs` do not.
+//! directory creation), and the capacity, carry over to crash images and
+//! [`SimFs::fork`]s; armed faults, short writes, a scheduled cut and
+//! `set_fail_syncs` do not.
 //!
 //! - **Targeted errors with continued operation**
-//!   ([`SimFs::fail_next`], gap G2 and G10). The next `count` operations of
-//!   one kind ([`SimOp`]) on a path the predicate accepts fail with the given
-//!   [`io::ErrorKind`]; everything else keeps working. A mutating operation
-//!   is counted (and a scheduled cut strikes) before the fault is checked.
-//!   What a failed operation leaves behind:
+//!   ([`SimFs::fail_next`]). The next `count` operations of one kind
+//!   ([`SimOp`]) on a path the predicate accepts fail with the given
+//!   [`io::ErrorKind`]; everything else keeps working. A mutating operation is
+//!   counted (and a scheduled cut strikes) before the fault is checked. What a
+//!   failed operation leaves behind:
 //!   - `Append`: nothing is appended. With short writes on
 //!     ([`SimFs::set_short_writes`]), the bytes still in the process plus a
 //!     random strict prefix of the new data are handed to the OS as one
@@ -103,23 +101,23 @@
 //!     visible until a crash, never made durable by a later `sync_dir`.
 //!   - `Create`, `CreateDir`, `Rename`, `Remove`, `Link`: nothing changes.
 //!   - `Read`, `List`, `Open`: the call fails; nothing is counted.
-//! - **Zero extension on power loss** ([`SimFs::set_zero_extend`], G5). A
-//!   file with pending writes may come back as long as the end of one of
-//!   them, with zeros wherever no data survived: the size reached the disk,
-//!   the data did not.
-//! - **Partial process writes** ([`SimFs::set_partial_process_writes`],
-//!   G6). The hand-over a power cut struck (a `flush`, or the first half of
-//!   a `sync`) was a `write(2)` in flight; a [`CrashKind::Process`] image
-//!   keeps only a random prefix of it, as Linux may after `kill -9`.
-//! - **Rot** ([`SimFs::rot`], G8). Flips one bit inside the synced range of
-//!   a file, as a bad sector or a misdirected write would. Durable bytes are
+//! - **Zero extension on power loss** ([`SimFs::set_zero_extend`]). A file
+//!   with pending writes may come back as long as the end of one of them, with
+//!   zeros wherever no data survived: the size reached the disk, the data did
+//!   not.
+//! - **Partial process writes** ([`SimFs::set_partial_process_writes`]). The
+//!   hand-over a power cut struck (a `flush`, or the first half of a `sync`)
+//!   was a `write(2)` in flight; a [`CrashKind::Process`] image keeps only a
+//!   random prefix of it, as Linux may after `kill -9`.
+//! - **Rot** ([`SimFs::rot`]). Flips one bit inside the synced range of a
+//!   file, as a bad sector or a misdirected write would. Durable bytes are
 //!   changed in place, so every later image has the flip.
-//! - **Counted directory creation** ([`SimFs::set_count_create_dir`], G9).
-//!   Each directory [`Fs::create_dir_all`] creates is a mutating operation,
-//!   so a cut can land between two of them, or between one and the sync of
-//!   its parent.
+//! - **Counted directory creation** ([`SimFs::set_count_create_dir`]). Each
+//!   directory [`Fs::create_dir_all`] creates is a mutating operation, so a
+//!   cut can land between two of them, or between one and the sync of its
+//!   parent.
 //!
-//! # Capacity (slice 032)
+//! # Capacity
 //!
 //! [`SimFs::set_capacity`] bounds the bytes held by all files of the
 //! running image ([`SimFs::used_bytes`]: every byte handed to the OS, durable
@@ -151,66 +149,65 @@
 //! - Directories hold no bytes.
 //!
 //! [`SimFs::full_rejections`] counts the operations the capacity failed,
-//! and [`SimFs::full_rejections_on`] (slice 031) those of one kind on one
-//! path.
+//! and [`SimFs::full_rejections_on`] those of one kind on one path.
 //!
-//! # More device behaviours (slice 031)
+//! # More device behaviours
 //!
 //! Four more model knobs, each off by default and, while off, changing no
 //! draw, count or byte; each carries over to crash images and forks:
 //!
-//! - **Reordered directory operations** ([`SimFs::set_reorder_dir_ops`],
-//!   G3). At a power loss each pending directory operation survives
-//!   independently (a coin flip), not as a per-directory prefix. The kept
-//!   ones are applied in the order they were issued, subject to name
-//!   dependencies: a rename or a remove acts only on the very file it acted
-//!   on when it was issued, so a rename whose source's create (or earlier
-//!   rename) was lost moves nothing, and a remove only affects an entry that
-//!   exists. A successful `sync` of a file (a writer's, or
-//!   [`Fs::sync_file`]) also marks that file's own pending create as one
-//!   the file system may have persisted with it (btrfs log tree, ext4
-//!   fast_commit): it then survives with probability 3/4 instead of 1/2.
-//!   [`SimFs::pending_dir_ops`] and [`SimFs::crash_keeping_dir_ops`] let a
-//!   test choose the surviving subset itself, with or without the knob.
-//! - **Stale blocks** ([`SimFs::set_stale_reads`], G4). On a power loss, a
-//!   region inside a file's new size whose data did not survive (a gap
-//!   before a later write that did, a zero extension, a write a failed sync
-//!   lost) reads as stale bytes instead of zeros (ext4 `data=writeback`):
-//!   the bytes at the same offsets of a recently deleted file, when one is
-//!   long enough, or random bytes. Each dropped region draws its source.
-//!   To bound memory, only the first [`STALE_MAX`] bytes of a dropped region
-//!   are filled; the rest stays zero. Only blocks allocated after the last
-//!   sync can hold stale bytes (review L1): filling starts at the durable
-//!   length rounded up to 4 KiB, so `[durable_len, block end)` reads as
-//!   written or zeros, and so does a lost write below that point.
-//! - **Eviction after a failed sync** ([`SimFs::set_evict`], G7). A
+//! - **Reordered directory operations** ([`SimFs::set_reorder_dir_ops`]). At a
+//!   power loss each pending directory operation survives independently (a
+//!   coin flip), not as a per-directory prefix. The kept ones are applied in
+//!   the order they were issued, subject to name dependencies: a rename or a
+//!   remove acts only on the very file it acted on when it was issued, so a
+//!   rename whose source's create (or earlier rename) was lost moves nothing,
+//!   and a remove only affects an entry that exists. A successful `sync` of a
+//!   file (a writer's, or [`Fs::sync_file`]) also marks that file's own
+//!   pending create as one the file system may have persisted with it (btrfs
+//!   log tree, ext4 fast_commit): it then survives with probability 3/4
+//!   instead of 1/2. [`SimFs::pending_dir_ops`] and
+//!   [`SimFs::crash_keeping_dir_ops`] let a test choose the surviving subset
+//!   itself, with or without the knob.
+//! - **Stale blocks** ([`SimFs::set_stale_reads`]). On a power loss, a region
+//!   inside a file's new size whose data did not survive (a gap before a later
+//!   write that did, a zero extension, a write a failed sync lost) reads as
+//!   stale bytes instead of zeros (ext4 `data=writeback`): the bytes at the
+//!   same offsets of a recently deleted file, when one is long enough, or
+//!   random bytes. Each dropped region draws its source. To bound memory, only
+//!   the first [`STALE_MAX`] bytes of a dropped region are filled; the rest
+//!   stays zero. Only blocks allocated after the last sync can hold stale
+//!   bytes: filling starts at the durable length rounded up to 4 KiB, so
+//!   `[durable_len, block end)` reads as written or zeros, and so does a lost
+//!   write below that point.
+//! - **Eviction after a failed sync** ([`SimFs::set_evict`]). A
 //!   [`CrashKind::Process`] image drops the pages a failed sync lost, each
-//!   lost write drawing one of: still cached (readable, as without the
-//!   knob), evicted to zeros, or evicted to its old contents. A write
-//!   appends, so its old contents are zeros too, except for a lost write at
-//!   the very end of the file: its old contents are no bytes at all (the
-//!   file reads back as long as it was before it, as after the inode itself
-//!   was evicted). [`SimFs::evict_lost`] does the same to a running file
-//!   system (a same-boot reopen).
+//!   lost write drawing one of: still cached (readable, as without the knob),
+//!   evicted to zeros, or evicted to its old contents. A write appends, so its
+//!   old contents are zeros too, except for a lost write at the very end of
+//!   the file: its old contents are no bytes at all (the file reads back as
+//!   long as it was before it, as after the inode itself was evicted).
+//!   [`SimFs::evict_lost`] does the same to a running file system (a same-boot
+//!   reopen).
 //! - **Torn sectors and atomic pages** ([`SimFs::set_torn_sectors`],
-//!   [`SimFs::set_page_tears`], G14). A torn pending write normally keeps or
-//!   drops each 512-byte sector it touches whole. With torn sectors, each
-//!   sector is kept, dropped, or cut: a non-empty strict prefix of the
-//!   write's bytes in it persists (a device without power-loss protection),
-//!   and the sector's later writes are dropped, so the sector keeps a byte
-//!   prefix of its content as of the last write kept. With page tears,
-//!   4 KiB pages are the unit instead, with the same prefix rule. With
-//!   both, each file draws which of the two its power loss uses.
+//!   [`SimFs::set_page_tears`]). A torn pending write normally keeps or drops
+//!   each 512-byte sector it touches whole. With torn sectors, each sector is
+//!   kept, dropped, or cut: a non-empty strict prefix of the write's bytes in
+//!   it persists (a device without power-loss protection), and the sector's
+//!   later writes are dropped, so the sector keeps a byte prefix of its
+//!   content as of the last write kept. With page tears, 4 KiB pages are the
+//!   unit instead, with the same prefix rule. With both, each file draws which
+//!   of the two its power loss uses.
 //!
 //! Every file of a crash image (not of a fork) remembers what it held
 //! before the first crash of the chain that made it, and its synced length
 //! then (`SimFs::synced_len`: the durable length less anything a failed
 //! sync lost). `SimFs::crash_tail_only` tells whether every byte the
 //! crashes changed lies at or past that length, which the harness's WAL
-//! v1 tail rule needs (slice 031, ruling 1). `SimFs::rot` marks a file, so
-//! it never is. This draws nothing and changes no byte.
+//! v1 tail rule needs. `SimFs::rot` marks a file, so it never is. This draws
+//! nothing and changes no byte.
 //!
-//! # Zero runs (slice 032)
+//! # Zero runs
 //!
 //! A file's bytes are kept as runs of literal bytes and runs of zeros: a
 //! hand-over of at least 4 KiB that is all zero holds no memory, so the
@@ -337,7 +334,7 @@ impl fmt::Debug for Fault {
     }
 }
 
-/// The model knobs of slice 030 that carry over to crash images.
+/// The model knobs that carry over to crash images.
 #[derive(Debug, Default, Clone, Copy)]
 struct Knobs {
     zero_extend: bool,
@@ -453,8 +450,8 @@ type NodeRef = Arc<Mutex<Node>>;
 
 #[derive(Debug)]
 enum DirOp {
-    /// The file created. Slice 031 (G3): whether a successful sync of the
-    /// file may have persisted this create with it.
+    /// The file created, and whether a successful sync of the file may have
+    /// persisted this create with it.
     Create(PathBuf, NodeRef, bool),
     /// With the file it moved.
     Rename(PathBuf, PathBuf, NodeRef),
@@ -1358,8 +1355,8 @@ fn evict_node(n: &mut Node, rng: &mut SimRng) -> u64 {
 /// copied so that the image is independent of the crashed file system.
 ///
 /// With partial process writes on and an `rng`, the write a
-/// power cut struck keeps only a random prefix. With eviction on (slice
-/// 031) and an `rng`, the writes a failed sync lost may be evicted.
+/// power cut struck keeps only a random prefix. With eviction on
+/// and an `rng`, the writes a failed sync lost may be evicted.
 fn process_image(st: &State, mut rng: Option<&mut SimRng>) -> State {
     let mut in_flight = None;
     if st.knobs.partial_process_writes
@@ -1385,7 +1382,7 @@ fn process_image(st: &State, mut rng: Option<&mut SimRng>) -> State {
     let names = map_names(&st.names);
     let durable_names = map_names(&st.durable_names);
     if rng.is_some() {
-        // Slice 031 (ruling 1): a crash image records what was written.
+        // A crash image records what was written.
         for (p, n) in &names {
             if let Some(before) = st.names.get(p) {
                 let o = lock(before).origin_for_crash();
@@ -1461,7 +1458,7 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
             }
         }
         DirKeep::Independent | DirKeep::Given(_) => {
-            // Slice 031 (G3): drawn per directory, applied in issue order.
+            // Drawn per directory, applied in issue order.
             let mut kept: Vec<&Logged> = Vec::new();
             let mut all: Vec<&Logged> = st.dir_log.values().flatten().collect();
             all.sort_by_key(|l| l.seq);
@@ -1548,9 +1545,9 @@ fn power_loss_image(st: &State, rng: &mut SimRng, keep: DirKeep<'_>) -> State {
 
 /// The bytes of `n` after a power loss. With `zero_extend`
 /// the size may also reach the end of one pending or lost write, the bytes
-/// that did not survive reading as zeros. Slice 031: torn sectors and page
-/// tears (G14) change how a torn write persists, and stale reads (G4) fill
-/// what did not survive with stale bytes.
+/// that did not survive reading as zeros. Torn sectors and page tears change
+/// how a torn write persists, and stale reads fill what did not survive with
+/// stale bytes.
 ///
 /// The device writes a unit (a 512-byte sector, or
 /// with page tears a 4 KiB page) from the page cache whole, so what
@@ -1575,7 +1572,7 @@ fn power_loss_data(
         Prefix(u64),
     }
     let mut out = n.data.prefix(n.durable_len);
-    // Slice 031 (G4): the pending bytes that survived, with stale reads on.
+    // The pending bytes that survived, with stale reads on.
     let mut kept: Vec<(u64, u64)> = Vec::new();
     // The unit, drawn per file: with both tear modes, sectors that may be
     // cut, or whole pages.
@@ -1768,7 +1765,7 @@ impl SimWritable {
     /// over, the rest dropped.
     fn fail_write(&mut self, st: &mut State, e: io::Error) -> io::Result<()> {
         let keep = SimFs::short_len(st, self.buf.len());
-        // Slice 032: a short write never goes past the capacity.
+        // A short write never goes past the capacity.
         let keep = SimFs::room(st).map_or(keep, |r| keep.min(r as usize));
         self.buf.truncate(keep);
         hand_over(&self.node, &mut self.buf);
@@ -1812,13 +1809,13 @@ impl WritableFile for SimWritable {
             }
             self.buf.extend_from_slice(data);
             let keep = SimFs::short_len(&mut st, self.buf.len());
-            // Slice 032: a short write never goes past the capacity.
+            // A short write never goes past the capacity.
             let keep = SimFs::room(&st).map_or(keep, |r| keep.min(r as usize));
             self.buf.truncate(keep);
             hand_over(&self.node, &mut self.buf);
             return Err(e);
         }
-        // Slice 032: the capacity, counting what this writer still holds.
+        // The capacity, counting what this writer still holds.
         if let Some(room) = SimFs::room(&st)
             && (self.buf.len() + data.len()) as u64 > room
         {
@@ -1848,7 +1845,7 @@ impl WritableFile for SimWritable {
                 SimFs::tick(&mut st)?;
                 return self.fail_write(&mut st, e);
             }
-            // Slice 032: another writer may have filled the disk meanwhile.
+            // Another writer may have filled the disk meanwhile.
             if let Some(e) = self.over_capacity(&mut st, SimOp::Flush) {
                 SimFs::tick(&mut st)?;
                 return self.fail_full(&mut st, e);
@@ -1860,8 +1857,8 @@ impl WritableFile for SimWritable {
     fn sync(&mut self) -> io::Result<()> {
         let fs = self.fs.clone();
         let mut st = lock(&fs.state);
-        // Slice 032: a hand-over past the capacity fails before the disk
-        // flush, so no pending write is lost.
+        // A hand-over past the capacity fails before the disk flush, so no
+        // pending write is lost.
         if !self.buf.is_empty()
             && !st.powered_off
             && st.ops_left != Some(0)
@@ -1952,9 +1949,9 @@ impl Fs for SimFs {
         }
         // Not counted as a mutating operation by default: the engine creates
         // its directories once, before the work a power cut is aimed at.
-        // With `set_count_create_dir` (slice 030, G9) each new directory is
-        // one, so a cut can land between two. Each new directory is a
-        // pending entry in its parent; a root is durable.
+        // With `set_count_create_dir` each new directory is one, so a cut can
+        // land between two. Each new directory is a pending entry in its
+        // parent; a root is durable.
         let mut missing = Vec::new();
         let mut p = path.to_path_buf();
         loop {
@@ -2039,7 +2036,7 @@ impl Fs for SimFs {
         let mut st = lock(&self.state);
         SimFs::tick_op(&mut st, SimOp::Rename, &[from, to])?;
         if st.knobs.capacity.is_some() {
-            // Slice 032: a rename over a file frees that file's bytes.
+            // A rename over a file frees that file's bytes.
             let src = st.names.get(from).cloned().ok_or_else(|| not_found(from))?;
             let freed = match st.names.get(to) {
                 Some(t) if !Arc::ptr_eq(t, &src) => lock(t).data.len() as u64,
@@ -2051,13 +2048,13 @@ impl Fs for SimFs {
         let replaced = st.names.insert(to.to_path_buf(), node.clone());
         // Logged against the target directory, as one atomic operation. The
         // engine renames within one directory, except open's moves into
-        // `lost/` (slice 026), which sync the target, then the source.
+        // `lost/`, which sync the target, then the source.
         SimFs::log_dir_op(
             &mut st,
             parent(to),
             DirOp::Rename(from.to_path_buf(), to.to_path_buf(), node),
         );
-        // Slice 031 (G4): a file the rename replaced is deleted.
+        // A file the rename replaced is deleted.
         if let Some(r) = replaced {
             SimFs::bury(&mut st, &r);
         }
@@ -2148,7 +2145,7 @@ impl Fs for SimFs {
         let mut st = lock(&self.state);
         SimFs::tick(&mut st)?;
         if let Some(e) = SimFs::take_fault(&mut st, SimOp::SyncDir, &[dir]) {
-            // Slice 030: the pending operations are dropped, never durable.
+            // The pending operations are dropped, never durable.
             st.dir_log.remove(dir);
             return Err(e);
         }
@@ -2754,7 +2751,7 @@ mod tests {
         g.sync().unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         g.append(b" and not").unwrap();
-        g.flush().unwrap(); // slice 014: handed to the OS, not synced
+        g.flush().unwrap(); // Handed to the OS, not synced
         let p = Path::new("/db/x");
         let mut f = fs.create(p).unwrap();
         f.append(&[7u8; 4096]).unwrap(); // data and entry never synced
@@ -2800,7 +2797,7 @@ mod tests {
         let p = Path::new("/db/x");
         let mut f = fs.create(p).unwrap();
         f.append(&[7u8; 4096]).unwrap();
-        f.flush().unwrap(); // slice 014: handed to the OS, not synced
+        f.flush().unwrap(); // Handed to the OS, not synced
         let img = fs.crash(CrashKind::Process, &mut SimRng::new(1));
         img.sync_file(p).unwrap();
         img.sync_dir(Path::new("/db")).unwrap();
@@ -3016,7 +3013,7 @@ mod tests {
         let mut f = fs.create(p).unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         f.append(b"abc").unwrap();
-        f.flush().unwrap(); // slice 014: handed to the OS, not synced
+        f.flush().unwrap(); // Handed to the OS, not synced
         fs.set_fail_syncs(true);
         assert!(fs.sync_file(p).is_err());
         fs.set_fail_syncs(false);
@@ -3034,7 +3031,7 @@ mod tests {
         let mut f = fs.create(p).unwrap();
         fs.sync_dir(Path::new("/db")).unwrap();
         f.append(&[3u8; 3000]).unwrap();
-        f.flush().unwrap(); // slice 014: handed to the OS before the drop
+        f.flush().unwrap(); // Handed to the OS before the drop
         drop(f);
         fs.sync_file(p).unwrap();
         assert_eq!(
@@ -3066,7 +3063,7 @@ mod tests {
         assert_eq!(f.len(), 3);
     }
 
-    // -- slice 030 --------------------------------------------------------
+    // ----------------------------------------------------------------
 
     fn any(_: &Path) -> bool {
         true
@@ -3082,8 +3079,8 @@ mod tests {
         (fs, f)
     }
 
-    /// G2: a targeted fault fails only matching operations, `count` times,
-    /// with the given kind, and the file system keeps running.
+    /// A targeted fault fails only matching operations, `count` times, with
+    /// the given kind, and the file system keeps running.
     #[test]
     fn fail_next_fails_matching_ops_only_then_disarms() {
         let fs = durable_db();
@@ -3137,8 +3134,8 @@ mod tests {
         fs.create(Path::new("/db/z")).unwrap();
     }
 
-    /// G2: a failed writer or path sync loses the pending writes for good,
-    /// as `set_fail_syncs` does; the next sync of the same file succeeds.
+    /// A failed writer or path sync loses the pending writes for good, as
+    /// `set_fail_syncs` does; the next sync of the same file succeeds.
     #[test]
     fn failed_sync_by_fault_loses_pending_writes() {
         for by_path in [false, true] {
@@ -3168,9 +3165,9 @@ mod tests {
         }
     }
 
-    /// G2: a failed append or flush hands over nothing by default, and a
-    /// random strict prefix with short writes on; the process buffer is
-    /// dropped either way after a failed flush.
+    /// A failed append or flush hands over nothing by default, and a random
+    /// strict prefix with short writes on; the process buffer is dropped
+    /// either way after a failed flush.
     #[test]
     fn failed_writes_hand_over_nothing_or_a_short_prefix() {
         let p = Path::new("/db/x");
@@ -3219,8 +3216,8 @@ mod tests {
         assert_eq!(seen, (2..8).collect(), "short append lengths");
     }
 
-    /// G2: a failed `sync_dir` drops the directory's pending operations: a
-    /// later successful sync does not make them durable.
+    /// A failed `sync_dir` drops the directory's pending operations: a later
+    /// successful sync does not make them durable.
     #[test]
     fn failed_sync_dir_drops_pending_entries() {
         let fs = durable_db();
@@ -3255,9 +3252,9 @@ mod tests {
         assert_eq!(fs.faults_fired(), 1, "the cut struck first");
     }
 
-    /// G5: with zero extension, a power loss may leave a file as long as a
-    /// pending write's end, zeros where no data survived; without it, a
-    /// file is never longer than its surviving data.
+    /// With zero extension, a power loss may leave a file as long as a pending
+    /// write's end, zeros where no data survived; without it, a file is never
+    /// longer than its surviving data.
     #[test]
     fn zero_extension_is_opt_in_and_reads_zeros() {
         let p = Path::new("/db/x");
@@ -3287,8 +3284,8 @@ mod tests {
         assert!(extended_zeros, "no image extended the file with zeros only");
     }
 
-    /// G6: with partial process writes, a process image keeps a random
-    /// prefix of the hand-over a cut struck; without it, all of it.
+    /// With partial process writes, a process image keeps a random prefix of
+    /// the hand-over a cut struck; without it, all of it.
     #[test]
     fn partial_process_writes_keep_a_prefix_of_the_struck_write() {
         let p = Path::new("/db/x");
@@ -3322,8 +3319,8 @@ mod tests {
         assert!(lens.iter().any(|&l| l < 11), "{lens:?}");
     }
 
-    /// G6: a process crash with no write in flight keeps everything, even
-    /// with partial process writes on.
+    /// A process crash with no write in flight keeps everything, even with
+    /// partial process writes on.
     #[test]
     fn partial_process_writes_need_a_struck_write() {
         let (fs, mut f) = durable_file(b"abc");
@@ -3336,8 +3333,8 @@ mod tests {
         }
     }
 
-    /// G8: rot flips one bit inside a synced range only, survives later
-    /// power losses, and changes no operation count.
+    /// Rot flips one bit inside a synced range only, survives later power
+    /// losses, and changes no operation count.
     #[test]
     fn rot_flips_one_synced_bit() {
         let (fs, mut f) = durable_file(&[0u8; 100]);
@@ -3358,8 +3355,8 @@ mod tests {
         }
     }
 
-    /// G9: with counting on, each new directory is a mutating op and a cut
-    /// can land between two; off, `create_dir_all` counts nothing.
+    /// With counting on, each new directory is a mutating op and a cut can
+    /// land between two; off, `create_dir_all` counts nothing.
     #[test]
     fn create_dir_all_counts_when_asked() {
         let fs = SimFs::new();
@@ -3435,7 +3432,7 @@ mod tests {
         assert!(fs.is_powered_off());
     }
 
-    // -- Slice 032: capacity ------------------------------------------------
+    // -- Capacity ------------------------------------------------
 
     fn full(e: &io::Error) -> bool {
         e.kind() == io::ErrorKind::StorageFull
@@ -3644,12 +3641,12 @@ mod tests {
         assert_eq!(run(Some(3 + 50 * 37)), off, "exactly full is not over");
     }
 
-    // -- Slice 031: more device behaviours ----------------------------------
+    // -- More device behaviours ----------------------------------
 
     /// A fingerprint of crash images of a fixed history that
-    /// exercises every slice 030 and 032 model path with the slice 031
-    /// knobs off: every image's names and bytes, and the next draw of the
-    /// generator after them (so an extra draw shows).
+    /// exercises every model path with the opt-in knobs off: every image's
+    /// names and bytes, and the next draw of the generator after them (so an
+    /// extra draw shows).
     fn knobs_off_fingerprint() -> u64 {
         fn mix(h: &mut u64, b: &[u8]) {
             for &x in b {
@@ -3725,18 +3722,15 @@ mod tests {
         h
     }
 
-    /// With the slice 031 knobs off, crash images and the generator's draws
-    /// are fixed. The fingerprint was first taken from the slice 030/032
-    /// code (main at 000787d, `0xc908_b117_866b_3b1a`), proving the knobs,
-    /// off, changed nothing; the review's M1 then changed the knobs-off
-    /// model on purpose (a sector keeps a prefix of its write history), so
-    /// it pins that model now.
+    /// With the opt-in knobs off, crash images and the generator's draws are
+    /// fixed. The fingerprint pins the knobs-off model, in which a sector
+    /// keeps a prefix of its write history.
     #[test]
     fn slice_031_knobs_off_change_no_draw_and_no_byte() {
         assert_eq!(knobs_off_fingerprint(), 0x53ba_c685_f9d8_af26);
     }
 
-    /// Every slice 031 knob set and cleared again is off.
+    /// Every opt-in knob set and cleared again is off.
     #[test]
     fn slice_031_knobs_cleared_are_off() {
         let fs = SimFs::new();
@@ -3762,7 +3756,7 @@ mod tests {
         f.sync().unwrap();
     }
 
-    /// G3: without the knob a power loss keeps a prefix of a directory's
+    /// Without the knob a power loss keeps a prefix of a directory's
     /// operations; with it, each survives independently.
     #[test]
     fn reorder_keeps_directory_operations_independently() {
@@ -3806,9 +3800,9 @@ mod tests {
         }
     }
 
-    /// G3: a rename moves only the file it moved when it was issued, so a
-    /// rename whose source's create was lost moves nothing; a remove only
-    /// affects the file it removed.
+    /// A rename moves only the file it moved when it was issued, so a rename
+    /// whose source's create was lost moves nothing; a remove only affects the
+    /// file it removed.
     #[test]
     fn reorder_respects_name_dependencies() {
         let fs = durable_db();
@@ -3848,9 +3842,9 @@ mod tests {
         assert!(seen.iter().any(|(_, _, x)| x.is_none()));
     }
 
-    /// G3: a successful sync of a file may persist its own create: with the
-    /// knob, a synced file's pending create survives more often than an
-    /// unsynced one's (3/4 against 1/2).
+    /// A successful sync of a file may persist its own create: with the knob,
+    /// a synced file's pending create survives more often than an unsynced
+    /// one's (3/4 against 1/2).
     #[test]
     fn reorder_sync_may_persist_the_file_create() {
         let fs = durable_db();
@@ -3882,8 +3876,8 @@ mod tests {
         assert!(kept > 260, "{kept}");
     }
 
-    /// G3: `pending_dir_ops` lists the pending operations in issue order,
-    /// and `crash_keeping_dir_ops` keeps exactly a chosen subset.
+    /// `pending_dir_ops` lists the pending operations in issue order, and
+    /// `crash_keeping_dir_ops` keeps exactly a chosen subset.
     #[test]
     fn crash_keeping_dir_ops_keeps_the_chosen_subset() {
         let fs = durable_db();
@@ -3916,13 +3910,13 @@ mod tests {
         assert!(fs.is_powered_off());
     }
 
-    /// G4: with stale reads, a dropped region inside the new size reads as
-    /// a deleted file's bytes at the same offsets, or random bytes; never
-    /// synced bytes changed. Without, zeros.
+    /// With stale reads, a dropped region inside the new size reads as a
+    /// deleted file's bytes at the same offsets, or random bytes; never synced
+    /// bytes changed. Without, zeros.
     #[test]
     fn stale_reads_fill_dropped_regions() {
-        // Slice 031 (review L1): stale bytes start at the block after the
-        // durable length, so the synced part is one whole block.
+        // Stale bytes start at the block after the durable length, so the
+        // synced part is one whole block.
         let p = Path::new("/db/x");
         let mut synced = vec![b'.'; 4096];
         synced[..6].copy_from_slice(b"synced");
@@ -3968,11 +3962,10 @@ mod tests {
         assert!(random, "no dropped region read random bytes");
     }
 
-    /// G4: what a failed sync lost, in a block allocated after the last
-    /// sync, reads as stale bytes after a power loss, and so does a zero
-    /// extension; a lost write in a block a later sync made durable reads
-    /// as zeros (review L1: no stale bytes below the durable length's
-    /// block end).
+    /// What a failed sync lost, in a block allocated after the last sync,
+    /// reads as stale bytes after a power loss, and so does a zero extension;
+    /// a lost write in a block a later sync made durable reads as zeros (no
+    /// stale bytes below the durable length's block end).
     #[test]
     fn stale_reads_fill_lost_writes_and_extensions() {
         let p = Path::new("/db/x");
@@ -4030,8 +4023,8 @@ mod tests {
         assert!(stale, "no extension read stale bytes");
     }
 
-    /// G7: with eviction, a process image drops what a failed sync lost:
-    /// cached, zeros, or cut off at the end; without, always cached.
+    /// With eviction, a process image drops what a failed sync lost: cached,
+    /// zeros, or cut off at the end; without, always cached.
     #[test]
     fn evict_drops_lost_pages_in_a_process_image() {
         let p = Path::new("/db/x");
@@ -4063,8 +4056,8 @@ mod tests {
         assert_eq!(fs.fork().read_all(p).unwrap(), b"hello world");
     }
 
-    /// G7: a lost write followed by a later one is never cut off, only
-    /// zeroed; `evict_lost` evicts a running file system, knob or not.
+    /// A lost write followed by a later one is never cut off, only zeroed;
+    /// `evict_lost` evicts a running file system, knob or not.
     #[test]
     fn evict_lost_on_a_running_file_system() {
         let p = Path::new("/db/x");
@@ -4111,8 +4104,8 @@ mod tests {
             .collect()
     }
 
-    /// G14: with torn sectors a sector may keep a non-empty strict prefix;
-    /// without, each sector is kept or dropped whole.
+    /// With torn sectors a sector may keep a non-empty strict prefix; without,
+    /// each sector is kept or dropped whole.
     #[test]
     fn torn_sectors_keep_a_prefix_of_a_sector() {
         let p = Path::new("/db/x");
@@ -4140,8 +4133,8 @@ mod tests {
         assert!(partial, "no sector tore inside itself");
     }
 
-    /// G14: with page tears, 4 KiB pages are kept or dropped whole; with
-    /// both knobs, each torn write draws its unit.
+    /// With page tears, 4 KiB pages are kept or dropped whole; with both
+    /// knobs, each torn write draws its unit.
     #[test]
     fn page_tears_keep_whole_pages() {
         let p = Path::new("/db/x");

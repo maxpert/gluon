@@ -1,9 +1,8 @@
-//! Implementation tests of slice 049b beyond the acceptance tests in
-//! `tests.rs`: the leaf split and neighbour
-//! rules of `MemFrags::insert`, `merge` of repeated sequences, the
-//! internal searches `count_start_le`, `count_start_lt` and `count_end_le`
-//! against brute force on both search paths (rank and fence), and
-//! `merge`'s two cursor kinds (walked, and searched above 32 inputs).
+//! Tests beside those in `tests.rs`: the leaf split and neighbour rules of
+//! `MemFrags::insert`, `merge` of repeated sequences, the internal searches
+//! `count_start_le`, `count_start_lt` and `count_end_le` against brute force
+//! on both search paths (rank and fence), and `merge`'s two cursor kinds
+//! (walked, and searched above 32 inputs).
 
 use std::sync::Arc;
 

@@ -85,7 +85,7 @@ fn threaded_meta_carries_diagnosis_fields() {
         "fallbacks",
         "slabs",
         "frames_out",
-        // Slice 058 (§2.3): the staging counters.
+        // The staging counters.
         "staged",
         "staging_full",
     ] {

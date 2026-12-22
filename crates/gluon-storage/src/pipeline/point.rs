@@ -1,35 +1,32 @@
-//! The cold `get`'s parts (slice 044a, design 04 §3.1 and §3.2): the
-//! reader gap, the whole-group rule, run-page clusters, the per-thread read
-//! scratch, and the prefetch points.
+//! The cold `get`'s parts: the reader gap, the whole-group rule, run-page
+//! clusters, the per-thread read scratch, and the prefetch points.
 //!
 //! # The reader gap `g`
 //!
 //! `g` counts the pages strictly between two wanted pages that one read may
-//! move rather than split into two reads (D03 §4.5). It is
-//! `Options::read_gap_pages`, `0..=63`, default 1, and the writer's run cap
-//! is `R = min(g + 1, 64)`, so a group of small values is read whole with
-//! its key page. No calibration yet (slice 044, ruling 1).
+//! move rather than split into two reads. It is `Options::read_gap_pages`,
+//! `0..=63`, default 1, and the writer's run cap is `R = min(g + 1, 64)`, so a
+//! group of small values is read whole with its key page. No calibration yet.
 //!
 //! # Reads
 //!
 //! - **Whole group** ([`whole_group`]): a key-page miss whose group's run
 //!   is at most `min(g + 1, 63)` pages is one read from the key page to the
-//!   last run page not cached, so no read passes 64 pages (ruling 4).
+//!   last run page not cached, so no read passes 64 pages.
 //! - **Run-page clusters** ([`next_cluster`]): the value's missing pages,
 //!   split where more than `g` cached pages lie between two of them.
 //! - Every read of the point path goes through [`ReadScratch`]: one
 //!   buffer per thread that `ReadableFile::read_exact_at` fills with
 //!   exactly the read's pages, so a read allocates nothing once the buffer
 //!   is as large as the reads (at least [`SCRATCH_MIN_PAGES`], at most
-//!   [`MAX_READ_PAGES`] pages; not charged to the budget, ruling 7). Pages
-//!   the read admits are copied out of it into their own cache frames;
-//!   read-through pages are never copied. The buffer is aligned to 4 KiB,
-//!   so the uncached `StdFs` reads straight into it (`read_exact_at` of an
-//!   aligned range into an aligned buffer: no bounce buffer, no copy);
-//!   `read_exact_at` rather than `read_block`, as `cache_sized_charge` pins
-//!   point reads as exact.
+//!   [`MAX_READ_PAGES`] pages; not charged to the budget). Pages the read
+//!   admits are copied out of it into their own cache frames; read-through
+//!   pages are never copied. The buffer is aligned to 4 KiB, so the uncached
+//!   `StdFs` reads straight into it (`read_exact_at` of an aligned range into
+//!   an aligned buffer: no bounce buffer, no copy); `read_exact_at` rather
+//!   than `read_block`, as `cache_sized_charge` pins point reads as exact.
 //!
-//! # Frames (slice 045)
+//! # Frames
 //!
 //! - A **single-page read** (a key page alone, a one-page run cluster, a
 //!   group whose run pages are all cached) goes through
@@ -48,15 +45,14 @@
 //!   ends and the cache did not keep it, and only if no one else holds it
 //!   (one strong count, no weak ones); otherwise it is dropped. So once the
 //!   cache is full, or with it off, a single-page miss allocates nothing.
-//! - Choices the slice left open: the frame is a `Box` of a 4 KiB-aligned
-//!   page type (8 bytes, safe Rust; no `gluon-sys` frame and no `unsafe`),
-//!   with the layout's `Option` niche-packed, so `PAGE_CHARGE` stays 4,160
-//!   bytes on 64-bit; `read_exact_at` rather than `read_block` with a spare
-//!   (the aligned read path of 044a already reads in place); a whole-group
-//!   miss whose run pages are all cached reads its key page into a frame
-//!   (a single-page read).
+//! - Choices: the frame is a `Box` of a 4 KiB-aligned page type (8 bytes, safe
+//!   Rust; no `gluon-sys` frame and no `unsafe`), with the layout's `Option`
+//!   niche-packed, so `PAGE_CHARGE` stays 4,160 bytes on 64-bit;
+//!   `read_exact_at` rather than `read_block` with a spare (the aligned read
+//!   path already reads in place); a whole-group miss whose run pages are all
+//!   cached reads its key page into a frame (a single-page read).
 //!
-//! # Prefetch (§3.1, under `GLUON_PREFETCH`)
+//! # Prefetch (under `GLUON_PREFETCH`)
 //!
 //! [`prefetch_lines`] issues one hint per 64 bytes from a span's first
 //! byte. P0 is the filter slot of each candidate table (one line per
@@ -65,7 +61,7 @@
 //! the key page; run: in its first run page). In debug builds a per-thread
 //! counter per point counts the hints ([`super::testing::prefetches`]).
 //!
-//! # Choices the slice left open (044a)
+//! # Choices
 //!
 //! - `Table2::get`, which needs no value, reads key pages alone; only
 //!   `get_value_gap` (and `get_value` at `g` = 1, and `read_value` at `g`
@@ -76,17 +72,15 @@
 //! - Clusters are read in page order; each cluster's missing pages are
 //!   verified before any of them is admitted. A later cluster's failure
 //!   leaves an earlier cluster's verified pages admitted. A key page read
-//!   alone is admitted when it verifies, before the value's reads (as on
-//!   `main`).
+//!   alone is admitted when it verifies, before the value's reads.
 //! - P3 is issued once K3 has matched the key (overlapping it with the
-//!   compare needs `KeyPageView` changes, not this slice's), and for a run
-//!   value only when its first run page is cached. P0 covers the first 16
-//!   candidate tables and skips tables that are not loaded (a prefetch
-//!   never loads a table). The counters exist in debug builds only, as
-//!   slice 024's.
+//!   compare needs `KeyPageView` changes), and for a run value only when its
+//!   first run page is cached. P0 covers the first 16 candidate tables and
+//!   skips tables that are not loaded (a prefetch never loads a table). The
+//!   counters exist in debug builds only.
 //! - The gap reaches the tables through the table cache
 //!   (`TableCache::set_read_gap`, copied by each table when it loads), so
-//!   `multi_get`'s per-key loop (044b replaces it) reads by the same rule.
+//!   `multi_get`'s per-key loop reads by the same rule.
 //! - The cluster split and the run-page lookups run over at most 17 and 63
 //!   pages with one cache lookup each: bit operations, no SIMD path;
 //!   [`next_cluster`] has a scalar oracle test.
@@ -103,14 +97,14 @@ use crate::table2::CachedPage;
 use gluon_sys::{AlignedBuf, PageFrame, SlotGuard, StagingSlots, WiredFrames};
 
 /// `Options::read_gap_pages` by default: 1, so `R` = 2, the writer's run
-/// cap before the gap existed (bytes unchanged at the default).
+/// cap.
 pub const DEFAULT_READ_GAP_PAGES: u8 = 1;
 
 /// The largest reader gap: 63, so a whole-group read is at most 64 pages.
 pub const MAX_READ_GAP_PAGES: u8 = 63;
 
-/// The most pages one read of the point path moves (ruling 4). A large
-/// extent is not read through this path.
+/// The most pages one read of the point path moves. A large extent is not read
+/// through this path.
 pub const MAX_READ_PAGES: usize = 64;
 
 /// The most run pages one run value lies on: 65,536 bytes from any offset.
@@ -120,14 +114,13 @@ pub(crate) const MAX_VALUE_PAGES: usize = 17;
 /// whole group at a gap of up to 15.
 pub(crate) const SCRATCH_MIN_PAGES: usize = MAX_VALUE_PAGES;
 
-/// The most spare cache frames a thread keeps between point reads (slice
-/// 045, ruling 1): uncharged, never a frame any reader still holds.
+/// The most spare cache frames a thread keeps between point reads: uncharged,
+/// never a frame any reader still holds.
 pub const SPARE_PAGES: usize = 4;
 
-/// Pages copied into cache frames on this thread so far (slice 045,
-/// acceptance 1: a single-page read is admitted as read, with no copy; a
-/// multi-page read copies each admitted page once), in debug builds;
-/// `None` in release builds.
+/// Pages copied into cache frames on this thread so far (a single-page read is
+/// admitted as read, with no copy; a multi-page read copies each admitted page
+/// once), in debug builds; `None` in release builds.
 pub(crate) fn page_copies() -> Option<u64> {
     #[cfg(debug_assertions)]
     {
@@ -201,12 +194,12 @@ pub(crate) fn next_cluster(missing: u32, from: u32, gap: u8) -> Option<(u32, u32
 }
 
 // ---------------------------------------------------------------------------
-// Spare frames (slice 045, Contents 2)
+// Spare frames (Contents 2)
 
 thread_local! {
     /// The thread's spare cache frames: pages no one else holds, kept
     /// between reads so a miss reads into one instead of allocating
-    /// (ruling 1: at most [`SPARE_PAGES`], uncharged). Newest last.
+    /// (at most [`SPARE_PAGES`], uncharged). Newest last.
     static SPARES: RefCell<Spares> = const { RefCell::new(Spares::new()) };
 }
 
@@ -264,13 +257,11 @@ fn thread_spare() -> Option<Arc<CachedPage>> {
 ///
 /// - No arena (`arena` `None`: no block cache, `wire_frames` off, or a
 ///   copy that is not a cache frame): the thread's newest spare, else a new
-///   boxed frame (two allocations, `PAGE_CHARGE` bytes), as before slice
-///   054.
-/// - Through `arena` (slice 054): a spare of the arena's pool (this
-///   thread's shard), else a free frame of the arena (one allocation, the
-///   handle), else (the arena exhausted, or its slab could not be wired)
-///   the thread's newest spare, else a new boxed frame, counted as a
-///   fallback.
+///   boxed frame (two allocations, `PAGE_CHARGE` bytes).
+/// - Through `arena`: a spare of the arena's pool (this thread's shard), else
+///   a free frame of the arena (one allocation, the handle), else (the arena
+///   exhausted, or its slab could not be wired) the thread's newest spare,
+///   else a new boxed frame, counted as a fallback.
 #[inline]
 pub(crate) fn take_frame(arena: Option<&FrameArena>) -> (Arc<CachedPage>, bool) {
     let Some(a) = arena else {
@@ -300,17 +291,17 @@ pub(crate) fn take_frame(arena: Option<&FrameArena>) -> (Arc<CachedPage>, bool) 
 /// rule: a page any reader or the cache still holds is never reused): a
 /// boxed frame among the thread's spares (at most [`SPARE_PAGES`]); else
 /// drops this reference. An arena frame is dropped, which gives it back to
-/// its arena (slice 054: a thread's spare would keep a closed store's
-/// whole arena alive); [`recycle_into`] keeps it in its arena's pool.
+/// its arena (a thread's spare would keep a closed store's whole arena alive);
+/// [`recycle_into`] keeps it in its arena's pool.
 #[inline]
 pub(crate) fn recycle(page: Arc<CachedPage>) {
     recycle_into(page, None);
 }
 
 /// [`recycle`], keeping a page whose frame is `arena`'s in the arena's pool
-/// of spares (slice 054: this thread's shard, at most [`SPARE_PAGES`]), so
-/// the next miss reads into it with no allocation. The pool goes with the
-/// arena when the store closes.
+/// of spares (this thread's shard, at most [`SPARE_PAGES`]), so the next miss
+/// reads into it with no allocation. The pool goes with the arena when the
+/// store closes.
 #[inline]
 pub(crate) fn recycle_into(page: Arc<CachedPage>, arena: Option<&FrameArena>) {
     // With one strong count and no weak ones (none is ever made), no one
@@ -339,26 +330,26 @@ pub(crate) fn spares() -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// The frame arena (slice 054)
+// The frame arena
 
 /// Frames the arena holds past the cache's own ([`FrameArena::for_cache`]):
 /// [`SPARE_PAGES`] for each of 16 threads, and 64 frames of headroom for
 /// pages readers and iterators hold after the cache let them go: 512 KiB.
 /// The arena holds heap only for the slabs it has opened (one 1 MiB slab
-/// at a time as frames are first handed out, §10 ruling R1), so the
-/// headroom costs heap only once used.
+/// at a time as frames are first handed out), so the headroom costs heap only
+/// once used.
 const ARENA_EXTRA_FRAMES: usize = 16 * SPARE_PAGES + 64;
 
-/// Slice 058: the bytes of a page cache's staging slots
-/// ([`StagingSlots`], 64 × 4 KiB), charged to the metadata share while the
-/// store is open (`Db::open`), as the I/O controller's state is.
+/// The bytes of a page cache's staging slots ([`StagingSlots`], 64 × 4 KiB),
+/// charged to the metadata share while the store is open (`Db::open`), as the
+/// I/O controller's state is.
 pub(crate) const STAGING_CHARGE: u64 = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
 
-/// The block cache's page frames (slice 054): a [`WiredFrames`] arena sized
-/// to the cache, wired slab by slab as it fills (macOS), and a count of the
-/// frames that had to be boxed instead. Held by the store's page cache
-/// ([`crate::cache::Pages`]); only the frames' bytes are in it, so the
-/// cache's charge (`PAGE_CHARGE` per page) is unchanged.
+/// The block cache's page frames: a [`WiredFrames`] arena sized to the cache,
+/// wired slab by slab as it fills (macOS), and a count of the frames that had
+/// to be boxed instead. Held by the store's page cache
+/// ([`crate::cache::Pages`]); only the frames' bytes are in it, so the cache's
+/// charge (`PAGE_CHARGE` per page) is unchanged.
 #[doc(hidden)]
 pub struct FrameArena {
     /// `None`: the arena could not be made (every frame is boxed, counted
@@ -366,14 +357,14 @@ pub struct FrameArena {
     frames: Option<WiredFrames>,
     /// Frames boxed because the arena was exhausted or could not be wired.
     fallbacks: AtomicU64,
-    /// Slice 058: the packed staging slots every reader's single-page miss
-    /// reads through ([`ReadScratch::read_frame`]), wired as the arena is;
-    /// `None` when they could not be allocated (reads go direct).
+    /// The packed staging slots every reader's single-page miss reads through
+    /// ([`ReadScratch::read_frame`]), wired as the arena is; `None` when they
+    /// could not be allocated (reads go direct).
     staging: Option<StagingSlots>,
-    /// Slice 058: single-page reads staged through a slot.
+    /// Single-page reads staged through a slot.
     staged: AtomicU64,
-    /// Slice 058: single-page reads that found every slot held and read
-    /// straight into the frame.
+    /// Single-page reads that found every slot held and read straight into the
+    /// frame.
     staging_full: AtomicU64,
     /// Spare pages whose frames are the arena's ([`recycle_into`]): one
     /// shard per thread slot ([`pool_shard`]), each at most
@@ -426,9 +417,8 @@ impl std::fmt::Debug for FrameArena {
 impl FrameArena {
     /// The arena of a page cache of `capacity` bytes: `capacity /
     /// PAGE_CHARGE` frames (the most pages it holds) plus
-    /// [`ARENA_EXTRA_FRAMES`]. `wire`: wire it (macOS). Allocates no slab
-    /// (§10 ruling R1). Never fails: an arena that cannot be made leaves
-    /// every frame boxed.
+    /// [`ARENA_EXTRA_FRAMES`]. `wire`: wire it (macOS). Allocates no slab.
+    /// Never fails: an arena that cannot be made leaves every frame boxed.
     pub(crate) fn for_cache(capacity: u64, wire: bool) -> FrameArena {
         let cached = usize::try_from(capacity / crate::cache::PAGE_CHARGE).unwrap_or(usize::MAX);
         let n = cached.saturating_add(ARENA_EXTRA_FRAMES);
@@ -498,15 +488,15 @@ impl FrameArena {
         }
     }
 
-    /// Slice 058: the staging slots, if allocated.
+    /// The staging slots, if allocated.
     #[inline]
     pub(crate) fn staging(&self) -> Option<&StagingSlots> {
         self.staging.as_ref()
     }
 
-    /// Slice 058: a free staging slot, claimed and counted as `staged`;
-    /// `None` (counted as `staging_full` when every slot is held) when the
-    /// read must go straight into the frame.
+    /// A free staging slot, claimed and counted as `staged`; `None` (counted
+    /// as `staging_full` when every slot is held) when the read must go
+    /// straight into the frame.
     #[inline]
     fn stage(&self) -> Option<SlotGuard<'_>> {
         let slots = self.staging.as_ref()?;
@@ -522,7 +512,7 @@ impl FrameArena {
         }
     }
 
-    /// Slice 058: `(staged, staging_full)` since the open.
+    /// `(staged, staging_full)` since the open.
     pub(crate) fn staging_stats(&self) -> (u64, u64) {
         (
             self.staged.load(Ordering::Relaxed),
@@ -530,8 +520,7 @@ impl FrameArena {
         )
     }
 
-    /// The arena's slabs: `(slabs opened, frames handed out)` (§10 ruling
-    /// R1).
+    /// The arena's slabs: `(slabs opened, frames handed out)`.
     pub(crate) fn slab_stats(&self) -> (u64, u64) {
         self.frames
             .as_ref()
@@ -553,7 +542,7 @@ fn corrupt(msg: impl Into<String>) -> Error {
 
 /// One point read's view of the thread's read buffer: taken on the first
 /// read (a `get` that reads nothing never touches it), handed back on
-/// drop. A nested user (none today) finds none and allocates its own.
+/// drop. A nested user (there is none) finds none and allocates its own.
 ///
 /// The buffer is aligned to [`PAGE_SIZE`], and every read is whole pages at
 /// page offsets, so the uncached `StdFs` reads straight into it (one OS
@@ -568,8 +557,8 @@ pub(crate) struct ReadScratch {
     /// [`ReadScratch::before_admit`] (the frame admitted with its old
     /// bytes for the page read). Always `None` otherwise.
     stale: Option<Box<PageBuf>>,
-    /// Slice OPT1 (design 06 §I.6 `Db::stats`): the pages read through it
-    /// so far ([`ReadScratch::pages_read`]).
+    /// For `Db::stats`: the pages read through it so far
+    /// ([`ReadScratch::pages_read`]).
     pages: u64,
 }
 
@@ -612,18 +601,18 @@ impl ReadScratch {
     }
 
     /// Reads logical page `page` of `file` straight into a cache frame
-    /// (slice 045, Contents 1): the thread's newest spare, else a new one.
-    /// The frame is 4 KiB-aligned, so the uncached `StdFs` reads into it
-    /// with one OS read and no copy. The frame comes back with no layout;
-    /// the caller verifies it in place, then admits it or, if it fails,
-    /// [`recycle`]s it. A failed read recycles it here. Slice 054: the
-    /// frame comes through `arena`, the cache's (see [`take_frame`]).
+    /// (Contents 1): the thread's newest spare, else a new one. The frame is 4
+    /// KiB-aligned, so the uncached `StdFs` reads into it with one OS read and
+    /// no copy. The frame comes back with no layout; the caller verifies it in
+    /// place, then admits it or, if it fails, [`recycle`]s it. A failed read
+    /// recycles it here. The frame comes through `arena`, the cache's (see
+    /// [`take_frame`]).
     ///
-    /// Slice 058: with the arena's staging slots, the page is read into a
-    /// claimed slot (packed with the other readers' in the same VM pages)
-    /// and copied into the frame; the slot is freed before this returns,
-    /// whether the read failed or not. With every slot held, or no slots,
-    /// the read goes straight into the frame.
+    /// With the arena's staging slots, the page is read into a claimed slot
+    /// (packed with the other readers' in the same VM pages) and copied into
+    /// the frame; the slot is freed before this returns, whether the read
+    /// failed or not. With every slot held, or no slots, the read goes
+    /// straight into the frame.
     pub(crate) fn read_frame(
         &mut self,
         file: &dyn ReadableFile,
@@ -660,9 +649,8 @@ impl ReadScratch {
         }
     }
 
-    /// Slice OPT1: the pages this scratch read so far (each
-    /// [`ReadScratch::read`] and [`ReadScratch::read_frame`] that did not
-    /// fail).
+    /// The pages this scratch read so far (each [`ReadScratch::read`] and
+    /// [`ReadScratch::read_frame`] that did not fail).
     #[inline]
     pub(crate) fn pages_read(&self) -> u64 {
         self.pages
@@ -696,10 +684,10 @@ impl Drop for ReadScratch {
 const LINE: usize = 64;
 
 /// Most bytes of a value P3 prefetches; a longer value is copied front to
-/// back, which the hardware prefetcher follows (slice 024's figure).
+/// back, which the hardware prefetcher follows.
 pub(crate) const VALUE_PREFETCH_BYTES: usize = crate::table::VALUE_PREFETCH_BYTES;
 
-/// `burst_cap` by default: 2,048 bytes (design 04 §3.1; slice 044, ruling 8).
+/// `burst_cap` by default: 2,048 bytes.
 pub const DEFAULT_BURST_CAP: usize = 2_048;
 
 /// `GLUON_BURST_CAP`, read once per process: P2's cap in bytes, at most a
@@ -717,13 +705,13 @@ pub(crate) fn burst_cap() -> usize {
     *BURST_CAP
 }
 
-/// Whether the read path prefetches (`GLUON_PREFETCH`, slice 024).
+/// Whether the read path prefetches (`GLUON_PREFETCH`).
 #[inline]
 pub(crate) fn prefetch_on() -> bool {
     crate::table::prefetch_on()
 }
 
-/// A prefetch point of design 04 §3.1.
+/// A prefetch point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Point {
     /// Each candidate table's filter block, before the first probe.
@@ -839,9 +827,9 @@ mod tests {
         }
     }
 
-    /// Slice 045: a page another holder shares is never kept as a spare; a
-    /// unique one is, up to `SPARE_PAGES`; `take_frame` hands back the
-    /// newest spare, then new frames.
+    /// A page another holder shares is never kept as a spare; a unique one is,
+    /// up to `SPARE_PAGES`; `take_frame` hands back the newest spare, then new
+    /// frames.
     #[test]
     fn spares_keep_only_unique_pages_up_to_spare_pages() {
         std::thread::spawn(|| {
@@ -876,12 +864,12 @@ mod tests {
         .unwrap();
     }
 
-    /// Slice 054: an arena frame is never one of a thread's spares (it
-    /// would keep a closed store's whole arena alive): `recycle` gives it
-    /// back to its arena, `recycle_into` keeps it in that arena's pool,
-    /// which `take_frame` reuses first and which goes with the arena. A
-    /// frame of another arena is not pooled. The arena hands out its own
-    /// frames, then boxed ones counted as fallbacks once exhausted.
+    /// An arena frame is never one of a thread's spares (it would keep a
+    /// closed store's whole arena alive): `recycle` gives it back to its
+    /// arena, `recycle_into` keeps it in that arena's pool, which `take_frame`
+    /// reuses first and which goes with the arena. A frame of another arena is
+    /// not pooled. The arena hands out its own frames, then boxed ones counted
+    /// as fallbacks once exhausted.
     #[test]
     fn arena_frames_go_back_to_their_arena_never_to_thread_spares() {
         std::thread::spawn(|| {

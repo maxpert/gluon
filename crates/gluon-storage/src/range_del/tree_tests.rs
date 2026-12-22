@@ -1,6 +1,5 @@
-//! Tests for the §5 bench rulings B1 and B3 (the heads tree past
-//! the common prefix, and `MemFrags`'s spliced top level): the internals
-//! the public API does not show.
+//! Tests of the heads tree past the common prefix and of `MemFrags`'s spliced
+//! top level: the internals the public API does not show.
 //!
 //! - `rdel_diff_rank_tree_every_level`: `rank_tree` over the heads tree
 //!   at every SIMD level against a brute-force count, at sizes around
@@ -10,12 +9,11 @@
 //!   bytes past `cp` over more than one tree node, so the search takes
 //!   the fence (`FragList`) or the binary search (`MemFrags`'s top):
 //!   `count_start_le` and `cover` against brute force at every level.
-//! - `rdel_diff_memfrags_leaf_ties_unfenced` (§5 bench round 3, ruling
-//!   D1): a `MemFrags` leaf of 17 to 32 fragments has no fence, so a run
-//!   of starts tied on 8 bytes past the leaf's `cp` across its two heads
-//!   tree nodes is settled by the binary search over full keys;
-//!   `MemFrags::cover_with` at every level against a brute-force oracle
-//!   over the tombstones, at every snapshot.
+//! - `rdel_diff_memfrags_leaf_ties_unfenced`: a `MemFrags` leaf of 17 to 32
+//!   fragments has no fence, so a run of starts tied on 8 bytes past the
+//!   leaf's `cp` across its two heads tree nodes is settled by the binary
+//!   search over full keys; `MemFrags::cover_with` at every level against a
+//!   brute-force oracle over the tombstones, at every snapshot.
 //! - `top_heads_match_a_rebuild`: after every insert, `MemFrags`'s top
 //!   `cp` and heads column (spliced from the previous value's while `cp`
 //!   stays) equal a rebuild from the leaves, through inserts that keep,
@@ -215,7 +213,7 @@ fn tied_runs_across_nodes() {
     }
 }
 
-/// A tombstone `[start, end) @ seq` of the D1 leaf test.
+/// A tombstone `[start, end) @ seq` of the leaf test.
 type LeafTomb = (Vec<u8>, Option<Vec<u8>>, Seq);
 
 /// The brute-force oracle: the sequences of the tombstones with `start <=
@@ -331,19 +329,18 @@ fn tied_leaf_probes(
     v
 }
 
-/// §5 bench round 3, ruling D1: a `MemFrags` leaf of 17 to 32 fragments
-/// carries no fence, so a run of starts that share 8 bytes past the
-/// leaf's `cp` across its two heads-tree nodes (fragments 15 and 16 both
-/// in the run) falls back to the binary search over full keys.
-/// `MemFrags::cover_with` at every SIMD level equals the brute-force
-/// oracle over the tombstones at every snapshot, for every leaf size from
-/// 17 to 32, runs starting at fragment 0, 1, 7 or 15 and ending at the
-/// leaf's end or one or two fragments before it, tied bytes `80 × 8` and
+/// A `MemFrags` leaf of 17 to 32 fragments carries no fence, so a run of
+/// starts that share 8 bytes past the leaf's `cp` across its two heads-tree
+/// nodes (fragments 15 and 16 both in the run) falls back to the binary search
+/// over full keys. `MemFrags::cover_with` at every SIMD level equals the
+/// brute-force oracle over the tombstones at every snapshot, for every leaf
+/// size from 17 to 32, runs starting at fragment 0, 1, 7 or 15 and ending at
+/// the leaf's end or one or two fragments before it, tied bytes `80 × 8` and
 /// `FF × 8`, prefixes of 0, 7 and 11 bytes, ends touching the next start,
-/// single-key, or long, the last one unbounded or not, and lists of 1 to
-/// 4 sequences (overlays on runs of touching fragments, which add no
-/// boundary). The leaves without a fence are asserted last, so a fenced
-/// leaf fails only that assertion.
+/// single-key, or long, the last one unbounded or not, and lists of 1 to 4
+/// sequences (overlays on runs of touching fragments, which add no boundary).
+/// The leaves without a fence are asserted last, so a fenced leaf fails only
+/// that assertion.
 #[test]
 fn rdel_diff_memfrags_leaf_ties_unfenced() {
     let mut fenced: Vec<String> = Vec::new();
@@ -478,7 +475,7 @@ fn rdel_diff_memfrags_leaf_ties_unfenced() {
     assert!(cases > 500, "{cases} cases");
     assert!(
         fenced.is_empty(),
-        "§5 bench round 3, ruling D1: {} of {cases} MemFrags leaves of 17 to 32 fragments \
+        "{} of {cases} MemFrags leaves of 17 to 32 fragments \
          carry a fence (leaves carry none); the first: {}",
         fenced.len(),
         fenced[0]

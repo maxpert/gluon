@@ -9,24 +9,23 @@ publish = false
 
 [dependencies]
 gluon-storage = { path = "../gluon-storage" }
-# `raise_nofile_limit` at startup (slice 029).
+# `raise_nofile_limit` at startup.
 gluon-sys = { path = "../gluon-sys" }
-# getrusage, and proc_pid_rusage on macOS (slice 007 requirement 3).
+# getrusage, and proc_pid_rusage on macOS.
 libc = "0.2"
 rustc-demangle = "0.1"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a record's f64 fields must parse back bit-exactly.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-# The RocksDB reference engine (slice 008), pinned so the baseline can name
+# The RocksDB reference engine, pinned so the baseline can name
 # the exact RocksDB it measured (0.25.0 bundles RocksDB 11.8.1). No
-# compression libraries: the comparison runs without compression, as
-# Gluon has none.
+# compression libraries: the RocksDB side runs without compression.
 rocksdb = { version = "=0.25.0", optional = true, default-features = false, features = ["bindgen-runtime"] }
 
 [lints]
 workspace = true
 
 [features]
-# The RocksDB reference engine (slice 008). Off by default: building
+# The RocksDB reference engine. Off by default: building
 # librocksdb-sys takes minutes.
 rocksdb = ["dep:rocksdb"]

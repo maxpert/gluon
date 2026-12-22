@@ -261,8 +261,9 @@ pub static TABLES: LazyLock<Vec<Built>> = LazyLock::new(|| {
         .collect()
 });
 
-/// `f` as the sealed footer page at `page_no`, by the offsets of design 03 §1.5, 04 §1.6 and
-/// 06 §3.3: a second encoder, so an accepted page can be compared with what was parsed from it.
+/// `f` as the sealed footer page at `page_no`, by the offsets of FORMAT.md
+/// §5.2: a second encoder, so an accepted page can be compared with what was
+/// parsed from it.
 pub fn footer_page(f: &Footer, page_no: u32) -> PageBuf {
     let mut b = [0u8; PAGE_SIZE];
     let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);

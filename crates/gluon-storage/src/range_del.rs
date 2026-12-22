@@ -1,29 +1,27 @@
-//! Range tombstones: fragment lists, the memtable list and the fragmenter
-//! (slice 049b, design 05 §3).
+//! Range tombstones: fragment lists, the memtable list and the fragmenter.
 //!
-//! Nothing here is persisted: this is the in-memory library that 049a
-//! decodes a table's section into and that 049d's memtable holds.
+//! Nothing here is persisted: this is the in-memory library that a table's
+//! section is decoded into and that a memtable holds.
 //!
-//! - [`FragList`] (§3.1): one immutable, sorted, non-overlapping list of
-//!   fragments in flat columns, with `cover(k, S)`, the newest covering
-//!   sequence at or below a snapshot.
+//! - [`FragList`]: one immutable, sorted, non-overlapping list of fragments in
+//!   flat columns, with `cover(k, S)`, the newest covering sequence at or
+//!   below a snapshot.
 //! - [`FragListBuilder`]: builds a `FragList` from fragments in key order,
 //!   its three blocks sized up front; it checks the structural rules and
 //!   returns a [`FragError`], never panics.
-//! - The fragmenter (§3.3, [`insert`], [`merge`], [`prune`], [`clip`],
-//!   [`canonical`]): pure functions from lists to a new list. A merge can
-//!   be far larger than its inputs (review 1, M1): [`merged_totals`]
-//!   counts it without allocating, and `merge` takes a byte limit.
-//! - [`MemFrags`] (§3.2): the memtable's list as leaves of 1 to 32
-//!   fragments behind `Arc`s, with a heads tree over the leaves' first
-//!   starts; an insert shares every leaf it does not meet.
+//! - The fragmenter ([`insert`], [`merge`], [`prune`], [`clip`],
+//!   [`canonical`]): pure functions from lists to a new list. A merge can be
+//!   far larger than its inputs: [`merged_totals`] counts it without
+//!   allocating, and `merge` takes a byte limit.
+//! - [`MemFrags`]: the memtable's list as leaves of 1 to 32 fragments behind
+//!   `Arc`s, with a heads tree over the leaves' first starts; an insert shares
+//!   every leaf it does not meet.
 //!
-//! # Layout (§3.1)
+//! # Layout
 //!
-//! The columns of §3.1 live in three blocks, one per element type (§5
-//! bench ruling C3: three allocations per list, not seven; one block for
-//! all three types would need a byte view of a `u64` block, which is
-//! `unsafe`):
+//! The columns live in three blocks, one per element type (three allocations
+//! per list, not seven; one block for all three types would need a byte view
+//! of a `u64` block, which is `unsafe`):
 //!
 //! - `heads: Vec<u64>`: the heads tree (`head_lanes(n)` lanes), then
 //!   `newest` (`n`), then, above 32 fragments, the end heads (`n`: the
@@ -39,32 +37,29 @@
 //! Fragment `i`'s start is `keys[start_off[i]..end_off[i]]` and its end is
 //! `keys[end_off[i]..start_off[i + 1]]`, empty for the unbounded last
 //! fragment (a bounded end is never empty: it is above the start). So
-//! there are `n + 1` start offsets and `n` end offsets (the spec's
-//! `n + 1`th end offset would repeat `start_off[n]`). Its list is
-//! `seqs[seq_off[i]..seq_off[i + 1]]`, strictly descending, and
-//! `newest[i]` is its first element. Every block is appended to in key
-//! order, except the front of `heads` (the tree, `newest` and the end
-//! heads), which the
-//! builder reserves and `finish` writes.
+//! there are `n + 1` start offsets and `n` end offsets (an `n + 1`th end
+//! offset would repeat `start_off[n]`). Its list is
+//! `seqs[seq_off[i]..seq_off[i + 1]]`, strictly descending, and `newest[i]` is
+//! its first element. Every block is appended to in key order, except the
+//! front of `heads` (the tree, `newest` and the end heads), which the builder
+//! reserves and `finish` writes.
 //!
-//! **Heads past the common prefix (§5 bench ruling B1).** A list keeps
-//! `cp`, the common prefix length of its starts (that of the first and
-//! the last, as they are sorted); the prefix itself is the first `cp`
-//! bytes of the first start, so it costs no column. `heads[i]` is the
-//! first 8 bytes of `start(i)[cp..]`, big-endian, zero-padded: keys like
-//! the bench's `k000…` share their first 8 bytes, and heads taken from
-//! byte 0 would all tie. The `heads` column is a static 16-ary tree
-//! (`build_levels`): the `n` heads, then for each level above, the last
-//! head of every 16 below, up to a root of at most 16, padded to 16 lanes
-//! (a list of 1 to 16 fragments is just its 16 padded lanes). The upper
-//! levels add about `n / 15` lanes; all of it is part of the block (and
-//! of [`FragList::column_bytes`]). An empty list allocates nothing.
-//! Offsets are `u32`, so a list holds less
-//! than 4 GiB of key bytes and fewer than 2^32 sequences. Every builder
-//! of a list checks this ([`Totals::fits`]) before it writes an offset:
-//! `push`, `insert` and `MemFrags::insert` refuse, `MemFrags::to_list`
-//! and `merge` return [`FragError::TooLarge`]. `prune`, `clip` and
-//! `canonical` are bounded by their input.
+//! **Heads past the common prefix.** A list keeps `cp`, the common prefix
+//! length of its starts (that of the first and the last, as they are sorted);
+//! the prefix itself is the first `cp` bytes of the first start, so it costs
+//! no column. `heads[i]` is the first 8 bytes of `start(i)[cp..]`, big-endian,
+//! zero-padded: keys like the bench's `k000…` share their first 8 bytes, and
+//! heads taken from byte 0 would all tie. The `heads` column is a static
+//! 16-ary tree (`build_levels`): the `n` heads, then for each level above, the
+//! last head of every 16 below, up to a root of at most 16, padded to 16 lanes
+//! (a list of 1 to 16 fragments is just its 16 padded lanes). The upper levels
+//! add about `n / 15` lanes; all of it is part of the block (and of
+//! [`FragList::column_bytes`]). An empty list allocates nothing. Offsets are
+//! `u32`, so a list holds less than 4 GiB of key bytes and fewer than 2^32
+//! sequences. Every builder of a list checks this ([`Totals::fits`]) before it
+//! writes an offset: `push`, `insert` and `MemFrags::insert` refuse,
+//! `MemFrags::to_list` and `merge` return [`FragError::TooLarge`]. `prune`,
+//! `clip` and `canonical` are bounded by their input.
 //!
 //! # Memory (rule 8)
 //!
@@ -77,29 +72,27 @@
 //!
 //! # SIMD (rule 8)
 //!
-//! `cover`'s fragment search (B1) is one compare of the key with the
-//! starts' prefix (below it: before every start; above it: at or after
-//! the last), then one `rank16_u64` per level of the heads tree (17 to 32
-//! heads, every `MemFrags` leaf above 16: two independent ranks of the
-//! two halves, not a root and a child), and full compares only among
-//! starts whose head ties the key's. A tie that runs across tree nodes
-//! (starts that share 8 bytes past `cp` over more than one node) goes to
-//! the fence (`FenceIndex::search_seek`, over the starts past `cp`, built
-//! above 16 fragments), whose second head column settles long runs. A
-//! `MemFrags` leaf (at most 32 fragments) has no fence (§5 bench round 3,
-//! ruling D1): its two nodes are ranked exactly, so a tie across them is a
-//! binary search over the tied starts' full keys, and building a fence on
-//! every insert cost more (about 245 ns of a 1 µs insert) than it saved.
-//! Step 3 compares the key's head past `cp` (taken once, in step 2) with
-//! the end's, and its bytes past 8 only on a head tie. Its list scan is
-//! `first_le_u64` for lists longer than 4. Key compares are loop-free word
-//! compares up to 32 bytes and the `mismatch` kernel above (C4: a byte
-//! loop over 3 to 7 byte tails was most of `cover`'s own time).
-//! `MemFrags` searches its leaves the same way (`mem.rs`). The scalar
-//! kernels are the oracles (`tests.rs`, `rdel_diff_*`; the scalar `cover`
-//! oracle there is a full-key binary search). The fragmenter runs once
-//! per range delete, flush or compaction and is scalar by reason (§8), but
-//! it copies runs of untouched fragments block by block.
+//! `cover`'s fragment search is one compare of the key with the starts' prefix
+//! (below it: before every start; above it: at or after the last), then one
+//! `rank16_u64` per level of the heads tree (17 to 32 heads, every `MemFrags`
+//! leaf above 16: two independent ranks of the two halves, not a root and a
+//! child), and full compares only among starts whose head ties the key's. A
+//! tie that runs across tree nodes (starts that share 8 bytes past `cp` over
+//! more than one node) goes to the fence (`FenceIndex::search_seek`, over the
+//! starts past `cp`, built above 16 fragments), whose second head column
+//! settles long runs. A `MemFrags` leaf (at most 32 fragments) has no fence:
+//! its two nodes are ranked exactly, so a tie across them is a binary search
+//! over the tied starts' full keys, and building a fence on every insert cost
+//! more (about 245 ns of a 1 µs insert) than it saved. Step 3 compares the
+//! key's head past `cp` (taken once, in step 2) with the end's, and its bytes
+//! past 8 only on a head tie. Its list scan is `first_le_u64` for lists longer
+//! than 4. Key compares are loop-free word compares up to 32 bytes and the
+//! `mismatch` kernel above (a byte loop over 3 to 7 byte tails was most of
+//! `cover`'s own time). `MemFrags` searches its leaves the same way
+//! (`mem.rs`). The scalar kernels are the oracles (`tests.rs`, `rdel_diff_*`;
+//! the scalar `cover` oracle there is a full-key binary search). The
+//! fragmenter runs once per range delete, flush or compaction and is scalar by
+//! reason, but it copies runs of untouched fragments block by block.
 
 use std::cmp::Ordering;
 
@@ -122,11 +115,11 @@ pub(crate) use span::{MemHeld, SpanCursor};
 
 pub use crate::key::Seq;
 
-/// Fragments per `MemFrags` leaf, at most (design 05 §8, in-memory constant).
+/// Fragments per `MemFrags` leaf, at most (in-memory constant).
 pub const LEAF_FRAGMENTS: usize = 32;
 /// A flat `FragList` has a fence when `len() > FENCE_ABOVE` (it settles
 /// head ties that span nodes of the heads tree; see the module docs). A
-/// `MemFrags` leaf has none (§5 bench round 3, ruling D1).
+/// `MemFrags` leaf has none.
 pub const FENCE_ABOVE: usize = 16;
 /// `cover` uses `first_le_u64` for lists longer than `FIRST_LE_ABOVE`.
 pub const FIRST_LE_ABOVE: usize = 4;
@@ -137,8 +130,7 @@ const RANK_LANES: usize = 16;
 /// A list keeps end heads (see the module docs) when it has more
 /// fragments than this: `cover` on a flat list gains about 4 ns at 4,096
 /// fragments, but a `MemFrags` leaf (at most 32) would pay more to build
-/// them on every insert (35 to 45 ns) than its `cover` gains (§5 bench
-/// round 3, measured).
+/// them on every insert (35 to 45 ns) than its `cover` gains (measured).
 const ENDS_ABOVE: usize = LEAF_FRAGMENTS;
 
 /// End-head lanes of a list of `n` fragments.
@@ -155,8 +147,8 @@ fn offset_max() -> usize {
     u32::MAX as usize
 }
 
-// Test hook (review 1): unit tests lower the bound on their own thread to
-// reach the `TooLarge` guards without allocating gigabytes.
+// Test hook: unit tests lower the bound on their own thread to reach the
+// `TooLarge` guards without allocating gigabytes.
 #[cfg(test)]
 thread_local! {
     static OFFSET_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(u32::MAX as usize) };
@@ -170,11 +162,11 @@ fn offset_max() -> usize {
 /// The first 8 bytes of `k`, big-endian, zero-padded. Keys with a smaller
 /// head are smaller keys; keys with equal heads need a full compare.
 ///
-/// No loop (§5 bench ruling C4): a byte loop here was most of `cover`'s
-/// own time, as LLVM turned it into a vector loop with a scalar tail for
-/// the 3 to 7 byte tails `cover` meets past the common prefix. Below 8
-/// bytes it reads two overlapping 4-byte words, or three single bytes;
-/// an overlapping byte lands on the same bits from both reads.
+/// No loop: a byte loop here was most of `cover`'s own time, as LLVM turned it
+/// into a vector loop with a scalar tail for the 3 to 7 byte tails `cover`
+/// meets past the common prefix. Below 8 bytes it reads two overlapping 4-byte
+/// words, or three single bytes; an overlapping byte lands on the same bits
+/// from both reads.
 #[inline]
 fn head_of(k: &[u8]) -> u64 {
     if let Some(c) = k.first_chunk::<8>() {
@@ -266,10 +258,9 @@ fn common_prefix(k: &Kernels, a: &[u8], b: &[u8]) -> usize {
     k.mismatch(a, b).min(a.len()).min(b.len())
 }
 
-/// Where `key` falls against `prefix`, the bytes every start shares (§5
-/// bench ruling B1): `Less`, below every key that starts with it (it
-/// diverges below, or is a proper prefix of it); `Greater`, above every
-/// such key; `Equal`, it starts with it.
+/// Where `key` falls against `prefix`, the bytes every start shares: `Less`,
+/// below every key that starts with it (it diverges below, or is a proper
+/// prefix of it); `Greater`, above every such key; `Equal`, it starts with it.
 #[inline]
 fn prefix_side(k: &Kernels, key: &[u8], prefix: &[u8]) -> Ordering {
     let m = key.len().min(prefix.len());
@@ -359,10 +350,9 @@ fn level_count(n: usize, l: usize) -> usize {
 /// `rank16_u64` per level. `None` when the column does not have the
 /// tree's shape (never, for a column `build_levels` made).
 ///
-/// The level offsets are worked out in registers (C4: the arrays they
-/// were kept in were zeroed on every call): the root's offset is the sum
-/// of the levels below it, and each step down subtracts the next level's
-/// count, `ceil(n / 16^l)`.
+/// The level offsets are worked out in registers (arrays would be zeroed on
+/// every call): the root's offset is the sum of the levels below it, and each
+/// step down subtracts the next level's count, `ceil(n / 16^l)`.
 #[inline]
 fn rank_tree(k: &Kernels, heads: &[u64], n: usize, h: u64) -> Option<(usize, usize, bool)> {
     if n == 0 {
@@ -462,9 +452,9 @@ struct CountLe<'k> {
 }
 
 /// How many of the `n` sorted starts, all sharing `prefix`, are `<= key`,
-/// through the heads tree over their bytes past it (§5 bench ruling B1):
-/// one compare with the prefix, one `rank16_u64` per tree level, and full
-/// compares only among starts whose head ties the key's.
+/// through the heads tree over their bytes past it: one compare with the
+/// prefix, one `rank16_u64` per tree level, and full compares only among
+/// starts whose head ties the key's.
 #[inline]
 fn count_le_heads<'k, S: StartAt + ?Sized>(
     k: &Kernels,
@@ -508,15 +498,15 @@ fn count_le_heads<'k, S: StartAt + ?Sized>(
     }
 }
 
-/// Immutable; Send + Sync. A table's decoded section, or one memtable leaf
-/// (design 05 §3.1). See the module docs for the layout.
+/// Immutable; Send + Sync. A table's decoded section, or one memtable leaf.
+/// See the module docs for the layout.
 ///
 /// Equality is logical: the same fragments with the same lists.
 #[derive(Debug)]
 pub struct FragList {
-    /// The `u64` block (§5 bench ruling C3): the heads tree
-    /// (`head_lanes(n)` lanes, from 0), then `newest` (`n`, from `nw`),
-    /// then the end heads (`end_lanes(n)`, from `nw + n`), then `seqs`.
+    /// The `u64` block: the heads tree (`head_lanes(n)` lanes, from 0), then
+    /// `newest` (`n`, from `nw`), then the end heads (`end_lanes(n)`, from
+    /// `nw + n`), then `seqs`.
     heads: Vec<u64>,
     /// The `u32` block: per fragment `i`, `start_off[i]`, `seq_off[i]`,
     /// `end_off[i]`; then `start_off[n]`, `seq_off[n]`. Empty when empty.
@@ -530,10 +520,10 @@ pub struct FragList {
     max_seq: Seq,
     /// `cp`, the common prefix length of the starts (of the first and the
     /// last, as they are sorted); 0 when empty. `heads` and the fence are
-    /// over the starts past it (§5 bench ruling B1).
+    /// over the starts past it.
     cp: usize,
     /// Over the starts past `cp`, exactly when `len() > FENCE_ABOVE`, except
-    /// in a `MemFrags` leaf, which has none (§5 bench round 3, ruling D1).
+    /// in a `MemFrags` leaf, which has none.
     fence: Option<FenceIndex>,
 }
 
@@ -684,14 +674,14 @@ impl FragList {
         self.keys.len() as u64
     }
 
-    /// The newest covering sequence <= `snapshot`, or 0 (§3.1). Allocates
-    /// nothing. Uses the process-wide kernels.
+    /// The newest covering sequence <= `snapshot`, or 0. Allocates nothing.
+    /// Uses the process-wide kernels.
     #[inline]
     pub fn cover(&self, key: &[u8], snapshot: Seq) -> Seq {
         self.cover_with(gluon_simd::kernels(), key, snapshot)
     }
 
-    /// [`FragList::cover`] with the kernels of `k`: §3.1's five steps.
+    /// [`FragList::cover`] with the kernels of `k`, in five steps.
     pub fn cover_with(&self, k: &Kernels, key: &[u8], snapshot: Seq) -> Seq {
         // Step 1 (the empty list, and a snapshot below every sequence).
         if self.is_empty() || snapshot < self.min_seq {
@@ -706,8 +696,8 @@ impl FragList {
         // the last fragment the key lies between two starts, so it shares
         // their prefix, as does the end between them (which is bounded):
         // compare the head step 2 took of the key past the prefix with the
-        // end's, kept in the `u64` block (C4: no offsets and no key bytes
-        // unless the heads tie).
+        // end's, kept in the `u64` block (no offsets and no key bytes unless
+        // the heads tie).
         let o = match found.1 {
             Some((rest, h)) if i + 1 < self.len() => match self.end_heads().get(i) {
                 Some(&eh) if eh != h => Some(h.cmp(&eh)),
@@ -745,7 +735,7 @@ impl FragList {
         }
     }
 
-    /// The prefix every start shares: `cp` bytes (§5 bench ruling B1).
+    /// The prefix every start shares: `cp` bytes.
     #[inline]
     fn prefix(&self) -> &[u8] {
         match self.len() {
@@ -754,12 +744,12 @@ impl FragList {
         }
     }
 
-    /// How many fragments start at or below `key` (§3.1 step 2, §5 bench
-    /// ruling B1): one compare with the starts' common prefix, then the
-    /// heads tree over the bytes past it (`rank16_u64` per level), and
-    /// full compares only on a head tie. A tie that runs past one node of
-    /// the tree (starts sharing 8 bytes past the prefix, across more than
-    /// a node) goes to the fence, whose second head column settles it.
+    /// How many fragments start at or below `key`: one compare with the
+    /// starts' common prefix, then the heads tree over the bytes past it
+    /// (`rank16_u64` per level), and full compares only on a head tie. A tie
+    /// that runs past one node of the tree (starts sharing 8 bytes past the
+    /// prefix, across more than a node) goes to the fence, whose second head
+    /// column settles it.
     #[inline]
     fn count_start_le(&self, k: &Kernels, key: &[u8]) -> usize {
         self.count_start_le_at(k, key).0
@@ -840,7 +830,7 @@ impl FragList {
         }
     }
 
-    /// No two touching fragments with equal lists (§2.2, "canonical form").
+    /// No two touching fragments with equal lists ("canonical form").
     pub fn is_canonical(&self) -> bool {
         (1..self.len()).all(|i| !self.joins(i - 1))
     }
@@ -865,8 +855,8 @@ impl FragList {
     }
 
     /// Exact heap bytes of the columns of a list of these totals, without the
-    /// fence: the charge 049a takes before it decodes a section. Saturates
-    /// rather than overflow on hostile totals.
+    /// fence: the charge taken before decoding a section. Saturates rather
+    /// than overflow on hostile totals.
     pub fn column_bytes(fragments: u64, seqs: u64, key_bytes: u64) -> u64 {
         if fragments == 0 {
             // Nothing is allocated for an empty list (only `seqs` and `keys`
@@ -889,8 +879,7 @@ impl FragList {
     }
 
     /// This list as a flat list: with its fence above 16 fragments, built
-    /// here when it has none (a copy of a `MemFrags` leaf, §5 bench round
-    /// 3, ruling D1).
+    /// here when it has none (a copy of a `MemFrags` leaf).
     pub(super) fn into_flat(mut self) -> FragList {
         if self.n > FENCE_ABOVE && self.fence.is_none() {
             self.fence = Some(FenceIndex::build(&Suffixes(&self)));
@@ -898,14 +887,14 @@ impl FragList {
         self
     }
 
-    /// Test hook: the `heads` column (§3.1), level 0 of the heads tree
-    /// (without its padding and upper levels).
+    /// Test hook: the `heads` column, level 0 of the heads tree (without its
+    /// padding and upper levels).
     #[cfg(test)]
     pub(crate) fn test_heads(&self) -> &[u64] {
         &self.heads[..self.len()]
     }
 
-    /// Test hook: the `newest` column (§3.1).
+    /// Test hook: the `newest` column.
     #[cfg(test)]
     pub(crate) fn test_newest(&self) -> &[Seq] {
         self.newest_col()
@@ -922,7 +911,7 @@ impl FragList {
 impl Clone for FragList {
     /// Exact-size copies of the blocks, and the fence rebuilt (it holds no
     /// key, only heads and prefixes derived from the starts) when there is
-    /// one: a `MemFrags` leaf's clone stays without (D1).
+    /// one: a `MemFrags` leaf's clone stays without.
     fn clone(&self) -> FragList {
         let mut l = FragList {
             heads: self.heads.clone(),
@@ -976,10 +965,9 @@ pub struct FragListBuilder {
 
 impl FragListBuilder {
     /// A builder with room for exactly these totals: at most three
-    /// allocations (§5 bench ruling C3: one block per element type, `u64`,
-    /// `u32` and bytes), of [`FragList::column_bytes`] bytes in all.
-    /// Pushing within them allocates nothing; `finish` allocates only the
-    /// fence.
+    /// allocations (one block per element type, `u64`, `u32` and bytes), of
+    /// [`FragList::column_bytes`] bytes in all. Pushing within them allocates
+    /// nothing; `finish` allocates only the fence.
     pub fn with_capacity(fragments: usize, seqs: usize, key_bytes: usize) -> Self {
         let (front, offsets) = if fragments == 0 {
             (0, 0)
@@ -1155,8 +1143,8 @@ impl FragListBuilder {
     /// The list. Takes `cp`, the starts' common prefix length, and writes
     /// the reserved front of the `u64` block (within the capacity
     /// `with_capacity` reserved): the heads past `cp` and the levels of
-    /// the heads tree (B1), then `newest`. Builds the fence over the
-    /// starts past `cp` above 16 fragments.
+    /// the heads tree, then `newest`. Builds the fence over the starts past
+    /// `cp` above 16 fragments.
     pub fn finish(self) -> FragList {
         let mut l = self.finish_columns();
         if l.n > FENCE_ABOVE {
@@ -1165,12 +1153,11 @@ impl FragListBuilder {
         l
     }
 
-    /// [`FragListBuilder::finish`] for a `MemFrags` leaf (§5 bench round
-    /// 3, ruling D1): no fence at any size. A leaf holds at most
-    /// [`LEAF_FRAGMENTS`] fragments, which [`rank_heads`] ranks as two
-    /// nodes of 16 exactly (never `open`), so a head tie across them is a
-    /// binary search over the tied starts, and the fence would never be
-    /// read. Its `memory_bytes()` is its `column_bytes`.
+    /// [`FragListBuilder::finish`] for a `MemFrags` leaf: no fence at any
+    /// size. A leaf holds at most [`LEAF_FRAGMENTS`] fragments, which
+    /// [`rank_heads`] ranks as two nodes of 16 exactly (never `open`), so a
+    /// head tie across them is a binary search over the tied starts, and the
+    /// fence would never be read. Its `memory_bytes()` is its `column_bytes`.
     pub(super) fn finish_leaf(self) -> FragList {
         debug_assert!(self.n <= LEAF_FRAGMENTS);
         self.finish_columns()
@@ -1316,6 +1303,5 @@ mod tree_tests;
 #[cfg(test)]
 mod prim_tests;
 
-// Slice 049d §4.6, decision 4 (the red tests).
 #[cfg(test)]
 mod e2e_tests;

@@ -1,15 +1,14 @@
-//! Slice 035 (G2), acceptance 3: a cross-level differential per kernel.
-//! Each `GB2` kernel of `gluon_simd::page` (K1, K4, K10, K11, K12, K13,
-//! K15) runs at every level this CPU supports (`SimdLevel::available()`,
-//! iterated inside each test) and must equal both its scalar reference and
-//! an independent oracle written in `g2_util` from the kernel's documented
-//! semantics.
+//! A cross-level differential per kernel. Each `GB2` kernel of
+//! `gluon_simd::page` (K1, K4, K10, K11, K12, K13, K15) runs at every level
+//! this CPU supports (`SimdLevel::available()`, iterated inside each test) and
+//! must equal both its scalar reference and an independent oracle written in
+//! `g2_util` from the kernel's documented semantics.
 //!
-//! K1 is also checked against `xxhash-rust`, its normative oracle (design 03
-//! §9.3), in `gluon-storage/tests/g2_bytes.rs`: this crate has no
-//! `xxhash-rust` dependency. K2 and K3 are stages in `gluon-storage` over
-//! the existing `rank16_i32`, `match16_u8` and `mismatch` kernels (whose
-//! differential is `tests/differential.rs`); their page-level tests are
+//! K1 is also checked against `xxhash-rust`, its normative oracle, in
+//! `gluon-storage/tests/g2_bytes.rs`: this crate has no `xxhash-rust`
+//! dependency. K2 and K3 are stages in `gluon-storage` over the existing
+//! `rank16_i32`, `match16_u8` and `mismatch` kernels (whose differential is
+//! `tests/differential.rs`); their page-level tests are
 //! `gluon-storage/tests/g2_search.rs`.
 //!
 //! Seeds: `GLUON_G2_SEEDS` (default per test, 2 to 4) or `GLUON_G2_SEED`.
@@ -298,10 +297,10 @@ fn k15_matches_oracle() {
 
 #[test]
 fn k15_named_cases() {
-    // §3.4's formula by hand. rend = [5000, 5000, 8192, 8193, 12288]:
-    // entry 0 holds pages 0-1, entry 1 is empty, entry 2 ends exactly on a
-    // boundary (page 1 only), entry 3 is one byte in page 2, entry 4 pages
-    // 2 to 2 (8193..12288 ends at the boundary of page 3).
+    // The page formula by hand. rend = [5000, 5000, 8192, 8193, 12288]: entry
+    // 0 holds pages 0-1, entry 1 is empty, entry 2 ends exactly on a boundary
+    // (page 1 only), entry 3 is one byte in page 2, entry 4 pages 2 to 2
+    // (8193..12288 ends at the boundary of page 3).
     let rend = rend_bytes(&[5000, 5000, 8192, 8193, 12_288]);
     let cases: [(u64, u64); 8] = [
         (0b00000, 0),

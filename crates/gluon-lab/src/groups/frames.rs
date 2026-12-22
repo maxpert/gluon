@@ -1,6 +1,5 @@
-//! Spike P4: a table read from a file through a small page cache, for the
-//! cold-ish cells (design 04 §2.3 and §2.4, P3's cold-read model made
-//! real).
+//! A table read from a file through a small page cache, for the cold-ish cells
+//! (the cold-read model of `model` made real).
 //!
 //! [`FileSrc`] is a [`Src`] over a table file of 4 KiB pages. It keeps a
 //! [`FrameCache`] of a fixed number of frames and reads what is missing
@@ -8,7 +7,7 @@
 //! `StdFs::uncached`, one aligned OS read with `F_NOCACHE`, into a reused
 //! buffer).
 //!
-//! Read rules (P3's model, design 03 §4.5's coalescing gap `g`):
+//! Read rules (those of the model, with coalescing gap `g`):
 //!
 //! - **Key page.** Cached: no read. Cold: one read. When its group's run
 //!   is at most `g + 1` pages, that read takes the whole group (the run
@@ -24,29 +23,28 @@
 //!   page is admitted.
 //!
 //! Every page read is verified before it is admitted: a key page against
-//! its checksum and trailer (design 03 §1.2), a run page against `rhash`
-//! in its key page (design 04 §1.2). Large-region pages are admitted
-//! unverified (no P4 cell has large values).
+//! its checksum and trailer, a run page against `rhash` in its key page.
+//! Large-region pages are admitted unverified (no benchmark cell has large
+//! values).
 //!
-//! **Decoded views (P4b).** A key page is decoded once, when it is
-//! admitted: its [`PageView`] (header and hint line, 128 bytes) is kept
-//! beside the frame, and [`Src::view`] builds lookups from it. A run page is
-//! verified against `rhash` through its key page's view, without
-//! re-parsing. Pages are verified once, at admission, never per access.
+//! **Decoded views.** A key page is decoded once, when it is admitted: its
+//! [`PageView`] (header and hint line, 128 bytes) is kept beside the frame,
+//! and [`Src::view`] builds lookups from it. A run page is verified against
+//! `rhash` through its key page's view, without re-parsing. Pages are verified
+//! once, at admission, never per access.
 //!
-//! **Whole-run rule (P4b, design 04 §3.4).** For a scan's values, per group
-//! with a run of `r` pages: the wanted run pages minus the resident ones are
-//! coalesced at gap `g` into `k` reads covering `p` pages; when
-//! `p + g × k >= r` every non-resident page of the run is read instead.
-//! [`IoStats::rule_whole`] and [`IoStats::rule_selective`] count the two
-//! outcomes. Gets never apply it.
+//! **Whole-run rule.** For a scan's values, per group with a run of `r` pages:
+//! the wanted run pages minus the resident ones are coalesced at gap `g` into
+//! `k` reads covering `p` pages; when `p + g × k >= r` every non-resident page
+//! of the run is read instead. [`IoStats::rule_whole`] and
+//! [`IoStats::rule_selective`] count the two outcomes. Gets never apply it.
 //!
 //! **Cache.** Frames are allocated up to the budget. Key pages are
-//! protected while they number at most `key_share` frames (P3's
-//! recommendation: 100% of the budget); other frames are evicted first, in
-//! CLOCK order; then key frames, in CLOCK order. Frames used by the current
-//! operation are pinned until the next [`Src::begin`], so a page made
-//! resident stays resident while the operation uses it.
+//! protected while they number at most `key_share` frames (100% of the budget
+//! works best); other frames are evicted first, in CLOCK order; then key
+//! frames, in CLOCK order. Frames used by the current operation are pinned
+//! until the next [`Src::begin`], so a page made resident stays resident while
+//! the operation uses it.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -296,7 +294,7 @@ pub struct IoStats {
 pub struct FileSrc {
     file: Arc<dyn ReadableFile>,
     cache: FrameCache,
-    /// Design 03 §4.5's gap `g`.
+    /// The coalescing gap `g`.
     gap: u32,
     object_id: u64,
     seed: u64,
@@ -447,7 +445,7 @@ impl FileSrc {
             return Ok(Some(v));
         }
         if q >= idx.group_pages() {
-            // Large region: not verified by the spike (see module notes).
+            // Large region: not verified here (see module notes).
             return Ok(None);
         }
         let ord = idx

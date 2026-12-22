@@ -1,20 +1,20 @@
-//! Slice 027: the builder rules of design 04 §1.1 and §1.4.
+//! The builder's rules.
 //!
-//! - `Cutoffs`: the range `O ≤ C ≤ 2,048`, and the class table of §1.1.
-//! - **Placement by kind**: every entry's kind code is the one §1.1 gives
-//!   its length and `SAME_KEY` bit under `(C, O)`, including entry 0 of a
+//! - `Cutoffs`: the range `O ≤ C ≤ 2,048`, and the class table.
+//! - **Placement by kind**: every entry's kind code is the one that follows
+//!   from its length and `SAME_KEY` bit under `(C, O)`, including entry 0 of a
 //!   page with `CONT_PREV` (`SAME_KEY` is object-wide).
 //! - **The close rules**: the partition into key pages is exactly the greedy
-//!   one of §1.4 (size with `rend` and `rhash`, `n ≤ 256`, the tie rule,
-//!   the 64-page run cap), checked against the oracle in `groups_util`.
+//!   one (size with `rend` and `rhash`, `n ≤ 256`, the tie rule, the 64-page
+//!   run cap), checked against the oracle in `groups_util`.
 //! - **The run cap**: 8,000-byte values give 32 entries and 63 run pages per
-//!   group (§1.4's density table); 65,536-byte values give a group of
-//!   exactly 64 run pages; 4,096-byte values end exactly on page boundaries.
+//!   group; 65,536-byte values give a group of exactly 64 run pages;
+//!   4,096-byte values end exactly on page boundaries.
 //! - **Any single entry fits a fresh group**: 1,024-byte keys with the
 //!   largest inline, run and large values.
 //! - **Space (the canary "a builder that pads each run value to a page")**:
 //!   useful bytes are at least 90% of the group region at 1,100 to 8,000-byte
-//!   values. 90% is V1's kill line (§8); V1 itself measures the share.
+//!   values. `p3`'s experiment V1 measures the share.
 //! - Bad input is `InvalidArgument`.
 
 mod groups_util;
@@ -200,7 +200,7 @@ fn old_versions_at_page_starts_follow_cont_prev() {
     }
 }
 
-/// The partition into key pages is exactly §1.4's greedy one.
+/// The partition into key pages is exactly the greedy one.
 fn assert_partition(m: &Model, c: usize, o: usize, t: &GroupTable, ctx: &str) {
     let want = oracle_table(m, c, o, OBJECT_ID, NONCE);
     let kps = key_page_numbers(t);
@@ -421,9 +421,9 @@ fn any_single_entry_fits_a_fresh_group() {
 
 #[test]
 fn space_run_values_are_packed() {
-    // Useful bytes (keys and values) over the group region. V1's kill line
-    // is 90% (§8). A builder that pads each run value to a page stores a
-    // 1,536-byte value in 4,096 bytes (37%).
+    // Useful bytes (keys and values) over the group region. At least 90%. A
+    // builder that pads each run value to a page stores a 1,536-byte value in
+    // 4,096 bytes (37%).
     for len in [1100usize, 1536, 2000, 4500, 8000] {
         for shape in SHAPES {
             let mut rng = SimRng::new(len as u64);

@@ -144,7 +144,7 @@ pub struct Kernels {
     rank16_i32: unsafe fn(&[u8; 64], i32) -> (u32, u32),
     match16_u8: unsafe fn(&[u8; 16], u8) -> u16,
     mismatch: unsafe fn(&[u8], &[u8]) -> usize,
-    // `GB2` page kernels (slice 035); semantics in [`page`].
+    // `GB2` page kernels; semantics in [`page`].
     xxh3_4088: unsafe fn(&[u8; page::CHECKSUM_LEN], u64) -> u64,
     xxh3_4096: unsafe fn(&[u8; page::PAGE_LEN], u64) -> u64,
     validate_groups: unsafe fn(&[u8; page::PAGE_LEN], &page::GroupCheck) -> bool,
@@ -155,13 +155,13 @@ pub struct Kernels {
     seq_column: unsafe fn(&[u64], u64, usize, &mut [u8]),
     copy_slack: unsafe fn(&mut [u8], usize, &[u8]),
     wanted_pages: unsafe fn(&[u64; 4], &[u8]) -> u64,
-    // Page verification kernels (slice 042); semantics in [`page`].
+    // Page verification kernels; semantics in [`page`].
     order_heads: unsafe fn(&[u8; page::PAGE_LEN], usize) -> page::HeadOrder,
     value_rules: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
-    // Slice CB speed fix: K17 split by the page's trailer codec.
+    // K17 split by the page's trailer codec.
     value_rules_plain: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
     value_rules_packed: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
-    // Range-tombstone kernels (slice 049b); semantics in [`scalar`].
+    // Range-tombstone kernels; semantics in [`scalar`].
     rank16_u64: unsafe fn(&[u64; 16], usize, u64) -> (u32, u32),
     first_le_u64: unsafe fn(&[u64], u64) -> usize,
 }
@@ -236,7 +236,7 @@ impl Kernels {
     }
 
     /// Ranks `needle` within a group of 16 signed 32-bit key heads, given as
-    /// the 64 bytes stored on disk: 16 little-endian `i32` lanes (design §6.1).
+    /// the 64 bytes stored on disk: 16 little-endian `i32` lanes.
     ///
     /// Returns `(lt, le)`: how many elements are `< needle` and `<= needle`.
     /// For a sorted group these are the lower and upper bound positions. The
@@ -401,12 +401,11 @@ impl Kernels {
         unsafe { (self.value_rules)(page, p) }
     }
 
-    /// K17 on a page whose trailer codec is known (slice CB speed fix):
-    /// `packed` false (codec 0, and every index page) is
-    /// [`page::value_rules_plain`], which rejects kinds 2 and 5; `packed`
-    /// true (codec 1) is [`page::value_rules`]. The same verdicts as
-    /// [`Kernels::value_rules`] followed by F2's "codec 0 has no packed
-    /// kind", with no per-page look for the packed codes.
+    /// K17 on a page whose trailer codec is known: `packed` false (codec 0,
+    /// and every index page) is [`page::value_rules_plain`], which rejects
+    /// kinds 2 and 5; `packed` true (codec 1) is [`page::value_rules`]. The
+    /// same verdicts as [`Kernels::value_rules`] followed by "codec 0 has no
+    /// packed kind", with no per-page look for the packed codes.
     #[inline]
     pub fn value_rules_codec(
         &self,
@@ -423,9 +422,9 @@ impl Kernels {
         unsafe { f(page, p) }
     }
 
-    /// Slice 049b: `(lt, le)`, how many of `heads[..n]` are `< needle` and
-    /// `<= needle`, compared as unsigned `u64` ([`scalar::rank16_u64`]).
-    /// Lanes `n..16` are ignored, whatever they hold.
+    /// `(lt, le)`, how many of `heads[..n]` are `< needle` and `<= needle`,
+    /// compared as unsigned `u64` ([`scalar::rank16_u64`]). Lanes `n..16` are
+    /// ignored, whatever they hold.
     ///
     /// # Panics
     ///
@@ -438,9 +437,9 @@ impl Kernels {
         unsafe { (self.rank16_u64)(heads, n, needle) }
     }
 
-    /// Slice 049b: how many elements of `seqs` are `> snapshot`
-    /// ([`scalar::first_le_u64`]). For a strictly descending list that is
-    /// the index of the first element `<= snapshot` (`seqs.len()` if none).
+    /// How many elements of `seqs` are `> snapshot`
+    /// ([`scalar::first_le_u64`]). For a strictly descending list that is the
+    /// index of the first element `<= snapshot` (`seqs.len()` if none).
     #[inline]
     pub fn first_le_u64(&self, seqs: &[u64], snapshot: u64) -> usize {
         // SAFETY: tables are only handed out for available levels (see type docs).
@@ -449,8 +448,8 @@ impl Kernels {
 }
 
 /// Hints the CPU to bring the cache line holding `ptr` into the L1 data
-/// cache for a read (slice 024): `prfm pldl1keep` on aarch64,
-/// `_mm_prefetch` with `_MM_HINT_T0` on x86-64, nothing elsewhere.
+/// cache for a read: `prfm pldl1keep` on aarch64, `_mm_prefetch` with
+/// `_MM_HINT_T0` on x86-64, nothing elsewhere.
 ///
 /// Safe for any pointer value, null, dangling, unaligned or unmapped
 /// included: a prefetch never faults, never reads into Rust-visible state

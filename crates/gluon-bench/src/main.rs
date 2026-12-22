@@ -1,4 +1,4 @@
-//! `gluon-bench`: `load`, `run <workload>` and `report` (slice 007).
+//! `gluon-bench`: `load`, `run <workload>` and `report`.
 //!
 //! Also `profile-fold` and `profile-report`, which `scripts/profile` calls
 //! to turn a `sample` capture into folded stacks and into the top frames
@@ -38,7 +38,7 @@ use gluon_storage::{Db, Options};
 use serde::{Deserialize, Serialize};
 
 const USAGE: &str = "\
-gluon-bench: benchmark harness for the Gluon M0 engine (buffered I/O)
+gluon-bench: benchmark harness for the Gluon storage engine
 
 USAGE:
   gluon-bench load --dir DIR [options]            bulk fill, then flush
@@ -68,28 +68,27 @@ ENGINE (sizes take K/M/G suffixes):
                             always uses background threads
   --max-imms N (2)  --l0-stop-trigger N (20)   Gluon write-stall limits
   --key-page-share P        Gluon: the percent of the block cache key pages with runs may
-                            hold protected (default 50; slices 043, 061)
+                            hold protected (default 50)
   --meta-page-share P       Gluon: the percent of each block cache shard paged index and
-                            filter pages may hold at the Meta priority (default 50; slice 050)
+                            filter pages may hold at the Meta priority (default 50)
   --metadata-limit B        Gluon: caps the metadata share at B bytes (a test and bench knob,
-                            below the 16 MiB floor allowed; slice 050)
+                            below the 16 MiB floor allowed)
   --entry-cache-share P     Gluon: the entry cache's percent of --block-cache, carved out of
-                            it (default 0, off; at most 50, at least 4M; slice 025). The
+                            it (default 0, off; at most 50, at least 4M). The
                             cache report adds the entry cache's counters
-  --read-gap G              Gluon: the reader gap in pages, 0..=63 (default 1; slice 044a);
+  --read-gap G              Gluon: the reader gap in pages, 0..=63 (default 1);
                             the writer's run cap is min(G + 1, 64)
-  --adaptive-io on|off      Gluon: the adaptive I/O controller (default on; slice 046). The
+  --adaptive-io on|off      Gluon: the adaptive I/O controller (default on). The
                             meta line's io object holds io_stats at the end of the warm-up
                             and of the run; stderr gets one adaptive-io: line per run
   --wire-frames on|off      Gluon: block cache frames from a frame arena wired slab by slab
-                            (default on; slice 054); off boxes each frame, as before
-  --lean-pages on|off       Gluon: Options::lean_pages (default on; slice 060): seq 0 at the
+                            (default on); off boxes each frame
+  --lean-pages on|off       Gluon: Options::lean_pages (default on): seq 0 at the
                             bottom and no empty vend column
   --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 1024; 0..=2048)
   --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0; 0..=C)
   --value-layout runs|interleaved
-                            Gluon: Options::value_layout (default interleaved; design 06
-                            §I.6)
+                            Gluon: Options::value_layout (default interleaved)
   --ilv-max-back N          Gluon: the interleaved layout's max_back, 1..=16 (default 4);
                             not with --value-layout runs
   --ilv-get-pages N         Gluon: Options::interleave_get_pages, 1..=64 (default 8)
@@ -101,9 +100,6 @@ ENGINE (sizes take K/M/G suffixes):
   --compression-threads N   Gluon: compression.threads, 1..=16 (default 4)
   --decoder-contexts N      Gluon: compression.decoder_contexts, 1..=64 (default 8)
                             Every knob above is recorded in the meta line's settings.
-                            The defaults before slice FLIP1: --value-layout runs
-                            --inline-value-max 512 --lean-pages off --codec none; before
-                            slice DEF1: --l0-stop-trigger 12 --compression-threads 2
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
                             reserve + 16M of metadata, at least 256M); the meta line
@@ -372,35 +368,35 @@ struct EngineSel {
     settle: Settle,
     /// `--memory-budget`: Gluon's budget; `None` for [`default_budget`].
     memory_budget: Option<u64>,
-    /// `--key-page-share`: Gluon's `Options::key_page_share` (slice 043,
-    /// experiment S1); `None` for its default.
+    /// `--key-page-share`: Gluon's `Options::key_page_share`; `None` for its
+    /// default.
     key_page_share: Option<u8>,
-    /// `--meta-page-share`: Gluon's `Options::meta_page_share` (slice 050);
-    /// `None` for its default.
+    /// `--meta-page-share`: Gluon's `Options::meta_page_share`; `None` for its
+    /// default.
     meta_page_share: Option<u8>,
-    /// `--metadata-limit`: Gluon's `Options::metadata_limit` (slice 050);
-    /// `None` leaves the share as the budget makes it.
+    /// `--metadata-limit`: Gluon's `Options::metadata_limit`; `None` leaves
+    /// the share as the budget makes it.
     metadata_limit: Option<u64>,
-    /// `--entry-cache-share`: Gluon's `Options::entry_cache_share` (slice
-    /// 025); `None` for its default, 0 (off).
+    /// `--entry-cache-share`: Gluon's `Options::entry_cache_share`; `None` for
+    /// its default, 0 (off).
     entry_cache_share: Option<u8>,
-    /// `--read-gap`: Gluon's `Options::read_gap_pages` (slice 044a).
+    /// `--read-gap`: Gluon's `Options::read_gap_pages`.
     read_gap: Option<u8>,
-    /// `--adaptive-io on|off`: Gluon's `Options::adaptive_io` (slice 046);
-    /// `None` for its default (on).
+    /// `--adaptive-io on|off`: Gluon's `Options::adaptive_io`; `None` for its
+    /// default (on).
     adaptive_io: Option<bool>,
-    /// `--wire-frames on|off`: Gluon's `Options::wire_frames` (slice 054);
-    /// `None` for its default (on).
+    /// `--wire-frames on|off`: Gluon's `Options::wire_frames`; `None` for its
+    /// default (on).
     wire_frames: Option<bool>,
-    /// `--lean-pages on|off`: Gluon's `Options::lean_pages` (slice 060);
-    /// `None` for its default (on).
+    /// `--lean-pages on|off`: Gluon's `Options::lean_pages`; `None` for its
+    /// default (on).
     lean_pages: Option<bool>,
     /// `--inline-value-max`: Gluon's `Options::inline_value_max` (`C`).
     inline_value_max: Option<u32>,
     /// `--old-inline-max`: Gluon's `Options::old_version_inline_max` (`O`).
     old_inline_max: Option<u32>,
-    /// Slice OPT1 (design 06 §I.6): `--value-layout` with
-    /// `--ilv-max-back`: Gluon's `Options::value_layout`.
+    /// `--value-layout` with `--ilv-max-back`: Gluon's
+    /// `Options::value_layout`.
     value_layout: Option<ValueLayout>,
     /// `--ilv-get-pages`: Gluon's `Options::interleave_get_pages`.
     ilv_get_pages: Option<u8>,
@@ -416,15 +412,15 @@ struct EngineSel {
     decoder_contexts: Option<u8>,
 }
 
-/// Slice OPT1: a `--flag` value that must fit a `u8` (the option's range
-/// is checked at open, which names the field: nothing is wrapped).
+/// A `--flag` value that must fit a `u8` (the option's range is checked at
+/// open, which names the field: nothing is wrapped).
 fn flag_u8(a: &mut Args, flag: &str, field: &str) -> Result<Option<u8>, Failure> {
     a.num(flag)?
         .map(|v| u8::try_from(v).map_err(|_| format!("--{flag}: {v} is out of range for {field}")))
         .transpose()
 }
 
-/// Slice OPT1: `--codec` / `--bottommost-codec`.
+/// `--codec` / `--bottommost-codec`.
 fn flag_codec(a: &mut Args, flag: &str) -> Result<Option<Codec>, Failure> {
     match a.take(flag).as_deref() {
         None => Ok(None),
@@ -434,14 +430,12 @@ fn flag_codec(a: &mut Args, flag: &str) -> Result<Option<Codec>, Failure> {
     }
 }
 
-/// Slice OPT1 (design 06 §I.6): the interleaved layout's `max_back` when
-/// `--ilv-max-back` is not given.
+/// The interleaved layout's `max_back` when `--ilv-max-back` is not given.
 const ILV_MAX_BACK_DEFAULT: u8 = 4;
 
-/// Slice OPT1: `--value-layout` and `--ilv-max-back` (design 06 §I.6).
-/// `--ilv-max-back` is the interleaved layout's: refused with
-/// `--value-layout runs`. Alone it keeps the default layout, which is
-/// interleaved (slice FLIP1).
+/// `--value-layout` and `--ilv-max-back`. `--ilv-max-back` is the interleaved
+/// layout's: refused with `--value-layout runs`. Alone it keeps the default
+/// layout, which is interleaved.
 fn flag_layout(a: &mut Args) -> Result<Option<ValueLayout>, Failure> {
     let back = flag_u8(a, "ilv-max-back", "value_layout max_back (1..=16)")?;
     match (a.take("value-layout").as_deref(), back) {
@@ -459,12 +453,12 @@ fn flag_layout(a: &mut Args) -> Result<Option<ValueLayout>, Failure> {
     }
 }
 
-/// Gluon's memory budget when `--memory-budget` is not given (slice 028):
-/// the shares the options configure plus the minimums, so that any
-/// configuration opens: memtables `memtable_bytes × (max_imms + 1)`, the
-/// block cache, the background reserve, the decoder pool (slice CC, C7:
-/// `budget::decoder_pool_bytes`, taken from the metadata share) and the
-/// 16 MiB metadata floor; at least the 256 MiB minimum budget.
+/// Gluon's memory budget when `--memory-budget` is not given: the shares the
+/// options configure plus the minimums, so that any configuration opens:
+/// memtables `memtable_bytes × (max_imms + 1)`, the block cache, the
+/// background reserve, the decoder pool (`budget::decoder_pool_bytes`, taken
+/// from the metadata share) and the 16 MiB metadata floor; at least the 256
+/// MiB minimum budget.
 fn default_budget(o: &Options) -> u64 {
     let memtables = (o.memtable_bytes as u64).saturating_mul((o.max_imms as u64).saturating_add(1));
     memtables
@@ -604,9 +598,7 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         return Err("--meta-page-share and --metadata-limit are Gluon's".to_string());
     }
     if sel.rocksdb && sel.entry_cache_share.is_some() {
-        return Err(
-            "--entry-cache-share is Gluon's (RocksDB's row_cache is slice 028's)".to_string(),
-        );
+        return Err("--entry-cache-share is Gluon's (RocksDB has --rocks-row-cache)".to_string());
     }
     if sel.rocksdb && sel.adaptive_io.is_some() {
         return Err("--adaptive-io is Gluon's".to_string());
@@ -756,7 +748,7 @@ fn variant_name(sel: &EngineSel) -> String {
         };
         format!("rocksdb-{}-{mib}m-cache{row}{ra}", sel.rocks_cache)
     } else {
-        // Slice 025: the entry cache's share of that cache, when on.
+        // The entry cache's share of that cache, when on.
         match sel.entry_cache_share {
             Some(p) if p > 0 => format!("gluon-{mib}m-cache-ec{p}"),
             _ => format!("gluon-{mib}m-cache"),
@@ -778,9 +770,8 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         return open_rocks(dir, opts, sel);
     }
     opts.block_cache_bytes = sel.block_cache;
-    // Slice OPT1 (design 06 §I.6): the layout and compression knobs, before
-    // the default budget (the background reserve and the decoder pool
-    // depend on them).
+    // The layout and compression knobs, before the default budget (the
+    // background reserve and the decoder pool depend on them).
     if let Some(l) = sel.value_layout {
         opts.value_layout = l;
     }
@@ -881,7 +872,7 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     })
 }
 
-/// Slice OPT1: a codec's name in the meta line and its flags.
+/// A codec's name in the meta line and its flags.
 fn codec_name(c: Codec) -> &'static str {
     match c {
         Codec::None => "none",
@@ -922,8 +913,7 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
             "old_version_inline_max",
             o.old_version_inline_max.to_string(),
         ),
-        // Slice OPT1 (design 06 §I.6): every layout and compression knob,
-        // under its `Options` field's path.
+        // Every layout and compression knob, under its `Options` field's path.
         (
             "value_layout",
             match o.value_layout {
@@ -1182,7 +1172,7 @@ struct MetaLine {
     #[serde(default)]
     helper: Option<serde_json::Value>,
     writer_span_ns: Option<[u64; 2]>,
-    // Slice 013. Defaults keep older meta lines readable by `report`.
+    // Defaults keep older meta lines readable by `report`.
     /// The record's `engine` (the variant).
     #[serde(default)]
     engine: String,
@@ -1254,38 +1244,35 @@ struct MetaLine {
     #[serde(default)]
     l0_stop_trigger: u64,
     /// The I/O alignment detected on the store directory's file system
-    /// (`StdFs::io_alignment`, slice 021 review): file offsets and lengths
-    /// of an uncached read are multiples of `io_align_offset`, its buffer
-    /// address of `io_align_memory`. What Gluon's `--uncached` reads use,
-    /// recorded for every run; `None` if detection failed, and on older
-    /// lines.
+    /// (`StdFs::io_alignment`): file offsets and lengths of an uncached read
+    /// are multiples of `io_align_offset`, its buffer address of
+    /// `io_align_memory`. What Gluon's `--uncached` reads use, recorded for
+    /// every run; `None` if detection failed, and on older lines.
     #[serde(default)]
     io_align_offset: Option<u64>,
     #[serde(default)]
     io_align_memory: Option<u64>,
     /// The process's `RLIMIT_NOFILE` soft limit before and after the
-    /// harness raised it at startup (`gluon_sys::raise_nofile_limit`,
-    /// slice 029), and the hard limit; `None` if unlimited or unknown, and
-    /// on older lines.
+    /// harness raised it at startup (`gluon_sys::raise_nofile_limit`), and the
+    /// hard limit; `None` if unlimited or unknown, and on older lines.
     #[serde(default)]
     nofile_soft_before: Option<u64>,
     #[serde(default)]
     nofile_soft_after: Option<u64>,
     #[serde(default)]
     nofile_hard: Option<u64>,
-    /// Gluon's I/O gate and controller (slice 046): `Db::io_stats` at the
-    /// end of the warm-up and at the end of the run; `None` for RocksDB
-    /// and older lines.
+    /// Gluon's I/O gate and controller: `Db::io_stats` at the end of the
+    /// warm-up and at the end of the run; `None` for RocksDB and older lines.
     #[serde(default)]
     io: Option<IoReport>,
-    /// Gluon's table cache (slice 050, G): `Db::table_cache_stats` before
-    /// and after the timed phase, and per-op rates over it; `None` for
-    /// RocksDB and older lines.
+    /// Gluon's table cache (G): `Db::table_cache_stats` before and after the
+    /// timed phase, and per-op rates over it; `None` for RocksDB and older
+    /// lines.
     #[serde(default)]
     table_cache: Option<TableCacheReport>,
 }
 
-/// The meta line's `table_cache` object (slice 050).
+/// The meta line's `table_cache` object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TableCacheReport {
     before: TableCacheCounts,
@@ -1364,7 +1351,7 @@ impl TableCacheReport {
     }
 }
 
-/// The meta line's `io` object (slice 046).
+/// The meta line's `io` object.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct IoReport {
     warmup: IoSnapshot,
@@ -1390,8 +1377,8 @@ struct IoSnapshot {
     rounds: u64,
     gap_changes: u64,
     /// The `g` of each round in the controller's trace (its last 64
-    /// rounds), distinct and sorted: the held `g` and the climb's probes
-    /// (§15). Empty for older lines.
+    /// rounds), distinct and sorted: the held `g` and the climb's probes.
+    /// Empty for older lines.
     #[serde(default)]
     gaps_in_trace: Vec<u8>,
     promotions: u64,
@@ -1479,7 +1466,7 @@ fn format_io(io: &IoReport) -> String {
     out
 }
 
-/// The distinct `g` of the controller's traced rounds, sorted (§15).
+/// The distinct `g` of the controller's traced rounds, sorted.
 fn trace_gaps(db: &Db) -> Vec<u8> {
     let mut g: Vec<u8> = db.io_trace().iter().map(|r| r.gap).collect();
     g.sort_unstable();
@@ -1487,7 +1474,7 @@ fn trace_gaps(db: &Db) -> Vec<u8> {
     g
 }
 
-/// The run's stderr line (slice 046 §7).
+/// The run's stderr line.
 fn io_line(s: &IoStats) -> String {
     format!(
         "adaptive-io: T={} B={} g={} Pc={} xmax={:.0} lmin={:?}",
@@ -1495,7 +1482,7 @@ fn io_line(s: &IoStats) -> String {
     )
 }
 
-/// The `RLIMIT_NOFILE` limits around the startup raise (slice 029).
+/// The `RLIMIT_NOFILE` limits around the startup raise.
 #[derive(Debug, Clone, Copy, Default)]
 struct Nofile {
     before: Option<u64>,
@@ -1507,9 +1494,8 @@ static NOFILE: std::sync::OnceLock<Nofile> = std::sync::OnceLock::new();
 
 /// Raises the `RLIMIT_NOFILE` soft limit to the hard limit (capped on
 /// macOS by `kern.maxfilesperproc`) and prints the limits on one line,
-/// `nofile: soft A -> B (hard H)`, for the meta lines too (slice 029).
-/// The engine never changes the limit itself; a harness that opens
-/// thousands of tables does.
+/// `nofile: soft A -> B (hard H)`, for the meta lines too. The engine never
+/// changes the limit itself; a harness that opens thousands of tables does.
 fn raise_nofile() {
     let show = |v: Option<u64>| v.map_or_else(|| "unlimited".to_string(), |n| n.to_string());
     let before = gluon_sys::nofile_limits().ok();
@@ -1803,7 +1789,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         c.trace_mark();
     }
     let cache_after_warmup = Some((store.cache)());
-    // Slice 050: the table cache before the timed phase.
+    // The table cache before the timed phase.
     let tc_before = store.gluon_db.as_deref().map(TableCacheCounts::of);
     let table_cache = |db: Option<&Arc<Db>>| -> Option<TableCacheReport> {
         Some(TableCacheReport::new(tc_before?, db?, spec.op_count))
@@ -1812,7 +1798,7 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
         .gluon_db
         .as_ref()
         .map(|d| (d.io_stats(), trace_gaps(d)));
-    // Slice 046: the `io` object and the stderr line, at the end of the run.
+    // The `io` object and the stderr line, at the end of the run.
     let io_report = |db: Option<&Arc<Db>>| -> Option<IoReport> {
         let (db, (warm, warm_gaps)) = (db?, io_warm.as_ref()?);
         let end = db.io_stats();
@@ -2077,19 +2063,17 @@ fn write_cache_trace(
     Ok(())
 }
 
-/// The warm-up's share of `--ops` by default (slice 013: 10%, the same
-/// for every engine).
+/// The warm-up's share of `--ops` by default (10%, the same for every engine).
 const DEFAULT_WARMUP_PCT: u64 = 10;
 
 /// Added to the spec's seed for the warm-up's ops, so the timed pass does
 /// not replay them ("WARM").
 const WARMUP_SEED_SALT: u64 = 0x5741_524D;
 
-/// The untimed scan warm-up (ruling for slice 013): one full
-/// user scan of the key space (`ScanAll`, paged by the runner), which fills
-/// each engine's block cache as far as its capacity and policy allow
-/// (Gluon: user scans fill the cache; RocksDB: `fill_cache`, on by
-/// default). Returns the pairs scanned.
+/// The untimed scan warm-up: one full user scan of the key space (`ScanAll`,
+/// paged by the runner), which fills each engine's block cache as far as its
+/// capacity and policy allow (Gluon: user scans fill the cache; RocksDB:
+/// `fill_cache`, on by default). Returns the pairs scanned.
 fn warmup_full_scan(db: &dyn Engine, io: &dyn IoProbe) -> Result<u64, Failure> {
     let report = run_engine(db, [Op::ScanAll], io).map_err(|e| format!("warm-up scan: {e}"))?;
     Ok(report.counts.scanned_entries)

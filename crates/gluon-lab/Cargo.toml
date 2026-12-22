@@ -5,13 +5,13 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Performance spikes. Correct, not durable; may be thrown away."
+description = "Performance experiments. Correct, not durable; may be thrown away."
 
 [dependencies]
 gluon-bench = { path = "../gluon-bench" }
 gluon-simd = { path = "../gluon-simd" }
 gluon-storage = { path = "../gluon-storage" }
-# Page checksums (design 03 §1.2): XXH3-64 with SEED_FILE.
+# Page checksums: XXH3-64 with SEED_FILE.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [lints]

@@ -1,6 +1,7 @@
-//! The group builder (design 04 §1.4, §1.5).
+//! The group builder.
 //!
-//! Plain scalar code, written for clarity: G1 uses it as an oracle.
+//! Plain scalar code, written for clarity: it is an oracle for the engine's
+//! builder.
 
 use gluon_storage::key::{MAX_SEQ, key_hash, tag};
 use gluon_storage::{Error, Result};
@@ -30,10 +31,9 @@ struct Pending {
 /// descending), into groups and a large region.
 ///
 /// Every byte is fixed by the entry stream, `(C, O)`, `object_id` and
-/// `nonce` (§1.4). The key page closes before an entry when the page with
-/// it (`rend` column and `rhash` included) would pass 4,072 bytes, when `n`
-/// would pass 256, when design 03's tie rule fires, or when the run would
-/// pass 64 pages.
+/// `nonce`. The key page closes before an entry when the page with it (`rend`
+/// column and `rhash` included) would pass 4,072 bytes, when `n` would pass
+/// 256, when the tie rule fires, or when the run would pass 64 pages.
 #[derive(Debug)]
 pub struct GroupBuilder {
     cutoffs: Cutoffs,
@@ -67,14 +67,14 @@ pub struct GroupBuilder {
     tie_min_fill: TieMinFill,
 }
 
-/// When design 03's tie rule (close a page of 16 or more entries before an
-/// entry that would shorten `cp_len` by more than 4 bytes) applies.
+/// When the tie rule (close a page of 16 or more entries before an entry that
+/// would shorten `cp_len` by more than 4 bytes) applies.
 ///
-/// Not in design 04: a lab parameter for the P3 review, which found that the
-/// rule leaves key pages with runs one entity wide on hierarchical keys.
+/// A lab parameter: the plain rule leaves key pages with runs one entity wide
+/// on hierarchical keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TieMinFill {
-    /// The spec's rule: whenever the page holds 16 or more entries.
+    /// The plain rule: whenever the page holds 16 or more entries.
     Always,
     /// Only once the page is at least this many percent full (1..=100); see
     /// `GroupBuilder::tie_applies` for how fill is measured.
@@ -112,8 +112,7 @@ impl GroupBuilder {
         }
     }
 
-    /// Sets when design 03's tie rule applies (lab parameter for the P3
-    /// review; [`TieMinFill::Always`] is the spec's rule and the default).
+    /// Sets when the tie rule applies ([`TieMinFill::Always`] is the default).
     pub fn with_tie_min_fill(mut self, t: TieMinFill) -> GroupBuilder {
         self.tie_min_fill = t;
         self
@@ -180,8 +179,8 @@ impl GroupBuilder {
             self.close_page(same_key);
         }
         if self.open.is_empty() && !self.fits(key, seq, vheap_len, run_len) {
-            // §1.4: any single entry fits a fresh group; unreachable for
-            // validated input.
+            // Any single entry fits a fresh group; unreachable for validated
+            // input.
             return Err(invalid(format!(
                 "entry ({key:02x?}, {seq}) does not fit a fresh key page"
             )));
@@ -224,7 +223,7 @@ impl GroupBuilder {
         Ok(())
     }
 
-    /// Whether the open page can take the entry (§1.4's four close rules).
+    /// Whether the open page can take the entry (the four close rules).
     fn fits(&self, key: &[u8], seq: Seq, vheap_add: usize, run_add: usize) -> bool {
         let n = self.open.len() + 1;
         if n > MAX_ENTRIES {
@@ -234,9 +233,9 @@ impl GroupBuilder {
             None => (key.len(), 0),
             Some(first) => {
                 let cp = self.cp.min(common_prefix(&first.key, key));
-                // Tie rule (design 03 §1.3): a page of 16 or more entries
-                // closes before an entry that would shorten cp_len by more
-                // than 4 bytes, once the page is `tie_min_fill` full.
+                // Tie rule: a page of 16 or more entries closes before an
+                // entry that would shorten cp_len by more than 4 bytes, once
+                // the page is `tie_min_fill` full.
                 if self.open.len() >= 16 && self.cp - cp > 4 && self.tie_applies() {
                     return false;
                 }
@@ -296,8 +295,8 @@ impl GroupBuilder {
             || 100 * n >= pct * MAX_ENTRIES
     }
 
-    /// Builds one large extent (§1.5): directory pages, then each 64 KiB
-    /// segment zero-padded to whole pages. Returns the 16-byte reference.
+    /// Builds one large extent: directory pages, then each 64 KiB segment
+    /// zero-padded to whole pages. Returns the 16-byte reference.
     fn append_large(&mut self, value: &[u8]) -> [u8; LARGE_REF_LEN] {
         let first_page = self.large.len() as u32;
         let segments: Vec<&[u8]> = value.chunks(SEGMENT_SIZE).collect();

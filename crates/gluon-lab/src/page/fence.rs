@@ -1,5 +1,4 @@
-//! Fence index: the first key's head of each page, searched with SIMD
-//! (design 03 §5.1 stage S4; the fence columns of design 02 §6.2).
+//! Fence index: the first key's head of each page, searched with SIMD.
 //!
 //! A static 16-ary tree of 4-byte heads. Level 0 holds one head per page
 //! (the page's first user key), padded to whole 64-byte nodes with
@@ -7,16 +6,15 @@
 //! node's last key. The top level is one node. A search ranks the needle's
 //! head in one node per level with `rank16_i32`.
 //!
-//! **Node-local prefixes** (design 02 §6.2, "Degenerate heads"). Every node
-//! takes its heads after its own prefix length `npl`: the common prefix of
-//! the key just before the node's first page and the node's last key (for
-//! the leftmost node of a level, the common prefix of every fence, `tcp`).
-//! A descent only enters a node whose key interval `(before, last]` holds
-//! the needle, so the needle shares that prefix and its head at `npl`
-//! compares exactly as its full key does, up to ties. With sequential or
-//! `tenant:entity:id` keys, where heads after one table-wide prefix
-//! collapse into long runs of equal values, the node-local heads stay
-//! distinct.
+//! **Node-local prefixes** ("Degenerate heads"). Every node takes its heads
+//! after its own prefix length `npl`: the common prefix of the key just before
+//! the node's first page and the node's last key (for the leftmost node of a
+//! level, the common prefix of every fence, `tcp`). A descent only enters a
+//! node whose key interval `(before, last]` holds the needle, so the needle
+//! shares that prefix and its head at `npl` compares exactly as its full key
+//! does, up to ties. With sequential or `tenant:entity:id` keys, where heads
+//! after one table-wide prefix collapse into long runs of equal values, the
+//! node-local heads stay distinct.
 //!
 //! **Ties.** Equal heads decide nothing; a tie run inside a node is settled
 //! by binary search on the full first keys (at most 16 entries), read from
@@ -61,7 +59,7 @@ impl FirstKeys for [Page] {
 }
 
 /// The pages' first keys, copied: the tie source when pages are not in
-/// memory (design 02 §6.2 reads them from the index block on a tie).
+/// memory.
 #[derive(Debug, Default)]
 pub struct Separators {
     keys: Vec<u8>,

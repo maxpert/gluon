@@ -9,8 +9,8 @@
 //!
 //! [`Db::io_stats`](crate::Db::io_stats) returns the numbers.
 
-// Implementation notes (slice 046, §4): `GatedFs`, a two-class semaphore in front of table reads
-// and writes, driven by the controller (`fs::control`).
+// Implementation notes: `GatedFs`, a two-class semaphore in front of table
+// reads and writes, driven by the controller (`fs::control`).
 //
 // - **Gated:** a table file's (`.gtb`) `read_exact_at` and `read_block`,
 //   one permit of the thread's class each ([`with_class`]); and its write
@@ -28,41 +28,38 @@
 //   grants permits (the word's counts move at the grant, so a granted
 //   waiter holds its permit before it runs); no wake-up is lost.
 // - **The controller** is fed one sample per sampled read under the
-//   mutex in adaptive mode (decision: the round accumulators stay a plain
-//   struct, so the pure state machine of the discrete-event tests is the
-//   one the gate runs). Static mode never takes the mutex but to wake a
-//   waiter, and never makes one (it admits everything).
-// - **Sampling (slice 047, G).** Only a sampled op reads the clock,
-//   records its latency and feeds the controller. An op is sampled when
-//   it is a background op, waited for its permit, acquired a word that
-//   shows a background op in flight, runs while the mode is not Steady,
-//   or is the [`FG_SAMPLE`]-th foreground read its countdown counted
-//   since its last sample. The countdown is the gate's, one per stripe
-//   (an atomic count, swapped to 0 at each foreground sample; review 1,
-//   R1 and R2): a foreground sample weighs the reads that swap takes,
-//   itself and those counted before it, so over any run the foreground
-//   sample weights sum to the foreground reads (a read a concurrent
-//   sample carried is not sampled again). Background samples weigh 1. `ops` and
-//   `bytes` count every op, exactly, in cache-line-padded stripes (one per
-//   thread slot) summed by [`GatedFs::stats`]; the latency mean and p99
-//   are over the samples, and the time-averaged occupancy over the
-//   samples' weighted latencies.
-// - **The foreground fast path (slice 047, G).** While the foreground is
-//   counted, not limited (adaptive with no forced limits, or static), a
-//   foreground op takes its permit with one `fetch_add` on the word, and
-//   gives it back with one `fetch_sub`; the peak is written only when the
-//   new count passes a relaxed load of it. A word that shows a foreground
-//   waiter (or a promoted background waiter while stalled) makes it give
-//   the permit back and take the slow path, as admission did before.
-// - **Foreground is counted, not limited** (§12 ruling 4, applied after
-//   the §9 bench: limiting it to `T` cost 6 to 25% at 4 and 8 readers on
-//   the RAM disk). In adaptive mode a foreground op always takes its
-//   permit at once and is measured as before; `T` and `B` bound
-//   background only (background still yields to the foreground in
-//   flight, and keeps its floor of one). Forced limits
-//   ([`GatedFs::force_limits`]) still limit the foreground, as the gate
-//   tests need. A promoted (stalled) background op then goes at once
-//   too.
+//   mutex in adaptive mode (the round accumulators are a plain struct, so the
+//   pure state machine of the discrete-event tests is the one the gate runs).
+//   Static mode never takes the mutex but to wake a waiter, and never makes
+//   one (it admits everything).
+// - **Sampling (G).** Only a sampled op reads the clock, records its latency
+//   and feeds the controller. An op is sampled when it is a background op,
+//   waited for its permit, acquired a word that shows a background op in
+//   flight, runs while the mode is not Steady, or is the [`FG_SAMPLE`]-th
+//   foreground read its countdown counted since its last sample. The countdown
+//   is the gate's, one per stripe (an atomic count, swapped to 0 at each
+//   foreground sample): a foreground sample weighs the reads that swap takes,
+//   itself and those counted before it, so over any run the foreground sample
+//   weights sum to the foreground reads (a read a concurrent sample carried is
+//   not sampled again). Background samples weigh 1. `ops` and `bytes` count
+//   every op, exactly, in cache-line-padded stripes (one per thread slot)
+//   summed by [`GatedFs::stats`]; the latency mean and p99 are over the
+//   samples, and the time-averaged occupancy over the samples' weighted
+//   latencies.
+// - **The foreground fast path (G).** While the foreground is counted, not
+//   limited (adaptive with no forced limits, or static), a foreground op takes
+//   its permit with one `fetch_add` on the word, and gives it back with one
+//   `fetch_sub`; the peak is written only when the new count passes a relaxed
+//   load of it. A word that shows a foreground waiter (or a promoted
+//   background waiter while stalled) makes it give the permit back and take
+//   the slow path, as admission did before.
+// - **Foreground is counted, not limited** (limiting it to `T` cost 6 to 25%
+//   at 4 and 8 readers on the RAM disk). In adaptive mode a foreground op
+//   always takes its permit at once and is measured; `T` and `B` bound
+//   background only (background still yields to the foreground in flight, and
+//   keeps its floor of one). Forced limits ([`GatedFs::force_limits`]) still
+//   limit the foreground, as the gate tests need. A promoted (stalled)
+//   background op then goes at once too.
 // - **Permits are RAII guards,** released on `Err` and on unwind. A permit
 //   is held only across one call into the inner file, which takes no
 //   engine lock, and a thread waits only while holding none: the wait
@@ -108,12 +105,12 @@ pub fn current_class() -> IoClass {
 /// The write buffer a hand-over drains: `StdFs`'s, 1 MiB.
 const HANDOVER_BYTES: u64 = 1 << 20;
 const PAGE: u64 = 4096;
-/// The foreground limit the gate publishes in adaptive mode (ruling 4):
-/// above any in-flight count the 16-bit word can hold, so never reached.
+/// The foreground limit the gate publishes in adaptive mode: above any
+/// in-flight count the 16-bit word can hold, so never reached.
 const FG_COUNTED: u32 = 0xFFFF;
 
 /// The limits the gate admits by: the controller's, but in adaptive mode
-/// with no forced limits the foreground is counted, not limited (ruling 4).
+/// with no forced limits the foreground is counted, not limited.
 fn gate_limits(adaptive: bool, ctrl: &Controller) -> Limits {
     let mut l = ctrl.limits();
     if adaptive && !ctrl.is_forced() {
@@ -147,7 +144,7 @@ struct Stripe {
     ops: [AtomicU64; 2],
     bytes: [AtomicU64; 2],
     /// Foreground reads of this stripe not yet carried by a sample (the
-    /// gate's sampling countdown, review 1 R1/R2).
+    /// gate's sampling countdown).
     since: AtomicU32,
 }
 
@@ -269,7 +266,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 // Counters
 
-/// One class's counters (§6).
+/// One class's counters.
 struct Counters {
     ops: AtomicU64,
     bytes: AtomicU64,
@@ -401,7 +398,7 @@ struct Shared {
     ungated: Counters,
     promotions: AtomicU64,
     /// Foreground user ops finished since the controller last took them
-    /// ([`GatedFs::op_done`]; §15's climb signal), adaptive mode only.
+    /// ([`GatedFs::op_done`]; the climb's signal), adaptive mode only.
     ops_pending: AtomicU64,
     /// `P_c` and the live `g` (or the forced one), for lock-free reads.
     compaction_pages: AtomicU32,
@@ -484,7 +481,7 @@ impl Shared {
             IoClass::Background => field(w, 16),
         });
         let peak = &self.class[idx(class)].peak;
-        // Slice 047 (G): a shared line is written only on a new peak.
+        // A shared line is written only on a new peak.
         if n > peak.load(Ordering::Relaxed) {
             peak.fetch_max(n, Ordering::Relaxed);
         }
@@ -690,7 +687,7 @@ impl Shared {
             // The user ops finished since the last sample, before this
             // read's completion (`Controller::on_op` follows the
             // `on_complete` of an op's last read): this thread's batch
-            // first (slice 047).
+            // first.
             self.flush_ops_here();
             let ops = self.ops_pending.swap(0, Ordering::Relaxed);
             if ops > 0 {
@@ -748,7 +745,7 @@ impl Shared {
 
     /// Runs one gated op of `kind` moving `bytes` bytes.
     fn op<R>(&self, kind: IoKind, bytes: u64, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
-        // §4: table writes take background permits, whatever the thread.
+        // Table writes take background permits, whatever the thread.
         let class = match kind {
             IoKind::Read => current_class(),
             IoKind::Write => IoClass::Background,
@@ -807,7 +804,7 @@ impl Shared {
 }
 
 /// An `Fs` that gates every table read and table write hand-over of
-/// `inner` (§4) and forwards every method.
+/// `inner` and forwards every method.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct GatedFs {
@@ -856,7 +853,7 @@ impl GatedFs {
         }
     }
 
-    /// The stats (§6): the controller's and the per-class counters.
+    /// The stats: the controller's and the per-class counters.
     pub fn stats(&self) -> IoStats {
         let (mut s, forced) = {
             let inner = lock(&self.g.inner);
@@ -870,7 +867,7 @@ impl GatedFs {
         let span = self.g.now().saturating_sub(self.g.born_ns);
         s.fg = self.g.class[0].stats(field(w, 0), field(w, 32), span);
         s.bg = self.g.class[1].stats(field(w, 16), field(w, 48), span);
-        // Slice 047 (G): `ops` and `bytes` from the stripes.
+        // `ops` and `bytes` from the stripes.
         for (c, cs) in [&mut s.fg, &mut s.bg].into_iter().enumerate() {
             cs.ops = 0;
             cs.bytes = 0;
@@ -883,12 +880,11 @@ impl GatedFs {
         s
     }
 
-    /// `n` user ops finished on this thread (§15: the `g` climb counts
-    /// foreground ops per clock ns). Counted only in adaptive mode and in
-    /// the foreground class. Slice 047 (G): batched per thread, so the
-    /// controller sees them at most `OPS_BATCH` ops late per thread: at
-    /// the thread's next sample, at `OPS_BATCH` ops, when the thread turns
-    /// to another gate, or at its exit.
+    /// `n` user ops finished on this thread (the `g` climb counts foreground
+    /// ops per clock ns). Counted only in adaptive mode and in the foreground
+    /// class. G: batched per thread, so the controller sees them at most
+    /// `OPS_BATCH` ops late per thread: at the thread's next sample, at
+    /// `OPS_BATCH` ops, when the thread turns to another gate, or at its exit.
     pub fn op_done(&self, n: u64) {
         if !(self.g.adaptive && current_class() == IoClass::Foreground) {
             return;
@@ -918,8 +914,7 @@ impl GatedFs {
         lock(&self.g.inner).ctrl.trace()
     }
 
-    /// Wakes every waiter and admits everything from now on (§4,
-    /// "Shutdown").
+    /// Wakes every waiter and admits everything from now on ("Shutdown").
     pub fn close(&self) {
         self.g.closed.store(true, Ordering::Release);
         let mut inner = lock(&self.g.inner);
@@ -930,8 +925,8 @@ impl GatedFs {
         }
     }
 
-    /// Overrides `T` and `B` (`testing::force_limits`, §8.4); `None`
-    /// clears the override.
+    /// Overrides `T` and `B` (`testing::force_limits`); `None` clears the
+    /// override.
     pub fn force_limits(&self, limits: Option<(u32, u32)>) {
         let mut inner = lock(&self.g.inner);
         inner.ctrl.force_limits(limits);
@@ -940,9 +935,9 @@ impl GatedFs {
     }
 
     /// Raises (`true`) or lowers the stall flag: while raised, background
-    /// ops rank as foreground (§3, "Stall promotion"). Calls nest: the
-    /// flag is up while more raises than lowers have been made (several
-    /// writers may wait at once).
+    /// ops rank as foreground ("Stall promotion"). Calls nest: the flag is up
+    /// while more raises than lowers have been made (several writers may wait
+    /// at once).
     pub fn set_stalled(&self, stalled: bool) {
         if stalled {
             self.g.stall.fetch_add(1, Ordering::AcqRel);

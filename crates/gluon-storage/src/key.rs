@@ -53,8 +53,8 @@ pub fn cmp_internal(ak: &[u8], aseq: Seq, bk: &[u8], bseq: Seq) -> Ordering {
 /// little-endian bytes are what blocks store.
 #[inline]
 pub fn head(rest: &[u8]) -> i32 {
-    // Slice 038: a fixed-size load when 4 bytes are there (a variable
-    // `copy_from_slice` compiled to a libc `memmove`), a byte loop below.
+    // A fixed-size load when 4 bytes are there (a variable `copy_from_slice`
+    // compiled to a libc `memmove`), a byte loop below.
     let b = match rest.first_chunk::<4>() {
         Some(b) => *b,
         None => {
@@ -106,8 +106,8 @@ mod tests {
         assert_eq!(head(b"\xFF\xFF\xFF\xFF"), HEAD_PAD);
     }
 
-    /// Slice 038: the fixed-size `head` equals the original copy-based one
-    /// for every length 0..=6 and many byte patterns.
+    /// The fixed-size `head` equals the original copy-based one for every
+    /// length 0..=6 and many byte patterns.
     #[test]
     fn head_fast_path_equals_the_copy() {
         fn oracle(rest: &[u8]) -> i32 {

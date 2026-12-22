@@ -1,5 +1,5 @@
-//! Slice 027: the cold-read model for experiment V2, on tiny tables whose
-//! answers are worked out by hand from design 04 §2.4 and §3.2 ("Cold path"):
+//! The cold-read model (`groups::model`), on tiny tables whose answers are
+//! worked out by hand:
 //!
 //! - a cold `get` of an inline value is 1 read; of a run value, 2 dependent
 //!   reads (key page, then the value's run pages as one read);
@@ -8,8 +8,8 @@
 //!   whole group;
 //! - `Key` frames are protected within `key_share_pages`.
 //!
-//! The model's eviction order among unprotected frames is left to the
-//! implementation (§2.4 says S3-FIFO), so no case here depends on it.
+//! The model's eviction order among unprotected frames is not fixed, so no
+//! case here depends on it.
 
 mod groups_util;
 

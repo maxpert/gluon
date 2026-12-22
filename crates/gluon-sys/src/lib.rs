@@ -1,6 +1,5 @@
-//! The OS calls the Gluon storage engine needs that `std` does not offer
-//! (slice 012). Every `unsafe` block lives here, with a `// SAFETY:`
-//! comment.
+//! The OS calls the Gluon storage engine needs that `std` does not offer.
+//! Every `unsafe` block lives here, with a `// SAFETY:` comment.
 //!
 //! macOS: `F_NOCACHE` turns the unified buffer cache off for I/O through
 //! one descriptor. The flag cannot be read back with a dedicated `fcntl`
@@ -9,34 +8,34 @@
 //!
 //! Linux: [`drop_cached`] asks the kernel to drop a range's clean pages
 //! (`posix_fadvise(DONTNEED)`); it drops only whole pages inside the
-//! range. Since slice 015 the uncached `StdFs` opens table files for
-//! reading with `O_DIRECT` ([`open_direct`]) and reads them aligned; it
-//! falls back to `drop_cached` after each (now aligned, so effective)
-//! read where `O_DIRECT` cannot be opened, and after each table sync.
+//! range. The uncached `StdFs` opens table files for reading with `O_DIRECT`
+//! ([`open_direct`]) and reads them aligned; it falls back to `drop_cached`
+//! after each (now aligned, so effective) read where `O_DIRECT` cannot be
+//! opened, and after each table sync.
 //!
-//! Slice 015 adds aligned uncached reads:
+//! Aligned uncached reads:
 //!
 //! - [`io_alignment`] detects the offset and memory alignment that direct
-//!   I/O needs on a file's file system (a derived parameter, §0.1).
+//!   I/O needs on a file's file system (a derived parameter).
 //! - [`AlignedBuf`] is a buffer at an aligned address; it derefs to
-//!   `[u8]`. Since slice 022 it can be made without zero-filling: by
-//!   copying ([`AlignedBuf::copy_from`]) or by reading into a [`ReadBuf`]
-//!   ([`AlignedBuf::for_read`]), which keeps every byte that was never
-//!   written out of reach of safe code.
-//! - [`SharedBuf`] (slice 024) is immutable bytes shared by a reference
-//!   count kept in the same allocation, after the bytes: what the block
-//!   cache holds for a data block. It can take over an [`AlignedBuf`] with
-//!   room for the count ([`SharedBuf::adopt`]), so a block read into a
-//!   buffer of exactly its framed length is cached with no copy.
+//!   `[u8]`. It can be made without zero-filling: by copying
+//!   ([`AlignedBuf::copy_from`]) or by reading into a [`ReadBuf`]
+//!   ([`AlignedBuf::for_read`]), which keeps every byte that was never written
+//!   out of reach of safe code.
+//! - [`SharedBuf`] is immutable bytes shared by a reference count kept in the
+//!   same allocation, after the bytes: what the block cache holds for a data
+//!   block. It can take over an [`AlignedBuf`] with room for the count
+//!   ([`SharedBuf::adopt`]), so a block read into a buffer of exactly its
+//!   framed length is cached with no copy.
 //! - [`pread`] is the positional read the uncached `StdFs` issues for its
 //!   table reads. [`record_preads`] records the calls the current thread
 //!   makes through it (offset, length and buffer address): that is how the
 //!   tests observe that every uncached read reaching the OS is aligned.
 //!
-//! Slice 054 adds [`WiredFrames`], an arena of 4 KiB cache frames wired
-//! with `mlock` slab by slab (macOS), [`PageFrame`], the engine's 8-byte
-//! cache frame (an arena frame or a boxed one), and [`vm_wired`], the test
-//! oracle that reads a range's wired state from `mach_vm_region` (macOS).
+//! [`WiredFrames`] is an arena of 4 KiB cache frames wired with `mlock` slab
+//! by slab (macOS); [`PageFrame`] is the engine's 8-byte cache frame (an arena
+//! frame or a boxed one); [`vm_wired`] is the test oracle that reads a range's
+//! wired state from `mach_vm_region` (macOS).
 
 use std::alloc::Layout;
 use std::cell::RefCell;
@@ -56,7 +55,7 @@ mod free_list;
 pub mod staging;
 
 /// The atomics `free_list.rs` names: `models/` compiles that file with
-/// loom's in their place (slice TST-3).
+/// loom's in their place.
 mod sync {
     pub(crate) use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 }
@@ -161,7 +160,7 @@ pub fn open_direct(path: &std::path::Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
-/// The process's `RLIMIT_NOFILE` limits (slice 029). `None` is unlimited
+/// The process's `RLIMIT_NOFILE` limits. `None` is unlimited
 /// (`RLIM_INFINITY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NofileLimits {
@@ -199,9 +198,9 @@ fn get_nofile() -> io::Result<libc::rlimit> {
     Ok(rl)
 }
 
-/// Reads the process's `RLIMIT_NOFILE` soft and hard limits (slice 029).
-/// Changes nothing: the engine derives `max_open_files` from the soft
-/// limit with it. Unsupported off Unix.
+/// Reads the process's `RLIMIT_NOFILE` soft and hard limits. Changes nothing:
+/// the engine derives `max_open_files` from the soft limit with it.
+/// Unsupported off Unix.
 pub fn nofile_limits() -> io::Result<NofileLimits> {
     #[cfg(unix)]
     {
@@ -242,10 +241,10 @@ fn max_files_per_proc() -> io::Result<u64> {
     u64::try_from(v).map_err(|_| io::Error::other("kern.maxfilesperproc is negative"))
 }
 
-/// Raises the process's `RLIMIT_NOFILE` soft limit to its hard limit
-/// (slice 029), capped on macOS by `kern.maxfilesperproc`, and returns the
-/// soft limit in force after the call (`u64::MAX` if it is unlimited).
-/// Opt-in: the engine never calls it; applications and `gluon-bench` do.
+/// Raises the process's `RLIMIT_NOFILE` soft limit to its hard limit, capped
+/// on macOS by `kern.maxfilesperproc`, and returns the soft limit in force
+/// after the call (`u64::MAX` if it is unlimited). Opt-in: the engine never
+/// calls it; applications and `gluon-bench` do.
 ///
 /// It never lowers the soft limit and never changes the hard limit; a
 /// second call changes nothing. Unsupported off Unix.
@@ -281,9 +280,9 @@ pub fn raise_nofile_limit() -> io::Result<u64> {
     }
 }
 
-/// The alignment that direct (uncached) I/O needs on one file system
-/// (slice 015). Both values are powers of two; [`io_alignment`] returns
-/// values in 512 B..=64 KiB.
+/// The alignment that direct (uncached) I/O needs on one file system. Both
+/// values are powers of two; [`io_alignment`] returns values in 512 B..=64
+/// KiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Alignment {
     /// File offsets and lengths of uncached reads are multiples of this.
@@ -314,12 +313,12 @@ fn clamp_align(v: u64) -> Option<usize> {
 /// macOS: whether uncached reads may land in buffers aligned only to the
 /// file system block (`f_bsize`, 4 KiB on APFS) rather than to the VM
 /// page (16 KiB on Apple silicon). Settled by measuring device bytes per
-/// uncached read on a RAM disk (slice 015 report).
+/// uncached read on a RAM disk.
 #[cfg(target_os = "macos")]
 const MACOS_MEMORY_FROM_FS_BLOCK: bool = true;
 
 /// The alignment direct I/O needs on the file system of `fd`, a file or a
-/// directory (slice 015, requirement 1):
+/// directory:
 ///
 /// - Linux: `statx` `STATX_DIOALIGN` (`dio_offset_align`,
 ///   `dio_mem_align`); if unavailable, the device's logical block size
@@ -438,14 +437,14 @@ fn logical_block_size(fd: BorrowedFd<'_>) -> Option<u64> {
     .find_map(|p| std::fs::read_to_string(p).ok()?.trim().parse().ok())
 }
 
-/// A heap buffer whose address is a multiple of its alignment (slice 015).
-/// Derefs to `[u8]` of exactly the length asked for. `Send` and `Sync`,
-/// so a cached block can hold one.
+/// A heap buffer whose address is a multiple of its alignment. Derefs to
+/// `[u8]` of exactly the length asked for. `Send` and `Sync`, so a cached
+/// block can hold one.
 ///
 /// Every byte is initialised whichever constructor made it: zeroed at
 /// allocation ([`AlignedBuf::zeroed`]), copied in
 /// ([`AlignedBuf::copy_from`]), or filled and zero-padded by
-/// [`ReadBuf::finish`] (slice 022).
+/// [`ReadBuf::finish`].
 pub struct AlignedBuf {
     /// The allocation, or for `len = 0` a dangling pointer equal to
     /// `align` (non-null and aligned, never dereferenced or freed).
@@ -557,12 +556,11 @@ impl AlignedBuf {
     }
 
     /// A copy of `src` at an address that is a multiple of `align`, of
-    /// exactly `src.len()` bytes (slice 022, requirement 5). The bytes are
-    /// copied into fresh memory, never zeroed first. Errors as
-    /// [`AlignedBuf::zeroed`]: `InvalidInput` for an `align` that is not a
-    /// power of two or a length that, rounded up to `align`, does not fit
-    /// an `isize`; `OutOfMemory` if the allocation fails. `src` empty is
-    /// allowed.
+    /// exactly `src.len()` bytes. The bytes are copied into fresh memory,
+    /// never zeroed first. Errors as [`AlignedBuf::zeroed`]: `InvalidInput`
+    /// for an `align` that is not a power of two or a length that, rounded up
+    /// to `align`, does not fit an `isize`; `OutOfMemory` if the allocation
+    /// fails. `src` empty is allowed.
     pub fn copy_from(src: &[u8], align: usize) -> io::Result<AlignedBuf> {
         let len = src.len();
         let ptr = alloc_aligned(len, align, Fill::Uninit)?;
@@ -577,9 +575,8 @@ impl AlignedBuf {
     }
 
     /// `len` bytes at an address that is a multiple of `align`, for reads
-    /// to fill, never zeroed first (slice 022, requirement 5). See
-    /// [`ReadBuf`] for the fill-or-error contract. Errors as
-    /// [`AlignedBuf::zeroed`].
+    /// to fill, never zeroed first. See [`ReadBuf`] for the fill-or-error
+    /// contract. Errors as [`AlignedBuf::zeroed`].
     pub fn for_read(len: usize, align: usize) -> io::Result<ReadBuf> {
         let ptr = alloc_aligned(len, align, Fill::Uninit)?;
         Ok(ReadBuf {
@@ -622,13 +619,12 @@ impl DerefMut for AlignedBuf {
 }
 
 /// An aligned buffer that reads fill from the front, made by
-/// [`AlignedBuf::for_read`] (slice 022). Its first [`ReadBuf::filled`]
-/// bytes are initialised and readable; the rest are not, and safe code can
-/// never observe them: a `ReadBuf` does not deref to `[u8]`, and
-/// [`ReadBuf::finish`] either errors (the buffer is freed) or writes zeros
-/// over the unfilled tail before handing out the [`AlignedBuf`]. A
-/// `ReadBuf` dropped unfinished, after a failed read for one, frees its
-/// memory and exposes nothing.
+/// [`AlignedBuf::for_read`]. Its first [`ReadBuf::filled`] bytes are
+/// initialised and readable; the rest are not, and safe code can never observe
+/// them: a `ReadBuf` does not deref to `[u8]`, and [`ReadBuf::finish`] either
+/// errors (the buffer is freed) or writes zeros over the unfilled tail before
+/// handing out the [`AlignedBuf`]. A `ReadBuf` dropped unfinished, after a
+/// failed read for one, frees its memory and exposes nothing.
 ///
 /// The bytes past `filled` are only ever written through raw pointers
 /// (a copy, the kernel's `pread`, or `write_bytes`), never through a
@@ -816,7 +812,7 @@ fn count_offset(len: usize) -> Option<usize> {
 }
 
 /// Immutable bytes shared by a reference count that lives in the same
-/// allocation (slice 024): what the block cache holds for a data block.
+/// allocation: what the block cache holds for a data block.
 ///
 /// The count sits right after the bytes, at the first offset at or past
 /// `len` that is aligned for an `AtomicUsize`, so one allocation holds
@@ -1188,9 +1184,9 @@ pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 054: the wired frame arena
+// The wired frame arena
 //
-// Design (§10 rulings R1 and R2: lazy slabs):
+// Design (lazy slabs):
 //
 // - The arena holds heap only for the slabs it has opened: one allocation
 //   of the global allocator per slab, made by the first take that needs it
@@ -1200,15 +1196,14 @@ pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
 //   arena does.
 // - A slab's allocation is its 1 MiB of frames, then its head: the
 //   arena's address, the slab's first slot and the slab's side table (one
-//   `AtomicU32` per frame, ruling R2), 1,088 bytes. So a slab is one
-//   allocation, its side table charged with it. The allocation is aligned
-//   to `SLAB_ALIGN` (2 MiB, more than its length), so a frame's slab
-//   starts at the frame's address rounded down to it, and the head lies a
-//   fixed 1 MiB further: a dropped frame finds its arena and slot with no
-//   lookup and no process-wide lock (the registry of live regions is
-//   gone). A short last slab is allocated at full length all the same;
-//   only its frames and head are ever written, so the gap costs no
-//   resident memory.
+//   `AtomicU32` per frame), 1,088 bytes. So a slab is one allocation, its side
+//   table charged with it. The allocation is aligned to `SLAB_ALIGN` (2 MiB,
+//   more than its length), so a frame's slab starts at the frame's address
+//   rounded down to it, and the head lies a fixed 1 MiB further: a dropped
+//   frame finds its arena and slot with no lookup and no process-wide lock
+//   (the registry of live regions is gone). A short last slab is allocated at
+//   full length all the same; only its frames and head are ever written, so
+//   the gap costs no resident memory.
 // - The arena keeps a directory of its slabs (one pointer per slab of its
 //   capacity, allocated at `new`: 8 bytes per MiB of capacity). A slab is
 //   published once (under the `grow` mutex): zeroed, wired (`mlock`, when
@@ -1277,9 +1272,9 @@ struct SlabHead {
     arena: *const ArenaInner,
     /// The slab's first slot: its number × [`SLAB_FRAMES`].
     first: usize,
-    /// The side table (ruling R2): each free frame's successor on the free
-    /// list (`slot + 1`, 0 none). On cache lines of its own, so a push
-    /// does not share one with the fields every frame's drop reads.
+    /// The side table: each free frame's successor on the free list (`slot +
+    /// 1`, 0 none). On cache lines of its own, so a push does not share one
+    /// with the fields every frame's drop reads.
     next: SideTable,
 }
 
@@ -1576,11 +1571,10 @@ fn give_back(frame: *mut u8) {
 }
 
 /// An arena of 4 KiB cache frames, held in slabs allocated as frames are
-/// first handed out (slice 054, ruling R1) and wired with `mlock` slab by
-/// slab. A slab holds at most 1 MiB of frames (the last one may hold
-/// fewer), 16 KiB-aligned; slabs are unwired (`munlock`) and freed only
-/// when the arena is dropped. `Send` and `Sync`: any thread takes and
-/// returns frames.
+/// first handed out and wired with `mlock` slab by slab. A slab holds at most
+/// 1 MiB of frames (the last one may hold fewer), 16 KiB-aligned; slabs are
+/// unwired (`munlock`) and freed only when the arena is dropped. `Send` and
+/// `Sync`: any thread takes and returns frames.
 ///
 /// - [`WiredFrames::take`] hands out a free frame, or `None` when every
 ///   frame is out (exhausted) or the slab it needs could not be opened (an
@@ -1670,7 +1664,7 @@ impl WiredFrames {
         });
         // Where the platform's mutex is allocated on first use, that happens
         // here rather than in the take that opens the first slab, so that
-        // take allocates the slab alone (§10 ruling R3).
+        // take allocates the slab alone.
         drop(inner.grow.lock().unwrap_or_else(PoisonError::into_inner));
         Ok(WiredFrames { inner })
     }
@@ -1727,8 +1721,8 @@ impl WiredFrames {
     /// The frames of the first slab: `min(capacity, 256) × 4,096` bytes
     /// from a 16 KiB-aligned start, the whole arena's when it is one slab;
     /// empty (`0..0`) until the first frame is taken. Since the slabs are
-    /// allocated one at a time (§10 ruling R1), an arena of several slabs
-    /// is not one range: see [`WiredFrames::slab_regions`].
+    /// allocated one at a time, an arena of several slabs is not one range:
+    /// see [`WiredFrames::slab_regions`].
     pub fn region(&self) -> std::ops::Range<usize> {
         self.slab_regions().into_iter().next().unwrap_or(0..0)
     }
@@ -1804,12 +1798,11 @@ impl DerefMut for WiredFrame {
     }
 }
 
-/// A 4 KiB-aligned page frame of the engine's cache (slice 054): an arena
-/// frame ([`WiredFrame`], converted with `From`) or a frame of its own on
-/// the heap ([`PageFrame::zeroed`]). One pointer (8 bytes), its low bit
-/// telling the two apart. Derefs to the frame's 4,096 bytes; dropping it
-/// gives an arena frame back and frees a heap one. A clone is a heap frame
-/// with the same bytes.
+/// A 4 KiB-aligned page frame of the engine's cache: an arena frame
+/// ([`WiredFrame`], converted with `From`) or a frame of its own on the heap
+/// ([`PageFrame::zeroed`]). One pointer (8 bytes), its low bit telling the two
+/// apart. Derefs to the frame's 4,096 bytes; dropping it gives an arena frame
+/// back and frees a heap one. A clone is a heap frame with the same bytes.
 #[doc(hidden)]
 pub struct PageFrame {
     /// The frame's address, `| ARENA_TAG` for an arena frame.
@@ -1956,12 +1949,12 @@ unsafe extern "C" {
     ) -> libc::kern_return_t;
 }
 
-/// Slice 054, a test oracle: whether every byte of `[addr, addr + len)`
-/// lies in VM regions of this process that are wired by the user
-/// (`user_wired_count > 0`, what `mlock` raises), through
-/// `mach_vm_region(VM_REGION_BASIC_INFO_64)`. An address in no region is
-/// not wired. Only queries: `addr` is never dereferenced. `len = 0` or a
-/// range past the address space is `InvalidInput`.
+/// A test oracle: whether every byte of `[addr, addr + len)` lies in VM
+/// regions of this process that are wired by the user (`user_wired_count > 0`,
+/// what `mlock` raises), through `mach_vm_region(VM_REGION_BASIC_INFO_64)`. An
+/// address in no region is not wired. Only queries: `addr` is never
+/// dereferenced. `len = 0` or a range past the address space is
+/// `InvalidInput`.
 #[doc(hidden)]
 #[cfg(target_os = "macos")]
 pub fn vm_wired(addr: usize, len: usize) -> io::Result<bool> {

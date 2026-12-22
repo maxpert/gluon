@@ -1,13 +1,11 @@
-//! Leveled compaction (slice 005, m0-plan §P5): what to compact, and the
-//! merge that writes the outputs.
+//! Leveled compaction: what to compact, and the merge that writes the outputs.
 //!
 //! This module picks inputs and writes output tables; it touches no
 //! manifest and deletes nothing. The engine (`db.rs`) commits the result:
 //! it syncs the directory, appends one manifest edit that adds the outputs
 //! and removes the inputs, installs the new version, and only then deletes
-//! the inputs. Since slice 018 the merge runs under no engine lock, on a
-//! worker thread or the caller's; only the edit and the install take the
-//! state lock.
+//! the inputs. The merge runs under no engine lock, on a worker thread or the
+//! caller's; only the edit and the install take the state lock.
 //!
 //! # Picking
 //!
@@ -20,20 +18,18 @@
 //!   picked round-robin by key (a per-level pointer), plus every table of
 //!   level n+1 that overlaps the inputs' key range.
 //! - The deepest level, [`MAX_LEVELS`]` - 1`, is never compacted further.
-//! - A whole level (slice 023, `Db::compact_all`): every table of level n
-//!   and every table of level n+1, overlapping or not, into n+1. A full
-//!   compaction runs one such pick per level, from L0 down to the deepest
-//!   non-empty level, and on down while the level it reached is over its
-//!   target.
-//! - In place (slice RD-1): one table of level n (at least 1), rewritten in
-//!   level n, cut so that each part overlaps fewer tables of level n+1
-//!   ([`split_in_place`]), or to drop range tombstones at the bottom
-//!   ([`pick_in_place`]). Only in a store where a compaction was refused for
-//!   its range tombstones.
+//! - A whole level (`Db::compact_all`): every table of level n and every table
+//!   of level n+1, overlapping or not, into n+1. A full compaction runs one
+//!   such pick per level, from L0 down to the deepest non-empty level, and on
+//!   down while the level it reached is over its target.
+//! - In place: one table of level n (at least 1), rewritten in level n, cut so
+//!   that each part overlaps fewer tables of level n+1 ([`split_in_place`]),
+//!   or to drop range tombstones at the bottom ([`pick_in_place`]). Only in a
+//!   store where a compaction was refused for its range tombstones.
 //!
-//! Slice 059b: a pick whose inputs include a table the store has isolated
-//! as corrupt is refused ([`pick_triggered`] passes over it to the next
-//! candidate; the engine refuses the others).
+//! A pick whose inputs include a table the store has isolated as corrupt is
+//! refused ([`pick_triggered`] passes over it to the next candidate; the
+//! engine refuses the others).
 //!
 //! # Dropping
 //!
@@ -46,17 +42,17 @@
 //! - that newest one is dropped too if it is a tombstone and no level below
 //!   the output holds data (`bottom`): nothing older remains for it to hide.
 //!
-//! [`DropRule`] is the rule. Since slice 022 a flush applies it too
-//! (`Core::build_l0`), always with `bottom = false`.
+//! [`DropRule`] is the rule. A flush applies it too (`Core::build_l0`), always
+//! with `bottom = false`.
 //!
-//! Slice 049e (design 05 §6.2, §6.3), compactions only: before the rule, a
-//! version a range tombstone at or below `oldest` covers is dropped (the
-//! inputs' merged fragments `M`, [`range_del::GcCursor`]); and a fragment's
-//! newest sequence at or below `oldest` is dropped from the outputs when no
-//! table deeper than the output level meets its range
-//! ([`range_del::Beneath`]). Sequences above `oldest` always stay.
+//! Compactions only: before the rule, a version a range tombstone at or below
+//! `oldest` covers is dropped (the inputs' merged fragments `M`,
+//! [`range_del::GcCursor`]); and a fragment's newest sequence at or below
+//! `oldest` is dropped from the outputs when no table deeper than the output
+//! level meets its range ([`range_del::Beneath`]). Sequences above `oldest`
+//! always stay.
 //!
-//! # Zeroed sequences (slice 060)
+//! # Zeroed sequences
 //!
 //! With `Options::lean_pages` ([`Job::lean`], Z0) and nothing below the
 //! output ([`Job::bottom`], Z1), a kept version `(k, p, kind)` is written
@@ -66,21 +62,19 @@
 //! `oldest`", follows from the floor drop above: at the bottom nothing
 //! lies beneath, so every such sequence is dropped from the outputs before
 //! any is written (a refusal ends the job before any output). It is a
-//! debug assertion (ruling R4). Footer and manifest `max_seq` stay the
-//! largest original seq ([`Table2Builder::add_original`], ruling R2 (i)).
+//! debug assertion. Footer and manifest `max_seq` stay the largest original
+//! seq ([`Table2Builder::add_original`]).
 //!
 //! # Outputs
 //!
 //! An output is cut once its estimated size reaches `table_bytes`, or once
-//! it holds `budget::output_key_limit(table_bytes)` distinct keys (slice 028
-//! review, F6: tiny entries would otherwise pass the background reserve's
-//! filter hash term; entries of 48 estimated bytes or more reach the size
-//! first), and only
+//! it holds `budget::output_key_limit(table_bytes)` distinct keys (tiny
+//! entries would otherwise pass the background reserve's filter hash term;
+//! entries of 48 estimated bytes or more reach the size first), and only
 //! between two user keys, so one key's versions never span two outputs of a
-//! level (E-B4). Outputs of one compaction are therefore sorted and
-//! non-overlapping.
+//! level. Outputs of one compaction are therefore sorted and non-overlapping.
 //!
-//! # Large values (slice MEM-2)
+//! # Large values
 //!
 //! A value over 64 KiB is not read by the merge. The output takes its
 //! length and `check` from the input's reference and keeps a
@@ -140,8 +134,8 @@ pub(crate) struct Pick {
     pub upper: Vec<Arc<TableHandle>>,
     /// Inputs from `level + 1` that overlap the upper inputs, sorted.
     pub lower: Vec<Arc<TableHandle>>,
-    /// Slice RD-1: keys, ascending, at which an output must end
-    /// ([`split_in_place`]); none for every other pick.
+    /// Keys, ascending, at which an output must end ([`split_in_place`]); none
+    /// for every other pick.
     pub cuts: Vec<Vec<u8>>,
 }
 
@@ -151,8 +145,8 @@ impl Pick {
         self.level + 1
     }
 
-    /// Slice RD-1: whether the pick rewrites tables of `output_level` in
-    /// place: it takes nothing from `level`.
+    /// Whether the pick rewrites tables of `output_level` in place: it takes
+    /// nothing from `level`.
     pub(crate) fn in_place(&self) -> bool {
         self.upper.is_empty()
     }
@@ -203,13 +197,12 @@ pub(crate) fn pick_l0(v: &Version) -> Option<Pick> {
     })
 }
 
-/// Every table of `level` and every table of `level + 1` (slice 023, one
-/// step of `Db::compact_all`); `None` if `level` is empty, or is the
-/// deepest level and so has nowhere to go.
+/// Every table of `level` and every table of `level + 1` (one step of
+/// `Db::compact_all`); `None` if `level` is empty, or is the deepest level and
+/// so has nowhere to go.
 ///
 /// Every table of `level + 1` is an input, not only those the upper
-/// inputs overlap (slice 023 ruling 3), so the step rewrites the whole
-/// output level at once.
+/// inputs overlap, so the step rewrites the whole output level at once.
 pub(crate) fn pick_level(v: &Version, level: usize) -> Option<Pick> {
     if level + 1 >= MAX_LEVELS {
         return None;
@@ -240,9 +233,8 @@ pub(crate) fn pick_table(v: &Version, level: usize, table: &Arc<TableHandle>) ->
     }
 }
 
-/// Slice RD-1: `table` of `level` (at least 1) rewritten in its own level.
-/// With nothing below the level, that drops the range tombstones no reader
-/// needs.
+/// `table` of `level` (at least 1) rewritten in its own level. With nothing
+/// below the level, that drops the range tombstones no reader needs.
 pub(crate) fn pick_in_place(level: usize, table: &Arc<TableHandle>) -> Pick {
     Pick {
         level: level.saturating_sub(1),
@@ -252,10 +244,10 @@ pub(crate) fn pick_in_place(level: usize, table: &Arc<TableHandle>) -> Pick {
     }
 }
 
-/// Slice RD-1: the one upper table of `pick` rewritten in its own level, cut
-/// into tables that each overlap fewer of `pick.lower`: groups of about
-/// `most` range tombstone fragments, at least two groups. `None` if there is
-/// one lower table or none.
+/// The one upper table of `pick` rewritten in its own level, cut into tables
+/// that each overlap fewer of `pick.lower`: groups of about `most` range
+/// tombstone fragments, at least two groups. `None` if there is one lower
+/// table or none.
 ///
 /// The upper table meets the first and the last lower table, and every cut
 /// is the start of a lower table other than the first, so there is something
@@ -286,8 +278,8 @@ pub(crate) fn split_in_place(pick: &Pick, most: u64) -> Option<Pick> {
     })
 }
 
-/// Slice RD-1: the tables whose move one level down can let `pick`, refused
-/// at the range tombstone carry, fit later, in the order to try them.
+/// The tables whose move one level down can let `pick`, refused at the range
+/// tombstone carry, fit later, in the order to try them.
 ///
 /// - Its lower inputs that hold fragments: `pick` then meets fewer.
 /// - For a pick of a whole level below L0 (`split`), its upper inputs
@@ -313,8 +305,8 @@ pub(crate) fn relief_picks<'a>(
         .map(move |t| pick_table(v, level, t))
 }
 
-/// Slice RD-1: the range tombstone fragments of `pick`'s inputs, by their
-/// manifest records.
+/// The range tombstone fragments of `pick`'s inputs, by their manifest
+/// records.
 pub(crate) fn fragments(pick: &Pick) -> u64 {
     pick.upper
         .iter()
@@ -329,13 +321,13 @@ pub(crate) fn fragments(pick: &Pick) -> u64 {
 /// pick at that level is the first table its end is before, wrapping
 /// around (`bounds::next_after`), and table 0 for a level never picked.
 ///
-/// Slice 059b (§2.3): a candidate `refused` returns true for (its inputs
-/// include a table isolated as corrupt) is passed over: L0's pick for the
-/// levels' picks, a level's pointer table for the level's next table
-/// (wrapping), a level whose every table is refused for the next level.
-/// Any one table of a level with the tables of the next it overlaps is a
-/// valid compaction; the pointer only spreads the picks. With no table
-/// isolated `refused` is never true, and the pick is the one it always was.
+/// A candidate `refused` returns true for (its inputs include a table isolated
+/// as corrupt) is passed over: L0's pick for the levels' picks, a level's
+/// pointer table for the level's next table (wrapping), a level whose every
+/// table is refused for the next level. Any one table of a level with the
+/// tables of the next it overlaps is a valid compaction; the pointer only
+/// spreads the picks. With no table isolated `refused` is never true, and the
+/// pick is the one it always was.
 pub(crate) fn pick_triggered(
     v: &Version,
     l0_trigger: usize,
@@ -369,9 +361,9 @@ pub(crate) fn pick_triggered(
     None
 }
 
-/// Slice OPS-2 (`DbStats::compaction_backlog_bytes`): the bytes that
-/// [`pick_triggered`]'s triggers ask to move down now, by the same rules: all
-/// of L0 at its trigger, and each deeper level's bytes above its target.
+/// `DbStats::compaction_backlog_bytes`: the bytes that [`pick_triggered`]'s
+/// triggers ask to move down now, by the same rules: all of L0 at its trigger,
+/// and each deeper level's bytes above its target.
 pub(crate) fn backlog(v: &Version, l0_trigger: usize, base: u64, multiplier: u64) -> u64 {
     let l0 = match v.levels.first() {
         Some(l0) if l0.len() >= l0_trigger => level_bytes(l0),
@@ -384,8 +376,8 @@ pub(crate) fn backlog(v: &Version, l0_trigger: usize, base: u64, multiplier: u64
     })
 }
 
-/// Slice 059b: the first table of `pick`'s inputs (upper, then lower)
-/// that `bad` holds, by file number.
+/// The first table of `pick`'s inputs (upper, then lower) that `bad` holds, by
+/// file number.
 pub(crate) fn first_bad<V>(pick: &Pick, bad: &std::collections::BTreeMap<u64, V>) -> Option<u64> {
     if bad.is_empty() {
         return None;
@@ -398,8 +390,8 @@ pub(crate) fn first_bad<V>(pick: &Pick, bad: &std::collections::BTreeMap<u64, V>
 }
 
 /// The drop rule (see the module docs), fed one user key's versions at a
-/// time, newest first. Shared by compaction and flush (slice 022) so the
-/// two cannot drift apart.
+/// time, newest first. Shared by compaction and flush so the two cannot drift
+/// apart.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DropRule {
     /// The oldest seq any reader can read at.
@@ -440,12 +432,12 @@ impl DropRule {
     }
 }
 
-/// A table builder's charge to the background share (slice 040): what
-/// `Table2Builder` buffers (its open group, the large values it owns, the
-/// filter hashes and the index entries), released when the builder finishes
-/// or is dropped (decision "G3 scope"). A compaction's or a flush's
-/// builder owns no large value (slice MEM-2): it leaves them in the inputs
-/// or the memtable until its `finish`, which charges the 1 MiB buffer it copies them through.
+/// A table builder's charge to the background share: what `Table2Builder`
+/// buffers (its open group, the large values it owns, the filter hashes and
+/// the index entries), released when the builder finishes or is dropped. A
+/// compaction's or a flush's builder owns no large value: it leaves them in
+/// the inputs or the memtable until its `finish`, which charges the 1 MiB
+/// buffer it copies them through.
 #[derive(Debug)]
 struct Background(Charge);
 
@@ -455,9 +447,9 @@ impl BuildCharge for Background {
     }
 }
 
-/// The name a flush or a compaction writes table `number` under (slice
-/// RPR-1): `build-{number:016x}.gtb`. No manifest ever names such a file, so
-/// an open for writing deletes the ones a crash left.
+/// The name a flush or a compaction writes table `number` under:
+/// `build-{number:016x}.gtb`. No manifest ever names such a file, so an open
+/// for writing deletes the ones a crash left.
 pub(crate) fn build_path(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("build-{number:016x}.gtb"))
 }
@@ -478,19 +470,19 @@ pub(crate) fn place_tables(
     Ok(())
 }
 
-/// A table v2 being written (slice 040): a flush's or a compaction
-/// output's. Its identity is the file number, the store's uuid and shard,
-/// and the table's own `Fs::nonce` draw, taken when the table is created
-/// (slice 039); its pages stream to the file through a `FileSink`, and what
-/// the builder buffers is charged to the background share.
+/// A table v2 being written: a flush's or a compaction output's. Its identity
+/// is the file number, the store's uuid and shard, and the table's own
+/// `Fs::nonce` draw, taken when the table is created; its pages stream to the
+/// file through a `FileSink`, and what the builder buffers is charged to the
+/// background share.
 #[derive(Debug)]
 pub(crate) struct Output {
     builder: Table2Builder<FileSink>,
     id: ObjectIdentity,
     /// Distinct user keys added.
     keys: u64,
-    /// Slice CE (C9b, C9e): the packed writer, when the table's codec is
-    /// simdlz; `None`: every entry goes to the builder as it comes.
+    /// The packed writer, when the table's codec is simdlz; `None`: every
+    /// entry goes to the builder as it comes.
     packer: Option<Box<pack::Packer>>,
 }
 
@@ -512,8 +504,8 @@ impl Output {
     }
 
     /// [`Output::create`] of a flush's or a compaction's table, written under
-    /// [`build_path`] (slice RPR-1): the caller must rename it
-    /// ([`place_tables`]) before an edit lists it.
+    /// [`build_path`]: the caller must rename it ([`place_tables`]) before an
+    /// edit lists it.
     pub(crate) fn create_build(
         fs: &Arc<dyn Fs>,
         dir: &Path,
@@ -553,9 +545,9 @@ impl Output {
         })
     }
 
-    /// Slice CE (C9d): with a packer, whether the output's stored size
-    /// plus `pending` reaches `table_bytes` (`Packer::reaches`); `None`
-    /// without one (the caller's raw estimate).
+    /// With a packer, whether the output's stored size plus `pending` reaches
+    /// `table_bytes` (`Packer::reaches`); `None` without one (the caller's raw
+    /// estimate).
     pub(crate) fn reaches(&mut self, table_bytes: u64, pending: u64) -> Result<Option<bool>> {
         match self.packer.as_mut() {
             Some(p) => p.reaches(&mut self.builder, table_bytes, pending).map(Some),
@@ -577,9 +569,8 @@ impl Output {
         self.add_stored(key, seq, seq, kind, value, new_key)
     }
 
-    /// Slice 060: [`Output::add`] of an entry stored at `seq` whose
-    /// original seq is at most `original` (ruling R2 (i): the footer's
-    /// `max_seq` is the largest original seq).
+    /// [`Output::add`] of an entry stored at `seq` whose original seq is at
+    /// most `original` (the footer's `max_seq` is the largest original seq).
     #[inline]
     pub(crate) fn add_stored(
         &mut self,
@@ -598,9 +589,8 @@ impl Output {
         Ok(())
     }
 
-    /// Slice MEM-2: [`Output::add_stored`] of a large value of a
-    /// compaction's input or a flush's memtable, left there until the
-    /// output's `finish` copies it.
+    /// [`Output::add_stored`] of a large value of a compaction's input or a
+    /// flush's memtable, left there until the output's `finish` copies it.
     pub(crate) fn add_large(
         &mut self,
         key: &[u8],
@@ -622,8 +612,8 @@ impl Output {
         self.keys
     }
 
-    /// Slice 049d: the table's range tombstones (canonical; an empty list
-    /// means none), written as its section at `finish`.
+    /// The table's range tombstones (canonical; an empty list means none),
+    /// written as its section at `finish`.
     pub(crate) fn range_dels(&mut self, frags: Arc<FragList>) -> Result<()> {
         self.builder.range_dels(frags)
     }
@@ -636,8 +626,8 @@ impl Output {
         self.finish_attributed().map_err(|e| e.error)
     }
 
-    /// Slice MEM-2: [`Output::finish`], an error that came from copying a
-    /// large value out of an input table naming that table.
+    /// [`Output::finish`], an error that came from copying a large value out
+    /// of an input table naming that table.
     pub(crate) fn finish_attributed(self) -> std::result::Result<TableMeta, BuildError> {
         let Output {
             mut builder,
@@ -651,9 +641,9 @@ impl Output {
         Ok(Output::record(id, builder.finish_attributed()?)?)
     }
 
-    /// The builder keeps no key hash (slice 040 review, change 2): the
-    /// output is finished by [`Output::finish_with_key_hashes`] (a flush,
-    /// from its memtable). Before the first `add`.
+    /// The builder keeps no key hash: the output is finished by
+    /// [`Output::finish_with_key_hashes`] (a flush, from its memtable). Before
+    /// the first `add`.
     pub(crate) fn without_hashes(mut self) -> Output {
         self.builder = self.builder.without_hashes();
         self
@@ -677,11 +667,11 @@ impl Output {
         Output::record(id, builder.finish_with_key_hashes(key_hashes)?)
     }
 
-    /// The manifest record of the finished table. Slice 049d (design 05
-    /// §2.4, §6.4): a table with a section is recorded by tag 8, with its
-    /// extended bounds (`table2::extended_bounds`), its `rd_*` values from
-    /// the footer and `rd_covered = 0` (049f computes it); one without, by
-    /// tag 7 with its point bounds, as before.
+    /// The manifest record of the finished table. A table with a section is
+    /// recorded by tag 8, with its extended bounds
+    /// (`table2::extended_bounds`), its `rd_*` values from the footer and
+    /// `rd_covered = 0` (a hint nothing computes yet); one without, by tag 7
+    /// with its point bounds.
     fn record(id: ObjectIdentity, (sink, meta): (FileSink, Table2Meta)) -> Result<TableMeta> {
         drop(sink);
         let Table2Meta {
@@ -729,9 +719,9 @@ impl Output {
 pub(crate) struct Job<'a> {
     pub fs: &'a Arc<dyn Fs>,
     pub dir: &'a Path,
-    /// The table v2 writer numbers (slice 040).
+    /// The table v2 writer numbers.
     pub table_opts: Table2Options,
-    /// The store's identity: every output's origin (slice 039).
+    /// The store's identity: every output's origin.
     pub identity: Identity,
     /// Cut outputs once they reach about this many bytes.
     pub table_bytes: u64,
@@ -740,58 +730,55 @@ pub(crate) struct Job<'a> {
     /// No level below the output holds data, so tombstones at or below
     /// `oldest` hide nothing and are dropped.
     pub bottom: bool,
-    /// Slice 060 (§2.1, Z0): `Options::lean_pages`. With `bottom`, a kept
-    /// version at or below `oldest` that is not a tombstone is written
-    /// with seq 0.
+    /// `Options::lean_pages`. With `bottom`, a kept version at or below
+    /// `oldest` that is not a tombstone is written with seq 0.
     pub lean: bool,
     /// The store's table cache: each output's builder charges its buffers
-    /// to its ledger's background share (slice 028; slice 040: everything a
-    /// table v2 builder buffers).
+    /// to its ledger's background share (everything a table v2 builder
+    /// buffers).
     pub tables: &'a Arc<TableCache>,
-    /// Slice 046: the inputs' read size in pages (`P_c`, at most
-    /// `READAHEAD_PAGES`), the I/O controller's when the job started.
+    /// The inputs' read size in pages (`P_c`, at most `READAHEAD_PAGES`), the
+    /// I/O controller's when the job started.
     pub read_pages: u64,
-    /// Slice 049d (design 05 §6.4): the section cap of an output,
-    /// `Options::table_range_del_bytes`, in stream bytes.
+    /// The section cap of an output, `Options::table_range_del_bytes`, in
+    /// stream bytes.
     pub table_range_del_bytes: u64,
-    /// Review 1, L2: the output builder's reserve, one compaction's term of
-    /// the background reserve (`budget::reserve_terms`): a carry that falls
-    /// back on the background share leaves this much free for the builder.
+    /// The output builder's reserve, one compaction's term of the background
+    /// reserve (`budget::reserve_terms`): a carry that falls back on the
+    /// background share leaves this much free for the builder.
     pub builder_reserve: u64,
-    /// The M-B conflict ruling, (d): the flush term's range tombstone part
-    /// ([`flush_rd_part`]): the carry borrows at most one background share
-    /// less it, and its fallback leaves it free.
+    /// The flush term's range tombstone part ([`flush_rd_part`]): the carry
+    /// borrows at most one background share less it, and its fallback leaves
+    /// it free.
     pub flush_rd_part: u64,
-    /// Slice 049e §2.2 ("nothing beneath"): per level deeper than the
-    /// output, from the shallowest, the tables of the picked version whose
-    /// extended bounds meet the inputs' range (each level sorted and
-    /// disjoint). Empty when `bottom` holds, or no input has fragments.
-    /// Only compactions change levels 1 and deeper, and one runs at a
-    /// time, so they do not change while the job runs.
+    /// For "nothing beneath": per level deeper than the output, from the
+    /// shallowest, the tables of the picked version whose extended bounds meet
+    /// the inputs' range (each level sorted and disjoint). Empty when `bottom`
+    /// holds, or no input has fragments. Only compactions change levels 1 and
+    /// deeper, and one runs at a time, so they do not change while the job
+    /// runs.
     pub deeper: &'a [Vec<Arc<TableHandle>>],
-    /// Slice CE (C9b): how the outputs encode their values (`None`: codec
-    /// 0, the output level's codec under `compression.codec` and
-    /// `bottommost_codec`).
+    /// How the outputs encode their values (`None`: codec 0, the output
+    /// level's codec under `compression.codec` and `bottommost_codec`).
     pub encode: Option<Encode>,
 }
 
-/// Slice 049e §3: what one [`run`]'s GC dropped, for the store's
-/// counters (`RangeDelStats`).
+/// What one [`run`]'s GC dropped, for the store's counters (`RangeDelStats`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GcDropped {
     /// Point versions dropped as covered by a fragment of `M` with
-    /// `gc > p` (§2.1), and the versions of the skipped inputs (§2.4: all
-    /// covered by a `gc` above them).
+    /// `gc > p`, and the versions of the skipped inputs (all covered by a `gc`
+    /// above them).
     pub versions: u64,
-    /// Fragments of `M` whose floor was dropped (§2.2).
+    /// Fragments of `M` whose floor was dropped.
     pub floors: u64,
-    /// Lower inputs skipped, never loaded or read (§2.4).
+    /// Lower inputs skipped, never loaded or read.
     pub skipped: u64,
-    /// Slice OPS-2: the size of their files.
+    /// The size of their files.
     pub skipped_bytes: u64,
 }
 
-/// What [`run`] did (slice 049d, decision 3).
+/// What [`run`] did.
 #[derive(Debug)]
 pub(crate) enum Ran {
     /// The outputs' manifest records, in key order; empty if every entry
@@ -801,14 +788,14 @@ pub(crate) enum Ran {
     /// `merge` returned `TooLarge`): the job ended before it created any
     /// output. The message names the totals.
     Refused(Refused),
-    /// Slice 059b (§2.1): reading one input table raised `Corruption`, or,
-    /// slice FMT-A, `UnsupportedVersion`. The job ended there, and every output it had created was removed
+    /// Reading one input table raised `Corruption`, or `UnsupportedVersion`.
+    /// The job ended there, and every output it had created was removed
     /// (through `Fs`, then a directory sync): no edit names them.
     Corrupt(CorruptInput),
 }
 
-/// Slice 059b (§2.1): a `Corruption` a compaction raised while it read one
-/// of its input tables, attributed to that table.
+/// A `Corruption` a compaction raised while it read one of its input tables,
+/// attributed to that table.
 #[derive(Debug)]
 pub(crate) struct CorruptInput {
     /// The table's file number.
@@ -820,12 +807,10 @@ pub(crate) struct CorruptInput {
     pub error: Error,
 }
 
-/// Slice 059b: how [`merge`] failed. `Input` only for a `Corruption` (or,
-/// slice FMT-A, an `UnsupportedVersion`) read from one input table it can
-/// name; every other error (an output's
-/// write or sync, an I/O error on an input, a `Corruption` it cannot
-/// attribute) is `Other`, and the engine poisons the store on it, as
-/// before.
+/// How [`merge`] failed. `Input` only for a `Corruption` (or an
+/// `UnsupportedVersion`) read from one input table it can name; every other
+/// error (an output's write or sync, an I/O error on an input, a `Corruption`
+/// it cannot attribute) is `Other`, and the engine poisons the store on it.
 enum Fail {
     Input(CorruptInput),
     Other(Error),
@@ -837,9 +822,9 @@ impl From<Error> for Fail {
     }
 }
 
-/// Slice 059b: `e`, raised reading input table `number` (`None`: not
-/// known) of `pick`, as a [`Fail`]: `Input` if it is a `Corruption` or an
-/// `UnsupportedVersion` and `number` is one of `pick`'s inputs.
+/// `e`, raised reading input table `number` (`None`: not known) of `pick`, as
+/// a [`Fail`]: `Input` if it is a `Corruption` or an `UnsupportedVersion` and
+/// `number` is one of `pick`'s inputs.
 fn input_error(pick: &Pick, e: Error, number: Option<u64>) -> Fail {
     if !matches!(e, Error::Corruption(_) | Error::UnsupportedVersion { .. }) {
         return Fail::Other(e);
@@ -864,10 +849,9 @@ fn input_error(pick: &Pick, e: Error, number: Option<u64>) -> Fail {
     }
 }
 
-/// Slice 059b: the input table a merge step's [`Fault`] names. The merge's
-/// sources are, in order, one per L0 upper input (`ReadSet::table`, in
-/// `pick.upper`'s order), then one per level (`ReadSet::level`), which
-/// names its own table.
+/// The input table a merge step's [`Fault`] names. The merge's sources are, in
+/// order, one per L0 upper input (`ReadSet::table`, in `pick.upper`'s order),
+/// then one per level (`ReadSet::level`), which names its own table.
 fn fault_table(pick: &Pick, f: Fault) -> Option<u64> {
     f.table.or_else(|| {
         (pick.level == 0)
@@ -876,11 +860,11 @@ fn fault_table(pick: &Pick, f: Fault) -> Option<u64> {
     })
 }
 
-/// Narrow re-review, M1: a refusal at the carry, with what it was short
-/// of. A refusal whose `need` is at most `most` is a transient shortage:
-/// others held the room (table-cache residents readers hold, pending
-/// bytes, the memtables' borrow, a running flush's charge), and the store
-/// retries the pick once [`carry_room`] reaches `need` again.
+/// A refusal at the carry, with what it was short of. A refusal whose `need`
+/// is at most `most` is a transient shortage: others held the room
+/// (table-cache residents readers hold, pending bytes, the memtables' borrow,
+/// a running flush's charge), and the store retries the pick once
+/// [`carry_room`] reaches `need` again.
 #[derive(Debug, Clone)]
 pub(crate) struct Refused {
     /// The message; it names the totals.
@@ -895,7 +879,7 @@ pub(crate) struct Refused {
     pub room: u64,
     /// The most room this carry can ever have: the borrow cap within the
     /// metadata share's limit, plus the fallback ([`carry_most`]), less
-    /// (slice RD-1) what the pick's own pinned tables keep of it.
+    /// what the pick's own pinned tables keep of it.
     pub most: u64,
 }
 
@@ -907,38 +891,33 @@ impl Refused {
     }
 }
 
-/// Merges the inputs of `pick` and writes the outputs (table v2, slice
-/// 040), each synced (the directory is not). Output numbers come from the
-/// store's shared counter `next_file`; this runs under no engine lock
-/// (slice 018). Returns the outputs' manifest records in key order, each
-/// with its nonce (slice 039: one `Fs::nonce` draw per output, taken when
-/// the output is created); empty if every entry was dropped and no
+/// Merges the inputs of `pick` and writes the outputs (table v2), each synced
+/// (the directory is not). Output numbers come from the store's shared counter
+/// `next_file`; this runs under no engine lock. Returns the outputs' manifest
+/// records in key order, each with its nonce (one `Fs::nonce` draw per output,
+/// taken when the output is created); empty if every entry was dropped and no
 /// fragment is carried.
 ///
-/// Slice 049d: the inputs' range tombstones are carried ([`gather`]):
-/// merged, pruned against `oldest` and made canonical, then clipped at the
-/// output cuts ([`Sections`]). If the carry does not fit the background
-/// share the job ends before it creates any output: [`Ran::Refused`]
-/// (decision 3).
+/// The inputs' range tombstones are carried ([`gather`]): merged, pruned
+/// against `oldest` and made canonical, then clipped at the output cuts
+/// ([`Sections`]). If the carry does not fit the background share the job ends
+/// before it creates any output: [`Ran::Refused`].
 ///
-/// Slice 049e §2.1 (design 05 §6.2 steps 2 to 4): before [`DropRule`], a
-/// version `(k, p)` is dropped when `gc(k) > p`, where `gc(k)` is the
-/// newest sequence at or below `oldest` of the fragment of `M` (the merged
-/// set before any floor drop) that holds `k` ([`range_del::GcCursor`]).
-/// Every reader of the outputs reads at `S >= oldest >= gc(k)`, so each
-/// honours that tombstone and none could see the version. A dropped
-/// version is not passed to `DropRule`: a key's versions come newest
-/// first, and every version below a covered one is covered too, so the
-/// rule's state would not change what it keeps.
+/// Before [`DropRule`], a version `(k, p)` is dropped when `gc(k) > p`, where
+/// `gc(k)` is the newest sequence at or below `oldest` of the fragment of `M`
+/// (the merged set before any floor drop) that holds `k`
+/// ([`range_del::GcCursor`]). Every reader of the outputs reads at `S >=
+/// oldest >= gc(k)`, so each honours that tombstone and none could see the
+/// version. A dropped version is not passed to `DropRule`: a key's versions
+/// come newest first, and every version below a covered one is covered too, so
+/// the rule's state would not change what it keeps.
 ///
-/// Slice RPR-1: the outputs have their `build-` names ([`build_path`]); the
-/// caller renames them. On `Err` some may exist on disk, and the next open
-/// deletes them.
+/// The outputs have their `build-` names ([`build_path`]); the caller renames
+/// them. On `Err` some may exist on disk, and the next open deletes them.
 ///
-/// Slice 059b (§2.1): a `Corruption` raised while reading one input table
-/// that the job can name ([`input_error`]) ends the job with
-/// [`Ran::Corrupt`] instead, once every output it created is removed. A
-/// failure to remove one is returned as `Err`.
+/// A `Corruption` raised while reading one input table that the job can name
+/// ([`input_error`]) ends the job with [`Ran::Corrupt`] instead, once every
+/// output it created is removed. A failure to remove one is returned as `Err`.
 pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
     let mut w = Writer {
         job,
@@ -962,13 +941,13 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
 
 /// The body of [`run`], writing through `w`.
 fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Result<Ran, Fail> {
-    // Slice 049e §2.4 (invariant I3): the upper inputs' lists first; the
-    // skip is decided from them and the lower inputs' manifest fields,
-    // before any lower list is loaded. A skipped input is neither loaded
-    // nor read; the caller's edit removes it with the others.
+    // The upper inputs' lists first; the skip is decided from them and the
+    // lower inputs' manifest fields, before any lower list is loaded. A
+    // skipped input is neither loaded nor read; the caller's edit removes it
+    // with the others.
     //
-    // Slice RD-1: inputs that cannot fit are refused before their lists are
-    // loaded ([`CarryFloor`]).
+    // Inputs that cannot fit are refused before their lists are loaded
+    // ([`CarryFloor`]).
     let own = pick
         .upper
         .iter()
@@ -1001,16 +980,16 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         Ok(c) => c,
         Err(refused) => return Ok(Ran::Refused(refused)),
     };
-    // Slice 049e §2.1: `M`, when some fragment of it has `gc > 0` (it is
-    // charged with the carry, which holds it until the job ends).
+    // `M`, when some fragment of it has `gc > 0` (it is charged with the
+    // carry, which holds it until the job ends).
     let m = carry.as_mut().and_then(|c| c.gc.take());
     let mut gc = m
         .as_deref()
         .map(|l| range_del::GcCursor::new(l, job.oldest, planted(Canary::GcIgnoresOldest)));
-    // A skipped input's versions are all covered by a `gc` above them
-    // (§2.4): each is a version GC drops, counted as §2.1 counts the
-    // merged ones (`entries`, its manifest field), so the counter does not
-    // depend on whether the input was merged or skipped.
+    // A skipped input's versions are all covered by a `gc` above them: each is
+    // a version GC drops, counted as the merged ones are (`entries`, its
+    // manifest field), so the counter does not depend on whether the input was
+    // merged or skipped.
     let (skipped, skipped_versions, skipped_bytes) =
         pick.lower.iter().zip(&skip).filter(|&(_, &s)| s).fold(
             (0u64, 0u64, 0u64),
@@ -1028,19 +1007,17 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         skipped,
         skipped_bytes,
     };
-    // Slice 040: the inputs are read straight from their files (read
-    // ahead, every group verified when reached), never through the block
-    // cache: a compaction reads each page once, and its inputs are about
-    // to be deleted.
+    // The inputs are read straight from their files (read ahead, every group
+    // verified when reached), never through the block cache: a compaction
+    // reads each page once, and its inputs are about to be deleted.
     //
     // L0's upper inputs overlap, so each is its own source. A deeper
     // level's are sorted and disjoint, so they share one level source,
-    // which opens one table at a time: a whole-level pick (slice 023) then
-    // holds one table iterator per level, as a triggered pick does, not
-    // one per input table.
+    // which opens one table at a time: a whole-level pick then holds one table
+    // iterator per level, as a triggered pick does, not one per input table.
     //
-    // Inputs are loaded through the table cache as they are reached
-    // (slice 029): every L0 table is loaded already.
+    // Inputs are loaded through the table cache as they are reached: every L0
+    // table is loaded already.
     let mut set = ReadSet::compaction(job.read_pages);
     if pick.level == 0 {
         for t in &pick.upper {
@@ -1056,7 +1033,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     let mut it = MergingIter::new_attributed(set.sources(std::iter::empty()))
         .map_err(|(e, f)| input_error(pick, e, fault_table(pick, f)))?;
 
-    // Slice 060, R4: the output list, for Z4's debug assertion.
+    // The output list, for Z4's debug assertion.
     #[cfg(debug_assertions)]
     let z4_list: Option<Arc<FragList>> = carry.as_ref().map(|c| Arc::clone(&c.list));
     w.sections = carry.map(|c| Sections::new(c, job.table_range_del_bytes));
@@ -1069,15 +1046,15 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     let mut rule = DropRule::new(job.oldest, job.bottom);
     // `gc` of the current user key (0 with no cursor: nothing dropped).
     let mut key_gc: Seq = 0;
-    // Slice 060 (§2.1): Z0 and Z1, once per job (a compaction's output
-    // level is at least 1). The canaries drop one condition each.
+    // Z0 and Z1, once per job (a compaction's output level is at least 1). The
+    // canaries drop one condition each.
     let zero = (job.lean || planted(Canary::Seq0IgnoresOption))
         && (job.bottom || planted(Canary::Seq0NotBottom));
     let above_oldest = planted(Canary::Seq0AboveOldest);
     let tombstones = planted(Canary::Seq0Tombstone);
-    // R2 (i): an input entry already stored at 0 (zeroed by an earlier
-    // job) has lost its original seq; the largest `max_seq` of the inputs
-    // that hold such entries (`min_seq` 0) bounds it.
+    // An input entry already stored at 0 (zeroed by an earlier job) has lost
+    // its original seq; the largest `max_seq` of the inputs that hold such
+    // entries (`min_seq` 0) bounds it.
     let zero_bound = pick
         .upper
         .iter()
@@ -1086,8 +1063,8 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         .map(|t| t.meta.max_seq)
         .max()
         .unwrap_or(0);
-    // R4: Z4 checked in debug builds against the output list, after the
-    // floor drop: `gc(k)` over it is 0 for every key zeroed.
+    // Z4 checked in debug builds against the output list, after the floor
+    // drop: `gc(k)` over it is 0 for every key zeroed.
     #[cfg(debug_assertions)]
     let mut z4 = z4_list
         .as_deref()
@@ -1110,8 +1087,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
                 None => false,
                 Some((b, size)) => {
                     b.keys() >= key_limit
-                        // Slice CE (C9d): a packed output is cut on its
-                        // stored bytes.
+                        // A packed output is cut on its stored bytes.
                         || match b.reaches(job.table_bytes, pending)? {
                             Some(r) => r,
                             None => size.saturating_add(pending) >= job.table_bytes,
@@ -1131,10 +1107,10 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             }
         }
         if seq < key_gc {
-            // §2.1: covered at or below `oldest`; not passed to the rule.
+            // Covered at or below `oldest`; not passed to the rule.
             dropped.versions += 1;
         } else if rule.keep(seq, kind) {
-            // Slice 060 (§2.1): Z2 and Z3; Z4 holds by the floor drop.
+            // Z2 and Z3; Z4 holds by the floor drop.
             let tomb = kind == Kind::Tombstone;
             let zeroed = zero
                 && seq != 0
@@ -1153,16 +1129,15 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
                 _ if zeroed => (0, seq),
                 _ => (seq, seq),
             };
-            // Slice CD fix round (design 06 §4.6): a packed value is decoded
-            // here, for a kept entry only; its failure fails the input as a
-            // step's would.
+            // A packed value is decoded here, for a kept entry only; its
+            // failure fails the input as a step's would.
             let value = match s.value() {
                 Ok(v) => v,
                 Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
             };
-            // Slice MEM-2: a large value stays in its table until the
-            // output's `finish` copies it. It reads as empty here, so any
-            // other value pays this one test.
+            // A large value stays in its table until the output's `finish`
+            // copies it. It reads as empty here, so any other value pays this
+            // one test.
             if value.is_empty()
                 && kind == Kind::Value
                 && keep_large(pick, w, s, wi, (stored, original), new_key)?
@@ -1181,7 +1156,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
                     .saturating_add(ENTRY_OVERHEAD);
             }
         }
-        // Slice 059b: the step reads only the winner, `wi`.
+        // The step reads only the winner, `wi`.
         if let Err(e) = it.advance() {
             let f = it.source(wi).fault(wi);
             return Err(input_error(pick, e, fault_table(pick, f)));
@@ -1194,11 +1169,10 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     Ok(Ran::Outputs(std::mem::take(&mut w.outputs), dropped))
 }
 
-/// Slice MEM-2: adds the kept entry of `s` (source `wi`), a `Value` that
-/// reads as empty, to the output if its value is a large one: by reference,
-/// under its `(stored, original)` seqs. `false`, with nothing done, if the
-/// value is empty. Out of line: the merge loop keeps the code of the
-/// values it copies.
+/// Adds the kept entry of `s` (source `wi`), a `Value` that reads as empty, to
+/// the output if its value is a large one: by reference, under its `(stored,
+/// original)` seqs. `false`, with nothing done, if the value is empty. Out of
+/// line: the merge loop keeps the code of the values it copies.
 #[cold]
 #[inline(never)]
 fn keep_large(
@@ -1228,7 +1202,7 @@ fn keep_large(
 /// The outputs of one [`run`] as they are written.
 struct Writer<'j, 'a> {
     job: &'j Job<'a>,
-    /// Slice MEM-2: names the input a finishing output failed to read.
+    /// Names the input a finishing output failed to read.
     pick: &'j Pick,
     next_file: &'j AtomicU64,
     /// The number of every output created, finished or not: what
@@ -1240,7 +1214,7 @@ struct Writer<'j, 'a> {
     out: Option<(Output, u64)>,
     /// The carried fragments, if any input had some.
     sections: Option<Sections>,
-    /// Slice RD-1: how many of `pick.cuts` were made.
+    /// How many of `pick.cuts` were made.
     planned: usize,
 }
 
@@ -1258,10 +1232,10 @@ impl Writer<'_, '_> {
         }
     }
 
-    /// Slice 059b (§2.1): the job failed on a corrupt input: every output
-    /// it created, finished or open, is removed through `Fs`, then the
-    /// directory is synced. No edit named any of them, so nothing else
-    /// refers to them. An error here is returned (the engine poisons).
+    /// The job failed on a corrupt input: every output it created, finished or
+    /// open, is removed through `Fs`, then the directory is synced. No edit
+    /// named any of them, so nothing else refers to them. An error here is
+    /// returned (the engine poisons).
     fn discard(&mut self) -> Result<()> {
         let numbers = std::mem::take(&mut self.created);
         self.outputs.clear();
@@ -1298,9 +1272,8 @@ impl Writer<'_, '_> {
     /// section; one with no entries only if its section is not empty
     /// (an entry-free table); none is written with neither.
     ///
-    /// Slice MEM-2: finishing reads the large values the output took from
-    /// the inputs, so a corrupt one is found here: `Fail::Input`, as if the
-    /// merge had read it.
+    /// Finishing reads the large values the output took from the inputs, so a
+    /// corrupt one is found here: `Fail::Input`, as if the merge had read it.
     fn cut(&mut self, c: Option<&[u8]>) -> std::result::Result<(), Fail> {
         let piece = match self.sections.as_mut() {
             Some(sec) => sec.take(c)?,
@@ -1327,10 +1300,10 @@ impl Writer<'_, '_> {
         Ok(())
     }
 
-    /// Slice RD-1: ends an output at each of `pick.cuts` up to `next`, the
-    /// key about to be read (`None`: at all that are left), as the size rule
-    /// cuts at `next`. `last` as in [`Writer::section_cap`]; the cuts up to
-    /// it were made before it was written, so each is above it.
+    /// Ends an output at each of `pick.cuts` up to `next`, the key about to be
+    /// read (`None`: at all that are left), as the size rule cuts at `next`.
+    /// `last` as in [`Writer::section_cap`]; the cuts up to it were made
+    /// before it was written, so each is above it.
     fn planned_cuts(
         &mut self,
         last: Option<&[u8]>,
@@ -1347,20 +1320,20 @@ impl Writer<'_, '_> {
         Ok(())
     }
 
-    /// The section cap at a user-key boundary (design 05 §6.4): `last` is
-    /// the user key the open output (if any) holds last, `next` the key
-    /// about to be read (`None`: the merge's end). While the fragments
-    /// pending for the open output up to just past `next` pass the cap
-    /// with more than one piece, the output is cut at the largest point in
-    /// `(last, next]` (just past `last`, a fragment start, or `next`) that
-    /// keeps its section within the cap, or at the next fragment start if
-    /// none does (one fragment over the cap alone, written whole). Returns
-    /// the pending section bytes then, for the size rule.
+    /// The section cap at a user-key boundary: `last` is the user key the open
+    /// output (if any) holds last, `next` the key about to be read (`None`:
+    /// the merge's end). While the fragments pending for the open output up to
+    /// just past `next` pass the cap with more than one piece, the output is
+    /// cut at the largest point in `(last, next]` (just past `last`, a
+    /// fragment start, or `next`) that keeps its section within the cap, or at
+    /// the next fragment start if none does (one fragment over the cap alone,
+    /// written whole). Returns the pending section bytes then, for the size
+    /// rule.
     ///
-    /// Review 1, H1: every iteration advances the open output's lower
-    /// bound strictly (a cut at a key above it, at most `next`; or the
-    /// last cut, open above, at the merge's end) or returns an error. The
-    /// candidates lie in a finite set above that bound, so the loop ends.
+    /// Every iteration advances the open output's lower bound strictly (a cut
+    /// at a key above it, at most `next`; or the last cut, open above, at the
+    /// merge's end) or returns an error. The candidates lie in a finite set
+    /// above that bound, so the loop ends.
     fn section_cap(
         &mut self,
         last: Option<&[u8]>,
@@ -1408,8 +1381,8 @@ fn varint_len(mut v: u64) -> u64 {
     n
 }
 
-/// A fragment's record bytes in the section stream (design 05 §2.2):
-/// three varints, its bounds and its sequences.
+/// A fragment's record bytes in the section stream: three varints, its bounds
+/// and its sequences.
 fn record_bytes(start: &[u8], end: Option<&[u8]>, seqs: usize) -> u64 {
     let el = end.map_or(0, <[u8]>::len) as u64;
     varint_len(start.len() as u64)
@@ -1420,8 +1393,7 @@ fn record_bytes(start: &[u8], end: Option<&[u8]>, seqs: usize) -> u64 {
         + 8 * seqs as u64
 }
 
-/// Slice 049d: a list's section stream bytes, what
-/// `table_range_del_bytes` caps.
+/// A list's section stream bytes, what `table_range_del_bytes` caps.
 pub(crate) fn section_bytes(l: &FragList) -> u64 {
     (0..l.len())
         .map(|i| record_bytes(l.start(i), l.end(i), l.seqs(i).len()))
@@ -1429,45 +1401,42 @@ pub(crate) fn section_bytes(l: &FragList) -> u64 {
 }
 
 /// The carry's merged fragments and the charge that holds them and room
-/// for the largest piece an output can clip from them (review 1, L2:
-/// admitted up front, beside the output builder's reserve, by [`gather`];
-/// every piece is built within it; fix 4: [`CarryCharge`]).
+/// for the largest piece an output can clip from them (admitted up front,
+/// beside the output builder's reserve, by [`gather`]; every piece is built
+/// within it; fix 4: [`CarryCharge`]).
 #[derive(Debug)]
 struct Carry {
-    /// The output list `O` (slice 049e §2.2), clipped at the cuts; may be
-    /// empty when `gc` is set.
+    /// The output list `O`, clipped at the cuts; may be empty when `gc` is
+    /// set.
     list: Arc<FragList>,
-    /// Slice 049e §2.1: `M`, the merged set before any floor drop, for the
-    /// version drop's cursor; `None` when no fragment of it has `gc > 0`.
-    /// May be `list` itself.
+    /// `M`, the merged set before any floor drop, for the version drop's
+    /// cursor; `None` when no fragment of it has `gc > 0`. May be `list`
+    /// itself.
     gc: Option<Arc<FragList>>,
-    /// Slice 049e §2.2: fragments of `M` whose floor was dropped.
+    /// Fragments of `M` whose floor was dropped.
     floors: u64,
     /// Held until the job ends: the lists' bytes (`M` and `O`) plus
     /// `piece_room`.
     charge: CarryCharge,
-    /// Re-review, M-A: the room admitted for one clip piece
-    /// ([`piece_bound`]); one piece is alive at a time.
+    /// The room admitted for one clip piece ([`piece_bound`]); one piece is
+    /// alive at a time.
     piece_room: u64,
 }
 
-/// The carry's charge (ruling on review 1's fix round, decision 1; fix 4;
-/// re-review, M-B; the M-B conflict ruling, (b) + (c) + (d)):
+/// The carry's charge:
 ///
 /// - **(b) Borrow first.** Each growth is borrowed from the metadata
 ///   share as far as it can be, as `Ledger::memtables_headroom` lets the
 ///   memtables borrow its unused bytes; what the borrow cannot cover falls
 ///   back to the background share, up to its limit less the output
 ///   builder's reserve (one compaction's term, `budget::reserve_terms`)
-///   and less the flush term's range tombstone part, checked: the rule
-///   before M-B (`3d69e48`), in bytes, since that commit added the range
-///   tombstone part to the flush term (0 at every derived list cap, so
-///   the fallback is exactly the share less the compaction term there).
-///   When the borrow covers everything, the carry takes nothing from the
-///   background share, so a flush beside the compaction and the
-///   compaction's own builder both have their terms free (M-B). Only a
-///   store whose metadata share cannot lend (held or pinned tables fill
-///   it) falls back.
+///   and less the flush term's range tombstone part, checked. The range
+///   tombstone part is 0 at every derived list cap, so the fallback there is
+///   exactly the share less the compaction term. When the borrow covers
+///   everything, the carry takes nothing from the background share, so a flush
+///   beside the compaction and the compaction's own builder both have their
+///   terms free. Only a store whose metadata share cannot lend (held or pinned
+///   tables fill it) falls back.
 /// - **(c) The borrow evicts.** With a table cache, the borrow makes room
 ///   by demoting and evicting unpinned table-cache residents that nobody
 ///   holds ([`TableCache::borrow_evicting`]), the steps any metadata
@@ -1484,9 +1453,8 @@ struct Carry {
 /// charge is released when the job ends, whether it wrote its outputs,
 /// was refused or failed.
 ///
-/// Re-review, L-D: the charge only grows through
-/// [`CarryCharge::try_grow`] (checked; a refusal changes nothing, though
-/// residents it evicted stay evicted);
+/// The charge only grows through [`CarryCharge::try_grow`] (checked; a refusal
+/// changes nothing, though residents it evicted stay evicted);
 /// [`CarryCharge::shrink_to`] only shrinks it.
 #[derive(Debug)]
 struct CarryCharge {
@@ -1506,34 +1474,33 @@ struct CarryCharge {
     borrow_cap: u64,
 }
 
-/// The M-B conflict ruling, (d): the flush term's range tombstone part,
-/// `range_del_flush_bytes(rd_cap) − range_del_flush_bytes(derived_max)`
-/// for the configured list cap `rd_cap` and the largest derived one
-/// (256 KiB): 0 for every derived cap. The carry borrows at most one
-/// background share less it, and its fallback leaves it free.
+/// The flush term's range tombstone part, `range_del_flush_bytes(rd_cap) −
+/// range_del_flush_bytes(derived_max)` for the configured list cap `rd_cap`
+/// and the largest derived one (256 KiB): 0 for every derived cap. The carry
+/// borrows at most one background share less it, and its fallback leaves it
+/// free.
 pub(crate) fn flush_rd_part(rd_cap: u64, derived_max: u64) -> u64 {
     budget::range_del_flush_bytes(rd_cap).saturating_sub(budget::range_del_flush_bytes(derived_max))
 }
 
-/// Narrow re-review, M1: the `(keep, borrow_cap)` [`gather`] builds its
-/// [`CarryCharge`] with, for a background share of `background` bytes, the
-/// output builder's reserve `builder` and the flush term's range
-/// tombstone part `rd`: the fallback leaves `builder + rd` free, and the
-/// borrow takes at most one background share less `rd` (d).
+/// The `(keep, borrow_cap)` [`gather`] builds its [`CarryCharge`] with, for a
+/// background share of `background` bytes, the output builder's reserve
+/// `builder` and the flush term's range tombstone part `rd`: the fallback
+/// leaves `builder + rd` free, and the borrow takes at most one background
+/// share less `rd`.
 fn carry_terms(background: u64, builder: u64, rd: u64) -> (u64, u64) {
     (builder.saturating_add(rd), background.saturating_sub(rd))
 }
 
-/// Narrow re-review, M1: the room a carry has, read from the ledger's
-/// atomic counters alone (no lock, no list): what it could borrow from
-/// the metadata share's unused bytes (its limit less the memtables'
-/// borrow, less the live bytes, pending ones included: they are never
-/// counted as freed), capped at `borrow_cap`, plus the background share's
-/// unused bytes below `bg_limit`; `meta_bytes` and `bg_bytes` are the
-/// carry's own charge (0 with none), which counts as its room. `idle`:
-/// the table-cache residents' bytes the borrow could evict
-/// (`TableCache::idle_bytes`, slice 049e limit 2), counted as freed; 0
-/// where the counters alone are read.
+/// The room a carry has, read from the ledger's atomic counters alone (no
+/// lock, no list): what it could borrow from the metadata share's unused bytes
+/// (its limit less the memtables' borrow, less the live bytes, pending ones
+/// included: they are never counted as freed), capped at `borrow_cap`, plus
+/// the background share's unused bytes below `bg_limit`; `meta_bytes` and
+/// `bg_bytes` are the carry's own charge (0 with none), which counts as its
+/// room. `idle`: the table-cache residents' bytes the borrow could evict
+/// (`TableCache::idle_bytes`), counted as freed; 0 where the counters alone
+/// are read.
 fn room_of(
     ledger: &Ledger,
     bg_limit: u64,
@@ -1552,16 +1519,16 @@ fn room_of(
     borrowable.saturating_add(fallback)
 }
 
-/// Narrow re-review, M1: the room a carry would have now, with no carry
-/// charged ([`room_of`] at [`carry_terms`]); a job's `builder_reserve`
-/// and `flush_rd_part`. Lock-free: the ledger's atomic counters only.
+/// The room a carry would have now, with no carry charged ([`room_of`] at
+/// [`carry_terms`]); a job's `builder_reserve` and `flush_rd_part`. Lock-free:
+/// the ledger's atomic counters only.
 pub(crate) fn carry_room(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
     carry_room_with(ledger, builder, rd, 0)
 }
 
-/// Slice 049e §5.6, limit 2: [`carry_room`] with `idle` bytes of
-/// table-cache residents nobody holds counted as room: the carry's borrow
-/// evicts them ([`TableCache::borrow_evicting`]).
+/// [`carry_room`] with `idle` bytes of table-cache residents nobody holds
+/// counted as room: the carry's borrow evicts them
+/// ([`TableCache::borrow_evicting`]).
 pub(crate) fn carry_room_with(ledger: &Ledger, builder: u64, rd: u64, idle: u64) -> u64 {
     let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
     room_of(
@@ -1574,10 +1541,10 @@ pub(crate) fn carry_room_with(ledger: &Ledger, builder: u64, rd: u64, idle: u64)
     )
 }
 
-/// Narrow re-review, M1: the most room a carry can ever have: the borrow
-/// cap within the metadata share's limit, plus the background share less
-/// what the fallback leaves free. A carry that needs more is refused
-/// whatever readers, flushes or the memtables release.
+/// The most room a carry can ever have: the borrow cap within the metadata
+/// share's limit, plus the background share less what the fallback leaves
+/// free. A carry that needs more is refused whatever readers, flushes or the
+/// memtables release.
 pub(crate) fn carry_most(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
     let (keep, cap) = carry_terms(ledger.limits.background, builder, rd);
     cap.min(ledger.limits.metadata)
@@ -1585,8 +1552,7 @@ pub(crate) fn carry_most(ledger: &Ledger, builder: u64, rd: u64) -> u64 {
 }
 
 impl CarryCharge {
-    /// Narrow re-review, M1: the room this carry has now, its own charge
-    /// included ([`room_of`]).
+    /// The room this carry has now, its own charge included ([`room_of`]).
     fn room(&self) -> u64 {
         room_of(
             &self.ledger,
@@ -1690,9 +1656,8 @@ impl CarryCharge {
     }
 
     /// Shrinks the charge to `total`; a `total` above the charge changes
-    /// nothing (re-review, L-D: growth goes through
-    /// [`CarryCharge::try_grow`] only). The background part, the fallback,
-    /// is returned first (M-B conflict ruling: the carry holds the
+    /// nothing (growth goes through [`CarryCharge::try_grow`] only). The
+    /// background part, the fallback, is returned first (the carry holds the
     /// background share only for what it could not borrow).
     fn shrink_to(&mut self, total: u64) {
         let cur = self.bytes();
@@ -1707,13 +1672,12 @@ impl CarryCharge {
         self.meta.set(self.meta_bytes);
     }
 
-    /// Slice 049e, limit 4 (ruling 4(b)): [`CarryCharge::try_grow`] with
-    /// the background part leaving `free` more bytes below its limit: the
-    /// output section's page buffer, which the output builder charges to
-    /// the background share beside its reserve while it writes the
-    /// section. On success the lowered limit stays, so every later growth
-    /// (a piece past its room) leaves those bytes free too; on failure
-    /// nothing changes.
+    /// [`CarryCharge::try_grow`] with the background part leaving `free` more
+    /// bytes below its limit: the output section's page buffer, which the
+    /// output builder charges to the background share beside its reserve while
+    /// it writes the section. On success the lowered limit stays, so every
+    /// later growth (a piece past its room) leaves those bytes free too; on
+    /// failure nothing changes.
     fn try_grow_leaving(&mut self, total: u64, free: u64) -> bool {
         let full = self.bg_limit;
         self.bg_limit = full.saturating_sub(free);
@@ -1724,9 +1688,8 @@ impl CarryCharge {
         false
     }
 
-    /// Makes the charge exactly `total`: a shrink, or a checked growth
-    /// (re-review, L-D). `false` (nothing changed) when the growth does
-    /// not fit.
+    /// Makes the charge exactly `total`: a shrink, or a checked growth.
+    /// `false` (nothing changed) when the growth does not fit.
     fn settle(&mut self, total: u64) -> bool {
         if total <= self.bytes() {
             self.shrink_to(total);
@@ -1738,7 +1701,7 @@ impl CarryCharge {
 }
 
 // ---------------------------------------------------------------------------
-// Upper bounds on a list's heap (re-review, L-D and M-A)
+// Upper bounds on a list's heap
 
 /// `FenceIndex`'s buffer elements, at their 64-bit sizes (at most these on
 /// any target): a tree node (16 `i32` lanes, one cache line), a level
@@ -1777,10 +1740,10 @@ fn tree_shape(m: u64) -> (u64, u64) {
     }
 }
 
-/// Re-review, L-D: an upper bound on the heap of the fence a flat list of
-/// `n` fragments whose bounds take `key_bytes` bytes builds (0 at 16 or
-/// fewer: no fence), plus the head-A column its build holds for a while.
-/// Monotone in both arguments. From `FenceIndex::build`'s buffers:
+/// An upper bound on the heap of the fence a flat list of `n` fragments whose
+/// bounds take `key_bytes` bytes builds (0 at 16 or fewer: no fence), plus the
+/// head-A column its build holds for a while. Monotone in both arguments. From
+/// `FenceIndex::build`'s buffers:
 ///
 /// - the head-A tree, `tree_shape(n)` exactly: nodes and levels;
 /// - `leaf_run`, one slot per leaf node: `ceil(n/16)`;
@@ -1812,12 +1775,11 @@ pub(crate) fn fence_bound(n: u64, key_bytes: u64) -> u64 {
         .saturating_add(n.saturating_mul(FENCE_TRANSIENT))
 }
 
-/// Re-review, L-D: an upper bound on the heap a flat list of these totals
-/// takes while it is built and after: its columns, exactly
-/// ([`FragList::column_bytes`]: a builder sizes its blocks to the
-/// totals), plus [`fence_bound`]. Every list `merge`, `prune`, `clip`,
-/// `canonical` and `MemFrags::to_list` build is sized so. Monotone in each
-/// argument.
+/// An upper bound on the heap a flat list of these totals takes while it is
+/// built and after: its columns, exactly ([`FragList::column_bytes`]: a
+/// builder sizes its blocks to the totals), plus [`fence_bound`]. Every list
+/// `merge`, `prune`, `clip`, `canonical` and `MemFrags::to_list` build is
+/// sized so. Monotone in each argument.
 pub(crate) fn list_bound(fragments: u64, seqs: u64, key_bytes: u64) -> u64 {
     FragList::column_bytes(fragments, seqs, key_bytes)
         .saturating_add(fence_bound(fragments, key_bytes))
@@ -1837,12 +1799,11 @@ pub(crate) fn prune_bound(fragments: u64, seqs: u64, key_bytes: u64) -> u64 {
     list_bound(fragments, seqs, key_bytes).saturating_add(fragments.saturating_mul(8))
 }
 
-/// Slice 049d, re-review ruling on the flush term: what a flush's range
-/// tombstone work holds at most for a memtable list of these totals
-/// (`db::flush_range_dels`): the flat copy ([`list_bound`]) while `prune`
-/// builds from it ([`prune_bound`]), then the pruned list while
-/// `canonical` builds (at most [`list_bound`] again). Two lists at once,
-/// and prune's column.
+/// What a flush's range tombstone work holds at most for a memtable list of
+/// these totals (`db::flush_range_dels`): the flat copy ([`list_bound`]) while
+/// `prune` builds from it ([`prune_bound`]), then the pruned list while
+/// `canonical` builds (at most [`list_bound`] again). Two lists at once, and
+/// prune's column.
 pub(crate) fn flush_list_bound(fragments: u64, seqs: u64, key_bytes: u64) -> u64 {
     list_bound(fragments, seqs, key_bytes).saturating_add(prune_bound(fragments, seqs, key_bytes))
 }
@@ -1852,10 +1813,9 @@ pub(crate) fn flush_list_bound(fragments: u64, seqs: u64, key_bytes: u64) -> u64
 /// one 8-byte sequence.
 const MIN_RECORD: u64 = 11;
 
-/// Re-review, M-A: an upper bound on the heap of any piece [`Sections`]
-/// takes from `list` with section cap `cap`: one section's worth of
-/// records plus one more fragment (the largest), and never more than the
-/// whole list with two new bounds.
+/// An upper bound on the heap of any piece [`Sections`] takes from `list` with
+/// section cap `cap`: one section's worth of records plus one more fragment
+/// (the largest), and never more than the whole list with two new bounds.
 ///
 /// **What a piece is.** Every piece is `clip(list, lo, c)` at a cut `c`
 /// made in one of three places, and in each it holds a fragment `X` (or
@@ -1913,15 +1873,15 @@ fn piece_bound(list: &FragList, cap: u64) -> u64 {
     whole.min(section)
 }
 
-/// Slice 049e, limit 4: stream bytes per range-tombstone section page
-/// (design 05 §2.2: the page's payload less its `used` and reserved
-/// words; table2's `RD_USED_MAX`, fixed by the format and its goldens).
+/// Stream bytes per range-tombstone section page (the page's payload less its
+/// `used` and reserved words; table2's `RD_USED_MAX`, fixed by the format and
+/// its goldens).
 const SECTION_PAGE_STREAM: u64 = (PAYLOAD_END - 8) as u64;
 
-/// Slice 049e, limit 4 (ruling 4(b)): an upper bound on the page buffer
-/// (`table2::write_section`: whole pages, built at once, charged to the
-/// builder's background charge) of any output section [`Sections`] takes
-/// from `list` with section cap `cap`. A piece's stream is at most:
+/// An upper bound on the page buffer (`table2::write_section`: whole pages,
+/// built at once, charged to the builder's background charge) of any output
+/// section [`Sections`] takes from `list` with section cap `cap`. A piece's
+/// stream is at most:
 ///
 /// - the whole list's ([`section_bytes`]) with its two outer bounds
 ///   replaced by cut keys: each record grows by at most a bound of
@@ -1972,11 +1932,11 @@ struct SideTotals {
     loaded: u64,
 }
 
-/// Slice RD-1: a lower bound on what a merge's carry is charged, from the
-/// inputs' manifest records and the lists loaded so far. While lists load
-/// nothing is charged for them (a list the cache evicted lives on in its
-/// `Arc`), so loading stops as soon as the bound passes the most room a
-/// carry can have: such a merge is refused whatever is freed.
+/// A lower bound on what a merge's carry is charged, from the inputs' manifest
+/// records and the lists loaded so far. While lists load nothing is charged
+/// for them (a list the cache evicted lives on in its `Arc`), so loading stops
+/// as soon as the bound passes the most room a carry can have: such a merge is
+/// refused whatever is freed.
 ///
 /// **Why it is a lower bound.** [`gather`] charges [`list_bound`] of the
 /// merged list's totals, and `list_bound` is monotone, so a lower bound on
@@ -2041,7 +2001,7 @@ impl CarryFloor {
     /// Pushes the non-empty lists of `tables`, one side of the pick, loading
     /// each table that is not loaded. `Some`: the merge cannot fit, found
     /// before the first load or after any. An error comes with the number of
-    /// the table that raised it (slice 059b). `own`: see [`gather`].
+    /// the table that raised it. `own`: see [`gather`].
     fn load(
         &mut self,
         job: &Job<'_>,
@@ -2113,13 +2073,12 @@ impl CarryFloor {
     }
 }
 
-/// Slice 049e §2.4 (design 05 §6.5, invariant I3): per lower input of
-/// `pick`, whether it is skipped: its extended bounds
-/// (`TableBounds::of`) lie inside one run of touching fragments of `U`,
-/// the upper inputs' merged lists (`uppers`), whose every fragment has
-/// `gc` above both its `max_seq` and its `rd_max_seq`
-/// ([`range_del::run_covers`]). Decided from the lower inputs' manifest
-/// fields and `U` alone: no lower list is loaded, no lower file read.
+/// Per lower input of `pick`, whether it is skipped: its extended bounds
+/// (`TableBounds::of`) lie inside one run of touching fragments of `U`, the
+/// upper inputs' merged lists (`uppers`), whose every fragment has `gc` above
+/// both its `max_seq` and its `rd_max_seq` ([`range_del::run_covers`]).
+/// Decided from the lower inputs' manifest fields and `U` alone: no lower list
+/// is loaded, no lower file read.
 ///
 /// - `gc` is never a fragment's newest sequence, only its newest at or
 ///   below `oldest`: a tombstone above `oldest` (a snapshot below it)
@@ -2127,9 +2086,9 @@ impl CarryFloor {
 /// - Only upper fragments count, so two inputs never justify skipping one
 ///   another.
 /// - A skipped input's versions are all below a `gc` that covers them,
-///   so §2.1 would drop each one; its own fragments are below that `gc`
-///   over their whole range, which `U`'s run, carried in `M`, covers
-///   (and keeps, while anything lies beneath).
+///   so the merge would drop each one; its own fragments are below that `gc`
+///   over their whole range, which `U`'s run, carried in `M`, covers (and
+///   keeps, while anything lies beneath).
 ///
 /// A quick bound first: every `gc` of `U` is at most the largest of the
 /// uppers' `min(max_seq, oldest)`, so a lower input whose sequences reach
@@ -2168,11 +2127,11 @@ fn skips(job: &Job<'_>, pick: &Pick, uppers: &[Arc<FragList>]) -> Vec<bool> {
     skip
 }
 
-/// Narrow re-review, M1: the refusal of a carry that needed `bytes` for
-/// `what`. It records the carry's whole charge (`need`) and the room it had
-/// then (`room`, its own charge included, measured after the failed
-/// growth's borrow evicted what it could), so the store can retry once the
-/// room is back. `own`: see [`gather`].
+/// The refusal of a carry that needed `bytes` for `what`. It records the
+/// carry's whole charge (`need`) and the room it had then (`room`, its own
+/// charge included, measured after the failed growth's borrow evicted what it
+/// could), so the store can retry once the room is back. `own`: see
+/// [`gather`].
 fn refused(job: &Job<'_>, own: u64, room: u64, what: &str, bytes: u64, need: u64) -> Refused {
     let ledger = job.tables.ledger();
     let limit = ledger.limits.background;
@@ -2209,11 +2168,11 @@ fn refused(job: &Job<'_>, own: u64, room: u64, what: &str, bytes: u64, need: u64
     }
 }
 
-/// Slice RD-1: a lower bound on what [`gather`] is charged at its merge,
-/// with `held` bytes of pruned lists built, `pruned` the inputs taken so far
-/// and `rest` the others: the lists still to prune, which stay until the
-/// merge is built, and the merge. A prune with no floor dropped keeps every
-/// fragment, its bounds and at least one of its sequences.
+/// A lower bound on what [`gather`] is charged at its merge, with `held` bytes
+/// of pruned lists built, `pruned` the inputs taken so far and `rest` the
+/// others: the lists still to prune, which stay until the merge is built, and
+/// the merge. A prune with no floor dropped keeps every fragment, its bounds
+/// and at least one of its sequences.
 fn merge_floor(held: u64, pruned: &[Arc<FragList>], rest: &[&FragList], oldest: Seq) -> u64 {
     let more = rest
         .iter()
@@ -2233,24 +2192,23 @@ fn merge_floor(held: u64, pruned: &[Arc<FragList>], rest: &[&FragList], oldest: 
     ))
 }
 
-/// The carry (design 05 §6.2 step 1, §6.3; slice 049d §1 steps 1 and 2;
-/// slice 049e §2.2): every input's list, pruned against `oldest` (with no
-/// floor dropped: every reader reads at `S >= oldest`), merged and pruned
-/// again: `M`, kept for the version drop while some fragment has `gc > 0`.
-/// Then `M` pruned with the floor dropped where nothing lies beneath
+/// The carry: every input's list, pruned against `oldest` (with no floor
+/// dropped: every reader reads at `S >= oldest`), merged and pruned again:
+/// `M`, kept for the version drop while some fragment has `gc > 0`. Then `M`
+/// pruned with the floor dropped where nothing lies beneath
 /// ([`range_del::Beneath`] over [`Job::deeper`]) and made canonical: the
-/// output list. Each list is charged before it is built, at
-/// an upper bound on its heap ([`list_bound`], re-review L-D), and the
-/// charge settles to the list's exact bytes after (a shrink; a growth
-/// would be checked); `merge` takes the charge as its limit. `Ok(Err)` is
-/// decision 3's refusal, before any output: a charge that does not fit, or
-/// `merge`'s `TooLarge`. `Ok(Ok(None)`: no input has fragments.
+/// output list. Each list is charged before it is built, at an upper bound on
+/// its heap ([`list_bound`]), and the charge settles to the list's exact bytes
+/// after (a shrink; a growth would be checked); `merge` takes the charge as
+/// its limit. `Ok(Err)` is the refusal at the carry, before any output: a
+/// charge that does not fit, or `merge`'s `TooLarge`. `Ok(Ok(None)`: no input
+/// has fragments.
 ///
 /// `lists` are the inputs' non-empty lists: the upper inputs', then those
-/// of the lower inputs not skipped (slice 049e §2.4: a skipped input's
-/// list is not in `M`). `own`: the metadata bytes the pick's own pinned
-/// tables hold (slice RD-1): no one else can give them back, so a carry that
-/// needs them is not short of room others hold.
+/// of the lower inputs not skipped (a skipped input's list is not in `M`).
+/// `own`: the metadata bytes the pick's own pinned tables hold: no one else
+/// can give them back, so a carry that needs them is not short of room others
+/// hold.
 fn gather(
     job: &Job<'_>,
     lists: Vec<Arc<FragList>>,
@@ -2270,8 +2228,8 @@ fn gather(
     let refuse = |charge: &CarryCharge, what: &str, bytes: u64, need: u64| {
         refused(job, own, charge.room(), what, bytes, need)
     };
-    // Re-review, L-D: settles the charge at a list's exact bytes once it
-    // is built: a shrink from its bound; a growth only if it fits.
+    // Settles the charge at a list's exact bytes once it is built: a shrink
+    // from its bound; a growth only if it fits.
     let settle = |charge: &mut CarryCharge, bytes: u64, what: &str| {
         if charge.settle(bytes) {
             Ok(())
@@ -2344,8 +2302,8 @@ fn gather(
         return Ok(Err(why));
     }
     // 3. Pruned again (the union of the inputs' lists can hold several
-    //    sequences at or below `oldest`): `M` of slice 049e §2, each
-    //    fragment with at most one sequence at or below `oldest`, its `gc`.
+    //    sequences at or below `oldest`): `M`, each fragment with at most one
+    //    sequence at or below `oldest`, its `gc`.
     let m = if needs_prune(&merged, oldest) {
         let est = prune_bound(merged.len() as u64, merged.seq_count(), merged.key_bytes());
         if !charge.try_grow(held.saturating_add(est)) {
@@ -2362,24 +2320,21 @@ fn gather(
     } else {
         merged
     };
-    // Slice 049e §2.1 (realigned answer 1: the admission covers `M`): `M`
-    // is kept, charged, for the version drop while some fragment holds a
-    // sequence at or below `oldest` (a `gc > 0`); else no version can be
-    // dropped and only the output list is kept.
+    // The admission covers `M`: it is kept, charged, for the version drop
+    // while some fragment holds a sequence at or below `oldest` (a `gc > 0`);
+    // else no version can be dropped and only the output list is kept.
     let m = Arc::new(m);
     let has_gc = !m.is_empty() && (m.min_seq() <= oldest || planted(Canary::GcIgnoresOldest));
     // `M`'s bytes while `gc` holds it, else 0.
     let kept_m = if has_gc { m.memory_bytes() } else { 0 };
     let gc = has_gc.then(|| Arc::clone(&m));
-    // 4. Slice 049e §2.2 and §2.3 (design 05 §6.3): the output list is
-    //    `canonical(prune(M, oldest, nothing_beneath))`. A fragment's floor
-    //    (its `gc`) is dropped when no table deeper than the output level
-    //    meets its range; sequences above `oldest` always stay. Decided per
-    //    fragment of `M`, before any clip. The drops are counted first, so
-    //    that a job that drops none builds no copy of `M`.
+    // 4. The output list is `canonical(prune(M, oldest, nothing_beneath))`. A
+    //    fragment's floor (its `gc`) is dropped when no table deeper than the
+    //    output level meets its range; sequences above `oldest` always stay.
+    //    Decided per fragment of `M`, before any clip. The drops are counted
+    //    first, so that a job that drops none builds no copy of `M`.
     let drop_all = planted(Canary::DropWithDataBeneath);
-    // Slice 060's `Seq0KeepsFloor` canary: a bottom job that zeroes keeps
-    // every floor (PA bug 1).
+    // The `Seq0KeepsFloor` canary: a bottom job that zeroes keeps every floor.
     let keeps_floor = job.bottom && planted(Canary::Seq0KeepsFloor);
     let floors = if !m.is_empty() && m.min_seq() <= oldest && !keeps_floor {
         let mut below = range_del::Beneath::new(job.deeper);
@@ -2448,24 +2403,23 @@ fn gather(
     if fin.is_empty() && gc.is_none() {
         return Ok(Ok(None));
     }
-    // 5. Review 1, L2: admitted up front, before any output exists: the
-    //    list held and room for its largest clip piece (re-review M-A:
-    //    [`piece_bound`], one section's worth plus one fragment), beside
-    //    the output builder's reserve (`Output::create`'s charge). The
-    //    list and the piece room stay charged until the job ends; the
-    //    builder charges its own buffers as it writes. M-B conflict
-    //    ruling: borrowed from the metadata share first (evicting idle
-    //    table-cache residents), the rest from the background share less
-    //    the builder's reserve and the flush term's range tombstone part
+    // 5. Admitted up front, before any output exists: the list held and room
+    //    for its largest clip piece ([`piece_bound`], one section's worth plus
+    //    one fragment), beside the output builder's reserve
+    //    (`Output::create`'s charge). The list and the piece room stay charged
+    //    until the job ends; the builder charges its own buffers as it writes.
+    //    It is borrowed from the metadata share first (evicting idle
+    //    table-cache residents), the rest from the background share less the
+    //    builder's reserve and the flush term's range tombstone part
     //    ([`CarryCharge`]).
     //
-    //    Slice 049e, limit 4 (ruling 4(b)): the admission also covers the
-    //    output section's page buffer ([`section_pages_bound`]), which the
-    //    builder charges to the background share beside its reserve while
-    //    it writes the section: the carry's background part leaves it free
-    //    ([`CarryCharge::try_grow_leaving`]). A refusal names it, and its
-    //    need counts it (the room a carry has, borrow plus fallback, must
-    //    cover the list, the piece and the pages for this to fit).
+    //    The admission also covers the output section's page buffer
+    //    ([`section_pages_bound`]), which the builder charges to the
+    //    background share beside its reserve while it writes the section: the
+    //    carry's background part leaves it free
+    //    ([`CarryCharge::try_grow_leaving`]). A refusal names it, and its need
+    //    counts it (the room a carry has, borrow plus fallback, must cover the
+    //    list, the piece and the pages for this to fit).
     let (piece, pages) = if fin.is_empty() {
         (0, 0)
     } else {
@@ -2497,10 +2451,10 @@ fn gather(
     })))
 }
 
-/// The carried fragments' assignment to outputs (design 05 §6.4): output
-/// `i` gets `clip(list, cut[i-1], cut[i])`, the first open below and the
-/// last open above. The open output's pending section is measured as the
-/// merge moves, from where it was (`b`, `sum`), not from its start.
+/// The carried fragments' assignment to outputs: output `i` gets `clip(list,
+/// cut[i-1], cut[i])`, the first open below and the last open above. The open
+/// output's pending section is measured as the merge moves, from where it was
+/// (`b`, `sum`), not from its start.
 #[derive(Debug)]
 struct Sections {
     carry: Carry,
@@ -2564,10 +2518,10 @@ impl Sections {
     /// open output if it ended at `x`, and the state advanced to `x`.
     /// Stops adding whole fragments once past the cap.
     ///
-    /// Review 1, H1: only pieces that exist are counted. Fragment `b`
-    /// (the first not added) has a piece below `x` only if it starts below
-    /// `x`; it is then either cut by `x` (its clipped record counted) or,
-    /// when the loop stopped at the cap, one more piece at least.
+    /// Only pieces that exist are counted. Fragment `b` (the first not added)
+    /// has a piece below `x` only if it starts below `x`; it is then either
+    /// cut by `x` (its clipped record counted) or, when the loop stopped at
+    /// the cap, one more piece at least.
     fn measure(&self, mut b: usize, mut sum: u64, x: Option<&[u8]>) -> (u64, usize, usize, u64) {
         let n = self.list().len();
         while b < n && self.ends_by(b, x) && sum <= self.cap {
@@ -2603,7 +2557,7 @@ impl Sections {
     /// `last` (`None` when no output is open) and the next key `next`:
     /// commit up to just past `next` if the pending section is within the
     /// cap or one piece, else the cut [`Sections::choose`] makes, which
-    /// must advance (review 1, H1) or this is an error.
+    /// must advance or this is an error.
     fn step(&mut self, last: Option<&[u8]>, next: Option<&[u8]>) -> Result<Step> {
         let succ_next = next.map(succ);
         let (bytes, pieces) = self.peek(succ_next.as_deref());
@@ -2708,13 +2662,13 @@ impl Sections {
 
     /// The open output's section, ending at `c`, and the next output's
     /// start: `clip(list, lo, c)` (the `ClipDropsPiece` canary leaves out
-    /// a piece that began before `lo`). Review 1, L2: built within the
-    /// room [`gather`] admitted for the largest piece ([`piece_bound`]),
-    /// which the carry's charge holds. Re-review, L-D: the piece's totals
-    /// are counted first, and a piece whose [`list_bound`] passes the room
-    /// (none can, by [`piece_bound`]'s argument) grows the charge only if
-    /// it fits, before the piece is built; if not, the job fails. Once
-    /// the last output (open above) was cut, every later piece is empty.
+    /// a piece that began before `lo`). Built within the room [`gather`]
+    /// admitted for the largest piece ([`piece_bound`]), which the carry's
+    /// charge holds. The piece's totals are counted first, and a piece whose
+    /// [`list_bound`] passes the room (none can, by [`piece_bound`]'s
+    /// argument) grows the charge only if it fits, before the piece is built;
+    /// if not, the job fails. Once the last output (open above) was cut, every
+    /// later piece is empty.
     fn take(&mut self, c: Option<&[u8]>) -> Result<Option<Arc<FragList>>> {
         let list = Arc::clone(&self.carry.list);
         if self.a >= list.len() {
@@ -2821,8 +2775,8 @@ mod carry_charge_tests {
         (bg, meta)
     }
 
-    /// The M-B conflict ruling's charge with no table cache: a 2 MiB
-    /// builder reserve, a 10 MiB borrow cap.
+    /// The carry's charge with no table cache: a 2 MiB builder reserve, a 10
+    /// MiB borrow cap.
     fn charge(l: &Arc<Ledger>) -> CarryCharge {
         CarryCharge::new(l, None, 2 * MB, 10 * MB)
     }
@@ -2909,9 +2863,8 @@ mod carry_charge_tests {
         assert_eq!(flush_rd_part(MB, k), part);
     }
 
-    /// Narrow re-review, M1: the room a carry
-    /// has is exactly the most `try_grow` reaches, its own charge
-    /// included, and a refused growth's need is above it; the same
+    /// The room a carry has is exactly the most `try_grow` reaches, its own
+    /// charge included, and a refused growth's need is above it; the same
     /// measure with no carry charged ([`carry_room`]) sees what others
     /// release, and nothing else moves it.
     #[test]
@@ -2954,8 +2907,7 @@ mod carry_charge_tests {
 
 #[cfg(test)]
 mod bound_tests {
-    //! Re-review (M-A, L-D, the flush term): the heap bounds and the
-    //! section pieces.
+    //! The heap bounds and the section pieces.
     use super::*;
     use crate::budget::Limits;
     use crate::fs::SimRng;
@@ -3147,12 +3099,11 @@ mod bound_tests {
         assert_eq!(l.live(), (0, 0, 0));
     }
 
-    /// Narrow re-review, gap 5: [`Sections::take`]
-    /// with its piece room below the piece's need grows the carry's charge
-    /// only through the checked growth. With no room in the budget (no
-    /// borrow, no fallback) it returns an error before building the piece
-    /// and charges nothing; with room it charges the difference first and
-    /// raises the room to the need. In debug builds the bound's
+    /// [`Sections::take`] with its piece room below the piece's need grows the
+    /// carry's charge only through the checked growth. With no room in the
+    /// budget (no borrow, no fallback) it returns an error before building the
+    /// piece and charges nothing; with room it charges the difference first
+    /// and raises the room to the need. In debug builds the bound's
     /// `debug_assert` fires first (`piece_bound`'s argument says no piece
     /// passes it), so the test expects that panic there.
     #[test]
@@ -3273,10 +3224,9 @@ mod bound_tests {
             .unwrap_or(0)
     }
 
-    /// Re-review, M-A: [`Sections`] driven as [`run`] drives it, over
-    /// random lists, user keys and section caps: every piece is within
-    /// [`piece_bound`] (no growth past the room), and its records less its
-    /// largest are within the cap.
+    /// [`Sections`] driven as [`run`] drives it, over random lists, user keys
+    /// and section caps: every piece is within [`piece_bound`] (no growth past
+    /// the room), and its records less its largest are within the cap.
     #[test]
     fn every_piece_within_piece_bound() {
         let ledger = ledger();
@@ -3374,10 +3324,9 @@ mod bound_tests {
         }
     }
 
-    /// Slice 049e, limit 4: every piece
-    /// [`Sections`] takes, at random cuts (user keys, list starts, keys of
-    /// `MAX_KEY_LEN`) and caps (tiny, and past the whole list), writes a
-    /// section whose pages are within [`section_pages_bound`]: the page
+    /// Every piece [`Sections`] takes, at random cuts (user keys, list starts,
+    /// keys of `MAX_KEY_LEN`) and caps (tiny, and past the whole list), writes
+    /// a section whose pages are within [`section_pages_bound`]: the page
     /// buffer the carry's admission leaves free.
     #[test]
     fn every_section_within_section_pages_bound() {
@@ -3466,10 +3415,9 @@ mod bound_tests {
         }
     }
 
-    /// Slice 049e, limit 4: a growth that
-    /// leaves `free` bytes is refused when the background part would not
-    /// leave them, and changes nothing then; on success the lowered limit
-    /// stays for later growths.
+    /// A growth that leaves `free` bytes is refused when the background part
+    /// would not leave them, and changes nothing then; on success the lowered
+    /// limit stays for later growths.
     #[test]
     fn try_grow_leaving_keeps_the_page_buffer_free() {
         let l = Arc::new(Ledger::new(Limits {

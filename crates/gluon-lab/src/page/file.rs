@@ -1,20 +1,20 @@
-//! Pages in a file: every lookup reads its pages through `Fs`, as M0's
-//! `Table::get` reads its blocks (no cache). For the spike's file run.
+//! Pages in a file: every lookup reads its pages through `Fs`, as the engine's
+//! `Table::get` reads its blocks (no cache).
 //!
-//! Each page read is verified as design 03 §1.2 and §1.6 require at
-//! page-in: the checksum, the trailer's page number and type, the header,
-//! and the O(n) structure rules. The fence index and a copy of each page's
-//! first key (the tie source, standing in for cached index pages) are held
-//! in memory.
+//! Each page read is verified at page-in: the checksum, the trailer's page
+//! number and type, the header, and the O(n) structure rules. The fence index
+//! and a copy of each page's first key (the tie source, standing in for cached
+//! index pages) are held in memory.
 //!
-//! **Filter.** By default the page file gets the same filter M0's table
-//! has: M0's own `GF1` code (`gluon_storage::testing::build_filter` and
-//! `FilterReader`, reused unchanged), over `key_hash` of every distinct user
-//! key, at M0's default 10 bits per key, held in memory, and probed first
-//! in [`FilePages::get`], before the fence search, as `Table::get` probes it
-//! before its index search. M0 builds its filter when it writes the table
-//! and loads it at open; the spike builds it at open from the data pages,
-//! which gives the same bits. [`FilePages::open_unfiltered`] leaves it out.
+//! **Filter.** By default the page file gets the same filter an engine table
+//! has: the engine's own `GF1` code (`gluon_storage::testing::build_filter`
+//! and `FilterReader`, reused unchanged), over `key_hash` of every distinct
+//! user key, at 10 bits per key, held in memory, and probed first in
+//! [`FilePages::get`], before the fence search, as `Table::get` probes it
+//! before its index search. The engine builds its filter when it writes the
+//! table and loads it at open; this module builds it at open from the data
+//! pages, which gives the same bits. [`FilePages::open_unfiltered`] leaves it
+//! out.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ pub struct FilePages {
     fences: FenceIndex,
     seps: Separators,
     pages: usize,
-    /// The `GF1` filter (M0's format and code), if built.
+    /// The `GF1` filter (the engine's format and code), if built.
     filter: Option<Vec<u8>>,
 }
 

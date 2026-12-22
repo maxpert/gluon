@@ -1,5 +1,5 @@
-//! Slice 042 review gap: the two caps of K17 (`value_rules`) that the
-//! random columns of `g42_verify_kernels.rs` never reach.
+//! The two caps of K17 (`value_rules`) that the random columns of
+//! `g42_verify_kernels.rs` never reach.
 //!
 //! - Rule 2's bound `rend[i] ≤ MAX_RUN_BYTES` (262,144): `rend` exactly at
 //!   the cap (accept) and one above it (reject).
@@ -29,8 +29,7 @@ use gluon_simd::page::{
     self, MAX_RUN_BYTES, PAGE_LEN, PAYLOAD_END, RUN_VALUE_MAX, ValueCheck, ValueRole, ValueSummary,
 };
 
-/// The caps as design 04 §1.1 and §1.3 state them, written out so a
-/// changed constant fails here too.
+/// The format's caps, written out so a changed constant fails here too.
 const CAP_RUN_BYTES: u32 = 262_144;
 const CAP_STEP: u32 = 65_536;
 
@@ -66,7 +65,7 @@ enum Target {
 }
 
 impl Target {
-    /// The verdict the spec gives.
+    /// The verdict the rules give.
     fn ok(self) -> bool {
         match self {
             Target::Step(s) => (1..=CAP_STEP).contains(&s),

@@ -1,6 +1,6 @@
-//! The get map (design 06 §I.2.4, §I.2.5, §I.3.1): resealed hostile map pages through
-//! `decode_ilv_map`, then the records of an accepted map, and the gets of a table with that map
-//! in place of its own.
+//! The get map (FORMAT.md §5.10): resealed hostile map pages through
+//! `decode_ilv_map`, then the records of an accepted map, and the gets of a
+//! table with that map in place of its own.
 //!
 //! Input: `[flags, table, key_pages (u32), first_page (u32)]`, then the pages, each `[length
 //! (u16), bytes..]` from the page's start (missing bytes are zero). The reseal always rewrites
@@ -8,8 +8,9 @@
 //! [`OWN`] `key_pages` and `first_page` are the table's, not the input's.
 //!
 //! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`; the
-//! verdict and the offsets are those of a naive walk (M1-M4); at every level a table that opens
-//! with the map (M5, M6) still finds every probed key and value: the map only sizes reads.
+//! verdict and the offsets are those of a naive walk; at every level a table
+//! that opens with the map still finds every probed key and value: the map
+//! only sizes reads.
 #![no_main]
 
 use std::path::Path;
@@ -143,7 +144,8 @@ fn records_of(b: &[u8]) -> Option<Vec<(usize, usize)>> {
     Some(out)
 }
 
-/// M1-M4 by the text of the spec: the records' offsets, or `None`.
+/// The page and record rules by the text of FORMAT.md §5.10: the records'
+/// offsets, or `None`.
 fn naive(i: &Input) -> Option<Vec<u32>> {
     let mut out = Vec::new();
     for (p, b) in i.pages.iter().enumerate() {
@@ -163,7 +165,7 @@ fn naive(i: &Input) -> Option<Vec<u32>> {
 }
 
 /// Feature `plant`: a walk that trusts a record's `n`, on pages whose header is good: the bug of
-/// a parser that leaves out M3.
+/// a parser that does not check that records are whole.
 fn planted_walk(pages: &[PageBuf]) {
     for b in pages {
         let used = le32(b, 0).unwrap();

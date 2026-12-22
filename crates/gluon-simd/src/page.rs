@@ -1,6 +1,8 @@
-//! `GB2` page kernels (slice 035, G2): K1 at 4,088 and 4,096 bytes, K4,
-//! K10 to K13 and K15. See slice 035,
-//! design 04 §1.3, §2.2, §3.4 and §5.1, and design 03 §9.2 to §9.4.
+//! `GB2` page kernels (FORMAT.md §5.4). Comments and tests name them by
+//! number: K1 the page hashes ([`xxh3_4088`], [`xxh3_4096`]), K4
+//! [`validate_groups`], K10 [`heads16`], K11 the prefix sums and
+//! [`leaf_position_sum`], K12 [`seq_column`], K13 [`copy_slack`], K15
+//! [`wanted_pages`], K16 [`order_heads`], K17 [`value_rules`].
 //!
 //! Every public function in this module is the **scalar reference** of one
 //! kernel: it defines the kernel's result for every input, and the
@@ -9,11 +11,11 @@
 //! `gluon-storage` built from the existing `rank16_i32`, `match16_u8` and
 //! `mismatch` primitives, so they have no entry here.
 //!
-//! The page layout these kernels read is the `GB2` key page of design 04
-//! §1.3: the hint line at `0x40` (16 × 4 bytes), then groups of 16 entries
-//! from `0x80`, 128 bytes each: heads at `+0x00` (16 × 4 bytes, stored
-//! little-endian), tags at `+0x40` (16 × `u8`), `kend` at `+0x50` (16 ×
-//! `u16` little-endian), `kinds` at `+0x70` (16 × `u8`).
+//! The page layout these kernels read is the `GB2` key page: the hint line at
+//! `0x40` (16 × 4 bytes), then groups of 16 entries from `0x80`, 128 bytes
+//! each: heads at `+0x00` (16 × 4 bytes, stored little-endian), tags at
+//! `+0x40` (16 × `u8`), `kend` at `+0x50` (16 × `u16` little-endian), `kinds`
+//! at `+0x70` (16 × `u8`).
 //!
 //! The vector kernels live in [`neon`] (AArch64) and `x86` (SSE4.2 and
 //! AVX2; the AVX-512 table reuses the AVX2 ones). Three pieces are shared
@@ -22,11 +24,11 @@
 //!
 //! - K4's seq rules ([`seq_rules`]): one width-specialised pass over the
 //!   seq column, whose loads are the column's own width;
-//! - K15's stretch walk ([`wanted_pages_words`]): design 04 §7 defines
-//!   K15's vector path as word operations over the selection mask, so each
-//!   level runs the same word-at-a-time walk (two loads and one mask per
-//!   stretch, §3.4) under its own feature set (`tzcnt` and `popcnt` on
-//!   x86-64), against the per-entry scalar reference;
+//! - K15's stretch walk ([`wanted_pages_words`]): K15's vector path is word
+//!   operations over the selection mask: each level runs the same
+//!   word-at-a-time walk (two loads and one mask per stretch) under its own
+//!   feature set (`tzcnt` and `popcnt` on x86-64), against the per-entry
+//!   scalar reference;
 //! - the XXH3 secret derivation and final merge of K1 ([`secret_for`],
 //!   [`merge_accs`]), which are scalar in every implementation of XXH3.
 
@@ -39,9 +41,9 @@ pub(crate) mod x86;
 use crate::SimdLevel;
 
 /// Bytes K1 hashes for a page checksum: a page without its 8-byte
-/// checksum field (design 03 §1.2, §9.3).
+/// checksum field.
 pub const CHECKSUM_LEN: usize = 4088;
-/// Bytes of one page, the length K1 hashes for `rhash` (design 04 §1.2).
+/// Bytes of one page, the length K1 hashes for `rhash`.
 pub const PAGE_LEN: usize = 4096;
 /// End of a key page's payload; the trailer starts here.
 pub const PAYLOAD_END: usize = 0xFE8;
@@ -52,8 +54,8 @@ pub const MAX_ENTRIES: usize = 256;
 /// Bytes of slack K13 may write past the end of a copy.
 pub const COPY_SLACK: usize = 32;
 
-// Column positions of a key page (design 04 §1.3). Public so that the
-// storage crate can assert at compile time that they equal its layout.
+// Column positions of a key page. Public so that the storage crate can assert
+// at compile time that they equal its layout.
 /// Offset of the 16 hints.
 pub const HINTS_OFF: usize = 0x40;
 /// Offset of group 0.
@@ -67,12 +69,12 @@ pub const G_KEND: usize = 0x50;
 /// Group-relative offset of the kinds lanes.
 pub const G_KINDS: usize = 0x70;
 
-// The `kinds` byte (design 04 §1.3): bits 0-2 the value kind, bits 3-5
-// `4 − valid head bytes`, bit 6 zero, bit 7 `SAME_KEY`. The kernels
-// (K4, K16, K17, at every level) hard-code these values as literals or bit
-// tricks (x86 reads `SAME_KEY` as the sign bit); the asserts below pin the
-// constants to those values, and the storage crate pins its layout to the
-// constants, so a layout change that the kernels miss does not compile.
+// The `kinds` byte: bits 0-2 the value kind, bits 3-5 `4 − valid head bytes`,
+// bit 6 zero, bit 7 `SAME_KEY`. The kernels (K4, K16, K17, at every level)
+// hard-code these values as literals or bit tricks (x86 reads `SAME_KEY` as
+// the sign bit); the asserts below pin the constants to those values, and the
+// storage crate pins its layout to the constants, so a layout change that the
+// kernels miss does not compile.
 /// Bits 0-2: the value kind.
 pub const KINDS_CODE: u8 = 0x07;
 /// Shift of the head-count field (`4 − valid head bytes`).
@@ -94,17 +96,15 @@ pub const KIND_TOMBSTONE: u8 = 1;
 pub const KIND_LARGE: u8 = 3;
 /// Value kind 4: in the group's run.
 pub const KIND_RUN: u8 = 4;
-/// Slice CB (design 06 §3.1): value kind 2, a packed value in the value
-/// heap.
+/// Value kind 2, a packed value in the value heap.
 pub const KIND_PACKED_VALUE: u8 = 2;
-/// Slice CB (design 06 §3.1, §I.8): value kind 5, a packed value out of
-/// the key page (the run, or an ILV table's stream). The largest code.
+/// Value kind 5, a packed value out of the key page (the run, or an ILV
+/// table's stream). The largest code.
 pub const KIND_PACKED_RUN: u8 = 5;
-/// Slice CB (F5): the smallest step of a packed value (`vend` for kind 2,
-/// `rend` for kind 5).
+/// The smallest step of a packed value (`vend` for kind 2, `rend` for kind 5).
 pub const PACKED_MIN: u32 = 2;
-/// Slice CB (F5): the largest `rend` step of a kind 5 value (a packed value
-/// is smaller than its raw length, at most 65,536).
+/// The largest `rend` step of a kind 5 value (a packed value is smaller than
+/// its raw length, at most 65,536).
 pub const PACKED_RUN_MAX: u32 = 65_535;
 
 const _: () = {
@@ -433,10 +433,9 @@ fn seq_rules_w<const W: usize>(
     ok && lo == 0 && hi == span
 }
 
-/// **K4**, page validate: the column rules of design 04 §1.8 that G1's
-/// parser checks per entry, over the hint line, the groups and the seq
-/// column of a key page. Returns `true` exactly when every rule below
-/// holds.
+/// **K4**, page validate: the column rules that the key-page parser checks per
+/// entry, over the hint line, the groups and the seq column of a key page.
+/// Returns `true` exactly when every rule below holds.
 ///
 /// `false` without reading the page when the parameters are out of range:
 /// `n` outside `1..=256`, `seq_w` not in {0, 1, 2, 4, 8}, or, when
@@ -445,9 +444,8 @@ fn seq_rules_w<const W: usize>(
 ///
 /// For each entry `i < n` (lane `i mod 16` of group `i / 16`), with `k` its
 /// `kinds` byte, `hc = (k >> 3) & 7` and `valid = 4 − hc`:
-/// 1. `k & 7` is 0 to 5 (slice CB, design 06 §3.1: codes 2,
-///    `PackedValue`, and 5, `PackedRun`, beside 0, 1, 3 and 4); `k & 0x40`
-///    is 0; `hc ≤ 4`.
+/// 1. `k & 7` is 0 to 5 (codes 2, `PackedValue`, and 5, `PackedRun`, beside 0,
+///    1, 3 and 4); `k & 0x40` is 0; `hc ≤ 4`.
 /// 2. The head's key bytes past `valid` are zero. (The key bytes of a
 ///    stored head `h` are the big-endian bytes of `u32::from_le_bytes(h) ^
 ///    0x8000_0000`.)
@@ -495,7 +493,7 @@ fn validate_groups_ref(page: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     for i in 0..n {
         let k = page[kinds_at(i)];
         let hc = usize::from((k >> 3) & 7);
-        // Rule 1 (codes 2 and 5: slice CB).
+        // Rule 1 (codes 2 and 5).
         if k & 7 > KIND_PACKED_RUN || k & 0x40 != 0 || hc > 4 {
             return false;
         }
@@ -546,7 +544,7 @@ fn validate_groups_ref(page: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
 
 // ───────────────────────────── K10 ─────────────────────────────
 
-/// **K10**, build heads: 16 keys to their stored heads (design 01 §6.1).
+/// **K10**, build heads: 16 keys to their stored heads.
 ///
 /// - `raw[4i .. 4i + 4]` holds key `i`'s first four bytes past the page's
 ///   common prefix, in key order. Bytes at positions `≥ valid[i]` are
@@ -595,8 +593,8 @@ pub fn prefix_sum_u16(lens: &[u16], start: u16, out: &mut [u16]) {
     }
 }
 
-/// **K11**, `rend` (design 04 §5.1): an inclusive `u32` prefix sum,
-/// `out[i] = start + lens[0] + … + lens[i]`, wrapping modulo 2³².
+/// **K11**, `rend`: an inclusive `u32` prefix sum, `out[i] = start + lens[0] +
+/// … + lens[i]`, wrapping modulo 2³².
 ///
 /// The safe wrapper panics when `out.len() != lens.len()` (a caller bug).
 pub fn prefix_sum_u32(lens: &[u32], start: u32, out: &mut [u32]) {
@@ -612,9 +610,9 @@ fn prefix_sum_u32_ref(lens: &[u32], start: u32, out: &mut [u32]) {
     }
 }
 
-/// **K11**, the fence-leaf position sum (design 04 §2.2): the masked
-/// horizontal sum `run[0] + … + run[k−1]` over 16 bytes. `k` above 16
-/// counts as 16. The caller adds `base + k` to get the logical page.
+/// **K11**, the fence-leaf position sum: the masked horizontal sum `run[0] +
+/// … + run[k−1]` over 16 bytes. `k` above 16 counts as 16. The caller adds
+/// `base + k` to get the logical page.
 pub fn leaf_position_sum(run: &[u8; 16], k: usize) -> u32 {
     run[..k.min(16)].iter().map(|&b| u32::from(b)).sum()
 }
@@ -667,7 +665,7 @@ fn copy_slack_ref(dst: &mut [u8], at: usize, src: &[u8]) {
 
 // ───────────────────────────── K15 ─────────────────────────────
 
-/// **K15**, the wanted-page bitmap (design 04 §3.4).
+/// **K15**, the wanted-page bitmap.
 ///
 /// - `rend` is the page's `rend` column as stored: `n = rend.len() / 4`
 ///   little-endian `u32`s (a trailing partial `u32` is ignored), with
@@ -729,9 +727,9 @@ fn rend_at(cols: &[[u8; 4]], i: usize) -> u32 {
 /// mask, or the per-entry form when the mask has many stretches. For each
 /// maximal stretch `a..=b` of selected entries, the wanted
 /// pages are `rend[a−1] / 4096 ..= (rend[b] − 1) / 4096` when
-/// `rend[b] > rend[a−1]` (design 04 §3.4); on a valid column that is the
-/// union of the stretch's entries' pages, because the run bytes of entries
-/// `a..=b` are exactly `rend[a−1] .. rend[b]`.
+/// `rend[b] > rend[a−1]`; on a valid column that is the union of the stretch's
+/// entries' pages, because the run bytes of entries `a..=b` are exactly
+/// `rend[a−1] .. rend[b]`.
 #[inline(always)]
 pub(crate) fn wanted_pages_words(select: &[u64; 4], rend: &[u8]) -> u64 {
     let (cols, _) = rend.as_chunks::<4>();
@@ -832,9 +830,9 @@ pub(crate) fn head_i32(page: &[u8; PAGE_LEN], i: usize) -> i32 {
     i32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
 }
 
-/// **K16**, the key order on the head column (slice 042): for each entry
-/// `1 ≤ i < n` of a key page, its stored head `h[i]` (a little-endian
-/// `i32` in lane `i mod 16` of group `i / 16`) against `h[i − 1]`, signed:
+/// **K16**, the key order on the head column: for each entry `1 ≤ i < n` of a
+/// key page, its stored head `h[i]` (a little-endian `i32` in lane `i mod 16`
+/// of group `i / 16`) against `h[i − 1]`, signed:
 ///
 /// - `h[i] < h[i − 1]` breaks the order;
 /// - `h[i] > h[i − 1]` with `SAME_KEY` (bit 7 of entry `i`'s `kinds` byte)
@@ -870,21 +868,20 @@ pub fn order_heads(page: &[u8; PAGE_LEN], n: usize) -> HeadOrder {
 
 // ───────────────────────────── K17 ─────────────────────────────
 
-/// Header flag bits (design 04 §1.3) that [`value_rules`] derives from the
-/// entries.
+/// Header flag bits that [`value_rules`] derives from the entries.
 pub const FLAG_UNIQUE_KEYS: u16 = 1 << 0;
 pub const FLAG_ALL_PLAIN: u16 = 1 << 1;
 pub const FLAG_HAS_TOMBSTONE: u16 = 1 << 4;
 pub const FLAG_HAS_LARGE: u16 = 1 << 5;
 pub const FLAG_HAS_RUN: u16 = 1 << 6;
 
-/// Longest inline value (design 04 §1.1).
+/// Longest inline value.
 pub const INLINE_LIMIT: u16 = 2048;
-/// Longest `RunValue` (design 04 §1.1).
+/// Longest `RunValue`.
 pub const RUN_VALUE_MAX: u32 = 65_536;
-/// Most run bytes of a group: 64 run pages (design 04 §1.3).
+/// Most run bytes of a group: 64 run pages.
 pub const MAX_RUN_BYTES: u32 = 64 * PAGE_LEN as u32;
-/// Bytes of a large reference in the value heap (design 04 §1.5).
+/// Bytes of a large reference in the value heap.
 pub const LARGE_REF_LEN: u16 = 16;
 /// Most run pages an index level 0 value names, and the largest front.
 pub const INDEX_RUN_MAX: u8 = 64;
@@ -911,9 +908,9 @@ pub enum ValueRole {
 pub struct ValueCheck {
     /// Entries, `1..=256`.
     pub n: u16,
-    /// Offset of the `vend` column (`n` little-endian `u16`s). Slice 060:
-    /// 0 means the page has no column (a `NO_VEND` key page) and every
-    /// `vend` is 0; the kernel then reads no page byte as the column.
+    /// Offset of the `vend` column (`n` little-endian `u16`s). 0 means the
+    /// page has no column (a `NO_VEND` key page) and every `vend` is 0; the
+    /// kernel then reads no page byte as the column.
     pub vend_off: u16,
     /// Offset of the value heap (read on index level 0 only).
     pub vheap_off: u16,
@@ -935,7 +932,7 @@ pub struct ValueSummary {
     /// `FLAG_HAS_RUN`), whatever `ok` is.
     pub flags: u16,
     /// Every entry's code is 4 (`RunValue`) or 5 (`PackedRun`): every
-    /// value's bytes are `rend[i-1]..rend[i]` (slice CB).
+    /// value's bytes are `rend[i-1]..rend[i]`.
     pub all_run: bool,
     /// `rend[n − 1]`; 0 without a `rend` column.
     pub run_len: u32,
@@ -955,10 +952,10 @@ impl ValueSummary {
     };
 }
 
-/// Slice 060 (§3): the `vend` column K17 reads on a page without one
-/// (`ValueCheck::vend_off` = 0): 256 zero `u16`s and 16 bytes of slack, so
-/// a 16-byte load at any entry of a group stays inside it. A static zero
-/// block, so every level runs its one loop with no branch per entry.
+/// The `vend` column K17 reads on a page without one (`ValueCheck::vend_off` =
+/// 0): 256 zero `u16`s and 16 bytes of slack, so a 16-byte load at any entry
+/// of a group stays inside it. A static zero block, so every level runs its
+/// one loop with no branch per entry.
 static ZERO_VEND: [u8; 2 * MAX_ENTRIES + 16] = [0; 2 * MAX_ENTRIES + 16];
 
 /// Where K17 reads the `vend` column: `(bytes, offset of vend[0] in
@@ -1005,9 +1002,9 @@ pub(crate) fn role_limits(role: ValueRole) -> (u16, u16) {
     }
 }
 
-/// **K17**, the value columns of a key or index page (slice 042): the
-/// `vend` and `rend` rules and the value class of every entry, under
-/// `p.role`, and the flags the entries imply.
+/// **K17**, the value columns of a key or index page: the `vend` and `rend`
+/// rules and the value class of every entry, under `p.role`, and the flags the
+/// entries imply.
 ///
 /// [`ValueSummary::FAIL`] without reading the page when the parameters are
 /// out of range: `n` outside `1..=256`, `vend_off + 2n` past
@@ -1016,26 +1013,22 @@ pub(crate) fn role_limits(role: ValueRole) -> (u16, u16) {
 ///
 /// For each entry `i < n`, with `k` its `kinds` byte (lane `i mod 16` of
 /// group `i / 16`), `code = k & 7`, `same = k & 0x80 ≠ 0`, `vend[i]` the
-/// `u16` at `vend_off + 2i` (`vend[−1] = 0`; slice 060: 0 for every `i`
-/// when `vend_off` is 0, a page without the column, whose `page[0..2n]`
-/// is the header and never read as one) and `vlen = vend[i] −
-/// vend[i − 1]`:
+/// `u16` at `vend_off + 2i` (`vend[−1] = 0`; 0 for every `i` when `vend_off`
+/// is 0, a page without the column, whose `page[0..2n]` is the header and
+/// never read as one) and `vlen = vend[i] − vend[i − 1]`:
 ///
 /// 1. `vend[i − 1] ≤ vend[i] ≤ vheap_len`.
 /// 2. With a `rend` column (`rend[i]` the `u32` at `rend_off + 4i`,
 ///    `rend[−1] = 0`): `rend[i − 1] ≤ rend[i] ≤` [`MAX_RUN_BYTES`]; the step
 ///    `rend[i] − rend[i − 1]` is in `1..=`[`RUN_VALUE_MAX`] when `code` is 4,
-///    in `2..=65,535` when `code` is 5 (slice CB, F5), else 0. Without one,
-///    every step is 0.
+///    in `2..=65,535` when `code` is 5, else 0. Without one, every step is 0.
 /// 3. `Key { inline_max: C, old_inline_max: O }`, with `lim = min(same ? O
 ///    : C, 2048)`: code 0 has `vlen ≤ lim`; code 1 has `vlen = 0`; code 2
-///    has `2 ≤ vlen ≤ lim` (F5, F8); code 3 has `vlen = 16`; codes 4 and 5
-///    have `vlen = 0` and a step above `lim` (F8); any other code breaks
-///    the rule.
-///    `Index0`: `code = 0`, `vend[i] = 2(i + 1)`, and the bytes at
-///    `vheap_off + 2i` (`run`) and `vheap_off + 2i + 1` (`front`) have
-///    `run ≤ 64` and `1 ≤ front ≤ 64`.
-///    `IndexUpper`: `code = 0` and `vend[i] = 0`.
+///    has `2 ≤ vlen ≤ lim`; code 3 has `vlen = 16`; codes 4 and 5 have `vlen =
+///    0` and a step above `lim`; any other code breaks the rule. `Index0`:
+///    `code = 0`, `vend[i] = 2(i + 1)`, and the bytes at `vheap_off + 2i`
+///    (`run`) and `vheap_off + 2i + 1` (`front`) have `run ≤ 64` and `1 ≤
+///    front ≤ 64`. `IndexUpper`: `code = 0` and `vend[i] = 0`.
 ///
 /// Then `vend[n − 1] = vheap_len`.
 ///
@@ -1043,18 +1036,17 @@ pub(crate) fn role_limits(role: ValueRole) -> (u16, u16) {
 /// entries whatever `ok` is: `FLAG_UNIQUE_KEYS` when no entry `i ≥ 1` has
 /// `same`; `FLAG_ALL_PLAIN` when every `k & 0x3F` is 0; `FLAG_HAS_TOMBSTONE`,
 /// `FLAG_HAS_LARGE`, `FLAG_HAS_RUN` when some code is 1, 3, 4 or 5;
-/// `all_run` when every code is 4 or 5 (slice CB: a kind 5 entry is a run
-/// value whose bytes are packed; `all_run` says where the bytes are, not
-/// what they are). The result is a pure function of the page and `p`.
+/// `all_run` when every code is 4 or 5 (a kind 5 entry is a run value whose
+/// bytes are packed; `all_run` says where the bytes are, not what they are).
+/// The result is a pure function of the page and `p`.
 pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     value_rules_ref::<true>(page, p)
 }
 
-/// **K17 on a codec-0 page** (slice CB speed fix; F1, F2: a page holds
-/// kinds 2 and 5 only when its trailer codec is 1): [`value_rules`] as it
-/// was before slice CB. Codes 2 and 5 are not value classes: they break
-/// rule 3 (on every role), a code 5 step must be 0, and neither sets
-/// `FLAG_HAS_RUN` or keeps `all_run`.
+/// **K17 on a codec-0 page** (a page holds kinds 2 and 5 only when its trailer
+/// codec is 1): [`value_rules`] without packed kinds. Codes 2 and 5 are not
+/// value classes: they break rule 3 (on every role), a code 5 step must be 0,
+/// and neither sets `FLAG_HAS_RUN` or keeps `all_run`.
 ///
 /// So when no entry `i < n` has code 2 or 5 the result is
 /// [`value_rules`]`(page, p)`, field for field; when one does, `ok` is
@@ -1217,10 +1209,10 @@ pub(crate) unsafe fn value_rules_plain_unsafe(
     value_rules_plain(page, p)
 }
 
-/// Slice CB speed fix: `PACKED_KIND_LUT[code]` is `0xFF` for the packed
-/// kind codes 2 and 5, else 0 (16 entries, for a byte table lookup on
-/// `kinds & 7`). The vector levels' [`value_rules`] look the codes up in
-/// it on the plain pass and rerun the packed pass when one is set.
+/// `PACKED_KIND_LUT[code]` is `0xFF` for the packed kind codes 2 and 5, else 0
+/// (16 entries, for a byte table lookup on `kinds & 7`). The vector levels'
+/// [`value_rules`] look the codes up in it on the plain pass and rerun the
+/// packed pass when one is set.
 pub(crate) const PACKED_KIND_LUT: [u8; 16] = {
     let mut t = [0u8; 16];
     t[KIND_PACKED_VALUE as usize] = 0xFF;
@@ -1368,10 +1360,10 @@ pub(crate) fn hook_k15(select: &[u64; 4], rend: &[u8]) -> Option<[u64; 4]> {
 
 // ───────────────────────────── canaries ─────────────────────────────
 
-/// Planted bugs for the canary tests (slice 035, acceptance 5), compiled
-/// only with `RUSTFLAGS='--cfg gluon_canary'`, as in `gluon-storage`'s
-/// `page::canary`. A planted bug applies to the planting thread only, at
-/// every level unless the variant names one.
+/// Planted bugs for the canary tests, compiled only with `RUSTFLAGS='--cfg
+/// gluon_canary'`, as in `gluon-storage`'s `page::canary`. A planted bug
+/// applies to the planting thread only, at every level unless the variant
+/// names one.
 #[cfg(gluon_canary)]
 pub mod canary {
     use std::cell::Cell;
@@ -1398,9 +1390,8 @@ pub mod canary {
         /// K15 ignores the last stretch of the selection when it has two or
         /// more.
         K15DropStretch,
-        /// Slice 060 (§4.5): K17's scalar reads `page[0..2n]` (the header)
-        /// as the `vend` column when `vend_off` is 0, instead of zeros.
-        /// Must fail `novend_kernels`.
+        /// K17's scalar reads `page[0..2n]` (the header) as the `vend` column
+        /// when `vend_off` is 0, instead of zeros. Must fail `novend_kernels`.
         NoVendKernelReadsHeader,
     }
 

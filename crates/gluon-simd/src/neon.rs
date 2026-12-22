@@ -85,20 +85,19 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
 /// Below this many lanes, [`rank16_u64`] compares them one by one: a
 /// shorter dependency chain than 16 lanes of vectors (no moves between
 /// general and vector registers), which `MemFrags` leaves (16 to 32
-/// fragments, so 0 to 16 in their second half) need. Measured (§5 bench
-/// round 3): 8 keeps NEON at or below scalar on `mem_cover`, 4 did not.
+/// fragments, so 0 to 16 in their second half) need. Measured: 8 keeps NEON at
+/// or below scalar on `mem_cover`, 4 did not.
 const RANK_SCALAR_BELOW: usize = 8;
 
-/// Slice 049b: unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned
-/// 64-bit compares, so no bias is needed. Three paths, by measurement
-/// (§5 bench rounds 3 and 4):
+/// Unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned 64-bit
+/// compares, so no bias is needed. Three paths, by measurement:
 ///
 /// - A full node (16 lanes) takes the portable loop
-///   ([`crate::scalar::rank16_u64`] with a constant count; ruling D2),
-///   which LLVM unrolls into eight 2-lane `cmhi`/`cmhs` per side, `add`
-///   trees and one `addp` (checked by disassembly). It measured within
-///   noise of the hand-written 16-lane path (`uzp1`-narrowed masks, one
-///   `addv`), and up to 2% faster on `cover` at 4,096 fragments.
+///   ([`crate::scalar::rank16_u64`] with a constant count), which LLVM unrolls
+///   into eight 2-lane `cmhi`/`cmhs` per side, `add` trees and one `addp`
+///   (checked by disassembly). It measured within noise of the hand-written
+///   16-lane path (`uzp1`-narrowed masks, one `addv`), and up to 2% faster on
+///   `cover` at 4,096 fragments.
 /// - 8 to 15 lanes: the first 8 as four 2-lane compares per side, summed
 ///   as a tree with one `addv`, then the rest one by one. No lane past `n`
 ///   is read: the earlier path loaded and masked all 16, whose extra
@@ -143,8 +142,8 @@ unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
     (lt, le)
 }
 
-/// Slice 049b: how many of `seqs` are `> snapshot` (unsigned), four lanes
-/// per step in two vectors, then a scalar tail of at most three.
+/// How many of `seqs` are `> snapshot` (unsigned), four lanes per step in two
+/// vectors, then a scalar tail of at most three.
 #[target_feature(enable = "neon")]
 unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
     let s = vdupq_n_u64(snapshot);

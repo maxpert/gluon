@@ -1,18 +1,17 @@
-//! The key-page parser: the page-level parse rules of design 04 §1.8 (and
-//! the design 03 §1.6 rules they extend), run-page verification and large
-//! extents.
+//! The key-page parser: the page-level parse rules (FORMAT.md §5.4 and §5.5),
+//! run-page verification and large extents.
 //!
 //! [`parse_key_page`] checks, in this order: the trailer and checksum; the
-//! header fields (with `FLAG_ILV` against the table, rule I1 of design 06
-//! §I.2.3) and the group position; on an ILV page with a run, its head
-//! (rule I2), which sizes `rhash`; the section offsets, which must be
-//! the derived ones, so every later column read is in bounds; the zero
-//! bytes between and after the sections; `prefix16`; then each entry (kinds
-//! byte, head, key end, tag, seq, `vend` and `rend` steps, the class of its
-//! length under `(C, O)`, large bounds, internal order); then the page-wide
-//! rules (heaps fully claimed, seq bounds, `cp_len`, hints, unused lanes,
-//! flags, `run_pages`). Nothing is allocated or read from an unchecked
-//! field: every loop is bounded by `n ≤ 256`, `run_pages ≤ 64` or the page.
+//! header fields (with `FLAG_ILV` against the table, rule I1) and the group
+//! position; on an ILV page with a run, its head (rule I2), which sizes
+//! `rhash`; the section offsets, which must be the derived ones, so every
+//! later column read is in bounds; the zero bytes between and after the
+//! sections; `prefix16`; then each entry (kinds byte, head, key end, tag, seq,
+//! `vend` and `rend` steps, the class of its length under `(C, O)`, large
+//! bounds, internal order); then the page-wide rules (heaps fully claimed, seq
+//! bounds, `cp_len`, hints, unused lanes, flags, `run_pages`). Nothing is
+//! allocated or read from an unchecked field: every loop is bounded by `n ≤
+//! 256`, `run_pages ≤ 64` or the page.
 
 use std::cmp::Ordering;
 
@@ -28,8 +27,7 @@ use super::{
     PageBuf, PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, TableContext, ValueKind, ValueLoc, planted,
 };
 
-/// Slice CB (F5): a packed value's smallest stored length, and a kind 5
-/// value's largest.
+/// A packed value's smallest stored length, and a kind 5 value's largest.
 const PACKED_MIN: usize = gluon_simd::page::PACKED_MIN as usize;
 const PACKED_RUN_MAX: usize = gluon_simd::page::PACKED_RUN_MAX as usize;
 
@@ -37,7 +35,7 @@ fn corrupt(msg: impl Into<String>) -> Error {
     Error::Corruption(format!("GB2: {}", msg.into()))
 }
 
-/// A key page that passed every page-level rule of §1.8.
+/// A key page that passed every page-level rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyPage {
     page_no: u32,
@@ -46,20 +44,19 @@ pub struct KeyPage {
     vheap_off: usize,
     /// `rend[n-1]`, the run's length (0 without a run).
     run_len: u32,
-    /// IL1 (design 06 §I.2.3): the ILV head and `covered`, on a
-    /// `FLAG_ILV` page with `HAS_RUN`.
+    /// The ILV head and `covered`, on a `FLAG_ILV` page with `HAS_RUN`.
     ilv: Option<IlvRange>,
     /// `rhash[j]`: one per run page, or on an ILV page one per covered
     /// page.
     rhash: Vec<u64>,
     entries: Vec<PageEntry>,
-    /// Slice CB (design 06 §3.1): the trailer's `codec` and `dict`.
+    /// The trailer's `codec` and `dict`.
     codec: u8,
     dict: u16,
 }
 
-/// Verifies the common trailer (design 03 §1.2): checksum under `seed`,
-/// then `object_id`, `page_no`, `page_type`, codec and reserved.
+/// Verifies the common trailer: checksum under `seed`, then `object_id`,
+/// `page_no`, `page_type`, codec and reserved.
 fn check_trailer(
     b: &PageBuf,
     seed: u64,
@@ -78,8 +75,7 @@ fn check_trailer(
 }
 
 /// [`check_trailer`] without its codec and reserved bytes: a key page's
-/// are its trailer `codec` and `dict` (slice CB, design 06 §3.1), checked
-/// by F1, F2 and F4.
+/// are its trailer `codec` and `dict`, checked by F1, F2 and F4.
 fn check_sealed(
     b: &PageBuf,
     seed: u64,
@@ -108,13 +104,13 @@ fn check_sealed(
 
 /// Parses and verifies the key page `page` at logical page `page_no` of the
 /// table described by `ctx`: the trailer under `ctx.seed`, then every
-/// page-level rule of §1.8 ("Key page header", "Canonical form" within one
-/// page, "Kinds and columns", the group-position rules `page_no` and
-/// `page_no + run_pages < group_pages`, and each large reference's bounds).
+/// page-level rule ("Key page header", "Canonical form" within one page,
+/// "Kinds and columns", the group-position rules `page_no` and `page_no +
+/// run_pages < group_pages`, and each large reference's bounds).
 ///
-/// IL1 (design 06 §I.2.3): one branch on the page's `FLAG_ILV` picks the
-/// body, so a runs table's page runs the pre-IL1 rules with every ILV rule
-/// compiled out but I1 (as `view::check_summed` does).
+/// One branch on the page's `FLAG_ILV` picks the body, so a runs table's page
+/// runs the plain rules with every ILV rule compiled out but I1 (as
+/// `view::check_summed` does).
 pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Result<KeyPage> {
     if rd16(page, H_FLAGS) & FLAG_ILV != 0 {
         parse_key_page_as::<true>(page, page_no, ctx)
@@ -124,8 +120,8 @@ pub fn parse_key_page(page: &PageBuf, page_no: u32, ctx: &TableContext) -> Resul
 }
 
 /// [`parse_key_page`] on a page whose `FLAG_ILV` is `ILV`. Each body is
-/// its own function, as `parse_key_page` was before IL1, so the compiler
-/// never lays the two out (and allocates their registers) together.
+/// its own function, so the compiler never lays the two out (and allocates
+/// their registers) together.
 #[inline(never)]
 fn parse_key_page_as<const ILV: bool>(
     page: &PageBuf,
@@ -145,9 +141,8 @@ fn parse_key_page_as<const ILV: bool>(
         return Err(newer_error(b));
     }
     let at = |msg: &str| corrupt(format!("key page at {page_no}: {msg}"));
-    // Slice CB (design 06 §3.2): F1 and F4 on the trailer `codec`, `dict`
-    // and the header `aux` (all 0 on a codec-0 page); F2 after the
-    // entries.
+    // F1 and F4 on the trailer `codec`, `dict` and the header `aux` (all 0 on
+    // a codec-0 page); F2 after the entries.
     let codec = b[T_CODEC];
     let dict = rd16(b, T_RESERVED);
     let aux = rd32(b, H_AUX);
@@ -166,8 +161,8 @@ fn parse_key_page_as<const ILV: bool>(
     if flags & !FLAGS_KNOWN_KEY != 0 {
         return Err(at("unknown flag bits"));
     }
-    // I1 (design 06 §I.2.3): `FLAG_ILV` exactly when the table's footer
-    // has `ILV_TABLE`, as the caller's context says. `ILV` is the flag.
+    // I1: `FLAG_ILV` exactly when the table's footer has `ILV_TABLE`, as the
+    // caller's context says. `ILV` is the flag.
     if ILV != ctx.ilv {
         return Err(at("FLAG_ILV disagrees with the table's ILV_TABLE"));
     }
@@ -220,8 +215,8 @@ fn parse_key_page_as<const ILV: bool>(
     if seq_w != seq_width(span) {
         return Err(at("seq_w is not the smallest width for seq_max - seq_base"));
     }
-    // Slice 060 (§3): `NO_VEND` only with an empty value heap; the page
-    // then has no `vend` column (every `vend` is 0).
+    // `NO_VEND` only with an empty value heap; the page then has no `vend`
+    // column (every `vend` is 0).
     let no_vend = flags & FLAG_NO_VEND != 0;
     // The `NoVendIgnoresHeap` canary reads a `NO_VEND` page as if its
     // heap were empty, whatever `vheap_len` says.
@@ -236,10 +231,10 @@ fn parse_key_page_as<const ILV: bool>(
 
     // Section offsets: exactly the derived ones, inside the payload.
     //
-    // I2 and I3 (design 06 §I.2.3): on an ILV page with a run, the head
-    // follows `rend`, and `rhash` has `covered` entries, which the head and
-    // `rend[n-1]` give. The sections up to the head do not depend on that
-    // count: derive them, read the head, then derive the whole page.
+    // I2 and I3: on an ILV page with a run, the head follows `rend`, and
+    // `rhash` has `covered` entries, which the head and `rend[n-1]` give. The
+    // sections up to the head do not depend on that count: derive them, read
+    // the head, then derive the whole page.
     let (s, range, rhash_count) = if ILV && has_run {
         let s0 = Sections::derive_ilv(n, seq_w, !no_vend, kheap_len, vheap_len, 0);
         if !s0.fits() {
@@ -299,7 +294,7 @@ fn parse_key_page_as<const ILV: bool>(
     let mut rprev = 0u64;
     let mut delta_min = u64::MAX;
     let mut delta_max = 0u64;
-    // Slice CB (F2): some entry is packed (kind 2 or 5).
+    // Some entry is packed (kind 2 or 5).
     let mut packed = false;
     for (i, head) in heads.iter_mut().enumerate().take(n) {
         let go = GROUPS_OFF + GROUP_SIZE * (i / 16);
@@ -404,7 +399,7 @@ fn parse_key_page_as<const ILV: bool>(
             let step = r.checked_sub(rprev).ok_or_else(|| ectx("rend decreases"))?;
             let ok = match kind {
                 ValueKind::Run => (1..=RUN_VALUE_MAX as u64).contains(&step),
-                // Slice CB (F5).
+                // Rule F5.
                 ValueKind::PackedRun => (PACKED_MIN as u64..=PACKED_RUN_MAX as u64).contains(&step),
                 _ => step == 0,
             };
@@ -466,8 +461,8 @@ fn parse_key_page_as<const ILV: bool>(
                 check_large_bounds(&lr, u64::from(ctx.large_pages)).map_err(ectx)?;
                 ValueLoc::Large(lr)
             }
-            // Slice CB (F5, F8): a packed value in the value heap, its
-            // stored length in `2..=` the cutoff.
+            // A packed value in the value heap, its stored length in `2..=`
+            // the cutoff.
             ValueKind::PackedValue => {
                 if vlen < PACKED_MIN || vlen > limit || vlen > INLINE_LIMIT {
                     return Err(ectx("a packed inline value outside 2..= the cutoff"));
@@ -478,8 +473,8 @@ fn parse_key_page_as<const ILV: bool>(
                     end: s.vheap_off + vend,
                 }
             }
-            // Slice CB (F8): a packed value out of the key page, its stored
-            // length above the cutoff.
+            // A packed value out of the key page, its stored length above the
+            // cutoff.
             ValueKind::PackedRun => {
                 if vlen != 0 {
                     return Err(ectx("a packed run value with a value-heap slot"));
@@ -511,8 +506,8 @@ fn parse_key_page_as<const ILV: bool>(
     if vprev != vheap_len {
         return Err(at("value slots do not fill the value heap"));
     }
-    // F2 (slice CB): codec ≠ 0 exactly when an entry is packed (F1 left
-    // codec 0 or 1); `packed` was set by the entry loop's packed arms.
+    // F2: codec ≠ 0 exactly when an entry is packed (F1 left codec 0 or 1);
+    // `packed` was set by the entry loop's packed arms.
     if (codec != 0) != packed {
         return Err(at("trailer codec disagrees with the packed entries (F2)"));
     }
@@ -601,13 +596,13 @@ fn parse_key_page_as<const ILV: bool>(
     })
 }
 
-/// Rule I2 (design 06 §I.2.3) on the ILV head of a `FLAG_ILV` page with
-/// `HAS_RUN`, whose `rend` section starts at `rend_off` and, with the head,
-/// lies inside the payload (`1 ≤ n ≤ 256`): `head` < 4,096; the reserved
-/// `u16` is 0; `covered` = `ceil((head + rend[n-1]) / 4,096)` is in
-/// 1..=64; `base` is `p + 1` when `head == 0` and `1 ≤ p − base ≤ 16` when
-/// `head > 0`; and `run_pages == covered − (head > 0 ? 1 : 0)`. `rend[n-1]`
-/// is read as stored: the entry pass checks the steps that reach it.
+/// Rule I2 on the ILV head of a `FLAG_ILV` page with `HAS_RUN`, whose `rend`
+/// section starts at `rend_off` and, with the head, lies inside the payload
+/// (`1 ≤ n ≤ 256`): `head` < 4,096; the reserved `u16` is 0; `covered` =
+/// `ceil((head + rend[n-1]) / 4,096)` is in 1..=64; `base` is `p + 1` when
+/// `head == 0` and `1 ≤ p − base ≤ 16` when `head > 0`; and `run_pages ==
+/// covered − (head > 0 ? 1 : 0)`. `rend[n-1]` is read as stored: the entry
+/// pass checks the steps that reach it.
 fn check_ilv_head(
     b: &PageBuf,
     page_no: u32,
@@ -649,8 +644,8 @@ fn check_ilv_head(
     })
 }
 
-/// A large reference's own bounds (§1.5, §1.8 "Large reference"): `len` in
-/// `65,537..=67,108,864` and the extent inside `large_pages`.
+/// A large reference's own bounds: `len` in `65,537..=67,108,864` and the
+/// extent inside `large_pages`.
 pub(super) fn check_large_bounds(
     r: &LargeRef,
     large_pages: u64,
@@ -671,14 +666,13 @@ impl KeyPage {
         self.page_no
     }
 
-    /// Slice CB (C4, design 06 §3.1): the trailer's `codec` byte (`0xFF5`):
-    /// 0 none, 1 simdlz block v1.
+    /// The trailer's `codec` byte (`0xFF5`): 0 none, 1 simdlz block v1.
     pub fn codec(&self) -> u8 {
         self.codec
     }
 
-    /// Slice CB (C4, design 06 §3.1): the trailer's `dict` slot (`0xFF6`):
-    /// 0 none, `1..=8` an entry of the footer's directory.
+    /// The trailer's `dict` slot (`0xFF6`): 0 none, `1..=8` an entry of the
+    /// footer's directory.
     pub fn dict(&self) -> u16 {
         self.dict
     }
@@ -717,13 +711,12 @@ impl KeyPage {
         &self.entries
     }
 
-    /// IL1 (design 06 §I.2.3): as [`super::KeyPageView::ilv`].
+    /// As [`super::KeyPageView::ilv`].
     pub fn ilv(&self) -> Option<IlvRange> {
         self.ilv
     }
 
-    /// IL1 (design 06 §I.2.3, rule I4): as
-    /// [`super::KeyPageView::covered_page`].
+    /// Rule I4: as [`super::KeyPageView::covered_page`].
     pub fn covered_page(&self, j: u32) -> Option<u32> {
         let r = self.ilv?;
         if j >= r.covered {
@@ -737,7 +730,7 @@ impl KeyPage {
         }
     }
 
-    /// IL1 (design 06 §I.2.3): as [`super::KeyPageView::covered_hash`].
+    /// As [`super::KeyPageView::covered_hash`].
     pub fn covered_hash(&self, j: u32) -> Option<u64> {
         self.ilv?;
         self.rhash.get(j as usize).copied()
@@ -746,9 +739,8 @@ impl KeyPage {
     /// Checks run page `j` (`j < run_pages`): XXH3-64 of its 4,096 bytes
     /// with `SEED_FILE` equals `rhash[j]`, and for the last run page, the
     /// bytes past the run's end are zero. `Corruption` otherwise, or when
-    /// `j ≥ run_pages`, or on an ILV page (IL1: its `rhash` is by covered
-    /// page, [`KeyPage::covered_hash`]; ILV value pages are checked from
-    /// IL4 on).
+    /// `j ≥ run_pages`, or on an ILV page (its `rhash` is by covered page,
+    /// [`KeyPage::covered_hash`]).
     pub fn verify_run_page(&self, j: u32, run_page: &PageBuf) -> Result<()> {
         let p = self.page_no;
         if self.ilv.is_some() {
@@ -866,13 +858,12 @@ impl KeyPage {
     }
 }
 
-/// Reads and verifies one large extent (§1.5): `large_region[i]` is page
-/// `i` of the large region (logical page `ctx.group_pages + i`). Checks the
-/// directory pages' trailers (`page_type` 5, `page_no`, the object-seeded
-/// checksum) and their zero unused payload, `r.check` against the
-/// serialised entries, each padded segment against its entry, and the zero
-/// padding. `Corruption` on any failure, or when the extent passes
-/// `large_region`.
+/// Reads and verifies one large extent: `large_region[i]` is page `i` of the
+/// large region (logical page `ctx.group_pages + i`). Checks the directory
+/// pages' trailers (`page_type` 5, `page_no`, the object-seeded checksum) and
+/// their zero unused payload, `r.check` against the serialised entries, each
+/// padded segment against its entry, and the zero padding. `Corruption` on any
+/// failure, or when the extent passes `large_region`.
 pub fn read_large(r: &LargeRef, large_region: &[PageBuf], ctx: &TableContext) -> Result<Vec<u8>> {
     // `r` is a public value: recheck its bounds, against the table and
     // against the pages actually given, before anything is sized from it.
@@ -884,9 +875,9 @@ pub fn read_large(r: &LargeRef, large_region: &[PageBuf], ctx: &TableContext) ->
     Ok(value)
 }
 
-/// Slice 059: where [`check_large`] reads an extent's pages from:
-/// `pages(rel, n)` returns pages `rel..rel + n` of the large region (`rel`
-/// relative to its first page), or an error.
+/// Where [`check_large`] reads an extent's pages from: `pages(rel, n)` returns
+/// pages `rel..rel + n` of the large region (`rel` relative to its first
+/// page), or an error.
 pub(crate) trait LargePages {
     fn pages(&mut self, rel: usize, n: usize) -> Result<&[PageBuf]>;
 }
@@ -900,10 +891,10 @@ impl LargePages for &[PageBuf] {
     }
 }
 
-/// Slice 059: why [`check_large`] failed. `page` is the logical page of
-/// the page that failed, when one did; `checksum` says the failure is a
-/// directory page's trailer checksum or a segment's hash (the bytes do not
-/// match what sealed them), not another rule.
+/// Why [`check_large`] failed. `page` is the logical page of the page that
+/// failed, when one did; `checksum` says the failure is a directory page's
+/// trailer checksum or a segment's hash (the bytes do not match what sealed
+/// them), not another rule.
 #[derive(Debug)]
 pub(crate) struct LargeFault {
     pub page: Option<u64>,
@@ -925,9 +916,8 @@ impl From<Error> for LargeFault {
 /// 16 pages) at a time from `src`: the directory pages' trailers and zero
 /// unused payload, `r.check`, each padded segment against its entry, and the
 /// padding. Appends the value to `out` when given. `r`'s bounds are checked
-/// against `ctx.large_pages` first. Slice 059: `Db::verify` streams an
-/// extent through a bounded buffer with it; `read_large` is this over the
-/// region in memory.
+/// against `ctx.large_pages` first. `Db::verify` streams an extent through a
+/// bounded buffer with it; `read_large` is this over the region in memory.
 pub(crate) fn check_large(
     r: &LargeRef,
     ctx: &TableContext,
@@ -1060,8 +1050,8 @@ pub(super) fn check_large_segment(
 }
 
 impl LargeRef {
-    /// Slice 059: the extent's pages (directory pages and padded
-    /// segments), for a caller that walks the large region.
+    /// The extent's pages (directory pages and padded segments), for a caller
+    /// that walks the large region.
     pub(crate) fn extent_pages(&self) -> u64 {
         self.pages()
     }
@@ -1164,10 +1154,9 @@ mod tests {
         }
     }
 
-    /// Slice 059: `check_large` through a source that holds one read at a
-    /// time (one directory page, or one segment of at most 16 pages) reads
-    /// what `read_large` reads, and names the page a hash or a checksum
-    /// failed on.
+    /// `check_large` through a source that holds one read at a time (one
+    /// directory page, or one segment of at most 16 pages) reads what
+    /// `read_large` reads, and names the page a hash or a checksum failed on.
     #[test]
     fn check_large_streams_and_names_the_failing_page() {
         struct OneRead<'a> {

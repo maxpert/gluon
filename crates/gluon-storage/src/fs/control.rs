@@ -1,4 +1,4 @@
-//! Slice 046 (§3): the adaptive I/O controller, a pure state machine.
+//! The adaptive I/O controller, a pure state machine.
 //!
 //! It reads no clock and draws no randomness: the gate (`fs::gate`) feeds
 //! it one [`Sample`] per gated op that completes, and asks it whether an op
@@ -6,38 +6,38 @@
 //! ([`Controller::wake`]). The discrete-event tests (`tests/aio_util/des.rs`)
 //! drive it the same way, single-threaded.
 //!
-//! # The algorithm, in brief (spec §3)
+//! # The algorithm, in brief
 //!
 //! - **Estimators:** `lmin[k]` per size bucket (a windowed minimum, BBR's
 //!   RTprop), `Xmax` (the maximum of the work rate `W` over the last 10
-//!   Startup and Steady rounds, every round entering, BBR's BtlBw; §16), `H` (the median hand-off), and the occupancy fit
-//!   `occ(p) = a + b·p` for the reader gap `g` and the compaction read size
-//!   `P_c`.
+//!   Startup and Steady rounds, every round entering, BBR's BtlBw), `H` (the
+//!   median hand-off), and the occupancy fit `occ(p) = a + b·p` for the reader
+//!   gap `g` and the compaction read size `P_c`.
 //! - **Depth `T`:** `ceil(Xmax × (lmin[0] + H)) + q`, within `[1, 2 ×
 //!   ceil(T_bdp)]`, with Vegas's queue allowance `q`; Startup doubles `T`
 //!   from 1 until `Xmax` stops growing; ProbeBW runs one Steady round in 8
 //!   at 1.25 × `T`; ProbeMin one round at a foreground limit of 1 when
 //!   `lmin[0]` is 64 rounds old.
 //! - **Background cap `B`:** AIMD on the foreground latency ratio.
-//! - **Reader gap `g` (§15):** the fit's `floor(a / b)` sets the held `g`
-//!   only in the first 8 Steady rounds. After that a measured hill climb
-//!   moves it: in each cycle of 8 Steady rounds, slot 2 runs at `g/2`, slot
-//!   4 is the cycle's `g` round and slot 6 runs at `max(1, 2g)` (clamped to
-//!   63), each measuring foreground user ops ([`Controller::on_op`]) per
-//!   clock ns; after slot 6 the held `g` moves to the best probe if it beats
-//!   the `g` round by 2%, never on a cycle with a round of no ops. Slots 0
-//!   and 1 are ProbeBW's round and the one after it, so a probe never runs
-//!   at ProbeBW's raised `T`; ProbeMin rounds are not Steady and do not
-//!   advance the cycle. [`Controller::gap`] is the `g` in force, a probe's
-//!   included; [`IoStats::gap`] is the held `g`.
+//! - **Reader gap `g`:** the fit's `floor(a / b)` sets the held `g` only in
+//!   the first 8 Steady rounds. After that a measured hill climb moves it: in
+//!   each cycle of 8 Steady rounds, slot 2 runs at `g/2`, slot 4 is the
+//!   cycle's `g` round and slot 6 runs at `max(1, 2g)` (clamped to 63), each
+//!   measuring foreground user ops ([`Controller::on_op`]) per clock ns; after
+//!   slot 6 the held `g` moves to the best probe if it beats the `g` round by
+//!   2%, never on a cycle with a round of no ops. Slots 0 and 1 are ProbeBW's
+//!   round and the one after it, so a probe never runs at ProbeBW's raised
+//!   `T`; ProbeMin rounds are not Steady and do not advance the cycle.
+//!   [`Controller::gap`] is the `g` in force, a probe's included;
+//!   [`IoStats::gap`] is the held `g`.
 //!
-//! Decisions the spec left open are noted where they are made: the
-//! no-reference fallback of `B` (1), `ceil`/`floor` ignoring float noise
-//! below `1e-6`, writes ignored by the estimators, and the hand-off median
-//! taken over each round's last 16 hand-offs.
+//! Choices are noted where they are made: the no-reference fallback of `B`
+//! (1), `ceil`/`floor` ignoring float noise below `1e-6`, writes ignored by
+//! the estimators, and the hand-off median taken over each round's last 16
+//! hand-offs.
 
-/// Which class a gated op runs in (§4): set per thread with
-/// `fs::gate::with_class`; foreground unless a scope says otherwise.
+/// Which class a gated op runs in: set per thread with `fs::gate::with_class`;
+/// foreground unless a scope says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IoClass {
     /// `get`, scans, and everything not in a background scope.
@@ -76,7 +76,7 @@ pub enum IoMode {
     ProbeMin,
 }
 
-/// One completed gated op (§3, "Inputs").
+/// One completed gated op ("Inputs").
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Sample {
     /// Its class at issue (a promoted background op is still `Background`).
@@ -113,7 +113,7 @@ pub struct Occupancy {
     /// Background ops waiting for a permit.
     pub bg_waiting: u32,
     /// A writer waits on background work: background ranks as foreground
-    /// (§3, "Stall promotion").
+    /// ("Stall promotion").
     pub stalled: bool,
 }
 
@@ -236,7 +236,7 @@ pub struct IoStats {
     pub ungated: ClassStats,
 }
 
-/// One round of the trace (§6).
+/// One round of the trace.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct IoRound {
     /// Its number, from 1.
@@ -257,14 +257,13 @@ pub struct IoRound {
     pub mode: IoMode,
 }
 
-/// Rounds the trace keeps (§6): the last 64.
+/// Rounds the trace keeps: the last 64.
 pub const CONTROL_TRACE_ROUNDS: usize = 64;
 
 /// The controller's fixed bytes, its trace aside: the struct with its
 /// fixed-size estimators (9 `lmin` buckets, 9 fit buckets, and 8-round
-/// rings for `Xmax`, `H` and the Vegas reference). A literal reading of §3
-/// measured 800 B of struct plus 3 × 8 × 8 = 192 B of rings, 992 B,
-/// rounded up to 1 KiB.
+/// rings for `Xmax`, `H` and the Vegas reference). It measured 800 B of struct
+/// plus 3 × 8 × 8 = 192 B of rings, 992 B, rounded up to 1 KiB.
 pub const CONTROL_FIXED_BYTES: usize = 1024;
 
 /// The bytes a store charges to the metadata share at
@@ -276,9 +275,9 @@ pub const CONTROL_CHARGE: usize =
     CONTROL_FIXED_BYTES + CONTROL_TRACE_ROUNDS * std::mem::size_of::<IoRound>();
 
 // ---------------------------------------------------------------------------
-// Constants (§3, "Constants and their sources")
+// Constants ("Constants and their sources")
 
-/// `T_MAX`: a safety bound on `T`, not a tuning (ruling 8).
+/// `T_MAX`: a safety bound on `T`, not a tuning.
 pub(crate) const T_MAX: u32 = 1024;
 /// Round length in Startup and ProbeMin: `(3 / 0.25)²` = 144, rounded up.
 const SHORT_ROUND: u32 = 256;
@@ -292,11 +291,11 @@ const WINDOW: usize = 8;
 const LMIN_ROUNDS: u64 = 64;
 /// ProbeBW: one Steady round in this many runs at `PROBE_GAIN × T`.
 const PROBE_EVERY: u64 = 8;
-/// ProbeBW gain (BBR; D03 §4.4's ×1.25).
+/// ProbeBW gain (BBR's ×1.25).
 const PROBE_GAIN: f64 = 1.25;
-/// The knee tolerance (D03 §0.1): "within 5% of the best".
+/// The knee tolerance: "within 5% of the best".
 const KNEE: f64 = 0.95;
-/// The queueing threshold (D03 §4.4).
+/// The queueing threshold.
 const QUEUE_RATIO: f64 = 1.25;
 /// Startup's growth test (BBR's full-pipe test): 25% in 3 rounds.
 const GROWTH: f64 = 1.25;
@@ -305,20 +304,20 @@ const FULL_ROUNDS: u8 = 3;
 const FIT_MIN_SAMPLES: u32 = 64;
 /// Hand-off samples kept per round for its median (the round's last ones).
 const HANDOFF_SAMPLES: usize = 16;
-/// Static mode's `T` and `B` (D03 §0.1 defaults without calibration).
+/// Static mode's `T` and `B` (defaults without calibration).
 const STATIC_T: u32 = 32;
 /// `P_c`'s bounds, in pages: one 64 KiB slab, and the per-input read term
-/// of `budget::compaction_reserve` (ruling 6).
+/// of `budget::compaction_reserve`.
 const PC_MIN: u32 = 16;
 const PC_MAX: u32 = 64;
 /// The largest reader gap (`pipeline::point::MAX_READ_GAP_PAGES`).
 const GAP_MAX: u8 = 63;
-/// §16: `Xmax` is the maximum over this many rounds.
+/// `Xmax` is the maximum over this many rounds.
 const XMAX_ROUNDS: usize = 10;
 
-/// §15: the model sets the held `g` only in the first 8 Steady rounds.
+/// The model sets the held `g` only in the first 8 Steady rounds.
 const MODEL_ROUNDS: u64 = 8;
-/// §15: the climb moves only on a win of at least 2%.
+/// The climb moves only on a win of at least 2%.
 const CLIMB_MARGIN: f64 = 1.02;
 /// The slots of the climb's 8-round cycle (Steady rounds): `g/2`, the
 /// cycle's `g` round, then `2g`. Slot 0 is ProbeBW's round and slot 1 the
@@ -328,7 +327,7 @@ const SLOT_REF: u64 = 4;
 const SLOT_HI: u64 = 6;
 
 /// The climb's probes around `g`: `g/2` rounded down, `g`, and
-/// `max(1, 2g)` clamped to 63 (§15 rulings).
+/// `max(1, 2g)` clamped to 63.
 fn probe_set(g: u8) -> [u8; 3] {
     [
         g / 2,
@@ -361,7 +360,7 @@ fn ceil_depth(x: f64) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Admission (§3, "Admission")
+// Admission ("Admission")
 
 /// The limits the gate admits by: a snapshot of the controller, packed into
 /// one atomic word for the gate's fast path.
@@ -508,10 +507,10 @@ struct RoundAcc {
     handoff: [u32; HANDOFF_SAMPLES],
     handoff_n: u32,
     /// Foreground user ops finished ([`Controller::on_op`]), for the `g`
-    /// climb (§15).
+    /// climb.
     ops: u64,
     /// The longest latency among the round's samples: the least span the
-    /// round may have (§16).
+    /// round may have.
     max_latency_ns: u64,
 }
 
@@ -562,8 +561,8 @@ fn median<T: Copy + Default + PartialOrd>(v: &mut [T]) -> T {
     v[(v.len() - 1) / 2]
 }
 
-/// The controller (§3). At most 8 KiB, fixed size; constant work per
-/// sample, and a fit over at most 9 buckets per round.
+/// The controller. At most 8 KiB, fixed size; constant work per sample, and a
+/// fit over at most 9 buckets per round.
 #[derive(Debug, Clone)]
 pub struct Controller {
     cfg: ControlConfig,
@@ -586,7 +585,7 @@ pub struct Controller {
     probe_min: [u64; BUCKETS],
     xmax: f64,
     /// `W` of the last [`XMAX_ROUNDS`] Startup and Steady rounds (a ring,
-    /// `xmax_n` written so far); `Xmax` is their maximum (§16).
+    /// `xmax_n` written so far); `Xmax` is their maximum.
     xmax_win: [f64; XMAX_ROUNDS],
     xmax_n: u64,
     handoff: u64,
@@ -601,7 +600,7 @@ pub struct Controller {
     fit_b: f64,
     fitted: bool,
     /// The held `g`: the model's in the first [`MODEL_ROUNDS`] Steady
-    /// rounds, then the climb's (§15).
+    /// rounds, then the climb's.
     gap: u8,
     /// The climb's probe in force this round (`g/2` or `2g`), if any.
     probe: Option<u8>,
@@ -708,8 +707,8 @@ impl Controller {
         }
     }
 
-    /// Whether a newcomer of `class` may take a permit now (§3,
-    /// "Admission"). False while its class has waiters (no barging).
+    /// Whether a newcomer of `class` may take a permit now ("Admission").
+    /// False while its class has waiters (no barging).
     pub fn admits(&self, class: IoClass, o: &Occupancy) -> bool {
         admit(&self.limits(), class, o, false)
     }
@@ -746,11 +745,11 @@ impl Controller {
     /// the round's own minimum is kept too, and replaces `lmin[k]` when
     /// the round ends.
     ///
-    /// Decision: a window that expires is refreshed only by ProbeMin's
-    /// minimum, never by the first sample after expiry (BBR's RTprop
-    /// filter): a bucket other than 0 expires in Steady, where its first
-    /// sample is queued, which would inflate `w(p)` and so `W`, and a
-    /// stale `Xmax` in the old units then winds `q` up for 8 rounds.
+    /// A window that expires is refreshed only by ProbeMin's minimum, never by
+    /// the first sample after expiry (BBR's RTprop filter): a bucket other
+    /// than 0 expires in Steady, where its first sample is queued, which would
+    /// inflate `w(p)` and so `W`, and a stale `Xmax` in the old units then
+    /// winds `q` up for 8 rounds.
     fn update_lmin(&mut self, k: usize, l: u64) {
         #[cfg(gluon_canary)]
         if canary_is(canary::Canary::LminMean) {
@@ -785,9 +784,9 @@ impl Controller {
         let ran_gap = self.gap();
         self.rounds += 1;
         let acc = std::mem::take(&mut self.acc);
-        // §16: a stale closing `done_ns` (a sample measured, then held up
-        // before the gate's mutex) cannot shrink the round below its
-        // longest op; the start never moves back.
+        // A stale closing `done_ns` (a sample measured, then held up before
+        // the gate's mutex) cannot shrink the round below its longest op; the
+        // start never moves back.
         let span = now
             .saturating_sub(self.round_start_ns)
             .max(acc.max_latency_ns)
@@ -800,9 +799,9 @@ impl Controller {
             0.0
         };
 
-        // Xmax (§16): the maximum `W` over the last 10 Startup and Steady
-        // rounds, every round entering whether or not it waited, so a spike
-        // expires. ProbeMin rounds (foreground at depth 1) do not enter.
+        // Xmax: the maximum `W` over the last 10 Startup and Steady rounds,
+        // every round entering whether or not it waited, so a spike expires.
+        // ProbeMin rounds (foreground at depth 1) do not enter.
         if ran != IoMode::ProbeMin {
             self.xmax_win[(self.xmax_n % XMAX_ROUNDS as u64) as usize] = w;
             self.xmax_n += 1;
@@ -883,12 +882,12 @@ impl Controller {
             } else if ran == IoMode::Steady && self.steady_rounds.is_multiple_of(PROBE_EVERY) {
                 // ProbeBW: the next round runs at 1.25 × T.
                 let p = (f64::from(base) * PROBE_GAIN).ceil() as u32;
-                // §16: never above `T_MAX` (at `T_MAX` it probes nothing).
+                // Never above `T_MAX` (at `T_MAX` it probes nothing).
                 self.target = p.max(base.saturating_add(1)).min(T_MAX).max(base);
             }
         }
-        // The `g` climb (§15): a Steady round past the model's measures its
-        // slot of the cycle; then the next round's probe.
+        // The `g` climb: a Steady round past the model's measures its slot of
+        // the cycle; then the next round's probe.
         if ran == IoMode::Steady && self.steady_rounds > MODEL_ROUNDS {
             let rate = (acc.ops > 0).then(|| acc.ops as f64 / span as f64);
             self.climb_round(rate);
@@ -933,10 +932,10 @@ impl Controller {
         }
     }
 
-    /// The gap fit (§3, "Reader gap"), once per Steady round: least
-    /// squares of `occ(p) = a + b·p` over the buckets with at least 64
-    /// samples, smoothed (EWMA 1/8); `g` follows `floor(a / b)` once two
-    /// rounds in a row ask to move it the same way, by at most ×2 or ÷2.
+    /// The gap fit ("Reader gap"), once per Steady round: least squares of
+    /// `occ(p) = a + b·p` over the buckets with at least 64 samples, smoothed
+    /// (EWMA 1/8); `g` follows `floor(a / b)` once two rounds in a row ask to
+    /// move it the same way, by at most ×2 or ÷2.
     fn fit(&mut self, acc: &RoundAcc) {
         let mut xs = [0.0f64; BUCKETS];
         let mut ys = [0.0f64; BUCKETS];
@@ -981,7 +980,7 @@ impl Controller {
             p *= 2;
         }
         self.compaction_pages = p;
-        // §15: the model gives only the starting `g`.
+        // The model gives only the starting `g`.
         if self.steady_rounds > MODEL_ROUNDS {
             return;
         }
@@ -1011,9 +1010,9 @@ impl Controller {
     /// stay in true units, and once toward the round's length (rounds count
     /// samples). `on_complete(s)` is `on_complete_weighted(s, 1)`.
     ///
-    /// Decision: the foreground latency ratio's count and sum, and each fit
-    /// bucket's count, are weighted too, so their means are those of the
-    /// reads the samples stand for and a bucket enters the fit at 64 reads
+    /// The foreground latency ratio's count and sum, and each fit bucket's
+    /// count, are weighted too, so their means are those of the reads the
+    /// samples stand for and a bucket enters the fit at 64 reads
     /// (`FIT_MIN_SAMPLES`), as before sampling. A weight of 0 counts as 1.
     pub fn on_complete_weighted(&mut self, s: &Sample, weight: u32) {
         if self.mode == IoMode::Static || s.kind == IoKind::Write {
@@ -1059,10 +1058,10 @@ impl Controller {
     }
 
     /// One user op of `class` finished (a `get`, one key of a `multi_get`,
-    /// a scan step...): the signal of the `g` hill climb (§15), which
-    /// measures foreground ops completed per clock ns over a round. Called
-    /// after the [`Controller::on_complete`] of the op's last I/O; the
-    /// round's clock span comes from the samples' `done_ns`.
+    /// a scan step...): the signal of the `g` hill climb, which measures
+    /// foreground ops completed per clock ns over a round. Called after the
+    /// [`Controller::on_complete`] of the op's last I/O; the round's clock
+    /// span comes from the samples' `done_ns`.
     pub fn on_op(&mut self, class: IoClass) {
         self.on_ops(class, 1);
     }
@@ -1134,7 +1133,7 @@ impl Controller {
     }
 
     /// Overrides `T` and `B` (`Some((t, b))`) until cleared (`None`); the
-    /// estimators keep running (§8.4, `force_limits`).
+    /// estimators keep running (`force_limits`).
     pub fn force_limits(&mut self, limits: Option<(u32, u32)>) {
         self.forced = limits;
     }
@@ -1160,7 +1159,7 @@ impl Controller {
     }
 
     /// The `g` in force: the held `g`, or the climb's probe during a
-    /// probe round (§15). [`IoStats::gap`] is the held `g`.
+    /// probe round. [`IoStats::gap`] is the held `g`.
     pub fn gap(&self) -> u8 {
         if self.mode == IoMode::Static {
             return self.gap;
@@ -1286,14 +1285,14 @@ mod tests {
     }
 }
 
-/// Planted bugs for the canary tests (§8, "Canaries"), compiled only with
+/// Planted bugs for the canary tests ("Canaries"), compiled only with
 /// `RUSTFLAGS='--cfg gluon_canary'`. A planted bug applies to the calling
 /// thread only.
 #[cfg(gluon_canary)]
 pub mod canary {
     use std::cell::Cell;
 
-    /// One planted bug of §8's canary list.
+    /// One planted bug.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Canary {
         /// The gate has no priority: one FIFO queue for both classes.
@@ -1307,7 +1306,7 @@ pub mod canary {
         LminMean,
         /// The writer's `R` follows the online `g`.
         RFollowsGap,
-        /// The `g` hill climb moves on any win: no 2% margin (§15).
+        /// The `g` hill climb moves on any win: no 2% margin.
         GNoMargin,
         /// The gate never takes a sample, so the controller
         /// is never fed (the engine never leaves Startup).

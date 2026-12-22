@@ -1,15 +1,15 @@
-//! Slice 035 (G2), acceptance 6 (report half): each kernel's ns per call
-//! at each level against scalar, at its typical size. `#[ignore]`: run it
-//! by hand, release, on a RAM disk, with nothing else heavy running:
+//! Each kernel's ns per call at each level against scalar, at its typical
+//! size. `#[ignore]`: run it by hand, release, on a RAM disk, with nothing
+//! else heavy running:
 //!
 //! ```sh
 //! cargo test -p gluon-simd --release \
 //!     --test g2_bench -- --ignored --nocapture
 //! ```
 //!
-//! Typical sizes (the slice): one page for K1, K4 and K10 to K13; one group
-//! for K15. A page here is a key page of 150 entries (the density of P3's
-//! K1 at 100 to 512 B values) with 12-byte suffixes and seq width 2:
+//! Typical sizes: one page for K1, K4 and K10 to K13; one group for K15. A
+//! page here is a key page of 150 entries (a usual density at 100 to 512 B
+//! values) with 12-byte suffixes and seq width 2:
 //!
 //! - K1: one 4,088-byte checksum; one 4,096-byte `rhash`.
 //! - K4: `validate_groups` over the 150 entries.

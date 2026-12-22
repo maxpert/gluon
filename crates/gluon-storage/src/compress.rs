@@ -1,26 +1,25 @@
-//! The value-compression adapter (design 06 §6.2; slice CA, part C2): the
-//! only module of Gluon that names `simdlz`.
+//! The value-compression adapter: the only module of Gluon that names
+//! `simdlz`.
 //!
 //! - [`Codec`]: the codec ids (0 none, 1 simdlz block v1; 2 and 3 reserved).
-//! - [`ValueEncoder::pack`]: §4.4 steps 2, 4 and 5 for one value. Appends
-//!   `varint(raw_len)` and one simdlz block to the caller's buffer, keeps it
-//!   only if `stored <= raw - raw / 8` and the verify decode gives the value
-//!   back, and otherwise truncates the buffer back and answers
-//!   [`Packed::Raw`]. It returns the stored length and never places the
-//!   value: the builder does (C9b).
+//! - [`ValueEncoder::pack`] packs one value. It appends `varint(raw_len)` and
+//!   one simdlz block to the caller's buffer, keeps it only if `stored <=
+//!   raw - raw / 8` and the verify decode gives the value back, and otherwise
+//!   truncates the buffer back and answers [`Packed::Raw`]. It returns the
+//!   stored length and never places the value: the builder does.
 //! - [`ValueDecoder::unpack_into`] and [`ValueDecoder::unpack_ref`]: F6 on
 //!   the varint ([`parse_raw_len`]), then one block decode of exactly
 //!   `raw_len` bytes (F7 and F9 are simdlz's checks).
 //! - [`train`] (wraps `simdlz::train_encoder_dictionary`) and the keep
-//!   rule's scoring, [`score_dictionary`] and [`KeepScore::keep`] (§4.3).
-//! - [`isa_for`]: the `GLUON_SIMD` level → `simdlz::Isa` mapping (§6.1);
-//!   the trainer has no `with_isa`.
+//!   rule's scoring, [`score_dictionary`] and [`KeepScore::keep`].
+//! - [`isa_for`]: the `GLUON_SIMD` level → `simdlz::Isa` mapping; the trainer
+//!   has no `with_isa`.
 //! - Errors: a `simdlz::Error` on the read path is [`crate::Error::Corruption`];
 //!   at verify-after-encode it is "store raw" plus
 //!   [`ValueEncoder::verify_errors`].
 //!
-//! `min_value_bytes` is an argument everywhere, never a constant (§8.3).
-//! No `unsafe` here.
+//! `min_value_bytes` is an argument everywhere, never a constant. No `unsafe`
+//! here.
 //!
 //! The tests are `tests/compress_adapter.rs`.
 
@@ -35,16 +34,15 @@ pub const MAX_RAW_LEN: usize = 65_536;
 /// Largest dictionary in bytes (`simdlz::MAX_DICT_SIZE`; F13's `len`).
 pub const MAX_DICT_LEN: usize = 65_535;
 
-/// §4.3 "Small tables": under this many candidate bytes (values above
-/// `min_value_bytes`), [`train`] keeps no dictionary (slot 0).
+/// Under this many candidate bytes (values above `min_value_bytes`), [`train`]
+/// keeps no dictionary (slot 0).
 pub const MIN_TRAIN_BYTES: usize = 256 * 1024;
 
-/// §4.3: the held-out candidates the keep rule scores, at most this many
-/// bytes, just after the prefix.
+/// The held-out candidates the keep rule scores, at most this many bytes, just
+/// after the prefix.
 pub const HELD_OUT_BYTES: usize = 256 * 1024;
 
-/// §6.2 "Memory": every context calls `reserve(CONTEXT_RESERVE)` when it
-/// is created.
+/// Every context calls `reserve(CONTEXT_RESERVE)` when it is created.
 pub const CONTEXT_RESERVE: usize = 65_536;
 
 const _: () = assert!(MAX_RAW_LEN == simdlz::MAX_BLOCK_SIZE);
@@ -76,8 +74,8 @@ impl Codec {
     }
 }
 
-/// The `simdlz::Isa` that runs a Gluon SIMD level (§6.1: `GLUON_SIMD` →
-/// `Isa`). A pure mapping: availability is checked by the constructors.
+/// The `simdlz::Isa` that runs a Gluon SIMD level (`GLUON_SIMD` → `Isa`). A
+/// pure mapping: availability is checked by the constructors.
 ///
 /// `SimdLevel::Avx512` maps to `Isa::Avx2`, the highest simdlz level at or
 /// below it (simdlz has no AVX-512 level; an AVX-512 CPU runs AVX2).
@@ -171,8 +169,8 @@ pub enum Packed {
     Stored(usize),
 }
 
-/// Encode-side dictionary of one output table (§6.2 sketch): shared
-/// read-only by the encode threads.
+/// Encode-side dictionary of one output table: shared read-only by the encode
+/// threads.
 pub struct TableEncDict {
     id: u64,
     enc: simdlz::EncoderDict,
@@ -193,8 +191,7 @@ impl TableEncDict {
         }
     }
 
-    /// `dict_id`: XXH3-64 of [`TableEncDict::as_bytes`] with `SEED_FILE`
-    /// (§3.3, F14).
+    /// `dict_id`: XXH3-64 of [`TableEncDict::as_bytes`] with `SEED_FILE`.
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -249,9 +246,9 @@ impl std::fmt::Debug for TableDict {
     }
 }
 
-/// §4.3: trains the table's dictionary from the prefix's values. The
-/// samples are the values above `min_value_bytes` raw, whole, in order;
-/// under [`MIN_TRAIN_BYTES`] of them, `Ok(None)` (slot 0). Otherwise
+/// Trains the table's dictionary from the prefix's values. The samples are the
+/// values above `min_value_bytes` raw, whole, in order; under
+/// [`MIN_TRAIN_BYTES`] of them, `Ok(None)` (slot 0). Otherwise
 /// `simdlz::train_encoder_dictionary(&candidates, 65_535)`.
 ///
 /// The trainer has no `with_isa`: it runs on simdlz's detected level, which
@@ -271,8 +268,8 @@ pub fn train(samples: &[&[u8]], min_value_bytes: usize) -> Result<Option<TableEn
     Ok(Some(TableEncDict::wrap(enc)))
 }
 
-/// The keep rule's score (§4.3): the held-out candidates encoded with and
-/// without the dictionary.
+/// The keep rule's score: the held-out candidates encoded with and without the
+/// dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeepScore {
     /// Raw bytes of the held-out candidates (values above
@@ -295,9 +292,9 @@ impl KeepScore {
             return false;
         }
         let saving = self.stored_without.saturating_sub(self.stored_with);
-        // CA review minor 1: the exact comparison, no floor:
-        // `saving × T > 2 × L × H`. The left side is a u64 × u64 and fits a
-        // u128; a right side past u128 is above any left side.
+        // The exact comparison, no floor: `saving × T > 2 × L × H`. The left
+        // side is a u64 × u64 and fits a u128; a right side past u128 is above
+        // any left side.
         let left = u128::from(saving) * u128::from(table_candidate_bytes);
         match (dict_len as u128)
             .checked_mul(2)
@@ -309,9 +306,8 @@ impl KeepScore {
     }
 }
 
-/// Scores `dict` on the held-out values (§4.3): each candidate (above
-/// `min_value_bytes`, at most [`MAX_RAW_LEN`]: slice CE ruling 3) is packed
-/// with and without it.
+/// Scores `dict` on the held-out values: each candidate (above
+/// `min_value_bytes`, at most [`MAX_RAW_LEN`]) is packed with and without it.
 ///
 /// The cap is applied
 /// here. The candidates are taken whole, in order, while their raw bytes
@@ -372,7 +368,7 @@ enum Bound {
     Dict(u64, usize),
 }
 
-/// One per encode thread (§6.2): a `simdlz::Compressor` and the verify
+/// One per encode thread: a `simdlz::Compressor` and the verify
 /// `simdlz::DictDecompressor`, both after `reserve(CONTEXT_RESERVE)`.
 pub struct ValueEncoder {
     c: simdlz::Compressor,
@@ -443,14 +439,13 @@ impl ValueEncoder {
         }
     }
 
-    /// §4.4 steps 2, 4 and 5 for `value`. Raw when `value.len() <=
-    /// min_value_bytes`; otherwise appends `varint(raw_len)` and one block
-    /// (with `dict`'s index, or none) to `out` with
-    /// `compress_block_append`, and keeps them only if `stored <= raw - raw
-    /// / 8` and the verify decode (`decompress_block_ref`) equals `value`.
-    /// On a miss `out` is truncated back to where it was (never cleared)
-    /// and the answer is [`Packed::Raw`]; a verify miss or a simdlz error
-    /// also counts one [`ValueEncoder::verify_errors`].
+    /// Packs `value`. Raw when `value.len() <= min_value_bytes`; otherwise
+    /// appends `varint(raw_len)` and one block (with `dict`'s index, or none)
+    /// to `out` with `compress_block_append`, and keeps them only if `stored
+    /// <= raw - raw / 8` and the verify decode (`decompress_block_ref`) equals
+    /// `value`. On a miss `out` is truncated back to where it was (never
+    /// cleared) and the answer is [`Packed::Raw`]; a verify miss or a simdlz
+    /// error also counts one [`ValueEncoder::verify_errors`].
     ///
     /// A value under 2 B or over 65,536 B (F6's range) is always Raw.
     pub fn pack(
@@ -501,11 +496,11 @@ impl ValueEncoder {
         self.verify_errors
     }
 
-    /// CA review minor 2 (§6.2 "Memory"): the context's heap bytes, the
-    /// `Compressor`'s and the verify `DictDecompressor`'s `memory_bytes()`.
-    /// Fixed from construction, since both reserve `CONTEXT_RESERVE` there;
-    /// the verify context's dictionary copy grows once, on its first bind
-    /// to a dictionary longer than any before.
+    /// The context's heap bytes, the `Compressor`'s and the verify
+    /// `DictDecompressor`'s `memory_bytes()`. Fixed from construction, since
+    /// both reserve `CONTEXT_RESERVE` there; the verify context's dictionary
+    /// copy grows once, on its first bind to a dictionary longer than any
+    /// before.
     pub fn memory_bytes(&self) -> usize {
         self.c.memory_bytes() + self.verify.memory_bytes()
     }
@@ -531,8 +526,8 @@ impl std::fmt::Debug for ValueEncoder {
     }
 }
 
-/// A decoder context bound to one dictionary (§5.3's pool, C7, holds N of
-/// them): a `simdlz::DictDecompressor` after `reserve(CONTEXT_RESERVE)`.
+/// A decoder context bound to one dictionary (the pool holds N of them): a
+/// `simdlz::DictDecompressor` after `reserve(CONTEXT_RESERVE)`.
 pub struct ValueDecoder {
     d: simdlz::DictDecompressor,
     /// The bound dictionary is empty (slot 0): `unpack_into` then decodes
@@ -600,9 +595,8 @@ impl ValueDecoder {
         self.d.isa()
     }
 
-    /// CA review minor 2 (§6.2 "Memory", §5.3): the context's heap bytes,
-    /// its `DictDecompressor`'s `memory_bytes()`, fixed from construction
-    /// (it reserves `CONTEXT_RESERVE` there).
+    /// The context's heap bytes, its `DictDecompressor`'s `memory_bytes()`,
+    /// fixed from construction (it reserves `CONTEXT_RESERVE` there).
     pub fn memory_bytes(&self) -> usize {
         self.d.memory_bytes()
     }
@@ -635,9 +629,8 @@ impl ValueDecoder {
         }
         let (raw_len, at) = parse_raw_len(stored)?;
         if !self.no_dict {
-            // CA review minor 3: with a dictionary the decode runs in the
-            // context's buffer; the value is copied out once, with no
-            // zero-fill of `out` first.
+            // With a dictionary the decode runs in the context's buffer; the
+            // value is copied out once, with no zero-fill of `out` first.
             let v = self
                 .d
                 .decompress_block_ref(&stored[at..], raw_len)
@@ -752,7 +745,7 @@ impl std::fmt::Debug for ValueDecoder {
     }
 }
 
-// ───────────────────────────── the decoder pool (C7) ─────────────────────────────
+// ───────────────────────────── the decoder pool ─────────────────────────────
 
 /// The bytes one pool
 /// context is charged at, fixed from its creation: a `DictDecompressor`
@@ -762,7 +755,7 @@ impl std::fmt::Debug for ValueDecoder {
 /// for its whole life.
 pub const DECODER_CONTEXT_BYTES: usize = 197_087;
 
-/// The largest `compression.decoder_contexts` (§11.1).
+/// The largest `compression.decoder_contexts`.
 pub const MAX_DECODER_CONTEXTS: u8 = 64;
 
 /// The default `compression.decoder_contexts`: 8, one context per
@@ -819,9 +812,8 @@ pub const MAX_ENCODE_THREADS: u8 = 16;
 
 impl CompressionOptions {
     /// Both codecs [`Codec::None`]: no table writer encodes,
-    /// and the background reserve holds no encode term. The default before
-    /// the default flip, with `threads` 2 (the default before slice DEF1);
-    /// every other field is the default's.
+    /// and the background reserve holds no encode term. `threads` is 2; every
+    /// other field is the default's.
     #[doc(hidden)]
     pub fn off() -> CompressionOptions {
         CompressionOptions {
@@ -849,8 +841,8 @@ impl CompressionOptions {
         }
     }
 
-    /// §I.6 "Validation at open": the writer fields' ranges, naming the
-    /// field and its range. Nothing is clamped.
+    /// The writer fields' ranges, naming the field and its range. Nothing is
+    /// clamped.
     pub(crate) fn check_writer(&self) -> Result<()> {
         if !MIN_VALUE_BYTES_RANGE.contains(&self.min_value_bytes) {
             return Err(Error::InvalidArgument(format!(
@@ -872,7 +864,6 @@ impl CompressionOptions {
 
 /// How the tables that an open store writes are compressed, fixed at open from
 /// the options alone ([`Db::compression_mode`](crate::Db::compression_mode)).
-// Slice CE (C9a, §4.7 "The minimum-budget fallback").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
     /// Not at all: both codecs are [`Codec::None`].
@@ -898,48 +889,45 @@ static ENCODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 /// The dictionary-mode rows of an encode
 /// term. The prefix buffer: the output's first [`PREFIX_BYTES`] of whole
-/// entries plus [`HELD_OUT_BYTES`] more for the keep rule (§4.3).
+/// entries plus [`HELD_OUT_BYTES`] more for the keep rule.
 pub const PREFIX_BYTES: usize = 4 << 20;
 
-/// §4.7: the prefix buffer's bound, one output at a time.
+/// The prefix buffer's bound, one output at a time.
 pub const PREFIX_BUFFER_BYTES: u64 = (PREFIX_BYTES + HELD_OUT_BYTES) as u64;
 
-/// §4.7: the bytes the prefix buffer counts per entry besides its key and
-/// value (its header in the buffer), so the buffer is bounded whatever the
-/// entry sizes. The same per-entry estimate as a compaction's cut
+/// The bytes the prefix buffer counts per entry besides its key and value (its
+/// header in the buffer), so the buffer is bounded whatever the entry sizes.
+/// The same per-entry estimate as a compaction's cut
 /// (`compaction::ENTRY_OVERHEAD`).
 pub const PREFIX_ENTRY_OVERHEAD: usize = 16;
 
-/// §4.7: the `EncoderDict` (dictionary and index, 131,135 B measured, plan
-/// §1) and the table builder's copy of the dictionary bytes (at most
-/// 65,535 B).
+/// The `EncoderDict` (dictionary and index, 131,135 B measured) and the table
+/// builder's copy of the dictionary bytes (at most 65,535 B).
 pub const ENC_DICT_BYTES: u64 = 131_135 + MAX_DICT_LEN as u64;
 
-/// §4.7: the trainer while it runs (591 KB peak measured, `pocmem`), with
-/// the sample list it is given (16 B per sample: at most 4 MiB / 513 B of
-/// them), rounded up.
+/// The trainer while it runs (591 KB peak measured), with the sample list it
+/// is given (16 B per sample: at most 4 MiB / 513 B of them), rounded up.
 pub const TRAINER_BYTES: u64 = 1 << 20;
 
-/// §4.7: one encode context ([`ValueEncoder`]: its `Compressor` and verify
+/// One encode context ([`ValueEncoder`]: its `Compressor` and verify
 /// `DictDecompressor`) at its largest: after 64 KiB values and a bind to a
 /// 65,535 B dictionary. Measured 257,354 B fresh and 322,889 B at most
-/// (`encoder_context_bytes_cover_a_context`, NEON; §4.7's model said about
-/// 97 KiB and 132 KiB); rounded up to 384 KiB.
+/// (`encoder_context_bytes_cover_a_context`, NEON); rounded up to 384 KiB.
 pub const ENCODER_CONTEXT_BYTES: u64 = 384 << 10;
 
-/// §4.5, §4.7: the encode-ahead window of one encode thread: the raw value
-/// bytes (keys included) a job may have queued for the workers per thread.
+/// The encode-ahead window of one encode thread: the raw value bytes (keys
+/// included) a job may have queued for the workers per thread.
 pub const ENCODE_WINDOW_BYTES: usize = 256 << 10;
 
-/// §4.7: what one encode thread's window can hold at once: the queued
-/// entries (at most [`ENCODE_WINDOW_BYTES`], plus one entry of a 64 KiB
-/// value and a 1 KiB key over it), the results (each at most its value
-/// plus the encoder's room) and the per-entry bookkeeping, as conservative
-/// slack: three windows and two entries.
+/// What one encode thread's window can hold at once: the queued entries (at
+/// most [`ENCODE_WINDOW_BYTES`], plus one entry of a 64 KiB value and a 1 KiB
+/// key over it), the results (each at most its value plus the encoder's room)
+/// and the per-entry bookkeeping, as conservative slack: three windows and two
+/// entries.
 pub const ENCODE_WINDOW_TERM: u64 = 3 * ENCODE_WINDOW_BYTES as u64 + 2 * (72 << 10);
 
-/// §4.7: one job's own encode output buffer (a 64 KiB value's stored
-/// bytes and the encoder's room), and its decision's scratch.
+/// One job's own encode output buffer (a 64 KiB value's stored bytes and the
+/// encoder's room), and its decision's scratch.
 pub const ENCODE_SCRATCH_BYTES: u64 = 160 << 10;
 
 /// One value for an encode worker. The
@@ -957,8 +945,8 @@ pub(crate) struct EncodeTask {
 pub(crate) struct EncodeDone {
     pub(crate) ticket: u64,
     pub(crate) value: Vec<u8>,
-    /// `Some(stored)`: the value packs (§4.4 steps 2, 4, 5); `None`: raw.
-    /// `Err` when the worker could not make its encoder.
+    /// `Some(stored)`: the value packs; `None`: raw. `Err` when the worker
+    /// could not make its encoder.
     pub(crate) result: Result<Option<Vec<u8>>>,
 }
 
@@ -1007,7 +995,7 @@ impl EncodeShared {
 /// by [`EncodePool::shutdown`] when it closes or drops. Each worker makes
 /// its own [`ValueEncoder`] on its first task. A job queues candidates
 /// ahead of its builder in a bounded window and takes the results in entry
-/// order, so the bytes do not depend on the thread count (§4.5).
+/// order, so the bytes do not depend on the thread count.
 pub(crate) struct EncodePool {
     shared: std::sync::Arc<EncodeShared>,
     handles: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -1157,11 +1145,11 @@ pub struct PoolStats {
     /// Times every decoder was in use and a read waited.
     pub waits: u64,
     /// Values decoded, those that need no dictionary included.
-    // Slice CD (C8, C10): each `unpack_into`, `unpack_ref` or `unpack_ruled`
-    // call on a [`PooledDecoder`], whatever it returns. Counted by the
-    // checkout and added to its context's counters as it gives the context
-    // back: no shared write per decode. Plus the slot-0 decodes of readers'
-    // [`ZeroDecoder`]s (one relaxed add each).
+    // Each `unpack_into`, `unpack_ref` or `unpack_ruled` call on a
+    // [`PooledDecoder`], whatever it returns. Counted by the checkout and
+    // added to its context's counters as it gives the context back: no shared
+    // write per decode. Plus the slot-0 decodes of readers' [`ZeroDecoder`]s
+    // (one relaxed add each).
     pub decodes: u64,
 }
 
@@ -1425,8 +1413,8 @@ impl DecoderPool {
         use std::sync::atomic::Ordering::Relaxed;
         ctx.checkouts.fetch_add(1, Relaxed);
         if rebind {
-            // Slice CD (CC review minor 3): a context being rebound is
-            // bound to nothing until its rebind completes.
+            // A context being rebound is bound to nothing until its rebind
+            // completes.
             guard.key = None;
             if let Some(t) = self.tags.get(i) {
                 t.store(0, Relaxed);
@@ -1440,10 +1428,9 @@ impl DecoderPool {
                 ctx.used.store(t, Relaxed);
             }
         }
-        // Built before the rebind (CC review minor 3): a panic inside it
-        // drops the checkout, which gives the context back, still bound
-        // to nothing, so it is neither leaked nor matched to a dictionary
-        // it never copied.
+        // Built before the rebind: a panic inside it drops the checkout, which
+        // gives the context back, still bound to nothing, so it is neither
+        // leaked nor matched to a dictionary it never copied.
         HELD.with(|h| h.set(h.get() + 1));
         let mut out = PooledDecoder {
             pool: self,
@@ -1726,11 +1713,10 @@ mod tests {
         }
     }
 
-    /// Slice CD (CC review, item 7: the pool's "fixed bytes" tests measured
-    /// a constant): the largest decode, 65,536 B (F6's bound), through
-    /// `unpack_into` and `unpack_ref`, bound to dictionaries of 0, 1 and
-    /// 65,535 B (the slot-0 path decodes into a padded `out`), leaves the
-    /// context at the pinned constant.
+    /// The pool's "fixed bytes" tests measured a constant: the largest decode,
+    /// 65,536 B (F6's bound), through `unpack_into` and `unpack_ref`, bound to
+    /// dictionaries of 0, 1 and 65,535 B (the slot-0 path decodes into a
+    /// padded `out`), leaves the context at the pinned constant.
     #[test]
     fn pool_context_bytes_hold_through_a_65536_byte_decode() {
         let mut c = ValueDecoder::fixed(gluon_simd::kernels().level()).unwrap();

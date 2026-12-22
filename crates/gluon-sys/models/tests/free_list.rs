@@ -1,6 +1,6 @@
-//! Slice TST-3: the frame arena's free list (`gluon-sys/src/free_list.rs`)
-//! under loom, which runs a program in every interleaving and with every
-//! value the C11 orderings let a load return.
+//! The frame arena's free list (`gluon-sys/src/free_list.rs`) under loom,
+//! which runs a program in every interleaving and with every value the C11
+//! orderings let a load return.
 //!
 //! What loom 0.7 leaves out (its README and source): a `SeqCst` access is
 //! checked as `AcqRel`, load buffering is not explored, and

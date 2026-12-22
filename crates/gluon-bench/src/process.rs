@@ -1,7 +1,7 @@
 //! Process metrics: peak resident set, macOS physical footprint, CPU time,
 //! and the resident set and thread count now (macOS: `proc_pid_rusage` and
 //! `proc_pidinfo`; Linux: `/proc/self/status`, read with no `unsafe`).
-//! Slice TST-4 adds the open descriptors and the free disk space.
+//! Also the open descriptors and the free disk space.
 //!
 //! These are the only `unsafe` blocks of the crate: `getrusage`,
 //! `proc_pid_rusage` and `statvfs` have no safe wrapper in `std`, and the
@@ -67,8 +67,8 @@ pub fn peak_phys_footprint_bytes() -> Option<u64> {
 
 /// The resident set size of this process now, in bytes (not the peak):
 /// `ri_resident_size` from `proc_pid_rusage` on macOS; `None` elsewhere.
-/// Slice 013 samples it around `open`, to see what each engine holds
-/// before any read (index and filter blocks, caches, buffers).
+/// Sampled around `open`, to see what each engine holds before any read (index
+/// and filter blocks, caches, buffers).
 #[cfg(target_os = "macos")]
 pub fn resident_bytes() -> Option<u64> {
     const RUSAGE_INFO_V4: libc::c_int = 4;
@@ -91,8 +91,8 @@ pub fn resident_bytes() -> Option<u64> {
 }
 
 /// The number of threads of this process now (`pti_threadnum` from
-/// `proc_pidinfo(PROC_PIDTASKINFO)`) on macOS; `None` elsewhere. Slice 013
-/// records it for every run, RocksDB's background threads included.
+/// `proc_pidinfo(PROC_PIDTASKINFO)`) on macOS; `None` elsewhere. Recorded for
+/// every run, RocksDB's background threads included.
 #[cfg(target_os = "macos")]
 pub fn thread_count() -> Option<u64> {
     let mut info = MaybeUninit::<libc::proc_taskinfo>::zeroed();
@@ -190,7 +190,7 @@ pub fn cpu_time_ns() -> u64 {
 
 /// The 1, 5 and 15 minute load averages of the machine (`getloadavg`), or
 /// `None` if the system does not report them. Recorded with each run, so a
-/// busy machine shows in the data (review 1, L5).
+/// busy machine shows in the data.
 pub fn load_average() -> Option<[f64; 3]> {
     let mut la = [0f64; 3];
     // SAFETY: `la` is a writable array of three doubles, which is the most

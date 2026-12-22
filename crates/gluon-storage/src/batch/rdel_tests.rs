@@ -1,21 +1,19 @@
-//! Slice 049a, acceptance §4.1 at the unit level (`--lib batch::`): batch
-//! op 3 (design 05 §2.1).
+//! Batch op 3, the range delete (`--lib batch::`).
 //!
 //! ```text
 //! u8 op = 3, varint keyspace = 0, varint start_len 0..=1,024,
 //! varint end_len 0..=1,024 (0: no upper bound), start, end
 //! ```
 //!
-//! The reference encoder below is written from §2.1, not from `batch.rs`.
-//! Limits (`start >= end`, a bound above 1,024 bytes, `end = Some("")`) are
-//! `InvalidArgument`; malformed bytes (op 4, a non-canonical varint,
-//! keyspace 1, a body cut inside an op 3) are `Corruption`.
+//! The reference encoder below is written from FORMAT.md §4.3, not from
+//! `batch.rs`. Limits (`start >= end`, a bound above 1,024 bytes, `end =
+//! Some("")`) are `InvalidArgument`; malformed bytes (op 4, a non-canonical
+//! varint, keyspace 1, a body cut inside an op 3) are `Corruption`.
 //!
-//! **Ambiguity noted** (the slice and §2.1 leave it open): `end =
-//! Some(b"")` has no encoding of its own (`end_len = 0` means unbounded).
-//! These tests require only that a batch built with it is refused by
-//! `WriteBatch::validate` with `InvalidArgument`, wherever the batch
-//! remembers it.
+//! **Empty end**: `end = Some(b"")` has no encoding of its own (`end_len = 0`
+//! means unbounded). These tests require only that a batch built with it is
+//! refused by `WriteBatch::validate` with `InvalidArgument`, wherever the
+//! batch remembers it.
 
 use super::*;
 use crate::wal::MAX_OPS;
@@ -36,7 +34,7 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-/// The body of `ops`, from §2.1 and the batch module docs.
+/// The body of `ops`, from FORMAT.md §4.3 and the batch module docs.
 fn reference(ops: &[R]) -> Vec<u8> {
     let mut b = (ops.len() as u32).to_le_bytes().to_vec();
     for op in ops {
@@ -101,7 +99,7 @@ fn op3_round_trip_matches_reference() {
         R::Del(b"d".to_vec()),
         range(b"", None),
     ]);
-    assert_eq!(b.body(), &want[..], "the body is §2.1's encoding");
+    assert_eq!(b.body(), &want[..], "the body is the documented encoding");
     assert_eq!(b.encoded_len(), want.len());
     let ops: Vec<BatchOp<'_>> = BatchIter::new(b.body())
         .unwrap()
@@ -138,8 +136,8 @@ fn op3_round_trip_matches_reference() {
     assert!(b.validate().is_ok());
 }
 
-/// The reference encoder's own bytes for one op 3 (pins §2.1's field order
-/// before the engine is involved).
+/// The reference encoder's own bytes for one op 3 (pins the field order before
+/// the engine is involved).
 #[test]
 fn op3_reference_bytes_are_pinned() {
     assert_eq!(
@@ -306,8 +304,8 @@ fn op3_counts_once_for_max_ops() {
     assert!(is_invalid(&r), "MAX_OPS + 1: {r:?}");
 }
 
-/// Point ops decode as before: a batch without op 3 is byte-identical to
-/// `main`'s encoding and decodes to `Point` only.
+/// A batch without op 3 has the encoding of a point-only batch and decodes to
+/// `Point` only.
 #[test]
 fn batches_without_op3_are_unchanged() {
     let mut b = WriteBatch::new();

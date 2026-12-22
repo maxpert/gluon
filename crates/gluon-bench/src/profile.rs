@@ -56,15 +56,15 @@ pub const RWLOCK_WAIT: &[&str] = &[
 /// A frame that is a wait on a dispatch semaphore, which is how a thread
 /// parks on macOS. It is a rwlock wait only under [`RWLOCK_CONTEXT`]; any
 /// other park (a channel, `thread::scope`, a background thread's idle wait)
-/// is not a lock wait (review 1, M6).
+/// is not a lock wait.
 pub const SEMAPHORE_WAIT: &[&str] = &["_dispatch_semaphore_wait"];
 
 /// Frames that, anywhere above a [`SEMAPHORE_WAIT`] frame, make it a rwlock
 /// wait: Rust's `RwLock` itself, or the engine's memtable, the one user of
-/// an `RwLock` in M0, whose slow path is inlined into its own frames
-/// (demangled `<gluon_storage::memtable::Memtable>::insert`). Matched, like
-/// the wait markers, with generic arguments removed, so `Arc<RwLock<T>>`
-/// is not a context.
+/// an `RwLock`, whose slow path is inlined into its own frames (demangled
+/// `<gluon_storage::memtable::Memtable>::insert`). Matched, like the wait
+/// markers, with generic arguments removed, so `Arc<RwLock<T>>` is not a
+/// context.
 pub const RWLOCK_CONTEXT: &[&str] = &["RwLock", "rwlock::queue", "memtable::Memtable"];
 
 use std::collections::BTreeMap;

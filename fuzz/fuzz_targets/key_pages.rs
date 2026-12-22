@@ -1,5 +1,5 @@
-//! Key pages (design 04 §1.3, design 06 §I.2.3 and §3.1), runs and interleaved: a resealed
-//! hostile page through both parsers, then every public accessor a get or a scan uses.
+//! Key pages (FORMAT.md §5.4), runs and interleaved: a resealed hostile page
+//! through both parsers, then every public accessor a get or a scan uses.
 //!
 //! Input: `[flags, page_no, page bytes 0..0xFF8..]` (missing bytes are zero). The reseal always
 //! rewrites the trailer's object id, page number, page type and checksum. With [`FIX_KEYS`] it
@@ -7,9 +7,9 @@
 //! each key would otherwise hide most changed keys from the rules after it.
 //!
 //! Checks: no panic and nothing AddressSanitizer reports; every rejection is `Corruption`,
-//! or `UnsupportedVersion` for a layout, codec or flag no version has used (slice FMT-A);
-//! `parse_key_page` and the view at every level agree on the verdict and on every answer, and
-//! the searches agree with a naive scan of the entries.
+//! or `UnsupportedVersion` for a layout, codec or flag no version has used;
+//! `parse_key_page` and the view at every level agree on the verdict and on
+//! every answer, and the searches agree with a naive scan of the entries.
 #![no_main]
 
 use gluon_fuzz::table::KERNELS;

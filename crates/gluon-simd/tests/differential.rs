@@ -128,8 +128,9 @@ fn rank16_bounds_on_sorted_group() {
     }
 }
 
-/// Design §6.1: the head of key bytes `b` is stored as `[b3, b2, b1, b0 ^ 0x80]`, and
-/// head order must equal byte order. Checks the encoding end to end through the kernel.
+/// The head of key bytes `b` is stored as `[b3, b2, b1, b0 ^ 0x80]`, and head
+/// order must equal byte order. Checks the encoding end to end through the
+/// kernel.
 #[test]
 fn head_bytes_preserve_key_order() {
     fn stored(b: [u8; 4]) -> [u8; 4] {

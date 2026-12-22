@@ -3,9 +3,9 @@
 //! `lib.rs`. Each free slot's successor lies in a link the caller keeps,
 //! which `pop` and `push` look up through a closure.
 //!
-//! Slice TST-3: `models/tests/free_list.rs` compiles this file against
-//! loom's atomics, so it names them only through `super::sync` and uses
-//! nothing else of the crate.
+//! `models/tests/free_list.rs` compiles this file against loom's atomics, so
+//! it names them only through `super::sync` and uses nothing else of the
+//! crate.
 
 use super::sync::{AtomicU32, AtomicU64, Ordering};
 

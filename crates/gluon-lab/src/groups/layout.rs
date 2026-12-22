@@ -1,6 +1,5 @@
-//! Byte positions of a key page (design 04 §1.3, design 03 §1.2 and §1.3),
-//! shared by the builder and the parser so that both derive the section
-//! offsets the same way.
+//! Byte positions of a key page, shared by the builder and the parser so that
+//! both derive the section offsets the same way.
 
 use gluon_storage::key::HEAD_PAD;
 
@@ -54,7 +53,7 @@ pub(crate) const G_TAGS: usize = 0x40;
 pub(crate) const G_KEND: usize = 0x50;
 pub(crate) const G_KINDS: usize = 0x70;
 
-/// Trailer fields (design 03 §1.2).
+/// Trailer fields.
 pub(crate) const T_OBJECT_ID: usize = 0xFE8;
 pub(crate) const T_PAGE_NO: usize = 0xFF0;
 pub(crate) const T_PAGE_TYPE: usize = 0xFF4;
@@ -64,9 +63,9 @@ pub(crate) const T_CHECKSUM: usize = 0xFF8;
 
 /// Most entries in one key page.
 pub(crate) const MAX_ENTRIES: usize = 256;
-/// Longest key (design 03 §1.3, binding).
+/// Longest key (binding).
 pub(crate) const MAX_KEY_LEN: usize = 1024;
-/// Bytes of a large reference in the value heap (§1.5).
+/// Bytes of a large reference in the value heap.
 pub(crate) const LARGE_REF_LEN: usize = 16;
 
 /// Stored bytes of an unused head lane or hint: `HEAD_PAD` little-endian.
@@ -87,9 +86,8 @@ pub(crate) fn seq_width(span: u64) -> usize {
     }
 }
 
-/// The stored head of `rest` (design 01 §6.1) as page bytes: the first
-/// `min(4, len)` bytes, zero padded, big-endian, top bit flipped, stored
-/// little-endian.
+/// The stored head of `rest` as page bytes: the first `min(4, len)` bytes,
+/// zero padded, big-endian, top bit flipped, stored little-endian.
 pub(crate) fn stored_head(rest: &[u8]) -> [u8; 4] {
     let mut b = [0u8; 4];
     let valid = rest.len().min(4);
@@ -107,9 +105,9 @@ pub(crate) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Section offsets of a key page, all derived from six values, so a page
-/// has exactly one valid layout (§1.3: each section at the next multiple
-/// of 8 after the previous one, in the order seq, `vend`, `rend`, key heap,
-/// value heap, `rhash`).
+/// has exactly one valid layout (each section at the next multiple of 8 after
+/// the previous one, in the order seq, `vend`, `rend`, key heap, value heap,
+/// `rhash`).
 ///
 /// Inputs are bounded by the callers (`n ≤ 256`, lengths ≤ 65,535,
 /// `run_pages ≤ 64`), so no sum overflows.
