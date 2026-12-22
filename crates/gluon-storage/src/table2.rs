@@ -2562,6 +2562,7 @@ impl<S: PageSink> Table2Builder<S> {
     /// Slice MEM-2: [`Table2Builder::add_original`] of a large value of a
     /// compaction's input or a flush's memtable, which stays there until
     /// `finish` copies it.
+    #[cold]
     pub(crate) fn add_large_original(
         &mut self,
         key: &[u8],
@@ -2649,7 +2650,9 @@ impl<S: PageSink> Table2Builder<S> {
     }
 
     /// Bytes the builder buffers now (the open group, large values it owns,
-    /// filter hashes, index entries): what the charge holds.
+    /// filter hashes, index entries): what the charge holds. Computed after
+    /// every entry, so always inlined.
+    #[inline(always)]
     pub fn buffered_bytes(&self) -> u64 {
         let hashes = if self.keep_hashes {
             self.hashes.memory_bytes()

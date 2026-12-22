@@ -348,9 +348,8 @@ impl<'a> Source<'a> {
 
     /// Slice MEM-2: a compaction input's current entry, when its value is
     /// large: where the table holds it. Its [`Source::value`] is then
-    /// empty: a compaction asks here first. `None` for any other entry, and
-    /// for a user scan's.
-    #[inline]
+    /// empty: a compaction asks here about a `Value` that reads as empty.
+    /// `None` for any other entry, and for a user scan's.
     pub(crate) fn large_input(&self) -> Result<Option<LargeInput>> {
         match self {
             Source::Table(t) => t.it.large_input(),
@@ -1634,6 +1633,13 @@ impl<'a, const W: bool> MergingIter<'a, W> {
     /// Replays the path from source `i`'s leaf to the root after `i`, the
     /// winner, changed: one compare per level (in direction `R`).
     fn replay<const R: bool>(&mut self, i: usize) {
+        self.replay_inlined::<R>(i);
+    }
+
+    /// The body of [`MergingIter::replay`], for a caller that runs it once
+    /// per entry.
+    #[inline(always)]
+    fn replay_inlined<const R: bool>(&mut self, i: usize) {
         if !self.use_tree {
             self.winner = self.select_linear::<R>();
             return;
@@ -1671,7 +1677,9 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         &self.sources[i]
     }
 
-    /// Steps the winning source past its entry.
+    /// Steps the winning source past its entry. Always inlined: it is most
+    /// of a merge loop's body, one call per entry (slice MEM-2).
+    #[inline(always)]
     pub(crate) fn advance(&mut self) -> Result<()> {
         let Some(w) = self.winner else {
             return Ok(());
@@ -1679,7 +1687,12 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         let live = self.sources[w].advance()?;
         self.note(w);
         self.heads[w] = Head::of(&self.sources[w], live);
-        self.replay::<false>(w);
+        if W {
+            self.replay::<false>(w);
+        } else {
+            // A compaction's merge: the call costs it about 1%.
+            self.replay_inlined::<false>(w);
+        }
         Ok(())
     }
 
