@@ -75,7 +75,7 @@
 //!
 //! Tag syntax: a bracket group `[tag]`, or `[tag, tag]`, where each tag is
 //! one of exactly: `i13`, `i14`, `i15`, `i16`, `i17`, `I6d`, `slice 060`,
-//! `slice 061`, `CE`, `OPT1`, `model`, `not measured` (case-sensitive; `CE`
+//! `slice 061`, `CE`, `OPT1`, `H1`, `model`, `not measured` (case-sensitive; `CE`
 //! and `OPT1` because their size proof and speed numbers are measured). A
 //! bracket group that is a link, `[text](url)`, is not a tag. Any other
 //! bracket group is an error ("unknown source tag"), so no tag can be
@@ -192,7 +192,7 @@ const MENTIONS: [&str; 12] = [
 ];
 
 /// The source tags of section 3.
-const TAGS: [&str; 12] = [
+const TAGS: [&str; 13] = [
     "i13",
     "i14",
     "i15",
@@ -203,6 +203,7 @@ const TAGS: [&str; 12] = [
     "slice 061",
     "CE",
     "OPT1",
+    "H1",
     "model",
     "not measured",
 ];

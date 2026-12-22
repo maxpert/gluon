@@ -10,6 +10,7 @@ Numbers carry a source tag:
 |---|---|
 | `[CE]`, `[OPT1]` | Measured on the engine |
 | `[i13]` to `[i17]`, `[I6d]` | Measured on a prototype of the layout, not on the engine |
+| `[H1]` | Measured on the engine in the compressed head-to-head against RocksDB |
 | `[slice 060]`, `[slice 061]` | Measured when that engine change landed |
 | `[model]` | Calculated, not measured |
 | `[not measured]` | No measurement exists |
@@ -75,7 +76,7 @@ All settings are fields of `Options` (the `compression.` ones are fields of `Opt
 
 ### `value_layout` and `max_back`
 
-`Interleaved` packs longer values into value pages with no gap between key pages' values. `Runs` starts each group's values on a fresh page, which leaves unused space at the end of each run. On the compressed runs prototype, page-end slack was 115.7 bytes per key, of which 82.0 was at the ends of runs [I6d]. The interleaved prototype was also ahead of the runs prototype, by 1.014 to 1.187 times in the median, on point reads, short scans and full scans [i16, i17].
+`Interleaved` packs longer values into value pages with no gap between key pages' values. `Runs` starts each group's values on a fresh page, which leaves unused space at the end of each run. On the compressed runs prototype, page-end slack was 115.7 bytes per key, of which 82.0 was at the ends of runs [I6d]. The interleaved prototype was also ahead of the runs prototype, by 1.014 to 1.187 times in the median, on point reads, short scans and full scans [i16, i17]. On the engine with compression on, interleaved was ahead of runs (with `lean_pages` off and `inline_value_max` at `2,048`) in 19 of 24 cells, with a geometric mean of 1.042 and 15% smaller tables [H1].
 
 `max_back` is how many pages before its key page a value may start, `1..=16`. A larger value leaves less unused space and lets more key pages share a value page, so one damaged page can lose more values. The effect of values other than 4 on size and speed is [not measured].
 
@@ -133,7 +134,16 @@ None of these has a benchmark for the workload named. They follow from what each
 
 ## Measured size and speed
 
-No head-to-head against RocksDB has been run on the finished engine with compression on. The `README.md` benchmark tables are for uncompressed stores.
+### Against RocksDB
+
+Gluon at its default value layout and compression settings was compared with RocksDB 11.8.1, with LZ4 on the upper levels and ZSTD on the bottom one, on `1M` records of `gh-all` [H1].
+
+- Gluon was faster in 24 of 24 cells, by 1.18 to 8.5 times in the median ratio of ops/s [H1].
+- Its tables were 1.037 times the size of RocksDB's [H1].
+- Its load was slower, 6.0 s against 4.0 s [H1].
+- Load plus settle took 10.7 s for Gluon and 24.1 s for RocksDB [H1].
+
+The conditions and every cell are in the [README](README.md#performance-vs-rocksdb), under the table marked "Compressed". Its other benchmark tables are for uncompressed stores.
 
 ### Size
 

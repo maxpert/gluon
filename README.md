@@ -9,7 +9,7 @@ A SIMD-first key-value storage engine in Rust. The storage engine (`crates/gluon
 
 Gluon is faster than RocksDB 11.8.1 in every head-to-head cell recorded below except one tie: 10M YCSB C at 8 readers (-0.5%, inside the 2.7% pass spread). Slice 058's A/B later measured that cell at 656K against RocksDB's 628.3K. Several cells are device-bound or WAL-bound, so their ratios are thin; the notes say which.
 
-**Setup and fairness**
+**Setup and fairness (uncompressed tables: 1M keys, 10M keys and range delete; the compressed comparison states its own)**
 - **Mac runs:** Apple M3 Pro, 36 GiB, macOS, an 8G RAM disk (1 GiB for the 1M runs). The machine was shared, with a 1-minute load average of about 2.4-4.3 across the runs.
 - **Data:** 1M or 10M keys of 16 B key + 100 B value, seed 1, random order, loaded once per engine with `--settle compact`. No compression on either engine, 4 KiB blocks.
 - **I/O:** direct I/O on both engines (`--uncached`, which sets `F_NOCACHE` on macOS), readahead off. Per-process RSS is recorded.
@@ -18,7 +18,7 @@ Gluon is faster than RocksDB 11.8.1 in every head-to-head cell recorded below ex
 - **Method:** runs are interleaved per cell, and every timed run has a profiled run. The Mac tables run Gluon only and compare it with stored RocksDB runs (see the notes under each table); the range-delete table ran both engines in the same session.
 - **Ratio direction:** in the Mac tables `R/G` is RocksDB / Gluon throughput, so below 1.00 means Gluon is faster. The range-delete table uses R/G on ns/op, so above 1 means Gluon is faster.
 
-### 1M keys (Mac, RAM disk), K ops/s
+### Uncompressed: 1M keys (Mac, RAM disk), K ops/s
 
 Gluon at `dcc8b3a` (slice 055 merged), one timed run per cell. RocksDB is the median of 3 interleaved runs from `h2h-2026-12-11b`. RocksDB was not rerun.
 
@@ -44,7 +44,7 @@ Gluon at `dcc8b3a` (slice 055 merged), one timed run per cell. RocksDB is the me
 
 All rows except the last two use the 8 MiB cache. `readrandom` and YCSB C at 4 and 8 readers are device-bound (`pread` is 96-97% of profiled samples), so those ratios are the thinnest. Source: `the design notes` (timed-run columns "G now timed", "R stored", "R/G timed").
 
-### 10M keys (Mac, RAM disk), K ops/s
+### Uncompressed: 10M keys (Mac, RAM disk), K ops/s
 
 Gluon at `017e7c2` (slices 054 and 055), median of 3 passes. RocksDB is one stored pass from `h2h-2026-12-14-10m` on the same shape. 80 MiB cache per engine, as above.
 
@@ -68,7 +68,7 @@ Gluon at `017e7c2` (slices 054 and 055), median of 3 passes. RocksDB is one stor
 
 The thin cells are `readrandom` r4/r8 and YCSB C r4/r8. YCSB C r8 is a tie: 0.5% slower than RocksDB, inside the 2.7% pass spread. These cells are compulsory misses on both engines, with equal reads per op (0.360 against 0.361 for YCSB C). The device runs at 98-99% of raw `pread` (`the design notes`, PERF-9/10 closure; `staff-review-2026-12-16`), so the floor is the device, not the engine. Slice 058 (packed read staging) later measured YCSB C r8 at 656K against RocksDB's 628.3K and r4 at 652K in an A/B (`staging-058-ab-2026-12-16`); the table above predates it. Source: `the design notes`.
 
-### Range delete (Mac, RAM disk, 1M)
+### Uncompressed: range delete (Mac, RAM disk, 1M)
 
 Gluon `3c7a38d` against RocksDB 11.8.1, mean of 2 interleaved passes, 200,000 gets per reader, values in ns/op. R/G is RocksDB / Gluon, above 1 means Gluon is faster.
 
@@ -95,12 +95,51 @@ Caveats from the source:
 
 Source: `the design notes`.
 
+### Compressed: 1M records of GitHub JSON (Mac, RAM disk), ops/s
+
+Gluon at `19a825f`, at its default value layout and compression settings, against RocksDB 11.8.1 with LZ4 on the upper levels and ZSTD on the bottommost. Both engines ran in the same session.
+
+- **Data:** 1M records of real GitHub JSON (the `gh-all` corpus), 16 B keys, one load per store.
+- **I/O and cache:** direct I/O on both engines, and the same cache size in bytes on both (8 MiB or 256 MiB).
+- **Runs:** 3 paired runs. Each engine's value is its median ops/s. G/R is the median of the paired Gluon / RocksDB ratios, so above 1 means Gluon is faster. This is the opposite direction to R/G in the uncompressed Mac tables.
+- **Machine:** Apple silicon, RAM disk, in use during the runs (1-minute load average 2.9 to 15.2).
+- **Units:** `scanall` counts full scans of the store per second.
+
+| cell | 8 MiB: Gluon | 8 MiB: RocksDB | 8 MiB: G/R | 256 MiB: Gluon | 256 MiB: RocksDB | 256 MiB: G/R |
+|---|---:|---:|---:|---:|---:|---:|
+| readrandom r1 | 80,120 | 45,077 | 1.78 | 141,975 | 50,286 | 3.03 |
+| readrandom r4 | 222,941 | 168,556 | 1.33 | 512,856 | 173,606 | 3.08 |
+| readrandom r8 | 221,455 | 186,319 | 1.18 | 555,339 | 203,592 | 2.73 |
+| YCSB C r1 | 145,280 | 70,473 | 2.06 | 392,241 | 114,302 | 3.42 |
+| YCSB C r4 | 463,654 | 251,604 | 1.84 | 1,246,981 | 456,554 | 2.78 |
+| YCSB C r8 | 453,334 | 286,250 | 1.60 | 1,069,484 | 495,602 | 2.91 |
+| YCSB E r1 | 19,000 | 3,358 | 5.68 | 19,777 | 4,965 | 3.96 |
+| YCSB E r4 | 65,429 | 12,040 | 5.78 | 71,180 | 17,376 | 3.99 |
+| YCSB E r8 | 82,994 | 12,274 | 6.31 | 88,078 | 20,677 | 4.26 |
+| scanall r1 | 1.3 | 0.2 | 8.51 | 1.3 | 0.2 | 8.32 |
+| scanall r4 | 4.2 | 0.6 | 7.06 | 3.7 | 0.5 | 6.90 |
+| scanall r8 | 5.7 | 0.8 | 7.62 | 5.4 | 0.7 | 7.91 |
+
+Gluon is faster in all 24 cells, by 1.18x to 8.5x.
+
+| size and load | Gluon | RocksDB |
+|---|---:|---:|
+| table bytes | 628,867,072 | 606,688,858 |
+| load, s | 6.0 | 4.0 |
+| settle, s | 4.7 | 20.1 |
+| load plus settle, s | 10.7 | 24.1 |
+
+Gluon's tables are 1.037x the size of RocksDB's, so slightly larger. Gluon's load is slower, 6.0 s against 4.0 s. Load plus settle is shorter, 10.7 s against 24.1 s.
+
+Source: `the design notes`, read in `the design notes`.
+
 ### Baselines
 
 - 1M Mac: `the design notes` (RocksDB column: `h2h-2026-12-11b.md`)
 - 10M Mac: `the design notes` (RocksDB column: `h2h-2026-12-14-10m.md`)
 - Floor analysis: `the design notes`
 - Range delete: `the design notes`
+- Compressed: `the design notes`
 
 ## Settings
 
@@ -128,7 +167,7 @@ When to change them:
 - When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too, or the store may open without compression dictionaries or not at all.
 - Leave the layout settings alone unless a measurement on your own data and device says otherwise.
 
-The performance tables above were measured with no compression on either engine. No head-to-head with compression on has been run.
+Of the performance tables above, those marked "Uncompressed" were measured with no compression on either engine. The one marked "Compressed" was measured with compression on in both.
 
 ## Durability compared with RocksDB
 
