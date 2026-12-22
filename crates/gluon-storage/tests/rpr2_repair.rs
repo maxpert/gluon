@@ -33,7 +33,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use audit_util::{WAL_HEADER_LEN, tree, wal_records, wal_rekey, wal_store_key};
+use audit_util::{
+    WAL_HEADER_LEN, WAL_RECORD_HEADER_LEN, tree, wal_records, wal_rekey, wal_store_key,
+};
 use bg_util::{Ev, HookFs};
 use gluon_storage::budget::{background_reserve, reserve_terms};
 use gluon_storage::compress::Codec;
@@ -205,6 +207,64 @@ fn a_tie_without_a_table_is_refused() {
         assert_eq!(wal_store_key(&uuid(&fs)), own, "{what}: the key");
         holds(&fs, if records { &all } else { &[] }, &what);
     }
+}
+
+/// One segment of each store, and no record that verifies in either: this
+/// one's only record is damaged in its body, the other holds a header only.
+#[test]
+fn a_tie_of_headers_alone_is_refused() {
+    let what = "headers alone";
+    let (fs, _) = store(1, false);
+    let own = wal_store_key(&uuid(&fs));
+    let (stray, theirs, key) = others_segment(&fs);
+    let (path, mut b) = segment(&fs);
+    b.truncate(wal_records(&b)[0].1);
+    b[WAL_HEADER_LEN + WAL_RECORD_HEADER_LEN] ^= 1;
+    rewrite(&fs, &path, &b);
+    plant(&fs, &stray, &theirs[..WAL_HEADER_LEN]);
+    lose_manifest(&fs);
+
+    for rebuild in [false, true] {
+        let text = refused(&fs, rebuild, what);
+        for k in [own, key] {
+            assert!(names_key(&text, k), "{what}: key {k:016x} not in: {text}");
+        }
+        assert!(text.contains("move"), "{what}: no way out in: {text}");
+    }
+    fs.remove(&stray).expect("remove");
+    repaired(&fs, false, what);
+    assert_eq!(wal_store_key(&uuid(&fs)), own, "{what}: the key");
+    holds(&fs, &[], what);
+}
+
+/// One table of each store: as many files, and as many tables.
+#[test]
+fn a_tie_with_equally_many_tables_is_refused() {
+    let what = "one table each";
+    let (fs, all) = store(1, true);
+    let (other, _) = store(3, true);
+    let (own, key) = (wal_store_key(&uuid(&fs)), wal_store_key(&uuid(&other)));
+    assert_ne!(own, key, "fixture: one key");
+    let theirs = sim_tables(&other).swap_remove(0).path;
+    let n = state(&arc(&fs), dir()).next_file + 10;
+    let stray = dir().join(format!("{n:016x}.gtb"));
+    plant(&fs, &stray, &other.read_all(&theirs).expect("read"));
+    // Its segment too, as the first store has one.
+    let (segment, b, _) = others_segment(&fs);
+    plant(&fs, &segment, &b);
+    lose_manifest(&fs);
+
+    for rebuild in [false, true] {
+        let text = refused(&fs, rebuild, what);
+        for k in [own, key] {
+            assert!(names_key(&text, k), "{what}: key {k:016x} not in: {text}");
+        }
+        assert!(text.contains("move"), "{what}: no way out in: {text}");
+    }
+    fs.remove(&stray).expect("remove");
+    repaired(&fs, false, what);
+    assert_eq!(wal_store_key(&uuid(&fs)), own, "{what}: the key");
+    holds(&fs, &all, what);
 }
 
 /// `path`'s first `op` in a repair fails: so does the repair, and nothing

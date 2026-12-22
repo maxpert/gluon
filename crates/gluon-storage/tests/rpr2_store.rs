@@ -175,27 +175,6 @@ fn a_table_that_stays_raw_is_not_rewritten_by_every_call() {
     }
 }
 
-/// Nor by the first call after each open: nothing says that a raw table was
-/// written with the codec on, so a store that is opened, compacted and
-/// closed again and again would be rewritten each time.
-#[test]
-fn a_table_that_stays_raw_is_not_rewritten_after_every_open() {
-    for layout in ce_util::layouts() {
-        let what = lname(layout);
-        let mut on = ce_util::on(layout);
-        let pairs = three_kinds(&mut on);
-        let fs = compacted(&on, &pairs, &what);
-        assert_kinds(&fs, &what);
-        let written = files(&fs);
-        for round in 0..2 {
-            let db = open(&fs, &on, &what);
-            db.compact_all().expect("compact_all");
-            db.close().expect("close");
-            assert!(files(&fs) == written, "{what}: rewritten by open {round}");
-        }
-    }
-}
-
 // ───────────────────────────── item 5 ─────────────────────────────
 
 /// The last step of a checkpoint fails, when the copy is already a store

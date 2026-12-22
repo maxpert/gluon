@@ -556,6 +556,25 @@
 //! out: moved to `lost/` after the commit with the old segments, named in
 //! [`RepairReport::left_out`], and no loss of this store. Its name in
 //! `lost/` is reserved with the tables', so a dry run reports the same one.
+//!
+//! # What a repair refuses, and its codec (slice RPR-2)
+//!
+//! - **Files of several stores** and nothing to say which one the directory
+//!   is: `InvalidArgument` that names the keys and their files, before
+//!   anything is written. Without a manifest, that is a tie: as many files,
+//!   and as many tables, of two keys ([`rebuilt_identity`]). With
+//!   `rebuild_manifest`, it is a manifest whose key no table and no segment
+//!   carries, beside files of another ([`refuse_strays`]).
+//! - **A footer that fails to read** (an I/O error, not a damaged one) fails
+//!   the repair where the tables come from their footers: the table would
+//!   be left out for good. A repair that takes them from the manifest goes
+//!   on and salvages the table without its footer.
+//! - **The outputs have the layout and the bottommost codec of
+//!   [`RepairOptions::open`]**, whatever the inputs had: nothing lies below
+//!   them. They are encoded on the caller's thread. They are cut by their
+//!   raw size, not by the stored one as a compaction's: a dry run, which
+//!   encodes nothing, reports the same outputs. So a compressed one is
+//!   smaller than `table_bytes`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -568,7 +587,8 @@ use gluon_simd::Kernels;
 
 use crate::batch::{BatchIter, BatchOp};
 use crate::budget::{self, Ledger};
-use crate::compaction::{self, DropRule, ENTRY_OVERHEAD, MAX_LEVELS, Output};
+use crate::compaction::{self, DropRule, ENTRY_OVERHEAD, Encode, MAX_LEVELS, Output, TargetSize};
+use crate::compress::{Codec, WriteMode};
 use crate::db::{self, LostDir, Moved, Options};
 use crate::error::{Error, Result};
 use crate::fs::{BlockBuf, Fs, ReadableFile};
@@ -588,8 +608,10 @@ use crate::wal::{self, ReplayEvent, StoreKey, WalWriter};
 pub struct RepairOptions {
     /// The options the repaired store will be opened with: the memory
     /// budget (its background share bounds repair's working memory), the
-    /// output cut (`table_bytes`), and the C/O cutoffs to use when neither
-    /// a footer nor the manifest says otherwise.
+    /// output cut (`table_bytes`), the value layout and the codec of the
+    /// repaired tables (`compression.bottommost_codec`, else
+    /// `compression.codec`), whatever the old ones had, and the C/O cutoffs
+    /// to use when neither a footer nor the manifest says otherwise.
     pub open: Options,
     /// Salvage and report only: no file is created, changed or moved.
     pub dry_run: bool,
@@ -901,8 +923,9 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 
 /// Repairs the closed store in `dir` (see the module docs and the slice
 /// spec §2). `Err` only when repair cannot run: the store is open
-/// ([`Error::Busy`]), no table or WAL can be identified, the merge cannot
-/// fit the budget ([`Error::OverBudget`]), or an I/O error. A failed repair
+/// ([`Error::Busy`]), no table or WAL can be identified, the files are of
+/// several stores and nothing says which one is meant
+/// ([`Error::InvalidArgument`], slice RPR-2), the merge cannot fit the budget ([`Error::OverBudget`]), or an I/O error. A failed repair
 /// leaves the old store as it was. Slice FMT-A: a store in which a newer
 /// build wrote anything is [`Error::UnsupportedVersion`], before the first
 /// write ([`refuse_newer`]).
@@ -917,9 +940,9 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 ///    first ([`probe`]): the merge needs every range tombstone before its
 ///    first key. Then the WAL, from the manifest's floor (or the lowest
 ///    segment present), as open replays it.
-/// 3. The budget: the cursors' group windows (and the salvaged range
-///    tombstones) against the background share; `OverBudget` before
-///    anything is written.
+/// 3. The budget: the cursors' group windows, the salvaged range
+///    tombstones and the encoder against the background share;
+///    `OverBudget` before anything is written.
 /// 4. The merge ([`merge`]): one streaming pass over every table's group
 ///    region, salvaged page by page, and the WAL, writing the newest
 ///    visible version of each key into output tables of one level (in a
@@ -979,6 +1002,9 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         proven,
     };
     refuse_newer(&fs, dir, &top, &wal_names, live.as_ref(), log.key, k)?;
+    if live.is_some() && opts.rebuild_manifest {
+        refuse_strays(&fs, dir, &wal_names, &footers.found, log.key)?;
+    }
 
     // 2. The inputs.
     // Re-review 8 (§25 M1): where open walks the old store from, read even
@@ -1023,11 +1049,12 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     // 3. The budget. Slice OPT1 (CE fold 3): the background share of the
     // write mode the options open in (§4.7): without the dictionary terms
     // in no-dictionary mode, as the store itself charges.
+    let mode = budget::write_mode(&opts.open);
     let share = {
-        let o = &opts.open;
-        let (f, c) = budget::reserve_terms_in(o, budget::write_mode(o));
+        let (f, c) = budget::reserve_terms_in(&opts.open, mode);
         f.saturating_add(c)
     };
+    let encoder = budget::repair_encode_term(&opts.open, mode);
     let windows: u64 = plan
         .cursors
         .iter()
@@ -1046,12 +1073,13 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .chain(&walr.frags)
         .map(|f| (f.start.len() + f.end.as_ref().map_or(0, Vec::len) + 64) as u64)
         .sum();
-    let need = windows.saturating_add(frag_bytes);
+    let need = windows.saturating_add(frag_bytes).saturating_add(encoder);
     if need > share {
         return Err(Error::OverBudget(format!(
             "repair: {} cursors need {windows} B of group windows (with each ILV cursor's \
-             owned buffer and each codec cursor's decoder, decoded value and dictionaries) \
-             and the range tombstones {frag_bytes} B, above the background share of {share} B",
+             owned buffer and each codec cursor's decoder, decoded value and dictionaries), \
+             the range tombstones {frag_bytes} B and the encoder {encoder} B, above the \
+             background share of {share} B",
             plan.cursors.len()
         )));
     }
@@ -1087,6 +1115,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         dry,
         identity,
         table_opts: opts.open.table_options(),
+        encode: output_encode(&opts.open, mode),
         ledger: &ledger,
         table_bytes: opts.open.table_bytes.max(1),
         key_limit: budget::output_key_limit(opts.open.table_bytes),
@@ -1606,6 +1635,17 @@ fn read_manifest(fs: &Arc<dyn Fs>, dir: &Path) -> Result<Option<VersionState>> {
     }
 }
 
+/// How the outputs are encoded: with the bottommost codec, on the caller's
+/// thread, each cut at `table_bytes` of raw entries. `None`: raw.
+fn output_encode(o: &Options, mode: WriteMode) -> Option<Encode> {
+    (o.compression.codec_for(true) != Codec::None).then(|| Encode {
+        dictionaries: mode == WriteMode::Dictionaries,
+        min_value_bytes: o.compression.min_value_bytes as usize,
+        target: TargetSize::Raw(o.table_bytes.max(1)),
+        pool: None,
+    })
+}
+
 /// The level the outputs go to: the shallowest level at least 1 whose
 /// target (`level_base_bytes × level_multiplier^(level - 1)`) holds them,
 /// so that the repaired store needs no compaction to settle; the deepest
@@ -1734,7 +1774,12 @@ fn plan_from_manifest(
             let id = identity_of(m);
             let name = table_name(m.number);
             let footer = match open_table(fs, &dir.join(&name))? {
-                Some((f, pages)) => read_footer(&*f, pages, Some(&id)).map(|(_, ft)| ft),
+                // One that fails to read is a damaged one here: the manifest
+                // lists the table, which is salvaged without it.
+                Some((f, pages)) => read_footer(&*f, pages, Some(&id))
+                    .ok()
+                    .flatten()
+                    .map(|(_, ft)| ft),
                 None => None,
             };
             probes.push((m.number, name, Some(level), Some(m.clone()), id, footer));
@@ -1789,7 +1834,9 @@ struct Footers {
 }
 
 /// Reads the footer of every `*.gtb` in `top`. Review 1, M2: one table file
-/// open at a time (see [`plan_from_manifest`]).
+/// open at a time (see [`plan_from_manifest`]). Slice RPR-2: a failed read
+/// fails the repair, which would otherwise leave the table out as one
+/// without an identity.
 fn read_footers(fs: &Arc<dyn Fs>, dir: &Path, top: &[String]) -> Result<Footers> {
     let mut out = Footers::default();
     for name in top {
@@ -1797,7 +1844,7 @@ fn read_footers(fs: &Arc<dyn Fs>, dir: &Path, top: &[String]) -> Result<Footers>
             continue;
         };
         let footer = match open_table(fs, &dir.join(name))? {
-            Some((f, pages)) => read_footer(&*f, pages, None),
+            Some((f, pages)) => read_footer(&*f, pages, None)?,
             None => None,
         };
         match footer {
@@ -1817,49 +1864,147 @@ fn read_footers(fs: &Arc<dyn Fs>, dir: &Path, top: &[String]) -> Result<Footers>
     Ok(out)
 }
 
+/// The files of one store in the directory.
+#[derive(Debug, Default)]
+struct Vote {
+    files: u64,
+    /// The tables among them.
+    tables: u64,
+    /// The first few files, for an error.
+    names: Vec<String>,
+}
+
+/// The files by store key. The first half of a UUID stands for the key.
+type Votes = BTreeMap<[u8; 8], Vote>;
+
+impl Vote {
+    fn count(&mut self, name: String) {
+        self.files += 1;
+        if self.names.len() < 4 {
+            self.names.push(name);
+        }
+    }
+
+    /// More files win, then more tables.
+    fn weight(&self) -> (u64, u64) {
+        (self.files, self.tables)
+    }
+}
+
+/// The keys (in hex, as the number a segment's header holds) and their files.
+fn show_votes<'a>(votes: impl Iterator<Item = (&'a [u8; 8], &'a Vote)>) -> String {
+    let one = |(half, v): (&[u8; 8], &Vote)| {
+        let more = v.files.saturating_sub(v.names.len() as u64);
+        let more = match more {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let key = u64::from_le_bytes(*half);
+        format!("store key {key:016x} ({}{more})", v.names.join(", "))
+    };
+    votes.map(one).collect::<Vec<_>>().join(" and of ")
+}
+
+/// A segment's path in the store directory.
+fn segment_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    format!("{}/{}", db::WAL_DIR, name.to_string_lossy())
+}
+
+/// Slice RPR-2, for `rebuild_manifest` over a manifest that reads, whose
+/// store has `key`: `InvalidArgument` if no table and no segment is that
+/// store's while some are another's. The manifest is then the stray file,
+/// and the rebuilt store would be empty. A segment with a record under
+/// `key` is that store's whatever its header says, as in [`read_wal`].
+/// Reads no segment when a table is the store's.
+fn refuse_strays(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    wal_names: &[String],
+    found: &[Found],
+    key: StoreKey,
+) -> Result<()> {
+    let mut others = Votes::new();
+    for t in found {
+        let of = StoreKey::of(&t.id.store_uuid);
+        if of == key {
+            return Ok(());
+        }
+        let v = others.entry(of.uuid_half()).or_default();
+        v.tables += 1;
+        v.count(t.name.clone());
+    }
+    for n in wal_names.iter().filter_map(|n| db::parse_log_name(n)) {
+        let path = wal::segment_path(dir, n);
+        let of = match wal::segment_key(fs, &path, n) {
+            Ok(of) => of.map(|(of, _)| of),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if of == Some(key) || wal::holds_record_keyed(fs, &path, n, key, &mut |_| {})? {
+            return Ok(());
+        }
+        if let Some(of) = of {
+            let v = others.entry(of.uuid_half()).or_default();
+            v.count(segment_name(&path));
+        }
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(format!(
+        "repair: {}: the manifest is of store key {:016x}, but no table and no log segment is: \
+         there are only files of {}: move the files that do not belong here (CURRENT and \
+         MANIFEST-*, or the others) to another directory and repair again",
+        dir.display(),
+        u64::from_le_bytes(key.uuid_half()),
+        show_votes(others.iter()),
+    )))
+}
+
 /// Slice FMT-W (rulings 1 and 6): whose store it is when no manifest reads.
 /// Its key is the one most files carry, counting the tables and the
 /// segments that hold a record under the key their header names; on a tie,
-/// the one with more tables, then the smallest. If no file counts, the key
-/// most segment headers name (the same tie rule): a segment whose only
-/// record is damaged is still this store's.
+/// the one with more tables. If no file counts, the key most segment headers
+/// name: a segment whose only record is damaged is still this store's.
+/// Slice RPR-2: a tie that the tables do not decide either is refused
+/// (`InvalidArgument`): the store's own files could go to `lost/` as
+/// another's, and the repair say that nothing was lost.
 ///
 /// The UUID is the one most of that key's tables carry (ties: the
 /// smallest), with its most common shard. Without a table its first half is
 /// the key, so that the old segments and the new ones share it, and the
 /// second is new. Returned with whether a table or a record, and not only
 /// a header, names it ([`LogKey::proven`]); `None` if nothing in the
-/// directory names a store. Reads each segment whole, one at a time; a failed read fails the repair, which
-/// could otherwise take the store's own log for another's.
+/// directory names a store. Reads each segment whole, one at a time; a
+/// failed read fails the repair, which could otherwise take the store's own
+/// log for another's.
 fn rebuilt_identity(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     wal_names: &[String],
     found: &[Found],
 ) -> Result<Option<(Identity, bool)>> {
-    /// Files, and the tables among them. A UUID's first half stands for the
-    /// key, so that the ties are ordered as UUIDs are.
-    type Votes = BTreeMap<[u8; 8], (u64, u64)>;
     let half = |id: &ObjectIdentity| StoreKey::of(&id.store_uuid).uuid_half();
-    let most = |votes: &Votes| {
-        votes
-            .iter()
-            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
-            .map(|(half, _)| *half)
-    };
     let mut votes = Votes::new();
     let mut headers = Votes::new();
     for t in found {
         let v = votes.entry(half(&t.id)).or_default();
-        *v = (v.0 + 1, v.1 + 1);
+        v.tables += 1;
+        v.count(t.name.clone());
     }
     for n in wal_names.iter().filter_map(|n| db::parse_log_name(n)) {
-        match wal::segment_key(fs, &wal::segment_path(dir, n), n) {
+        let path = wal::segment_path(dir, n);
+        match wal::segment_key(fs, &path, n) {
             Ok(Some((key, holds))) => {
-                headers.entry(key.uuid_half()).or_default().0 += 1;
+                let name = segment_name(&path);
                 if holds {
-                    votes.entry(key.uuid_half()).or_default().0 += 1;
+                    votes
+                        .entry(key.uuid_half())
+                        .or_default()
+                        .count(name.clone());
                 }
+                headers.entry(key.uuid_half()).or_default().count(name);
             }
             Ok(None) => {}
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1867,8 +2012,22 @@ fn rebuilt_identity(
         }
     }
     let proven = !votes.is_empty();
-    let Some(store) = most(if proven { &votes } else { &headers }) else {
+    let votes = if proven { &votes } else { &headers };
+    let Some(most) = votes.values().map(Vote::weight).max() else {
         return Ok(None);
+    };
+    let mut first = votes.iter().filter(|(_, v)| v.weight() == most);
+    let store = match (first.next(), first.next()) {
+        (Some((store, _)), None) => *store,
+        _ => {
+            return Err(Error::InvalidArgument(format!(
+                "repair: {}: no manifest reads, and nothing says which store this is, as \
+                 equally many files are of {}: move the files that do not belong here to \
+                 another directory and repair again",
+                dir.display(),
+                show_votes(votes.iter().filter(|(_, v)| v.weight() == most)),
+            )));
+        }
     };
     let mut by_uuid: BTreeMap<[u8; 16], u64> = BTreeMap::new();
     for t in found.iter().filter(|t| half(&t.id) == store) {
@@ -1998,18 +2157,21 @@ fn open_table(fs: &Arc<dyn Fs>, path: &Path) -> Result<Option<(Arc<dyn ReadableF
 
 /// The footer of a table file of `pages` whole pages, verified under `id`
 /// (the manifest's record), or under the identity it names itself; `None`
-/// when it does not read or verify.
+/// when it does not verify, and an error when it does not read.
 fn read_footer(
     f: &dyn ReadableFile,
     pages: u32,
     id: Option<&ObjectIdentity>,
-) -> Option<(ObjectIdentity, Footer)> {
-    let last = read_page(f, pages.checked_sub(1)?).ok()?;
+) -> Result<Option<(ObjectIdentity, Footer)>> {
+    let Some(p) = pages.checked_sub(1) else {
+        return Ok(None);
+    };
+    let last = read_page(f, p)?;
     let id = id
         .copied()
         .unwrap_or_else(|| table2::footer_identity(&last));
-    let footer = table2::parse_footer(&last, pages, &id).ok()?;
-    Some((id, footer))
+    let footer = table2::parse_footer(&last, pages, &id).ok();
+    Ok(footer.map(|ft| (id, ft)))
 }
 
 fn read_page(f: &dyn ReadableFile, p: u32) -> Result<PageBuf> {
@@ -4135,14 +4297,15 @@ impl Cover {
 // ───────────────────────────── the merge ─────────────────────────────
 
 /// The output tables, written (or, in a dry run, only counted) one after
-/// another, cut as compaction cuts its outputs: at `table_bytes` of
-/// estimated entry bytes or at `output_key_limit` keys.
+/// another, cut at `table_bytes` of estimated raw entry bytes or at
+/// `output_key_limit` keys.
 struct Sink<'a> {
     fs: &'a Arc<dyn Fs>,
     dir: &'a Path,
     dry: bool,
     identity: Identity,
     table_opts: table2::Table2Options,
+    encode: Option<Encode>,
     ledger: &'a Arc<Ledger>,
     table_bytes: u64,
     key_limit: u64,
@@ -4179,13 +4342,14 @@ impl Sink<'_> {
             let out = if self.dry {
                 None
             } else {
-                Some(Output::create(
+                Some(Output::create_encoded(
                     self.fs,
                     self.dir,
                     number,
                     &self.identity,
                     self.table_opts,
                     self.ledger,
+                    self.encode.as_ref(),
                 )?)
             };
             self.cur = Some(OpenOut {

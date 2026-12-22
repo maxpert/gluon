@@ -51,8 +51,8 @@ use super::{
     lock_store, missing_is_corruption, parent_dir,
 };
 use crate::error::{Error, Result};
-use crate::fs::Fs;
 use crate::fs::gate::{IoClass, with_class};
+use crate::fs::{FileLock, Fs};
 use crate::manifest::{ManifestWriter, VersionState, manifest_path, page_rounded};
 use crate::table::table_path;
 use crate::wal::{self, StoreKey, WalWriter};
@@ -80,6 +80,9 @@ struct Made {
     /// `LOCK`, then the files that make a store of the directory, oldest
     /// first. Some may not exist.
     rest: Vec<PathBuf>,
+    /// The copy's store lock, once taken. Kept here so that [`Made::undo`]
+    /// still holds it: nobody else opens a copy that is being removed.
+    lock: Option<Box<dyn FileLock>>,
 }
 
 impl Made {
@@ -216,6 +219,10 @@ impl Core {
             | io::ErrorKind::NotADirectory => {
                 Error::InvalidArgument(format!("checkpoint {}: {e}", dir.display()))
             }
+            // A symlink to nothing, which `Fs::exists` follows.
+            _ if is_listed(&**fs, dir) => {
+                Error::InvalidArgument(format!("checkpoint {}: {e}", dir.display()))
+            }
             _ => e.into(),
         })?;
         made.dirs.push(dir.to_path_buf());
@@ -254,15 +261,15 @@ impl Core {
         fs.sync_dir(dir)?;
 
         // 2. `LOCK`, which a read-only open needs. Its creation fails if the
-        //    file is there, and it is held until the copy is complete: from
-        //    here on nobody else writes in `dir`, and every file named below
-        //    is this call's to remove.
+        //    file is there, and it is held until the copy is complete, or
+        //    removed again after an error: from here on nobody else writes in
+        //    `dir`, and every file named below is this call's to remove.
         let lock_path = dir.join(LOCK_FILE);
         let mut lock_file = fs.create(&lock_path)?;
         made.rest.push(lock_path);
         lock_file.sync()?;
         drop(lock_file);
-        let lock = lock_store(&**fs, dir, false)?;
+        made.lock = lock_store(&**fs, dir, false)?;
         let log = alloc_number(&mut state.next_file)?;
         let manifest = alloc_number(&mut state.next_file)?;
         state.log_number = log;
@@ -278,7 +285,6 @@ impl Core {
 
         // 4. The entry of `dir` itself.
         fs.sync_dir(&parent_dir(dir))?;
-        drop(lock);
         Ok(report)
     }
 }
@@ -294,6 +300,16 @@ fn copy_instead(e: &io::Error) -> bool {
             | io::ErrorKind::PermissionDenied
             | io::ErrorKind::TooManyLinks
     )
+}
+
+/// Whether `dir`'s parent has an entry of its name, whatever it is.
+fn is_listed(fs: &dyn Fs, dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            fs.list(&parent_dir(dir))
+                .is_ok_and(|names| names.iter().any(|n| n == name))
+        })
 }
 
 /// Whether `dir` is `store` or below it, by their paths alone, with `.` and

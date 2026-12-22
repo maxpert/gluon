@@ -233,13 +233,16 @@ For counts that need the data walked, run `Db::verify`. Its `table_reports` give
 
 Close the store and open it with the new options. Existing tables stay readable and keep their old form until a compaction rewrites them. New flushes and compactions use the new settings.
 
-To convert the whole store now, call `compact_all`. **On a store that is already compacted, `compact_all` alone rewrites nothing** when only compression or a page setting changed. It converts by itself only a change between `Runs` and `Interleaved`. For any other change, first write something, for example a delete of a key you never use, and then call `compact_all`. That new write is merged down through every level, which rewrites every table. It needs the time and disk space of a full compaction.
+To convert the whole store now, call `compact_all`. It rewrites every table when one of them has another layout (`Runs` or `Interleaved`) or another codec than the options ask for, also on a store that is already compacted. It needs the time and disk space of a full compaction.
+
+- **Tables that stay raw.** A table in which compression helped no value looks the same as one written with compression off. So with compression on, a store that holds such a table is rewritten by the first `compact_all` after each open. Each time it moves one level down, until it is in the deepest level, where this ends. Later calls in the same open write nothing.
+- **Other settings.** On a store that is already compacted, `compact_all` alone does not notice a changed page setting such as `inline_value_max`. First write something, for example a delete of a key you never use, and then call `compact_all`. That new write is merged down through every level, which rewrites every table. Do the same for a store whose data is already in the deepest level, which `compact_all` cannot move down to convert.
 
 ## Turning compression off
 
-Set `compression.codec` to `Codec::None` and leave `compression.bottommost_codec` as `None`. The store then writes raw values. The decoder pool stays, because older compressed tables still have to be read. To convert existing data, follow the section above.
+Set `compression.codec` to `Codec::None` and leave `compression.bottommost_codec` as `None`. The store then writes raw values. The decoder pool stays, because older compressed tables still have to be read. To convert existing data, call `compact_all`, as in the section above.
 
-The example below writes a compressed store, then turns compression off and converts it. It runs on the in-memory `SimFs`.
+The example below writes a compressed store, then turns compression off and converts it. The delete before the second `compact_all` is not needed for a change of codec. It runs on the in-memory `SimFs`.
 
 ```rust
 // example: settings
@@ -304,5 +307,5 @@ db.close().unwrap();
 - Reverse scans, a full scan through one iterator and a mixed point-and-scan workload have not been timed on the layout [not measured].
 - `old_version_inline_max` above `0`, `max_back` other than 4, and `interleave_get_pages` other than 8 at 1M keys are [not measured].
 - How often decoders rebind with many tables, and the cost of the first read of a table's dictionary, are [not measured].
-- `gluon-fsck --repair` writes values uncompressed, so it can need much more disk space than the store. To compress a repaired store, convert it as described under "Changing settings on a store".
+- `gluon-fsck --repair` writes tables with the default settings, so it compresses a store that was written with compression off. To get raw values back, open the repaired store with compression off and call `compact_all`. A program that calls `repair` itself chooses the settings with `RepairOptions::open`.
 - A damaged value page loses every value that touches it, which can belong to several key pages. A damaged compressed value is reported as a `Corruption` error.

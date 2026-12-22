@@ -1663,6 +1663,10 @@ struct Core {
     /// Serialises `Db::compact_all` calls: one at a time owns
     /// `BgState::manual_floor`. Taken before the writer mutex.
     manual: Mutex<()>,
+    /// Slice RPR-2: the next file number when the open was done. A table
+    /// numbered at or above it was written by this open, under its options
+    /// (see `Core::layout_candidates`).
+    first_own_table: u64,
     /// The state lock: see [`BgState`] and the module docs.
     state: Mutex<BgState>,
     /// Signals the workers: a memtable was sealed, a flush or compaction
@@ -1751,10 +1755,11 @@ struct Core {
     /// and compaction; started with the store under `Background::Threads`
     /// (not on a simulated file system), joined by `Db::stop_workers`.
     encode_pool: Option<Arc<crate::compress::EncodePool>>,
-    /// IL4 review round 1 (ruling 6): the open loaded an ILV table. Every
-    /// table loads at open and `value_layout` is fixed for the open, so
-    /// with this `false` and `value_layout` `Runs` no live table is an
-    /// ILV table, and `compact_all` loads none to find one.
+    /// IL4 review round 1 (ruling 6): the open loaded an ILV table or
+    /// (slice RPR-2) one with packed values. Every table loads at open and
+    /// the options are fixed for the open, so with this `false`,
+    /// `value_layout` `Runs` and the codec off, `compact_all` has no table
+    /// to convert, and loads none to find one.
     ilv_at_open: bool,
     /// The store lock (slice 026), held until the last owner of the core
     /// (the `Db` or a worker thread) is gone. The last field, so that it is
@@ -3152,7 +3157,7 @@ struct Recovered {
     /// with the cache, before the tables load; `None` without them.
     staging: Option<budget::Charge>,
     /// IL4 review round 1 (ruling 6): a table the open loaded is an ILV
-    /// table (`ILV_TABLE` in its footer).
+    /// table (`ILV_TABLE` in its footer) or (slice RPR-2) has packed values.
     ilv_at_open: bool,
     /// Slice FMT-A: see [`RecoveryReport::manifest_ignorable`].
     manifest_ignorable: u32,
@@ -3974,7 +3979,8 @@ impl Db {
         for h in version.levels.iter().flatten() {
             let path = table_path(&dir, h.meta.number);
             let t = h.table().map_err(|e| missing_is_corruption(e, &path))?;
-            ilv_at_open |= t.table().footer().ilv_map_pages > 0;
+            let f = t.table().footer();
+            ilv_at_open |= f.ilv_map_pages > 0 || f.codec.codec_mask != 0;
         }
 
         // 4. The WAL chain from the floor (headers only), and next_file:
@@ -4574,6 +4580,7 @@ impl Db {
                 unsynced: false,
             }),
             manual: Mutex::new(()),
+            first_own_table: next_file,
             state: Mutex::new(BgState {
                 manifest,
                 pending: VecDeque::new(),
@@ -4817,6 +4824,18 @@ impl Db {
     /// below its output, and versions a live snapshot can read are kept.
     /// On a store already in one level that is within its target, with an
     /// empty memtable, it writes nothing; one over its target moves down.
+    ///
+    /// **Changed options (slice RPR-2).** Every table the call leaves has the
+    /// `value_layout` and the codec of the options (`bottommost_codec`, else
+    /// `codec`): if a table of the one level has another layout, or packed
+    /// values with the codec off, or none with it on, the whole level is
+    /// moved one level down, which rewrites it. A table whose values
+    /// compression does not help stays raw and looks like one written with
+    /// the codec off. So with the codec on, the first call after **each
+    /// open** rewrites a store that holds such a table, once and one level
+    /// deeper; later calls in the same open write nothing. A store in the
+    /// deepest level is not rewritten for either reason: to convert it,
+    /// write a key first.
     ///
     /// In `Inline` and `Manual` modes no write runs meanwhile (the writer
     /// mutex is held, as in [`Db::compact`]). In `Threads` mode writes and
@@ -7024,42 +7043,52 @@ impl Core {
 
     /// IL4 (design 06 §I.2.7): the tables `compact_all` checks for one of
     /// level `d` (into which it merged everything) that has entries and
-    /// another value layout than `value_layout` (`ILV_TABLE` in its
-    /// footer, [`Core::layout_differs`]): then the
-    /// level is moved one level down, which rewrites every table of it
-    /// under the current options, so `compact_all` converts every table.
-    /// An entry-free table is never an ILV table and is not counted.
+    /// another value layout or codec than the options
+    /// ([`Core::layout_differs`]): then the level is moved one level down,
+    /// which rewrites every table of it under the current options, so
+    /// `compact_all` converts every table. An entry-free table has neither
+    /// and is not counted.
     ///
-    /// IL4 review round 1 (ruling 6): the tables of level `d` this checks,
-    /// taken under the state lock with no load ([`Core::layout_differs`]
-    /// loads them with the lock released). None when `d` is the deepest
-    /// level, and none when the store has no ILV table to convert:
-    /// `value_layout` is `Runs` and the open loaded no ILV table
-    /// (`Core::ilv_at_open`). Entry-free tables (the manifest's count) are
-    /// left out.
+    /// IL4 review round 1 (ruling 6): taken under the state lock with no
+    /// load ([`Core::layout_differs`] loads them with the lock released).
+    /// None when `d` is the deepest level, and none when no table can
+    /// differ (`Core::ilv_at_open`).
+    ///
+    /// Slice RPR-2: tables this open wrote are left out, so that a table
+    /// that stays raw because compression does not help is rewritten once
+    /// per open, not by every call. They have the options' layout, and the
+    /// bottommost codec: what is written into the deepest non-empty level
+    /// is written with nothing below it. The one exception, a table written
+    /// above a deeper level that has emptied since, keeps `codec` until the
+    /// next open where `bottommost_codec` differs.
     fn layout_candidates(&self, d: usize) -> Vec<Arc<TableHandle>> {
         let runs = self.opts.value_layout == crate::page::ValueLayout::Runs;
-        if d + 1 >= MAX_LEVELS || (runs && !self.ilv_at_open) {
+        let raw = self.opts.compression.codec_for(true) == crate::compress::Codec::None;
+        if d + 1 >= MAX_LEVELS || (runs && raw && !self.ilv_at_open) {
             return Vec::new();
         }
         let version = Arc::clone(&self.current().version);
         version.levels.get(d).map_or_else(Vec::new, |l| {
             l.iter()
-                .filter(|h| h.meta.entries > 0)
+                .filter(|h| h.meta.entries > 0 && h.meta.number < self.first_own_table)
                 .map(Arc::clone)
                 .collect()
         })
     }
 
     /// Whether one of `tables` has entries and another value layout than
-    /// `value_layout`, each loaded if it is not. A table that fails to
-    /// load returns its error (ruling 6): it is not skipped.
+    /// `value_layout`, or (slice RPR-2) packed values with the bottommost
+    /// codec off or none with it on, each loaded if it is not. A table that
+    /// fails to load returns its error (ruling 6): it is not skipped.
     fn layout_differs(&self, tables: &[Arc<TableHandle>]) -> Result<bool> {
-        let want = self.opts.value_layout != crate::page::ValueLayout::Runs;
+        let ilv = self.opts.value_layout != crate::page::ValueLayout::Runs;
+        let packed = self.opts.compression.codec_for(true) != crate::compress::Codec::None;
         for h in tables {
             let t = h.table()?;
             let f = t.table().footer();
-            if f.entries > 0 && (f.ilv_map_pages > 0) != want {
+            if f.entries > 0
+                && ((f.ilv_map_pages > 0) != ilv || (f.codec.codec_mask != 0) != packed)
+            {
                 return Ok(true);
             }
         }

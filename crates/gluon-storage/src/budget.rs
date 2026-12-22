@@ -218,6 +218,18 @@ fn encode_term(o: &Options, dict: bool) -> u64 {
     t
 }
 
+/// Slice RPR-2 (design 06 §4.7): the encode term of a repair in `mode`: the
+/// merge encodes on its own thread, so without the workers' contexts and
+/// window. 0 when its outputs (bottommost tables) are not encoded.
+pub(crate) fn repair_encode_term(o: &Options, mode: crate::compress::WriteMode) -> u64 {
+    if o.compression.codec_for(true) == crate::compress::Codec::None {
+        return 0;
+    }
+    let mut o = o.clone();
+    o.compression.threads = 0;
+    encode_term(&o, mode == crate::compress::WriteMode::Dictionaries)
+}
+
 /// IL3 (design 06 §I.4.3): the pages an ILV table builder holds back, as
 /// conservative slack: `(130 + max_back) × 4,096` bytes under
 /// `ValueLayout::Interleaved { max_back }`, 0 under `Runs`. One term per

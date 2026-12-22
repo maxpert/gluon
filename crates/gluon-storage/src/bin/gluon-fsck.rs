@@ -9,7 +9,9 @@
 //! closed store and prints its report (`RepairReport::to_json` with
 //! `--json`). Exit codes: 0 nothing was lost, 1 the repair succeeded with
 //! losses, 2 it failed (the error printed as above). `--memory-budget` and
-//! `--memtable-bytes` set the options the repair runs with.
+//! `--memtable-bytes` set the options the repair runs with. The others are
+//! the defaults, so the repaired tables are compressed, also those of a
+//! store written with compression off (slice RPR-2).
 //!
 //! A read-only open cannot flush, so it refuses a WAL tail whose replay
 //! needs more memory than the options give. `--memory-budget` and
@@ -43,6 +45,10 @@ use gluon_storage::{Db, Error, Options};
 
 const USAGE: &str = "usage: gluon-fsck <dir> [--json] [--memory-budget <bytes>] [--memtable-bytes \
      <bytes>] [--repair [--dry-run] [--rebuild-manifest]]";
+
+/// Printed after the usage by `--help`.
+const HELP: &str = "--repair writes the repaired tables with the default options, so it compresses the \
+     values of a store that was written with compression off.";
 
 /// What the fsck adds to an open error that an over-budget replay causes
 /// (the engine's text names `memory_budget` and `memtable_bytes`).
@@ -87,7 +93,7 @@ fn main() -> ExitCode {
                 None => return ExitCode::from(2),
             }
         } else if a == "-h" || a == "--help" {
-            println!("{USAGE}");
+            println!("{USAGE}\n{HELP}");
             return ExitCode::SUCCESS;
         } else if dir.is_none() {
             dir = Some(PathBuf::from(a));
@@ -105,11 +111,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     // A check writes no table, so its budget holds no writer's reserve
-    // beyond the plain table's (slice FLIP1); a repair writes the default
-    // layout but stores values uncompressed, because `repair::Sink` has no
-    // encoder. Neither starts a worker thread: the check opens read-only,
-    // and `repair` opens no `Db`, so the default `Background::Threads` has
-    // no effect on it.
+    // beyond the plain table's (slice FLIP1); a repair writes tables with
+    // the default layout and codec. Neither starts a worker thread: the
+    // check opens read-only, and `repair` opens no `Db` and encodes on this
+    // thread, so the default `Background::Threads` has no effect on it.
     let mut opts = if do_repair {
         Options::default()
     } else {
