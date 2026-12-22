@@ -255,3 +255,12 @@ Each row states what each engine does, with sources. RocksDB values are the 11.8
 - No power-loss validation on real hardware. `SimFs` models fsync, rename and directory sync, but nobody has checked them on a real file system (LNX-3).
 - `O_DIRECT` has run only in Docker (LNX-2).
 - No incremental backup (OPS-5): a checkpoint is always a whole copy. RocksDB has [`BackupEngine`](https://github.com/facebook/rocksdb/blob/v11.8.1/include/rocksdb/utilities/backup_engine.h).
+
+## Versions and compatibility
+
+No release has been made yet. This policy applies from 1.0.0. [CHANGELOG.md](CHANGELOG.md) lists what each release changes.
+
+- **Public API.** The API of the `gluon-storage` crate follows [semantic versioning](https://semver.org/). Items marked `#[doc(hidden)]` are not part of it. `Options`, `IterOptions` and `Error` are `#[non_exhaustive]`, so a minor release can add fields and variants to them.
+- **Stores.** Every 1.x reads every store written by any 1.x. An older 1.x opens a store written by a newer one until the store uses a newer format feature that the older one must understand. It then refuses with `UnsupportedVersion` and does not change the store.
+- **New formats.** The reader for a new format ships one release before its writer is switched on. [FORMAT.md, section 7](FORMAT.md#7-what-is-frozen-and-compatibility) has the exact rules.
+- **Rust version.** The minimum supported Rust version is the `rust-version` in [Cargo.toml](Cargo.toml). Raising it is a minor release.
