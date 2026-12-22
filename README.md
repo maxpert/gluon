@@ -230,7 +230,7 @@ The stall causes:
 
 The writers that queue behind the stopped one are not counted.
 
-`ops` counts puts, deletes, range deletes, batches and the bytes you wrote. Gets and iterators are counted only with `Options::count_reads`, and are `None` without it. It is off by default because it is not free: with one reader and every get served from the cache, a get of a skewed key set went from 353 to 357 ns (1.2%). In the other three cells measured (uniform keys, or 8 readers) the cost was 0.5% or less.
+`ops` counts puts, deletes, range deletes, batches and the bytes you wrote. Gets and iterators are counted only with `Options::count_reads`, and are `None` without it. It is off by default because it is not free: with one reader and every get served from the cache, a get of a skewed key set went from 353 to 357 ns (1.2%). In the other three cells measured (uniform keys, or 8 readers) the cost was between 0.02% and 0.53%.
 
 `background` has the count, bytes and time of flushes, and of compactions by output level; `levels` has the tables and bytes of each level. Two more calls: `Db::memory_usage` for the memory budget, and `Db::io_stats` for the I/O.
 
