@@ -865,7 +865,12 @@ fn check_store(o: &Opts, m: &Model, known: &mut Known, tally: &mut Tally, rng: &
     }
     if o.plant == "table-bit" {
         db.flush().map_err(|e| format!("tool: {e}"))?;
-        crate::flip_table_bit(&store).map_err(|e| format!("tool: {e}"))?;
+        match crate::flip_table_bit(&store) {
+            Ok(_) => {}
+            // Killed before its first write: no table to damage yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("tool: {e}")),
+        }
     }
     clean(&db, "the store")?;
     if let Some(e) = db.background_error() {

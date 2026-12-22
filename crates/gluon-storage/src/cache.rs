@@ -2200,8 +2200,14 @@ mod tests {
         });
         assert!(got.is_some_and(|g| Arc::ptr_eq(&g, &p)));
         let (handle, hint) = seen.expect("a hit");
-        assert_ne!(hint, NO_HINT);
-        assert_eq!(frame_at(handle, hint), at);
+        // Linux can place the frame and the handle more than 8 TiB apart (the
+        // heap and an mmap), which no hint can express.
+        let pages_apart = (at / PAGE_SIZE) as i64 - (handle / PAGE_SIZE) as i64;
+        if i32::try_from(pages_apart).is_ok_and(|d| d != NO_HINT) {
+            assert_eq!(frame_at(handle, hint), at);
+        } else {
+            assert_eq!(hint, NO_HINT);
+        }
         // Hinted hits and misses at any range, past the page included.
         for (from, len) in [(0, 0), (0, 4096), (4000, 4096), (9000, 64)] {
             assert!(
