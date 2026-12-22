@@ -1,4 +1,5 @@
 /target
-.claude/settings.local.json
-.claude/worktrees/
+/.claude/
+/CLAUDE.md
+/AGENTS.md
 /docs
