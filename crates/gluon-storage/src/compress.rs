@@ -2181,6 +2181,9 @@ mod tests {
                 b.push(key, 1, 1, Kind::Value, v, true);
             }
             assert!(!b.takes(ENCODE_BATCH_BYTES), "an entry is in it");
+            if values.len() == ENCODE_BATCH_ITEMS {
+                assert!(!b.takes(1), "full by its number of entries");
+            }
             b.encode(&mut enc, None, 64).unwrap();
             packed += b.entries().filter(|e| e.stored.is_some()).count();
             b.clear();

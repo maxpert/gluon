@@ -296,6 +296,7 @@ fn the_window_stays_inside_its_term() {
                 run.window_peak, run.charged_peak
             );
             assert!(run.window_peak > 0 && run.window_peak as u64 <= term);
+            assert!(run.charged_peak >= run.window_peak as u64);
             assert!(run.charged_peak <= term + compress::ENCODER_CONTEXT_BYTES);
         }
     }

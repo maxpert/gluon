@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-use gluon_storage::budget::{repair_encode_term, reserve_terms};
+use gluon_storage::budget::{background_reserve, repair_encode_term, reserve_terms};
 use gluon_storage::compress::WriteMode;
 use gluon_storage::db::Background;
 use gluon_storage::db::ValueLayout;
@@ -842,6 +842,105 @@ fn a_repair_that_trains_fits_its_encode_term() {
         held <= term,
         "a repair's encoder held {held} B, over its encode term {term} B"
     );
+}
+
+/// A repair whose cursors fit the background share beside the encoder without
+/// dictionaries, but not beside the one with them, writes its tables without
+/// dictionaries and stays inside the share. With a larger share the same store
+/// is repaired with dictionaries.
+#[test]
+fn a_repair_without_room_for_dictionaries_writes_none() {
+    // A table with 64 value pages or more: its cursor holds a whole group.
+    const WINDOW: u64 = 65 * 4096;
+    const PER_TABLE: u64 = 160;
+    let _serial = serial();
+    let mut tight = Options::legacy_runs();
+    tight.background = Background::Manual;
+    tight.table_bytes = 16 * MIB;
+    tight.memory_budget = 1 << 30;
+    tight.compression.codec = gluon_storage::compress::Codec::Simdlz;
+    tight.compression.threads = 2;
+    // The threads raise the share, not the encoder of a repair.
+    let mut roomy = tight.clone();
+    roomy.compression.threads = 6;
+
+    let share = background_reserve(&tight);
+    let with = repair_encode_term(&tight, WriteMode::Dictionaries);
+    let without = repair_encode_term(&tight, WriteMode::NoDictionary);
+    let n = (share - (with + without) / 2) / WINDOW;
+    let cursors = n * WINDOW;
+    assert!(
+        cursors + with > share && cursors + without <= share,
+        "fixture: {n} cursors, encoder {with} B or {without} B, share {share} B"
+    );
+    assert!(
+        cursors + with <= background_reserve(&roomy),
+        "fixture: the larger share"
+    );
+
+    let mut raw = tight.clone();
+    raw.compression.codec = gluon_storage::compress::Codec::None;
+    raw.l0_compaction_trigger = 256;
+    raw.l0_stop_trigger = 512;
+    let key = |id: u64| format!("c{id:015}");
+    let value = |id: u64| text_value(id, 1_700 + (id % 800) as usize);
+
+    for (name, o, dictionaries) in [("tight", &tight, false), ("roomy", &roomy, true)] {
+        let scratch = Scratch::new(&format!("repair-{name}"));
+        let dir = scratch.0.join("db");
+        let fs: Arc<dyn Fs> = Arc::new(StdFs);
+        let db = Db::open(Arc::clone(&fs), &dir, raw.clone()).expect("open");
+        for t in 0..n {
+            let mut b = WriteBatch::new();
+            for id in (0..PER_TABLE).map(|j| j * n + t) {
+                b.put(key(id).as_bytes(), &value(id));
+            }
+            db.write(&b, false).expect("write");
+            db.flush().expect("flush");
+        }
+        let shape = db.shape();
+        assert_eq!(shape.tables.first().copied(), Some(n as usize), "{shape:?}");
+        db.close().expect("close");
+
+        let (r, peak) = peak_of(|| repair(Arc::clone(&fs), &dir, &RepairOptions::new(o.clone())));
+        let r = r.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!r.lost(), "{name}: {}", r.to_json());
+        let share = background_reserve(o);
+        eprintln!("{name}: {n} cursors, repair peak {peak} B, share {share} B");
+        assert!(
+            peak <= share,
+            "{name}: a repair held {peak} B, over the background share {share} B"
+        );
+        if dictionaries {
+            assert_packed(&dir, false, name);
+        } else {
+            assert_packed_without_dictionaries(&dir, name);
+        }
+
+        let db = Db::open(fs, &dir, o.clone()).expect("open the repaired store");
+        for id in 0..n * PER_TABLE {
+            let v = db.get(key(id).as_bytes()).expect("get");
+            assert!(v == Some(value(id)), "{name}: key {id}");
+        }
+        db.close().expect("close");
+    }
+}
+
+/// Every table file in `dir` is packed and none has a dictionary (the footer
+/// bytes of [`assert_packed`]).
+fn assert_packed_without_dictionaries(dir: &Path, when: &str) {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.extension().is_none_or(|x| x != "gtb") {
+            continue;
+        }
+        let b = std::fs::read(&p).expect("read a table");
+        let f = &b[b.len() - 4096..];
+        assert_eq!((f[0xF1], f[0xF0]), (1 << 4, 0), "{when}: {}", p.display());
+        n += 1;
+    }
+    assert!(n > 0, "{when}: no table file in {}", dir.display());
 }
 
 /// The same with values of 700 B.
