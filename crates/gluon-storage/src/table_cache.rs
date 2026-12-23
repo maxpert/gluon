@@ -2047,15 +2047,18 @@ impl CodecScratch {
         &mut self.gather
     }
 
-    /// The slot-0 decoder, made on the first use.
-    fn zero(&mut self) -> Result<&mut crate::compress::ZeroDecoder> {
+    /// The slot-0 decoder, made on the first use, and beside it the gathered
+    /// bytes it may decode. Both stay in place: a buffer moved out here would
+    /// be missing from the charge taken as the decoder is made.
+    fn zero(&mut self) -> Result<(&mut crate::compress::ZeroDecoder, &[u8])> {
         if self.zero.is_none() {
             self.zero = Some(crate::compress::ZeroDecoder::new()?);
             self.recharge();
         }
-        self.zero
-            .as_mut()
-            .ok_or_else(|| Error::corruption("a slot-0 decoder left unset"))
+        match self.zero.as_mut() {
+            Some(z) => Ok((z, &self.gather)),
+            None => Err(Error::corruption("a slot-0 decoder left unset")),
+        }
     }
 }
 
@@ -2083,7 +2086,7 @@ impl crate::table2::Unpack for PointUnpack<'_> {
     fn unpack(&mut self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let table = self.table;
         let r = if slot == 0 {
-            table.unpack_zero(stored, out, self.scratch())
+            table.unpack_zero(Some(stored), out, self.scratch())
         } else {
             table.unpack(slot, stored, out)
         };
@@ -2102,15 +2105,11 @@ impl crate::table2::Unpack for PointUnpack<'_> {
     fn unpack_gathered(&mut self, slot: u16, out: &mut Vec<u8>) -> Result<()> {
         let table = self.table;
         let sc = self.scratch();
-        // Moved out and back (no copy): the decode reads it while the
-        // slot-0 decoder beside it is borrowed.
-        let g = std::mem::take(&mut sc.gather);
         let r = if slot == 0 {
-            table.unpack_zero(&g, out, sc)
+            table.unpack_zero(None, out, sc)
         } else {
-            table.unpack(slot, &g, out)
+            table.unpack(slot, &sc.gather, out)
         };
-        sc.gather = g;
         self.decoded = r.is_ok();
         r
     }
@@ -2532,7 +2531,7 @@ impl LoadedTable {
             // No dictionary, no pool context: the reader's slot-0 decoder,
             // borrowed for this decode.
             let mut sc = self.take_scratch();
-            let r = self.unpack_zero(stored, out, &mut sc);
+            let r = self.unpack_zero(Some(stored), out, &mut sc);
             self.give_scratch(sc);
             return r;
         }
@@ -2564,18 +2563,25 @@ impl LoadedTable {
         })
     }
 
-    /// A slot-0 packed value `stored` appended to `out` (empty) by the
-    /// reader's slot-0 decoder in `sc` (`decompress_block_append`: no
-    /// zero-fill, no copy), counted in the pool's decodes. `Corruption` when
-    /// it fails F6, F7 or F9.
+    /// A slot-0 packed value `stored` (`None`: the bytes gathered in `sc`)
+    /// appended to `out` (empty) by the reader's slot-0 decoder in `sc`
+    /// (`decompress_block_append`: no zero-fill, no copy), counted in the
+    /// pool's decodes. `Corruption` when it fails F6, F7 or F9.
     #[cold]
     #[inline(never)]
-    fn unpack_zero(&self, stored: &[u8], out: &mut Vec<u8>, sc: &mut CodecScratch) -> Result<()> {
+    fn unpack_zero(
+        &self,
+        stored: Option<&[u8]>,
+        out: &mut Vec<u8>,
+        sc: &mut CodecScratch,
+    ) -> Result<()> {
         out.clear();
         if let Some(pool) = self.cache().and_then(|c| c.decoder_pool.get()) {
             pool.count_zero_decode();
         }
-        let r = sc.zero().and_then(|z| z.unpack_append(stored, out));
+        let r = sc
+            .zero()
+            .and_then(|(z, gathered)| z.unpack_append(stored.unwrap_or(gathered), out));
         r.map_err(|e| match e {
             Error::Corruption(m) => Error::Corruption(format!(
                 "table {}: a packed value of dictionary slot 0: {m}",
