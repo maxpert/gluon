@@ -268,7 +268,13 @@ fn m1_the_map_page_trailer() {
             &format!("M1: page_type {ty}"),
         );
     }
-    open_corrupt(&edited(|b| b[T_CODEC] = 1, true), "M1: codec 1");
+    // 1 is no codec; 4 is one key and run pages may have, a map page not.
+    for codec in [1u8, 4] {
+        open_corrupt(
+            &edited(|b| b[T_CODEC] = codec, true),
+            &format!("M1: codec {codec}"),
+        );
+    }
     for at in [T_RESERVED, T_RESERVED + 1] {
         open_corrupt(
             &edited(|b| b[at] = 1, true),

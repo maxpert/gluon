@@ -86,9 +86,9 @@ fn noise(r: &mut SimRng, n: usize) -> Vec<u8> {
 
 /// The value sizes every store holds: 0 B, small, every cutoff's edges,
 /// run and stream values, the largest packable and the large region.
-const SIZES: [usize; 22] = [
-    0, 1, 63, 64, 65, 300, 511, 512, 513, 1_023, 1_024, 1_025, 2_047, 2_048, 2_049, 3_000, 9_000,
-    30_000, 65_535, 65_536, 65_537, 70_000,
+const SIZES: [usize; 25] = [
+    0, 1, 63, 64, 65, 127, 128, 129, 300, 511, 512, 513, 1_023, 1_024, 1_025, 2_047, 2_048, 2_049,
+    3_000, 9_000, 30_000, 65_535, 65_536, 65_537, 70_000,
 ];
 
 /// Value `i` of round `round`: size `SIZES[i % len]`, text (compressible)

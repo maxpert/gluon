@@ -18,7 +18,7 @@
 //!   iteration that calls only `key()`, and a `seek` with no `value()`
 //!   decode 0.
 //! - **A bad value fails only the reads that reach it:** with an F7 plant
-//!   (`raw_len + 1`, kind 2) or an F9 plant (a trailing byte, kind 5) at
+//!   (`raw_len + 1`, kind 2) or an F9 plant (an op count of 0, kind 5) at
 //!   key `k`, on runs and ILV, one source (L1) and two (L0 over an L1
 //!   underlay), these succeed and return exactly the model's pairs:
 //!   `iter(upper_bound(k))`, `Db::scan(b"", Some(k), MAX)`,

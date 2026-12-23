@@ -18,7 +18,8 @@
 //!   pages), on a fresh reader thread, the metadata share (where reader-held bytes are charged)
 //!   holds at least those 65,535 B more than after a get of a kind 2 value on the same thread, and
 //!   at most 64 KiB + 4 KiB more. The scratch is reused, so its charge stands while the reader
-//!   keeps it, not only during the get.
+//!   keeps it, not only during the get. Without a dictionary, the same holds with the crossing
+//!   value read first: the slot-0 decoder is then made while the buffer holds the gathered bytes.
 //! - **The iterator's second buffer:** positioned on the 65,536 B packed value with `value()` read,
 //!   the iterator's net heap growth that is not charged to the metadata share is no more than the
 //!   stored twin's iterator's at the same position (plus 4 KiB): every buffer it adds (the decoded
@@ -315,7 +316,8 @@ fn multi_get_of_packed_keys_keeps_its_scratch() {
 /// reader-held bytes. Each spec runs on a fresh thread (one reader): a kind 2 get first (the
 /// dictionary and any map loaded), then the metadata share's live bytes, then a get of the 65,535 B
 /// stored value (it crosses pages): the share holds at least 65,535 B more, and at most 64 KiB + 4
-/// KiB more.
+/// KiB more. Without a dictionary also with the 65,535 B value read first, on a fresh store and
+/// thread, against the level the same kind 2 gets alone reach: the order changes no charge.
 #[test]
 fn a_cross_page_packed_get_charges_its_scratch() {
     cross_page_charge("get", |db, k| {
@@ -351,30 +353,50 @@ fn cross_page_charge(op: &str, read: impl Fn(&Db, &[u8]) + Sync) {
                 "{what}: fixture: the 65,535 B stored value is kind 5 and crosses pages"
             );
             let k2 = fx.nth_packed(fx.first_kind2()).key.clone();
-            let held = std::thread::scope(|s| {
-                s.spawn(|| {
-                    let db = fx.open_ok();
-                    check_get(&db, &k2, fx.model[&k2].as_ref(), false, &what);
-                    check_get(&db, &k2, fx.model[&k2].as_ref(), false, &what);
-                    let base = metadata(&db);
-                    read(&db, &big);
-                    let held = metadata(&db) as i64 - base as i64;
-                    db.close().expect("close");
-                    held
+            // The share's live bytes on a fresh store and reader thread: after `big` if it is
+            // read first, the kind 2 gets, and `big` if it is read last: (before that last
+            // read, at the end).
+            let levels = |first: bool| -> (u64, u64) {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let db = fx.open_ok();
+                        if first {
+                            read(&db, &big);
+                        }
+                        check_get(&db, &k2, fx.model[&k2].as_ref(), false, &what);
+                        check_get(&db, &k2, fx.model[&k2].as_ref(), false, &what);
+                        let base = metadata(&db);
+                        if !first {
+                            read(&db, &big);
+                        }
+                        let end = metadata(&db);
+                        db.close().expect("close");
+                        (base, end)
+                    })
+                    .join()
+                    .expect("reader thread")
                 })
-                .join()
-                .expect("reader thread")
-            });
-            println!(
-                "cd_alloc report: {what}: a {op} of the 65,535 B stored value: metadata share +{held} B"
-            );
-            fails.check(|| {
-            assert!(
-                (65_535..=65_536 + 4_096).contains(&held),
-                "{what}: after a {op} of the 65,535 B stored value (it crosses pages) the reader-held \
-                 charge grew {held} B: want its 64 KiB scratch charged (65,535..=69,632 B)"
-            );
-            });
+            };
+            let (base, last) = levels(false);
+            let mut orders = vec![("after a kind 2 get", last)];
+            if !dict {
+                orders.push(("before any other get", levels(true).1));
+            }
+            for (order, level) in orders {
+                let held = level as i64 - base as i64;
+                println!(
+                    "cd_alloc report: {what}: a {op} of the 65,535 B stored value {order}: \
+                     metadata share +{held} B"
+                );
+                fails.check(|| {
+                    assert!(
+                        (65_535..=65_536 + 4_096).contains(&held),
+                        "{what}: with a {op} of the 65,535 B stored value (it crosses pages) \
+                         {order} the reader-held charge grew {held} B: want its 64 KiB scratch \
+                         charged (65,535..=69,632 B)"
+                    );
+                });
+            }
         }
     }
     fails.finish();
