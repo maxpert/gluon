@@ -32,8 +32,10 @@
 //!
 //! Repair works within the background share of the budget in
 //! [`RepairOptions::open`] and returns [`Error::OverBudget`], before it writes
-//! anything, when the merge cannot fit. Two things are not counted: the one large
-//! value being copied (up to 64 MiB) and the operations replayed from the log.
+//! anything, when the merge cannot fit. A merge that fits only without the memory
+//! for compression dictionaries writes its tables without them. Two things are
+//! not counted: the one large value being copied (up to 64 MiB) and the
+//! operations replayed from the log.
 
 // Implementation notes.
 //
@@ -51,8 +53,10 @@
 //   background share of [`RepairOptions::open`]
 //   ([`crate::budget::background_reserve`]; the share of the write mode those
 //   options open in, without the dictionary terms in no-dictionary mode): the
-//   merge is a compaction. When the cursors' groups alone cannot fit that
-//   share, [`repair`] returns [`Error::OverBudget`] before it writes anything.
+//   merge is a compaction. When the encoder fits that share only without
+//   dictionaries, the outputs are written without them. When it does not fit
+//   then either, [`repair`] returns [`Error::OverBudget`] before it writes
+//   anything.
 //   The one large value being copied (up to 64 MiB) and the replayed log's
 //   operations are not in that check, so a repair can use more than the share.
 // - **[`KeyRange`]** bounds are both inclusive (a lost key page's keys may
@@ -958,7 +962,8 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 ///    WAL, from the manifest's floor (or the lowest segment present), as
 ///    open replays it.
 /// 3. The budget: the cursors' group windows, the salvaged range
-///    tombstones and the encoder against the background share;
+///    tombstones and the encoder against the background share, with an
+///    encoder without dictionaries if the one with them does not fit;
 ///    `OverBudget` before anything is written.
 /// 4. The merge: one streaming pass over every table's group
 ///    region, salvaged page by page, and the WAL, writing the newest
@@ -1071,13 +1076,14 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
 
     // 3. The budget: the background share of the write mode the
     // options open in: without the dictionary terms in no-dictionary mode, as
-    // the store itself charges.
-    let mode = budget::write_mode(&opts.open);
+    // the store itself charges. When the need passes it with dictionaries, the
+    // outputs are written without them; the share stays the same.
+    let mut mode = budget::write_mode(&opts.open);
     let share = {
         let (f, c) = budget::reserve_terms_in(&opts.open, mode);
         f.saturating_add(c)
     };
-    let encoder = budget::repair_encode_term(&opts.open, mode);
+    let mut encoder = budget::repair_encode_term(&opts.open, mode);
     let windows: u64 = plan
         .cursors
         .iter()
@@ -1095,8 +1101,12 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .chain(&walr.frags)
         .map(|f| (f.start.len() + f.end.as_ref().map_or(0, Vec::len) + 64) as u64)
         .sum();
-    let need = windows.saturating_add(frag_bytes).saturating_add(encoder);
-    if need > share {
+    let merge_bytes = windows.saturating_add(frag_bytes);
+    if mode == WriteMode::Dictionaries && merge_bytes.saturating_add(encoder) > share {
+        mode = WriteMode::NoDictionary;
+        encoder = budget::repair_encode_term(&opts.open, mode);
+    }
+    if merge_bytes.saturating_add(encoder) > share {
         return Err(Error::OverBudget(format!(
             "repair: {} cursors need {windows} B of group windows (with each ILV cursor's \
              owned buffer and each codec cursor's decoder, decoded value and dictionaries), \
