@@ -107,7 +107,7 @@ Set options on `Options` before opening the store. The defaults are a reasonable
 | `key_page_share` | 50 | `0..=100` |
 | `compression.codec` | `Simdlz` | `None`, `Simdlz` |
 | `compression.bottommost_codec` | `None` (same as `codec`) | `None`, `Some(codec)` |
-| `compression.min_value_bytes` | 512 | `64..=65_536` |
+| `compression.min_value_bytes` | 128 | `64..=65_536` |
 | `compression.threads` | 4 | `1..=16` |
 | `compression.decoder_contexts` | 8 | `1..=64` |
 

@@ -18,9 +18,9 @@ If you only want one answer: keep the defaults. Turn compression off if your val
 ## What is compressed
 
 - **Values only.** Keys, indexes, filters, the write-ahead log and the in-memory tables are not compressed.
-- **One value at a time.** A value is considered when it is longer than `compression.min_value_bytes` (512) and at most 65,536 bytes. It is stored compressed only if that saves at least one eighth of its length. Data that does not compress is stored as it is.
+- **One value at a time.** A value is considered when it is longer than `compression.min_value_bytes` (128) and at most 65,536 bytes. It is stored compressed only if that saves at least one eighth of its length. Data that does not compress is stored as it is.
 - **In flushes and compactions.** A compaction decompresses the values it rewrites and compresses them again.
-- **With a dictionary per table.** The writer trains a dictionary on the first part of each table, which helps with values that resemble each other, such as JSON records. It skips the dictionary for tables with less than about 4 MiB of data or too few large values, and when the dictionary would not pay for itself.
+- **With a dictionary per table.** The writer trains a dictionary on the first part of each table, which helps with values that resemble each other, such as JSON records. It skips the dictionary for tables with less than about 4 MiB of data or too few values long enough to compress, and when the dictionary would not pay for itself.
 
 **Caching.** The block cache holds pages as they are on disk. Compressed values stay compressed there, so the cache holds more of them, but every read of one costs a decompression. The optional entry cache (`entry_cache_share`, off by default) holds decompressed values.
 
@@ -67,7 +67,7 @@ All settings are fields of `Options`; those that start with `compression.` are f
 | `key_page_share` | 50 | `0..=100` | No |
 | `compression.codec` | `Simdlz` | `None`, `Simdlz` | Yes |
 | `compression.bottommost_codec` | `None` (same as `codec`) | `None`, `Some(codec)` | Yes |
-| `compression.min_value_bytes` | 512 | `64..=65_536` | Yes |
+| `compression.min_value_bytes` | 128 | `64..=65_536` | Yes |
 | `compression.threads` | 4 | `1..=16` | No |
 | `compression.decoder_contexts` | 8 | `1..=64` | No |
 
@@ -127,7 +127,7 @@ These suggestions follow from what each setting does. They are not benchmark res
 
 ## Size and speed
 
-These figures come from one Apple M3 Pro laptop (NEON). They show what compression costs, and will differ on other data and machines. [BENCHMARKS.md](BENCHMARKS.md#compressed-json-1m-records) compares Gluon with RocksDB on compressed data.
+These figures come from one Apple M3 Pro laptop (NEON). They show what compression costs, and will differ on other data and machines. They were measured with an earlier version of `simdlz` and with `compression.min_value_bytes` at 512. [BENCHMARKS.md](BENCHMARKS.md#compressed-json-1m-records) compares Gluon with RocksDB on compressed data.
 
 ### Size
 
@@ -178,12 +178,12 @@ Compression memory is part of `Options::memory_budget`:
 
 | Use | Size |
 |---|---|
-| Decoders, also with compression off | 197,087 bytes each, about 1.50 MiB for 8 |
+| Decoders, also with compression off | 131,391 bytes each, about 1.00 MiB for 8 |
 | Flushes and compactions, compression off | about 14.9 MiB |
-| Flushes and compactions, compression on, 4 threads | about 37.1 MiB |
+| Flushes and compactions, compression on, 4 threads | about 38.1 MiB |
 | Each open table with a dictionary | at most 64 KiB, once a compressed value in it has been read |
 
-**Raise the budget when you raise a share of it.** At the defaults, the 256 MiB budget has only about 1.4 MiB to spare. When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too. If the shares no longer fit:
+**Raise the budget when you raise a share of it.** At the defaults, the 256 MiB budget has only about 0.9 MiB to spare. When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too. If the shares no longer fit:
 
 1. The store opens **without dictionaries**. Values are still compressed, but less well.
 2. If that does not fit either, the open fails with an error that names the budget needed.
@@ -192,11 +192,11 @@ These are the limits at the default budget when you change one setting and leave
 
 | Setting | Default | Most that keeps dictionaries | Most that opens |
 |---|---:|---:|---:|
-| `block_cache_bytes` | 8,388,608 | 9,865,180 | 21,268,568 |
+| `block_cache_bytes` | 8,388,608 | 9,309,500 | 20,811,096 |
 | `compression.threads` | 4 | 4 | 8 |
 | `compression.decoder_contexts` | 8 | 15 | 64 |
 
-`Db::compression_mode` tells you what you got: `Dictionaries`, `NoDictionary` or `Off`. If you need a larger block cache and cannot raise the budget, lower `compression.threads`. Each thread less frees about 2.5 MiB.
+`Db::compression_mode` tells you what you got: `Dictionaries`, `NoDictionary` or `Off`. If you need a larger block cache and cannot raise the budget, lower `compression.threads`. Each thread less frees about 2.7 MiB.
 
 ## Statistics
 

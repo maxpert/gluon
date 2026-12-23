@@ -24,7 +24,7 @@ A store is a directory. New writes go to the [write-ahead log](#4-the-write-ahea
 - **bytes**: a varint length, then that many bytes.
 - `align8(x)` is the next multiple of 8 at or above `x`. `‖` concatenates.
 - **"Zero" and "reserved" bytes are written as 0 and checked.** A reader must refuse any other value, unless this file says it ignores the field.
-- A broken rule is `Corruption`, unless this file says otherwise. In the log it can also mean a torn tail ([4.4](#44-reading-the-log)). [Section 7.2](#72-newer-or-damaged) says when a reader returns `UnsupportedVersion` instead.
+- A broken rule is `Corruption`, unless this file says otherwise. In the log it can also mean a torn tail ([4.4](#44-reading-the-log)). [Section 7.2](#72-newer-older-or-damaged) says when a reader returns `UnsupportedVersion` instead.
 - A length, count or offset read from disk is checked before it is used.
 
 **Hash.** `H(bytes, seed)` is XXH3-64 with a 64-bit seed. The seeds are 8 ASCII characters read as a little-endian `u64`:
@@ -99,13 +99,15 @@ It is replaced by a rename of the synced `CURRENT.tmp`, after the manifest it na
 | Offset | Size | Field | Rule |
 |---|---|---|---|
 | 0x00 | 8 | magic | `GLUONMAN` |
-| 0x08 | 4 | version | 1 |
+| 0x08 | 4 | version | 2 |
 | 0x0C | 4 | required features | 0. Bits a reader must understand |
 | 0x10 | 8 | number | The number in the file name |
 | 0x18 | 8 | nonce | Any value. Seeds the records' checksums |
 | 0x20 | 4 | optional features | Written as 0. Bits a reader may ignore ([7.4](#74-adding-a-feature)) |
 | 0x24 | 20 | reserved | 0 |
 | 0x38 | 8 | checksum | `H(bytes 0x00..0x38, SEED_FILE)` |
+
+Version 1 is a pre-release format. It is refused with `UnsupportedVersion`, and there is no migration.
 
 ### 3.3 Manifest record
 
@@ -175,7 +177,7 @@ Read records from offset 64. At offset `pos`, a frame is **authentic** if 32 byt
 2. **Then the payload:** if it is whole and `pcheck` is right, apply the edit. An unknown tag is `UnsupportedVersion`, and any broken rule is `Corruption`. Otherwise the record is a torn tail if it reaches the end of the file (`pos + 32 + len ≥ file length`), else `Corruption`.
 3. **Not authentic:** `Corruption` if an authentic frame with an index above the expected one starts at any later byte offset, otherwise a torn tail.
 
-Before returning `Corruption` for a record, look through the rest of the file, from that record on, for an authentic frame with an unknown type, or one with a right `pcheck` and an unknown tag. If there is one, refuse with `UnsupportedVersion` ([7.2](#72-newer-or-damaged)). An accepted limit of this search: it may miss a record that lies inside the extents claimed by two damaged records before it. Only a crafted file or a writer bug can produce that.
+Before returning `Corruption` for a record, look through the rest of the file, from that record on, for an authentic frame with an unknown type, or one with a right `pcheck` and an unknown tag. If there is one, refuse with `UnsupportedVersion` ([7.2](#72-newer-older-or-damaged)). An accepted limit of this search: it may miss a record that lies inside the extents claimed by two damaged records before it. Only a crafted file or a writer bug can produce that.
 
 At a torn tail the state is that of the records before it. If record 0 is not valid, the manifest is `Corruption`. Damage at the end of the file that leaves no later authentic frame cannot be told from a torn tail.
 
@@ -259,7 +261,7 @@ The floor `F` is the manifest's `LogNumber`. The store key comes from the manife
 4. **In the tail**, read good records up to the first bad one or the end of the file. What follows is not part of the log.
 5. **Compare with the manifest.** The log must reach `LastSeq`: the last sequence number before the end of the log (the tail's `first_seq` − 1 if the tail has no record) is not below it. If `F` is not 0, segment `F` must exist and be usable; otherwise the store is `Corruption`, with or without `paranoid_checks`. If `F` is 0 and there is no usable segment, some listed table must hold `LastSeq`, unless it is 0. Otherwise the store is `Corruption`.
 
-**Newer versions.** A segment header with a right magic and checksum and an unknown version or flag is `UnsupportedVersion` whatever its key, on the chain or off it. For records: where steps 3 and 4 stop at a bad record, first look at that record and through what follows it (in step 3, up to `prev_end`) for an authentic record with an unknown value ([7.2](#72-newer-or-damaged)). If the bad record's header verifies, what follows starts at the end it gives, otherwise at the next byte. If there is such a record, refuse with `UnsupportedVersion`. Do the same in every segment off the chain, also below `F`. A newer record of another store does not verify with this store's key, so it is not found and refuses nothing. Two accepted limits of this search, which only a crafted file or a writer bug can meet: it may miss a record that lies inside the extents claimed by two damaged records before it, and it does not look inside the extent claimed by a bad record whose header verifies.
+**Newer versions.** A segment header with a right magic and checksum and an unknown version or flag is `UnsupportedVersion` whatever its key, on the chain or off it. For records: where steps 3 and 4 stop at a bad record, first look at that record and through what follows it (in step 3, up to `prev_end`) for an authentic record with an unknown value ([7.2](#72-newer-older-or-damaged)). If the bad record's header verifies, what follows starts at the end it gives, otherwise at the next byte. If there is such a record, refuse with `UnsupportedVersion`. Do the same in every segment off the chain, also below `F`. A newer record of another store does not verify with this store's key, so it is not found and refuses nothing. Two accepted limits of this search, which only a crafted file or a writer bug can meet: it may miss a record that lies inside the extents claimed by two damaged records before it, and it does not look inside the extent claimed by a bad record whose header verifies.
 
 **Torn or damaged.** A write cut off by a crash also leaves a bad record in the tail. A bad record at offset `D` is proven **damaged** if some record `V` later in the segment verifies on its own (`head_check` and checksum; its link cannot be checked), has the version, kind and flags above, has a `seq` not below the one expected at `D`, and has `D < synced_end ≤` its own offset. The bad record had then been synced. If the header at `D` verifies, `V` lies at or after the end it gives.
 
@@ -306,6 +308,8 @@ There are two layouts for values that do not fit in key pages, chosen per table:
 | 0xFF6 | 2 | dictionary slot | 0, except on key pages |
 | 0xFF8 | 8 | checksum | `H(bytes 0x000..0xFF8, object seed)` |
 
+The codec names how the page's values are packed: 0 not at all, 4 as [section 6](#6-packed-values) says. Codec 1 is a pre-release format and is never used again, nor is its bit in the footer's `codec_mask`. Codecs 2 and 3 are reserved.
+
 The payload is `[0, 0xFE8)`, 4,072 bytes. Page types: 1 key, 2 index, 3 filter, 5 large-value directory, 6 footer, 9 range tombstones, 10 get map. Type 4 is reserved.
 
 The **object seed** is `H(store_uuid ‖ origin_shard ‖ object_id ‖ nonce, SEED_FILE)` over 36 bytes: 16, `u32`, `u64`, `u64`. A page from another table or store therefore fails its checksum.
@@ -317,7 +321,7 @@ The last page, type 6. Read it first, with the identity and page count from the 
 | Offset | Size | Field | Rule |
 |---|---|---|---|
 | 0x00 | 8 | magic | `GLUONTB2` |
-| 0x08 | 4 | version | 2 |
+| 0x08 | 4 | version | 3 |
 | 0x0C | 4 | flags | Bit 0 `HAS_RANGE_DELS`, bit 1 `ILV_TABLE` (interleaved). Others 0 |
 | 0x10 | 8 | `object_id` | These four equal the manifest's |
 | 0x18 | 8 | `nonce` | |
@@ -363,7 +367,7 @@ The last page, type 6. Read it first, with the identity and page count from the 
 | 0xE8 | 4 | `dict_first` | `group_pages + large_pages`, or 0 if `dict_pages` is 0 |
 | 0xEC | 4 | `dict_pages` | At most 128 |
 | 0xF0 | 1 | `dict_count` | At most 8, and 0 exactly when `dict_pages` is 0 |
-| 0xF1 | 1 | `codec_mask` | Bit 1: some key page has codec 1. Others 0 |
+| 0xF1 | 1 | `codec_mask` | Bit 4: some key page has codec 4. Others 0 |
 | 0xF2 | 2 | reserved | 0 |
 | 0xF4 | 4 | `ilv_map_pages` | At most `key_pages`, and not 0 exactly when `ILV_TABLE` is set |
 | 0xF8 | 8 | `packed_raw_bytes` | Sum of the packed values' unpacked lengths. 1 to `entries × 65,536` if `codec_mask` is not 0 |
@@ -374,6 +378,8 @@ The last page, type 6. Read it first, with the identity and page count from the 
 
 - `run_value_bytes + large_value_bytes ≤ raw_value_bytes`.
 - If `codec_mask` is 0, `dict_first`, `dict_pages`, `dict_count` and `packed_raw_bytes` are 0.
+
+Version 2 is a pre-release format, refused like version 1 of the manifest.
 
 **A table with only range tombstones** has `entries` = 0. `HAS_RANGE_DELS` is set, `rd_pages` = `index_first` = pages − 1, and the range-tombstone section starts at page 0. All other fields from 0x34 are 0, except `C`, `O` and the `rd_` fields.
 
@@ -464,7 +470,7 @@ The heaps have an offset even when they are empty.
 - **Key** `i` is the common prefix, then the first `v` bytes of the head (undoing the XOR and byte order), then `key heap[kend[i−1] .. kend[i]]`, with `kend[−1]` = `cp_len`. The head's other bytes are 0. If `v < 4` the suffix is empty. The last `kend` is `kheap_len`.
 - **`vend`** and **`rend`** never decrease and start from 0. The last `vend` is `vheap_len`. The last `rend` is at most 262,144.
 - **Steps.** `vend[i] − vend[i−1]` is the stored length for kinds 0 and 2, 16 for kind 3 and 0 for the others. `rend[i] − rend[i−1]` is the stored length for kinds 4 and 5 and 0 for the others.
-- **Codec.** The trailer's codec is 1 exactly when some entry is of kind 2 or 5, and then `codec_mask` has bit 1. The trailer's dictionary slot is at most `dict_count`; 0 means none. With codec 0, the slot and `aux` are 0.
+- **Codec.** The trailer's codec is 4 exactly when some entry is of kind 2 or 5, and then `codec_mask` has bit 4. The trailer's dictionary slot is at most `dict_count`; 0 means none. With codec 0, the slot and `aux` are 0.
 
 **Across key pages.** The first page has no `CONT_PREV`, the last no `CONT_NEXT`; a page's `CONT_NEXT` equals the next page's `CONT_PREV`. Internal order holds across pages. The totals equal the footer's.
 
@@ -610,48 +616,98 @@ Slot `s` (1 to `dict_count`) is entry `s − 1` of the footer's directory at 0x9
 | 8 | 4 | first page | Relative to `dict_first` |
 | 12 | 4 | length | 1 to 65,535 |
 
-Each dictionary is its raw bytes, padded with zeros to whole pages, with no trailer. They fill the region in directory order.
+Each dictionary is its raw bytes, padded with zeros to whole pages, with no trailer. They fill the region in directory order. Only packed values use them ([section 6](#6-packed-values)).
 
 ## 6. Packed values
 
 A value of kind 2 or 5 is a canonical varint `raw_len`, then exactly one `simdlz` block. `raw_len` is 2 to 65,536 and above the stored length (varint and block together). The block unpacks to exactly `raw_len` bytes, with the page's dictionary if it has one.
 
-**Block header, 8 bytes:**
+The block does not store its own length. It is `total` bytes: the stored length less the varint. It has no magic, version or checksum either. The checks below do not find all damage, and a damaged block can unpack to wrong bytes without an error, so **check the page's checksum or `rhash` before unpacking**.
 
-| Offset | Size | Field | Rule |
+A block is a list of **ops**. An op copies some **literals** (bytes stored in the block), then a **match** (bytes that came earlier, at an **offset** back). Either can be missing. An op is described by a **token** of one byte.
+
+| Section, in order | Size | Content |
+|---|---|---|
+| header | 2 | The number of ops `n_ops`, and for short blocks a flag. A `u16` |
+| literals | `n_lit` | What the other sections leave |
+| offsets | below | The last one first |
+| tokens | `n_ops` | The first one first. They end the block |
+
+**Header.** If `raw_len` is at most 4,096, bits 0 to 14 are `n_ops`, and bit 15 says that the block is **narrow**. Otherwise all 16 bits are `n_ops`, and the block is **wide**. `n_ops` is at least 1: 0 is reserved for other kinds of blocks. A narrow block never uses a dictionary. A reader that has one unpacks the block as if there were none.
+
+`simdlz` also defines a raw block, whose `total` is `raw_len`. A packed value never has one, because its stored length would not be below `raw_len`.
+
+**Tokens 0 to 237** have a match. Within a row, the tokens count up with the match length. "New" means that the op takes the next offset of the block, "last" that it uses the offset of the match before it.
+
+| Tokens | Offset | Literals | Match length |
 |---|---|---|---|
-| 0 | 1 | type | 0 raw, 1 sequences |
-| 1 | 2 | reserved | 0 |
-| 3 | 4 | payload length | The block's length − 8 |
-| 7 | 1 | check | `((x XOR G) × G mod 2^64) >> 56`: `x` is the header as a `u64` with this byte 0, `G` = `0x9E3779B97F4A7C15` |
+| 0 to 27 | new | 0 | 5 to 32 |
+| 28 to 45 | new | 1 | 5 to 19, 30 to 32 |
+| 46 to 61 | new | 2 | 5 to 18, 30, 32 |
+| 62 to 82 | new | 3 | 5 to 20, 22, 28, 30 to 32 |
+| 83 to 100 | new | 4 | 5 to 16, 18, 19, 21, 30 to 32 |
+| 101 to 118 | new | 5 | 5 to 18, 20, 25, 29, 32 |
+| 119 to 134 | new | 6 | 5 to 17, 19, 25, 28 |
+| 135 to 145 | new | 7 | 5 to 14, 16 |
+| 146 to 156 | new | 8 | 5 to 15 |
+| 157 to 163 | new | 9 | 5 to 11 |
+| 164 to 170 | new | 10 | 5 to 11 |
+| 171 to 176 | new | 11 | 5 to 10 |
+| 177 to 182 | new | 12 | 5 to 10 |
+| 183 to 187 | new | 13 | 5 to 9 |
+| 188 to 193 | new | 14 | 5 to 10 |
+| 194 to 198 | new | 15 | 5 to 9 |
+| 199 to 230 | last | 0 | 1 to 32 |
+| 231 to 235 | last | 1 | 5 to 7, 15, 32 |
+| 236 | last | 2 | 6 |
+| 237 | last | 9 | 7 |
 
-A block is at most 65,544 bytes. The payload has no checksum of its own; the page's checksum or `rhash` covers it.
+For example, token 28 is a new offset, 1 literal and a match of 5 bytes, and token 43 is the same with a match of 30 bytes. To check a copy of the table, write tokens 0 to 237 in order as three bytes each: 0 for new or 1 for last, the literals, the match length. The XXH3-64 (seed 0) of these 714 bytes is `0x68226743475187B0`.
 
-**Type 0:** the payload is the value. `simdlz` defines this type, but a packed value never has it, because its stored length would not be below `raw_len`.
+**Tokens 238 to 255** have no match: 238 is 32 literals, 239 is 48, and `t` from 240 is `t − 239` literals.
 
-**Type 1:**
+**Offsets.** Let `n_off` be the number of tokens that take a new offset. The offsets are stored from the end to the start: the first one that the ops take is right before the tokens.
 
-| Offset | Size | Field | Rule |
-|---|---|---|---|
-| 0 | 4 | `n_seq` | At most `raw_len / 5` |
-| 4 | 4 | `n_lit` | At most `raw_len` |
-| 8 | 1 | literal encoding | 0 raw, 1 run-length |
-| 9 | 2 | reserved | 0 |
-| 11 | 1 | offset width | 1: offsets are 1 byte. 0: they are 2 bytes |
-| 12 | 4 | literal section length | Only with literal encoding 1 |
-| next | | literal section | Raw: `n_lit` bytes |
-| next | `n_seq` | tokens | |
-| next | `n_seq` × width | offsets | |
-| next | | extras | As many as the tokens call for |
-| next | | padding | Zeros |
+- **Wide:** offset `i` (from 0) is the `u16` that starts `2 × (i + 1)` bytes before the tokens.
+- **Narrow:** two offsets take 3 bytes, a little-endian integer of 24 bits. The first of the two is its high 12 bits, the second its low 12 bits. The first pair is in the 3 bytes right before the tokens, the next pair in the 3 bytes before those. If `n_off` is odd, the last offset is the high 12 bits of a `u16` right after the literals. A writer sets the low 4 bits to 0, and a reader ignores them.
 
-The literal section is followed by at least 32 bytes. The padding is exactly what that needs: `max(0, 32 − (tokens + offsets + extras))` bytes, and it ends the payload.
+So the offsets take `2 × n_off` bytes, or `ceil(1.5 × n_off)` in a narrow block, and `n_lit` is what is left.
 
-- **Run-length literals.** Repeat until the section is used up: read a byte `t`. If `t < 0x80`, copy the next `t + 1` bytes. Otherwise repeat the next byte `(t − 0x80) + 4` times. The result is exactly `n_lit` bytes.
-- **Token** `t`: the literal length is `t >> 4` and the match length is `(t & 15) + 5`. If a 4-bit field is 15, a number from the extras is added to it. The extras are in sequence order, literal length before match length.
-- **Extras number**, from its first byte `b0`: below 0x80, `b0`. Below 0xC0, `(b0 & 0x3F) | b1 << 6`. Below 0xE0, `(b0 & 0x1F) | b1 << 5 | b2 << 13`. Otherwise it is invalid.
-- **Offset**: the stored number + 1.
-- **To unpack**, for each sequence copy its literals from the literal stream, then its match, byte by byte, from that offset back in the dictionary followed by the output so far. A match may overlap its own output. An offset must not pass the start of the dictionary. After the last sequence, copy the remaining literals. All `n_lit` literals are used, and the output is exactly `raw_len` bytes.
+**To unpack,** start with no output and no last offset. For each token in order:
+
+1. Copy the op's literals, the next ones of the literal section, to the output.
+2. If the op takes a new offset, read it. It becomes the last offset.
+3. If the op has a match, copy that many bytes from the last offset back to the output. The dictionary lies directly before the output.
+
+After the last token, copy the literals that are left. There may be none.
+
+**Rules.** A block that breaks one is `Corruption`:
+
+- `total` is at least 3, and `n_ops` at least 1;
+- the tokens and the offsets fit behind the header;
+- the first op with a match takes a new offset;
+- an offset, new or last, is at least the match length of the op that uses it, so a match never overlaps the bytes it writes;
+- an offset does not pass the start of the dictionary, or of the output if there is none;
+- the ops use at most `n_lit` literals;
+- `n_lit` and all match lengths add up to `raw_len`.
+
+**Example.** This narrow block of 25 bytes unpacks to the 40 bytes `abcdefghabcdefghabcdefgh123abcde-123abc!`:
+
+```text
+05 80 61 62 63 64 65 66 67 68 31 32 33 2D 21 90 00 13 80 00 95 CE F2 00 1D
+```
+
+The header `0x8005` is narrow with 5 ops, so the last 5 bytes are the tokens. Three of them (`95`, `00`, `1D`) take a new offset, which makes 5 bytes of offsets: `13 80 00` holds 8 and 19, and `90 00` holds 9. The 13 bytes in between are the literals `abcdefgh123-!`.
+
+| Token | Literals | Match | Offset | Output |
+|---|---|---|---|---|
+| `95` | 8 | 8 | 8, new | `abcdefgh` `abcdefgh` |
+| `CE` | 0 | 8 | 8, last | `abcdefgh` |
+| `F2` | 3 | none | | `123` |
+| `00` | 0 | 5 | 19, new | `abcde` |
+| `1D` | 1 | 6 | 9, new | `-` `123abc` |
+
+The literal that is left, `!`, ends the output.
 
 ## 7. What is frozen, and compatibility
 
@@ -679,12 +735,13 @@ Also frozen:
 - the file names `CURRENT`, `MANIFEST-{n}`, `{n}.gtb`, `wal/{n}.log`, `LOCK` and `lost/`;
 - the meaning of every value defined in this file. A value is never reused for something else.
 
-### 7.2 Newer or damaged
+### 7.2 Newer, older or damaged
 
 A reader first checks that the bytes are **authentic**: the magic and every checksum over the field verify. For the log record where reading stops, that is `head_check`, checksum and link. For a record found after it, or in a segment that is not usable, the link cannot be checked and is not needed. Bytes inside a verified record's body are never judged as a record.
 
 - **Not authentic:** `Corruption`, or a torn tail where sections 3.4 and 4.4 allow one.
 - **Authentic, with an unknown value in a field listed in the table below:** `UnsupportedVersion`, with the path, what was found and what the build supports. It is never a torn tail and never garbage.
+- **The same for the pre-release formats:** manifest version 1, footer version 2, codec 1 and `codec_mask` bit 1. The error's text says that an older build wrote it.
 - **Any other broken rule:** `Corruption`. That includes a known value in the wrong place, and an undefined value in a field not listed.
 
 `UnsupportedVersion` covers:
@@ -695,7 +752,7 @@ A reader first checks that the bytes are **authentic**: the magic and every chec
 | Manifest | Version, a required feature bit, record type, edit tag. An unknown **optional** feature bit is not an error: the reader goes on ([7.4](#74-adding-a-feature)) |
 | Log segment | Version, flags. Whatever the store key, and also in a segment below the log floor. Version 1 is the exception ([4.1](#41-segment-header)) |
 | Log record | Version, kind, flags, operation, a keyspace other than 0. Only in a record that verifies with this store's key |
-| Table | Footer version, flags and `codec_mask` bits; key and index page layout and flags; a trailer codec above 1 on a footer, key or index page |
+| Table | Footer version, flags and `codec_mask` bits; key and index page layout and flags; a trailer codec other than 0 and 4 on a footer, key or index page |
 
 - **Open** fails and changes nothing on disk. It does not read key pages, so a newer key page is found by the get, scan, compaction, verify or repair that reads it.
 - **A compaction** that meets one returns the error. The store is not poisoned and the table is not marked as damaged.
@@ -711,7 +768,7 @@ A reader first checks that the bytes are **authentic**: the magic and every chec
 
 ### 7.4 Adding a feature
 
-1. Give it an unused manifest feature bit. If it changes the bytes of a format in this file, also give it an unknown value in a field that the table in [7.2](#72-newer-or-damaged) lists for that format.
+1. Give it an unused manifest feature bit. If it changes the bytes of a format in this file, also give it an unknown value in a field that the table in [7.2](#72-newer-older-or-damaged) lists for that format.
    - Nothing else is recognised as newer. A new value kind, page type, `bound_flags` value or use of a reserved field needs a listed value beside it: a new footer flag, footer version, page flag, codec or edit tag.
    - Filter, range-tombstone, get-map and dictionary pages, value pages and `simdlz` blocks have no listed field. A change to one of them needs a new footer flag, footer version or codec.
 2. Use a **required** bit if a reader that does not know the feature would read the store wrongly or refuse its bytes, or if those bytes must survive a downgrade. Use an **optional** bit only if the store stays correct when an older build ignores the feature, writes to the store and drops the bit.
@@ -752,7 +809,7 @@ For example, suppose release 1.5 keeps key statistics in a file of its own, unde
 
 [COMPRESSION.md](COMPRESSION.md) explains the settings that concern compression and page layout.
 
-**Fixed by the format version:** the page size, the limits of [section 1](#1-conventions), 256 entries per key page, 64 value pages per key page, the back bound of 16, the bound of 2,048 on `C`, the 65,536-byte large-value threshold and segment, 509 directory entries per page, 8 dictionaries, 128 dictionary pages, 32 levels, the seeds, `SALT` and all hash rules.
+**Fixed by the format version:** the page size, the block format of [section 6](#6-packed-values), the limits of [section 1](#1-conventions), 256 entries per key page, 64 value pages per key page, the back bound of 16, the bound of 2,048 on `C`, the 65,536-byte large-value threshold and segment, 509 directory entries per page, 8 dictionaries, 128 dictionary pages, 32 levels, the seeds, `SALT` and all hash rules.
 
 ## 9. Why replay is correct
 
