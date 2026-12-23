@@ -207,7 +207,7 @@ fn flush_base(o: &Options) -> u64 {
 ///
 /// ```text
 /// encode term = (threads + 1) × ENCODER_CONTEXT_BYTES   the workers' and the job's own context
-///             + threads × ENCODE_WINDOW_TERM             the encode-ahead window
+///             + threads × ENCODE_WINDOW_TERM             the encode-ahead window's batches
 ///             + ENCODE_SCRATCH_BYTES                     the job's output buffer
 ///   with dictionaries (`dict`):
 ///             + PREFIX_BUFFER_BYTES                      4 MiB + 256 KiB of whole entries
@@ -376,7 +376,7 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 ///
 /// Under `ValueLayout::Interleaved { max_back }` each of the two also holds
 /// `(130 + max_back) × 4,096` bytes, and with compression on, the encoders
-/// and the window of values queued for them.
+/// and the window of batches of entries queued for them.
 ///
 /// One flush and one compaction can run at once in every mode: `Threads`
 /// has a worker for each, and in `Inline` and `Manual` modes two threads

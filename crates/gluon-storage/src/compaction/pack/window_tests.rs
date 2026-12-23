@@ -41,7 +41,7 @@ impl Lcg {
         ];
         let mut v = Vec::with_capacity(n + 24);
         while v.len() < n {
-            if self.next() % 5 == 0 {
+            if self.next().is_multiple_of(5) {
                 let mut phrase = Lcg((self.next() % 64) as u64);
                 v.extend((0..24).map(|_| b'a' + (phrase.next() % 26) as u8));
             } else {

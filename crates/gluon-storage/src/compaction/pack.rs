@@ -33,15 +33,25 @@
 //! 4. **Placement** by the stored length: the builder's (`add_packed`:
 //!    kind 2 at or under the cutoff, kind 5 above; a raw value as `add`).
 //!
-//! With encode workers ([`compress::EncodePool`]) every candidate is sent
-//! ahead to them as it arrives, in a window of at most `threads ×
-//! ENCODE_WINDOW_BYTES` queued bytes; the gate takes the results in entry
-//! order, and a result the skip rule says was not tried is dropped. So the
-//! bytes do not depend on the thread count: threads change only the work
-//! wasted in skip mode. A non-candidate value above 65,536 B is never queued
-//! (the window's term holds entries of at most a 64 KiB value and a 1 KiB
-//! key): the window is drained and the value committed from the caller's
+//! With encode workers ([`compress::EncodePool`]) the entries go to them ahead
+//! of the builder in encode batches ([`compress::EncodeBatch`], 64 KiB of keys
+//! and values; not the gate's batches). One is filled, handed over whole,
+//! encoded, and comes back with its results, from which its entries are
+//! committed without a copy; then it is filled again. A job has at most
+//! [`compress::window_batches`] of them (`threads × ENCODE_WINDOW_BYTES` of
+//! entries), and with all in use it waits for the oldest. The gate takes the results in entry order, and a result the
+//! skip rule says was not tried is dropped. So the bytes do not depend on the
+//! thread count: threads change only the work wasted in skip mode. When the
+//! window must be emptied (a cut, the table's end), the batch being filled is
+//! encoded on the job thread, while the workers finish the ones before it.
+//! An entry too large for a batch (a value above 65,536 B, never encoded) is
+//! not queued: the window is drained and the entry committed from the caller's
 //! bytes, in the same order.
+//!
+//! **A failure** (a worker that panicked, a write error) can lose the rest of a
+//! batch, so a packer that returned an error takes nothing more and does not
+//! finish. A packer dropped with batches out takes back the queued ones and
+//! waits for those being encoded, so that its charge ends after its memory.
 //!
 //! **The cut:** [`Packer::reaches`] answers the compaction's size rule on
 //! stored bytes: `Σ key + stored + 16` over the entries committed. While the
@@ -57,13 +67,14 @@
 //! dictionary) is charged to the background share; `budget::encode_term`
 //! bounds it.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc;
 
 use crate::budget::{self, Charge, Ledger};
 use crate::compress::{
-    self, EncodeDone, EncodePool, EncodeTask, MAX_RAW_LEN, TableEncDict, ValueEncoder,
+    self, EncodeBatch, EncodeDone, EncodePool, EncodeTask, MAX_RAW_LEN, TableEncDict, ValueEncoder,
 };
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
@@ -84,9 +95,6 @@ const CAP: usize = compress::PREFIX_BUFFER_BYTES as usize;
 
 /// The smallest capacity the prefix buffer grows to.
 const ARENA_MIN: usize = 64 << 10;
-
-/// Bookkeeping a window entry costs besides its key and value.
-const QUEUED_OVERHEAD: usize = 64;
 
 /// How a table writer encodes: given to an [`super::Output`] whose codec is
 /// simdlz.
@@ -371,37 +379,28 @@ impl Gate {
     }
 }
 
-/// One entry waiting in the encode-ahead window.
-struct Queued {
-    key: Vec<u8>,
-    seq: Seq,
-    original: Seq,
-    kind: Kind,
-    /// The value; `None` while a worker holds it.
-    value: Option<Vec<u8>>,
-    /// The candidate's encode, once known (`Some(None)`: raw). Always
-    /// `None` for a non-candidate.
-    result: Option<Option<Vec<u8>>>,
-    candidate: bool,
-    /// The cut's raw estimate of the entry.
-    raw: u64,
-}
-
-/// The encode-ahead window.
+/// The encode-ahead window: batches of consecutive entries.
 struct Window {
     pool: Arc<EncodePool>,
+    /// This window's tasks in the pool.
+    job: u64,
     tx: mpsc::Sender<EncodeDone>,
     rx: mpsc::Receiver<EncodeDone>,
-    queue: VecDeque<Queued>,
-    /// The ticket of `queue[0]`; tickets number every queued entry.
+    /// The batches handed over, in entry order; `None` until encoded.
+    sent: VecDeque<Option<EncodeBatch>>,
+    /// The ticket of `sent[0]`; tickets number the batches handed over.
     head: u64,
-    /// Bytes held: queued keys and values, results, bookkeeping.
-    bytes: usize,
-    /// The cut's raw estimate of the queued entries.
-    est: u64,
-    /// The bound on `bytes`: `threads × ENCODE_WINDOW_BYTES`.
+    /// The batch being filled, never empty.
+    open: Option<EncodeBatch>,
+    /// Committed batches, to be filled again.
+    spare: Vec<EncodeBatch>,
+    /// The batches made, wherever they are now.
+    made: usize,
+    /// The most batches at once.
     cap: usize,
-    /// The most `bytes` has been (for a test).
+    /// The cut's raw estimate of the entries held.
+    est: u64,
+    /// The most the batches held (for a test).
     #[cfg(test)]
     peak: usize,
 }
@@ -409,72 +408,83 @@ struct Window {
 impl Window {
     fn new(pool: Arc<EncodePool>) -> Window {
         let (tx, rx) = mpsc::channel();
-        let cap = pool.threads().max(1) * compress::ENCODE_WINDOW_BYTES;
+        let cap = compress::window_batches(pool.threads());
         Window {
+            job: pool.job(),
             pool,
             tx,
             rx,
-            queue: VecDeque::new(),
+            sent: VecDeque::new(),
             head: 0,
-            bytes: 0,
-            est: 0,
+            open: None,
+            spare: Vec::new(),
+            made: 0,
             cap,
+            est: 0,
             #[cfg(test)]
             peak: 0,
         }
     }
 
-    /// Waits until the head entry's encode is known.
-    fn wait_head(&mut self) -> Result<()> {
+    fn is_empty(&self) -> bool {
+        self.sent.is_empty() && self.open.is_none()
+    }
+
+    /// Bytes held: every batch at its fixed size, wherever it is.
+    fn held(&self) -> usize {
+        self.made * EncodeBatch::HELD
+            + self.sent.capacity() * size_of::<Option<EncodeBatch>>()
+            + self.spare.capacity() * size_of::<EncodeBatch>()
+    }
+
+    /// The oldest batch handed over, once it is encoded; `None` when none is
+    /// out.
+    fn next_encoded(&mut self) -> Result<Option<EncodeBatch>> {
         loop {
-            match self.queue.front() {
-                Some(q) if q.candidate && q.result.is_none() => {}
-                _ => return Ok(()),
+            let Some(head) = self.sent.front_mut() else {
+                return Ok(None);
+            };
+            if let Some(batch) = head.take() {
+                self.sent.pop_front();
+                self.head += 1;
+                return Ok(Some(batch));
             }
             let d = self.rx.recv().map_err(|_| {
                 Error::InvalidArgument("packer: the encode workers are gone".into())
             })?;
-            let i = d
+            d.result?;
+            let slot = d
                 .ticket
                 .checked_sub(self.head)
-                .and_then(|i| usize::try_from(i).ok());
-            let Some(q) = i.and_then(|i| self.queue.get_mut(i)) else {
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| self.sent.get_mut(i));
+            let Some(slot) = slot else {
                 return Err(Error::InvalidArgument(
-                    "packer: an encode result for no queued entry".into(),
+                    "packer: an encode result for no queued batch".into(),
                 ));
             };
-            let stored = d.result?;
-            self.bytes += stored.as_ref().map_or(0, Vec::len);
-            q.value = Some(d.value);
-            q.result = Some(stored);
-            #[cfg(test)]
-            {
-                self.peak = self.peak.max(self.bytes);
-            }
+            *slot = Some(d.batch);
         }
     }
 
-    /// Takes the head entry, its encode known.
-    fn pop(&mut self) -> Result<Option<Queued>> {
-        self.wait_head()?;
-        let Some(q) = self.queue.pop_front() else {
-            return Ok(None);
-        };
-        self.head += 1;
-        self.bytes -= Self::held(&q);
-        self.est -= q.raw;
-        Ok(Some(q))
+    /// Frees the spare batches of an empty window.
+    fn release(&mut self) {
+        debug_assert!(self.is_empty());
+        self.spare = Vec::new();
+        self.sent = VecDeque::new();
+        self.made = 0;
     }
+}
 
-    /// The bytes `q` holds in the window.
-    fn held(q: &Queued) -> usize {
-        q.key.len()
-            + q.value.as_ref().map_or(0, Vec::len)
-            + q.result
-                .as_ref()
-                .and_then(Option::as_ref)
-                .map_or(0, Vec::len)
-            + QUEUED_OVERHEAD
+impl Drop for Window {
+    /// Waits until no worker has a batch of this window: the queued ones are
+    /// taken back, the ones being encoded come back in a moment.
+    fn drop(&mut self) {
+        self.pool.withdraw(self.job);
+        // With this sender gone only the tasks being encoded have one, and each
+        // drops its own whatever happens to it: the wait ends.
+        self.tx = mpsc::channel().0;
+        while self.rx.recv().is_ok() {}
     }
 }
 
@@ -487,6 +497,8 @@ pub(crate) struct Packer {
     /// The job thread's encoder, made on first use.
     enc: Option<ValueEncoder>,
     gate: Gate,
+    /// Before `charge`: dropped first, so its memory is gone when the charge
+    /// is.
     window: Option<Window>,
     /// The cut's size of the entries committed to the builder: `Σ key +
     /// stored + 16`.
@@ -495,6 +507,8 @@ pub(crate) struct Packer {
     /// entries (taken out of `prefix`, still alive): charged until it is
     /// dropped.
     feeding: usize,
+    /// An error was returned: entries may be missing from the table.
+    failed: bool,
     charge: Charge,
 }
 
@@ -528,6 +542,7 @@ impl Packer {
             window,
             committed: 0,
             feeding: 0,
+            failed: false,
             charge: Charge::new(ledger, budget::Kind::Background, 0),
         }
     }
@@ -535,9 +550,7 @@ impl Packer {
     /// The bytes the packer holds, by capacity where it has one.
     fn held(&self) -> u64 {
         let prefix = self.prefix.as_ref().map_or(0, Prefix::held) + self.feeding;
-        let window = self.window.as_ref().map_or(0, |w| {
-            w.bytes + w.queue.capacity() * std::mem::size_of::<Queued>()
-        });
+        let window = self.window.as_ref().map_or(0, Window::held);
         let enc = self.enc.as_ref().map_or(0, ValueEncoder::memory_bytes);
         let dict = if self.dict.is_some() {
             compress::ENC_DICT_BYTES as usize
@@ -550,6 +563,16 @@ impl Packer {
     fn recharge(&mut self) {
         let h = self.held();
         self.charge.set(h);
+    }
+
+    /// Runs one step of the packer; after a step that failed, no other runs.
+    fn step<T>(&mut self, f: impl FnOnce(&mut Packer) -> Result<T>) -> Result<T> {
+        if self.failed {
+            return Err(Error::InvalidArgument("packer: used after an error".into()));
+        }
+        let r = f(self);
+        self.failed = r.is_err();
+        r
     }
 
     /// Takes one entry, in internal order (`seq` is the stored seq: the
@@ -570,8 +593,12 @@ impl Packer {
             kind,
             value,
         };
+        self.step(|p| p.take(b, e))
+    }
+
+    fn take(&mut self, b: &mut Table2Builder<FileSink>, e: Ent<'_>) -> Result<()> {
         if let Some(p) = self.prefix.as_mut() {
-            let m = HDR + key.len() + value.len();
+            let m = HDR + e.key.len() + e.value.len();
             if p.raw() + m <= CAP {
                 let need = p.arena.len() + m;
                 if need > p.arena.capacity() {
@@ -601,6 +628,17 @@ impl Packer {
     /// [`Packer::push`] of a large value left in a compaction's input or a
     /// flush's memtable: the same decisions, from its length alone.
     pub(crate) fn push_large(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        value: &LargeSource,
+    ) -> Result<()> {
+        self.step(|p| p.take_large(b, key, seq, original, value))
+    }
+
+    fn take_large(
         &mut self,
         b: &mut Table2Builder<FileSink>,
         key: &[u8],
@@ -657,6 +695,15 @@ impl Packer {
         table_bytes: u64,
         pending: u64,
     ) -> Result<bool> {
+        self.step(|p| p.size_reaches(b, table_bytes, pending))
+    }
+
+    fn size_reaches(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        table_bytes: u64,
+        pending: u64,
+    ) -> Result<bool> {
         let reach = |x: u64| x.saturating_add(pending) >= table_bytes;
         if let Some(p) = self.prefix.as_mut() {
             if !reach(p.raw() as u64) {
@@ -687,11 +734,18 @@ impl Packer {
     /// Ends the table: the decision if the prefix is still buffered, then
     /// every entry committed. The builder may then finish.
     pub(crate) fn finish(&mut self, b: &mut Table2Builder<FileSink>) -> Result<()> {
+        self.step(|p| p.end(b))
+    }
+
+    fn end(&mut self, b: &mut Table2Builder<FileSink>) -> Result<()> {
         if self.prefix.is_some() {
             self.decide(b, true)?;
         }
         self.drain(b)?;
         self.enc = None;
+        if let Some(w) = self.window.as_mut() {
+            w.release();
+        }
         self.recharge();
         Ok(())
     }
@@ -807,133 +861,173 @@ impl Packer {
     /// An entry after the decision: committed now, or queued in the
     /// window behind the entries before it.
     fn feed(&mut self, b: &mut Table2Builder<FileSink>, e: Ent<'_>) -> Result<()> {
-        let min = self.cfg.min_value_bytes;
-        let candidate = is_candidate(e.kind, e.value.len(), min);
+        let candidate = is_candidate(e.kind, e.value.len(), self.cfg.min_value_bytes);
         let queue = match self.window.as_ref() {
-            Some(w) => candidate || !w.queue.is_empty(),
+            Some(w) => candidate || !w.is_empty(),
             None => false,
         };
         if !queue {
             return self.commit(b, e, None);
         }
-        if !candidate && e.value.len() > MAX_RAW_LEN {
-            // The window's term holds entries of at most a 64 KiB value and a
-            // 1 KiB key. A larger value (up to `LARGE_VALUE_MAX`, never
-            // encoded) is not copied in: the entries before it are committed
-            // first, then it, from the caller's bytes. The same order as on
-            // the job thread, so the same bytes.
+        let n = e.key.len() + e.value.len();
+        if n > EncodeBatch::MAX_ENTRY || !candidate && e.value.len() > MAX_RAW_LEN {
+            // Too large for a batch: a value above 64 KiB (up to
+            // `LARGE_VALUE_MAX`, never encoded). The entries before it are
+            // committed first, then it, from the caller's bytes. The same order
+            // as on the job thread, so the same bytes.
             self.drain(b)?;
             return self.commit(b, e, None);
         }
-        let dict = self.dict.clone();
+        let full = |w: &Window| w.open.as_ref().is_some_and(|o| !o.takes(n));
+        if self.window.as_ref().is_some_and(full) {
+            self.send_open(b)?;
+        }
         let Some(w) = self.window.as_mut() else {
             return self.commit(b, e, None);
         };
-        let ticket = w.head + w.queue.len() as u64;
-        let mut q = Queued {
-            key: e.key.to_vec(),
-            seq: e.seq,
-            original: e.original,
-            kind: e.kind,
-            value: None,
-            result: None,
-            candidate,
-            raw: e.raw_size(),
-        };
-        if candidate {
+        let made = w.made;
+        let open = w.open.get_or_insert_with(|| {
+            w.spare.pop().unwrap_or_else(|| {
+                w.made += 1;
+                EncodeBatch::new()
+            })
+        });
+        open.push(e.key, e.seq, e.original, e.kind, e.value, candidate);
+        w.est += e.raw_size();
+        if w.made > made {
+            self.recharge();
+        }
+        Ok(())
+    }
+
+    /// Hands the batch being filled to the workers. With every batch of the
+    /// window in use, commits the oldest, so that one is free again.
+    fn send_open(&mut self, b: &mut Table2Builder<FileSink>) -> Result<()> {
+        let min = self.cfg.min_value_bytes;
+        if let Some(w) = self.window.as_mut()
+            && let Some(batch) = w.open.take()
+        {
             let task = EncodeTask {
-                ticket,
-                value: e.value.to_vec(),
-                dict,
+                job: w.job,
+                ticket: w.head + w.sent.len() as u64,
+                batch,
+                dict: self.dict.clone(),
                 min_value_bytes: min,
                 reply: w.tx.clone(),
             };
-            if let Err(task) = w.pool.submit(task) {
-                // The pool is shut down: encode here.
-                let r =
-                    compress::encode_one(&mut self.enc, &task.value, task.dict.as_deref(), min)?;
-                q.value = Some(task.value);
-                q.result = Some(r);
+            let encoded = match w.pool.submit(task) {
+                Ok(()) => None,
+                Err(EncodeTask {
+                    mut batch, dict, ..
+                }) => {
+                    // The pool is shut down: encode here.
+                    batch.encode(&mut self.enc, dict.as_deref(), min)?;
+                    Some(batch)
+                }
+            };
+            w.sent.push_back(encoded);
+        }
+        while self.window.as_ref().is_some_and(|w| w.sent.len() >= w.cap) {
+            self.commit_oldest(b)?;
+        }
+        self.recharge();
+        Ok(())
+    }
+
+    /// Commits the oldest batch handed over, once it is encoded. `false` when
+    /// there is none.
+    fn commit_oldest(&mut self, b: &mut Table2Builder<FileSink>) -> Result<bool> {
+        let Some(w) = self.window.as_mut() else {
+            return Ok(false);
+        };
+        match w.next_encoded()? {
+            Some(batch) => self.commit_batch(b, batch).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Commits the entries of an encoded batch, which is then spare.
+    fn commit_batch(
+        &mut self,
+        b: &mut Table2Builder<FileSink>,
+        mut batch: EncodeBatch,
+    ) -> Result<()> {
+        let mut raw = 0;
+        for q in batch.entries() {
+            let e = Ent {
+                key: q.key,
+                seq: q.item.seq,
+                original: q.item.original,
+                kind: q.item.kind,
+                value: q.value,
+            };
+            raw += e.raw_size();
+            self.commit(b, e, q.item.candidate.then_some(q.stored))?;
+        }
+        batch.clear();
+        if let Some(w) = self.window.as_mut() {
+            w.est -= raw;
+            #[cfg(test)]
+            {
+                w.peak = w.peak.max(w.made * batch.held());
             }
-        } else {
-            q.value = Some(e.value.to_vec());
+            w.spare.push(batch);
         }
-        let Some(w) = self.window.as_mut() else {
-            return Err(Error::InvalidArgument("packer: no window".into()));
-        };
-        w.bytes += Window::held(&q) + if q.value.is_none() { e.value.len() } else { 0 };
-        w.est += q.raw;
-        w.queue.push_back(q);
-        #[cfg(test)]
-        {
-            w.peak = w.peak.max(w.bytes);
-        }
-        while self.window.as_ref().is_some_and(|w| w.bytes > w.cap) {
-            self.pop_commit(b)?;
-        }
-        self.recharge();
         Ok(())
     }
 
-    /// Commits the window's head entry. `false` when the window is empty.
-    fn pop_commit(&mut self, b: &mut Table2Builder<FileSink>) -> Result<bool> {
-        let Some(w) = self.window.as_mut() else {
-            return Ok(false);
-        };
-        let Some(q) = w.pop()? else {
-            return Ok(false);
-        };
-        let value = q.value.unwrap_or_default();
-        let e = Ent {
-            key: &q.key,
-            seq: q.seq,
-            original: q.original,
-            kind: q.kind,
-            value: &value,
-        };
-        self.commit(b, e, q.result)?;
-        Ok(true)
-    }
-
-    /// Commits every entry of the window.
+    /// Commits every entry of the window. The batch being filled is encoded
+    /// here first: the workers have the ones before it, and the job would only
+    /// wait.
     fn drain(&mut self, b: &mut Table2Builder<FileSink>) -> Result<()> {
-        while self.pop_commit(b)? {}
+        let mut last = self.window.as_mut().and_then(|w| w.open.take());
+        if let Some(batch) = last.as_mut() {
+            batch.encode(
+                &mut self.enc,
+                self.dict.as_deref(),
+                self.cfg.min_value_bytes,
+            )?;
+            self.recharge();
+        }
+        while self.commit_oldest(b)? {}
+        if let Some(batch) = last {
+            self.commit_batch(b, batch)?;
+        }
         self.recharge();
         Ok(())
     }
 
-    /// The candidate's encode: `ready` from a worker, else here.
-    fn encoded(
+    /// The candidate's encode: `ready` from its batch, else made here.
+    fn encoded<'a>(
         &mut self,
         value: &[u8],
-        ready: &mut Option<Option<Vec<u8>>>,
-    ) -> Result<Option<Vec<u8>>> {
-        match ready.take() {
-            Some(r) => Ok(r),
-            None => {
-                let made = self.enc.is_none();
-                let r = compress::encode_one(
-                    &mut self.enc,
-                    value,
-                    self.dict.as_deref(),
-                    self.cfg.min_value_bytes,
-                );
-                // The job's encoder is charged from when it is made (an
-                // entry committed with no window recharges nothing else).
-                if made && self.enc.is_some() {
-                    self.recharge();
-                }
-                r
-            }
+        ready: Option<Option<&'a [u8]>>,
+    ) -> Result<Option<Cow<'a, [u8]>>> {
+        if let Some(r) = ready {
+            return Ok(r.map(Cow::Borrowed));
         }
+        let made = self.enc.is_none();
+        let r = compress::encode_one(
+            &mut self.enc,
+            value,
+            self.dict.as_deref(),
+            self.cfg.min_value_bytes,
+        );
+        // The job's encoder is charged from when it is made (an
+        // entry committed with no window recharges nothing else).
+        if made && self.enc.is_some() {
+            self.recharge();
+        }
+        Ok(r?.map(Cow::Owned))
     }
 
-    /// Adds `e` to the builder under the gate, in entry order.
+    /// Adds `e` to the builder under the gate, in entry order. `ready`: its
+    /// encode, if it has been made (`Some(None)`: it stays raw).
     fn commit(
         &mut self,
         b: &mut Table2Builder<FileSink>,
         e: Ent<'_>,
-        mut ready: Option<Option<Vec<u8>>>,
+        ready: Option<Option<&[u8]>>,
     ) -> Result<()> {
         let size = |len: usize| (HDR + e.key.len() + len) as u64;
         if !is_candidate(e.kind, e.value.len(), self.cfg.min_value_bytes) {
@@ -943,7 +1037,7 @@ impl Packer {
         }
         self.gate.roll_to(b.open_group());
         if self.gate.tries_next() {
-            let stored = self.encoded(e.value, &mut ready)?;
+            let stored = self.encoded(e.value, ready)?;
             let len = match &stored {
                 Some(s) => {
                     b.add_packed_original(e.key, e.seq, e.original, s)?;
@@ -965,7 +1059,7 @@ impl Packer {
         // the open group: decided again under the new group, where it is
         // candidate 0 and tried.
         if b.would_close(e.key, e.seq, e.value.len(), false) {
-            let stored = self.encoded(e.value, &mut ready)?;
+            let stored = self.encoded(e.value, ready)?;
             let len = match &stored {
                 Some(s) => {
                     b.close_group(e.key, e.seq)?;
@@ -1152,7 +1246,7 @@ mod tests {
     /// What one packed table run measured.
     struct Run {
         bytes: Vec<u8>,
-        /// The most the window held at once (`Window::bytes`).
+        /// The most the window held at once (`Window::peak`).
         window_peak: usize,
         /// The most the packer charged at once.
         charged_peak: u64,

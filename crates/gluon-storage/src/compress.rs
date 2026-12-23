@@ -27,6 +27,7 @@ use gluon_simd::SimdLevel;
 
 use crate::coding::{SEED_FILE, put_varint, xxh3};
 use crate::error::{Error, Result};
+use crate::key::{Kind, MAX_KEY_LEN, Seq};
 
 /// Largest raw length of a packed value (F6; `simdlz::MAX_BLOCK_SIZE`).
 pub const MAX_RAW_LEN: usize = 65_536;
@@ -944,27 +945,216 @@ pub const TRAINER_BYTES: u64 = 1_088 << 10;
 /// (`encoder_context_bytes_cover_a_context`, NEON); rounded up to 480 KiB.
 pub const ENCODER_CONTEXT_BYTES: u64 = 480 << 10;
 
-/// The encode-ahead window of one encode thread: the raw value bytes (keys
-/// included) a job may have queued for the workers per thread.
+/// The encode-ahead window of one encode thread: the raw bytes (keys and
+/// values) a job may have queued for the workers per thread, in batches of
+/// [`ENCODE_BATCH_BYTES`].
 pub const ENCODE_WINDOW_BYTES: usize = 256 << 10;
 
-/// What one encode thread's window can hold at once: the queued entries (at
-/// most [`ENCODE_WINDOW_BYTES`], plus one entry of a 64 KiB value and a 1 KiB
-/// key over it), the results (each at most its value plus the encoder's room)
-/// and the per-entry bookkeeping, as conservative slack: three windows and two
-/// entries.
+/// What one encode thread's window can hold at once: [`ENCODE_WINDOW_BYTES`] of
+/// batches, each with room for its entries, their results (each at most its
+/// value plus the encoder's room) and its list of entries. The term is three
+/// windows and two entries of a 64 KiB value and a 1 KiB key, more than the
+/// batches take (checked at compile time beside [`EncodeBatch`]).
 pub const ENCODE_WINDOW_TERM: u64 = 3 * ENCODE_WINDOW_BYTES as u64 + 2 * (72 << 10);
 
 /// One job's own encode output buffer (a 64 KiB value's stored bytes and the
 /// encoder's room), and its decision's scratch.
 pub const ENCODE_SCRATCH_BYTES: u64 = 160 << 10;
 
-/// One value for an encode worker. The
-/// value travels to the worker and back ([`EncodeDone::value`]), so a job
-/// holds one copy of it.
+/// The raw bytes (keys and values) of one [`EncodeBatch`]. Handing a task to a
+/// worker costs a lock, a wake-up and a reply, several times the encode of a
+/// value of a few hundred bytes, so one task carries many values.
+pub(crate) const ENCODE_BATCH_BYTES: usize = 64 << 10;
+
+/// The most entries of one [`EncodeBatch`].
+const ENCODE_BATCH_ITEMS: usize = 512;
+
+/// The most batches a job with `threads` workers holds at once: queued, with a
+/// worker, encoded, being filled or spare.
+pub(crate) const fn window_batches(threads: usize) -> usize {
+    let threads = if threads == 0 { 1 } else { threads };
+    threads * (ENCODE_WINDOW_BYTES / ENCODE_BATCH_BYTES)
+}
+
+const _: () = assert!(
+    (window_batches(1) * EncodeBatch::HELD) as u64 <= ENCODE_WINDOW_TERM,
+    "a thread's batches fit its window's term"
+);
+
+/// One entry of an [`EncodeBatch`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchItem {
+    pub(crate) seq: Seq,
+    pub(crate) original: Seq,
+    vlen: u32,
+    /// The length of its result in `out`; 0: none, the value stays raw.
+    stored: u32,
+    klen: u16,
+    pub(crate) kind: Kind,
+    /// Whether the workers encode it.
+    pub(crate) candidate: bool,
+}
+
+/// A run of consecutive entries and their encodes. It goes to a worker and
+/// back whole, and is then filled again.
+///
+/// Its three buffers are allocated at their largest size when it is made, and
+/// nothing it takes makes them grow: a batch holds [`EncodeBatch::HELD`] bytes
+/// for as long as it lives.
+#[derive(Debug)]
+pub(crate) struct EncodeBatch {
+    /// Each entry's key, then its value, in order.
+    buf: Vec<u8>,
+    items: Vec<BatchItem>,
+    /// The results, in order.
+    out: Vec<u8>,
+}
+
+impl EncodeBatch {
+    /// The largest entry (key and value) a batch takes: a 64 KiB value under
+    /// the longest key.
+    pub(crate) const MAX_ENTRY: usize = MAX_RAW_LEN + MAX_KEY_LEN;
+
+    /// What `out` needs. A result kept is shorter than its value, so the ones
+    /// before a value take at most their values' bytes; the value being
+    /// encoded takes its length's varint (3 B), its bytes and the encoder's
+    /// room.
+    const OUT: usize = simdlz::compressed_buffer_len(EncodeBatch::MAX_ENTRY) + 3;
+
+    /// The bytes a batch holds.
+    pub(crate) const HELD: usize = EncodeBatch::MAX_ENTRY
+        + EncodeBatch::OUT
+        + ENCODE_BATCH_ITEMS * size_of::<BatchItem>()
+        + size_of::<EncodeBatch>();
+
+    pub(crate) fn new() -> EncodeBatch {
+        EncodeBatch {
+            buf: Vec::with_capacity(EncodeBatch::MAX_ENTRY),
+            items: Vec::with_capacity(ENCODE_BATCH_ITEMS),
+            out: Vec::with_capacity(EncodeBatch::OUT),
+        }
+    }
+
+    /// Whether an entry of `n` bytes (key and value) still goes in. An empty
+    /// batch takes any entry up to [`EncodeBatch::MAX_ENTRY`]: one that is
+    /// larger than [`ENCODE_BATCH_BYTES`] is a batch of its own.
+    pub(crate) fn takes(&self, n: usize) -> bool {
+        self.items.is_empty() && n <= EncodeBatch::MAX_ENTRY
+            || self.items.len() < ENCODE_BATCH_ITEMS && self.buf.len() + n <= ENCODE_BATCH_BYTES
+    }
+
+    /// Adds an entry the batch [`takes`](EncodeBatch::takes).
+    pub(crate) fn push(
+        &mut self,
+        key: &[u8],
+        seq: Seq,
+        original: Seq,
+        kind: Kind,
+        value: &[u8],
+        candidate: bool,
+    ) {
+        debug_assert!(self.takes(key.len() + value.len()));
+        self.buf.extend_from_slice(key);
+        self.buf.extend_from_slice(value);
+        self.items.push(BatchItem {
+            seq,
+            original,
+            // Both fit: `takes` bounds the entry by `MAX_ENTRY`, and a key is
+            // at most `MAX_KEY_LEN`.
+            vlen: value.len() as u32,
+            stored: 0,
+            klen: key.len() as u16,
+            kind,
+            candidate,
+        });
+    }
+
+    /// Encodes the candidates, in order, with `enc` (made on first use).
+    pub(crate) fn encode(
+        &mut self,
+        enc: &mut Option<ValueEncoder>,
+        dict: Option<&TableEncDict>,
+        min_value_bytes: usize,
+    ) -> Result<()> {
+        let enc = match enc {
+            Some(e) => e,
+            None => enc.insert(ValueEncoder::new()?),
+        };
+        self.out.clear();
+        let mut at = 0usize;
+        for it in &mut self.items {
+            let value = at + usize::from(it.klen);
+            at = value + it.vlen as usize;
+            it.stored = 0;
+            if it.candidate
+                && let Packed::Stored(n) =
+                    enc.pack(&self.buf[value..at], dict, min_value_bytes, &mut self.out)
+            {
+                it.stored = n as u32;
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries, in order: each with its key, its value and, if it packed,
+    /// its result.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = BatchEntry<'_>> {
+        let (mut buf, mut out) = (&self.buf[..], &self.out[..]);
+        self.items.iter().map(move |it| {
+            let (key, value, stored);
+            (key, buf) = buf.split_at(usize::from(it.klen));
+            (value, buf) = buf.split_at(it.vlen as usize);
+            (stored, out) = out.split_at(it.stored as usize);
+            BatchEntry {
+                item: *it,
+                key,
+                value,
+                stored: (it.stored > 0).then_some(stored),
+            }
+        })
+    }
+
+    /// Empties the batch; its buffers stay.
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.items.clear();
+        self.out.clear();
+    }
+
+    /// Makes [`EncodeBatch::encode`] panic at its middle entry.
+    #[cfg(test)]
+    fn damage(&mut self) {
+        let mid = self.items.len() / 2;
+        self.items[mid].vlen = u32::MAX;
+        self.items[mid].candidate = true;
+    }
+
+    /// The bytes held now, by capacity ([`EncodeBatch::HELD`], always).
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.buf.capacity()
+            + self.out.capacity()
+            + self.items.capacity() * size_of::<BatchItem>()
+            + size_of::<EncodeBatch>()
+    }
+}
+
+/// One entry of an [`EncodeBatch`], borrowed.
+pub(crate) struct BatchEntry<'a> {
+    pub(crate) item: BatchItem,
+    pub(crate) key: &'a [u8],
+    pub(crate) value: &'a [u8],
+    /// The value's encode; `None`: raw, or no candidate.
+    pub(crate) stored: Option<&'a [u8]>,
+}
+
+/// One batch for an encode worker. The batch travels to the worker and back
+/// ([`EncodeDone::batch`]), so a job holds one copy of its entries.
 pub(crate) struct EncodeTask {
+    /// The job's number ([`EncodePool::job`]).
+    pub(crate) job: u64,
     pub(crate) ticket: u64,
-    pub(crate) value: Vec<u8>,
+    pub(crate) batch: EncodeBatch,
     pub(crate) dict: Option<std::sync::Arc<TableEncDict>>,
     pub(crate) min_value_bytes: usize,
     pub(crate) reply: std::sync::mpsc::Sender<EncodeDone>,
@@ -973,10 +1163,10 @@ pub(crate) struct EncodeTask {
 /// What an encode worker did with an [`EncodeTask`].
 pub(crate) struct EncodeDone {
     pub(crate) ticket: u64,
-    pub(crate) value: Vec<u8>,
-    /// `Some(stored)`: the value packs; `None`: raw. `Err` when the worker
-    /// could not make its encoder.
-    pub(crate) result: Result<Option<Vec<u8>>>,
+    pub(crate) batch: EncodeBatch,
+    /// `Err` when the worker could not make its encoder, or panicked: the
+    /// batch's results are then not to be used.
+    pub(crate) result: Result<()>,
 }
 
 /// Encodes `value` with `enc` (made on first use) into a new buffer.
@@ -1019,7 +1209,7 @@ struct EncodeShared {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EncodeFault {
-    /// The worker panics while it encodes the task.
+    /// The worker panics in the middle of the batch.
     Panic,
     /// The worker cannot make its encoder.
     NoEncoder,
@@ -1035,13 +1225,18 @@ impl EncodeShared {
 /// shared by its flush and compaction jobs. Started with the store (only
 /// under `Background::Threads`, never on a simulated file system), joined
 /// by [`EncodePool::shutdown`] when it closes or drops. Each worker makes
-/// its own [`ValueEncoder`] on its first task. A job queues candidates
+/// its own [`ValueEncoder`] on its first task. A job queues batches of entries
 /// ahead of its builder in a bounded window and takes the results in entry
 /// order, so the bytes do not depend on the thread count.
+///
+/// The queue itself has no bound, so [`EncodePool::submit`] never waits; each
+/// job bounds what it queues ([`window_batches`]). Tasks are taken in the order
+/// they came, so a job waits behind at most one window of each other job.
 pub(crate) struct EncodePool {
     shared: std::sync::Arc<EncodeShared>,
     handles: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     threads: usize,
+    jobs: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for EncodePool {
@@ -1068,6 +1263,7 @@ impl EncodePool {
             }),
             handles: std::sync::Mutex::new(Vec::with_capacity(threads)),
             threads,
+            jobs: std::sync::atomic::AtomicU64::new(0),
         };
         for _ in 0..threads {
             let shared = std::sync::Arc::clone(&pool.shared);
@@ -1100,6 +1296,16 @@ impl EncodePool {
     /// The workers started.
     pub(crate) fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// A number for a new job's tasks.
+    pub(crate) fn job(&self) -> u64 {
+        self.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Drops the tasks of `job` no worker has taken yet.
+    pub(crate) fn withdraw(&self, job: u64) {
+        self.shared.lock().tasks.retain(|t| t.job != job);
     }
 
     /// Queues `task`; gives it back once the pool is shut down (the caller
@@ -1160,34 +1366,38 @@ fn encode_worker(shared: &EncodeShared) {
         };
         let EncodeTask {
             ticket,
-            value,
+            mut batch,
             dict,
             min_value_bytes,
             reply,
+            ..
         } = task;
         #[cfg(test)]
         let fault = shared.fault.lock().unwrap().take();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
             match fault {
-                Some(EncodeFault::Panic) => panic!("planted: a panic in an encode worker"),
+                Some(EncodeFault::Panic) => batch.damage(),
                 Some(EncodeFault::NoEncoder) => {
                     return Err(Error::InvalidArgument("planted: no encoder".to_owned()));
                 }
                 None => {}
             }
-            encode_one(&mut enc, &value, dict.as_deref(), min_value_bytes)
+            batch.encode(&mut enc, dict.as_deref(), min_value_bytes)
         }))
         .unwrap_or_else(|_| {
             enc = None;
             Err(Error::InvalidArgument(
-                "an encode worker panicked while encoding a value".to_owned(),
+                "an encode worker panicked while encoding a batch".to_owned(),
             ))
         });
+        // Before the reply: a job with all its replies is the only one left
+        // holding its dictionary.
+        drop(dict);
         // A job that ended (an error, a dropped output) no longer listens.
         let _ = reply.send(EncodeDone {
             ticket,
-            value,
+            batch,
             result,
         });
     }
@@ -1881,42 +2091,103 @@ mod tests {
                 (0..2_000u32).map(|i| (i * 7919 % 251) as u8).collect(),
             ])
             .collect();
-        for (i, v) in values.iter().enumerate() {
-            let t = EncodeTask {
-                ticket: i as u64,
-                value: v.clone(),
+        let task = |ticket: usize, values: &[Vec<u8>]| {
+            let mut batch = EncodeBatch::new();
+            for (i, v) in values.iter().enumerate() {
+                let key = [b'k'; 9];
+                batch.push(&key[..i % 9], 7, 8, Kind::Value, v, v.len() > 512);
+            }
+            EncodeTask {
+                job: 0,
+                ticket: ticket as u64,
+                batch,
                 dict: None,
                 min_value_bytes: 512,
                 reply: tx.clone(),
-            };
-            assert!(pool.submit(t).is_ok());
+            }
+        };
+        let batches: Vec<&[Vec<u8>]> = values.chunks(5).collect();
+        for (i, b) in batches.iter().enumerate() {
+            assert!(pool.submit(task(i, b)).is_ok());
         }
-        let mut got: Vec<Option<EncodeDone>> = (0..values.len()).map(|_| None).collect();
-        for _ in 0..values.len() {
+        let mut got: Vec<Option<EncodeDone>> = batches.iter().map(|_| None).collect();
+        for _ in 0..batches.len() {
             let d = rx.recv().unwrap();
             let i = d.ticket as usize;
             got[i] = Some(d);
         }
         let mut enc = None;
-        for (i, v) in values.iter().enumerate() {
+        for (i, b) in batches.iter().enumerate() {
             let d = got[i].take().unwrap();
-            assert_eq!(&d.value, v, "value {i} comes back");
-            let want = encode_one(&mut enc, v, None, 512).unwrap();
-            assert_eq!(d.result.unwrap(), want, "value {i}: the worker's encode");
+            assert!(d.result.is_ok());
+            assert_eq!(d.batch.entries().count(), b.len());
+            for (j, (e, v)) in d.batch.entries().zip(*b).enumerate() {
+                assert_eq!(e.key.len(), j, "batch {i}, entry {j}: its key");
+                assert_eq!((e.item.seq, e.item.original), (7, 8));
+                assert_eq!(e.value, v, "batch {i}, entry {j} comes back");
+                let want = encode_one(&mut enc, v, None, 512).unwrap();
+                assert_eq!(
+                    e.stored,
+                    want.as_deref(),
+                    "batch {i}, entry {j}: the worker's encode"
+                );
+            }
         }
         pool.shutdown();
         assert!(
-            pool.submit(EncodeTask {
-                ticket: 0,
-                value: vec![0; 600],
-                dict: None,
-                min_value_bytes: 512,
-                reply: tx,
-            })
-            .is_err(),
+            pool.submit(task(0, &[vec![0; 600]])).is_err(),
             "a shut-down pool gives the task back"
         );
         drop(pool);
+    }
+
+    /// Nothing a batch takes makes its buffers grow: the largest entry, many
+    /// small ones, and results as large as the gate lets through with a value
+    /// that does not pack behind them.
+    #[test]
+    fn a_batch_never_grows() {
+        let mut x = 1u64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    (x >> 56) as u8
+                })
+                .collect()
+        };
+        let raw = vec![noise(MAX_RAW_LEN)];
+        let tail = noise(25_000);
+        // Just under 7/8 of it noise.
+        let mut close = |n: usize| {
+            let mut v = noise(n * 27 / 32);
+            v.resize(n, 0);
+            v
+        };
+        let largest = vec![close(MAX_RAW_LEN)];
+        let two = vec![close(30_000), close(35_000)];
+        let small: Vec<_> = (0..ENCODE_BATCH_ITEMS).map(|_| close(100)).collect();
+        let last = vec![close(20_000), close(20_000), tail];
+        let (mut b, mut enc) = (EncodeBatch::new(), None);
+        assert_eq!(b.held(), EncodeBatch::HELD);
+        let mut packed = 0;
+        for values in [&largest, &two, &small, &raw, &last, &largest] {
+            let key: &[u8] = if values.len() == 1 {
+                &[b'k'; MAX_KEY_LEN]
+            } else {
+                b"k"
+            };
+            for v in values {
+                assert!(b.takes(key.len() + v.len()));
+                b.push(key, 1, 1, Kind::Value, v, true);
+            }
+            assert!(!b.takes(ENCODE_BATCH_BYTES), "an entry is in it");
+            b.encode(&mut enc, None, 64).unwrap();
+            packed += b.entries().filter(|e| e.stored.is_some()).count();
+            b.clear();
+            assert_eq!(b.held(), EncodeBatch::HELD);
+        }
+        assert!(packed >= 6, "fixture: {packed} values packed");
+        assert!(!b.takes(EncodeBatch::MAX_ENTRY + 1));
     }
 
     /// What `pack` does with a
