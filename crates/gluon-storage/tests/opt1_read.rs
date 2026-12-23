@@ -12,7 +12,7 @@
 //!   decoded value, as the twin holds the raw one, and no copy of the 65,535
 //!   stored bytes. A second buffer for them would be charged.
 //! - **`multi_get` decodes into the result:** on a fresh reader thread, a
-//!   cached `multi_get` of one key whose 60,000 B value packs into its key
+//!   cached `multi_get` of one key whose 12,000 B value packs into its key
 //!   page (kind 2) grows the thread's heap by no more than a cached `get` of
 //!   it on another fresh thread (+ 4 KiB): the result, and no scratch copy
 //!   of the decoded value.
@@ -219,14 +219,17 @@ fn a_scan_holds_no_copy_of_a_packed_values_stored_bytes() {
 
 // ───────────────────────────── multi_get ─────────────────────────────
 
-/// Key 11's value: 60,000 B of a 200 B noise unit repeated; it packs to
-/// about the unit, under `C`: kind 2.
+/// Key 11's value: 12,000 B of a 64 B noise unit repeated. It packs to the
+/// unit and one token per 32 B of the rest, about 445 B, under `C`: kind 2.
+/// (No value over about 16 KB is kind 2: its tokens alone pass `C`.)
 fn big_kind2() -> Vec<u8> {
-    let u = noise(&mut SimRng::new(0x0F71_0004), 200);
-    u.iter().copied().cycle().take(60_000).collect()
+    let u = noise(&mut SimRng::new(0x0F71_0004), 64);
+    u.iter().copied().cycle().take(12_000).collect()
 }
 
 const BIG2: u64 = 11;
+/// What a `multi_get` may grow the heap by past a `get`.
+const SLACK: usize = 4_096;
 
 /// `multi_get` decodes a packed value straight into the result, not into
 /// thread scratch and then out of it.
@@ -245,11 +248,19 @@ fn multi_get_decodes_straight_into_the_result() {
             .expect("fixture: the big entry");
         assert!(
             e.is_kind2(),
-            "{what}: fixture: the 60,000 B value is kind 2"
+            "{what}: fixture: the 12,000 B value is kind 2"
         );
         let want = fx.model[&k].clone().expect("live");
         let warm = fx.nth_packed(fx.first_kind2()).key.clone();
         assert_ne!(warm, k, "{what}: fixture: the warm key is another");
+        // A scratch the warm value grew would still grow by more than the
+        // slack below.
+        let warm_len = fx.model[&warm].as_ref().map_or(0, Vec::len);
+        assert!(
+            want.len() > warm_len + 2 * SLACK,
+            "{what}: fixture: a warm value of {warm_len} B hides a scratch copy of {} B",
+            want.len()
+        );
         let db = fx.open_ok();
         // Cache the pages and load the dictionaries.
         check_get(&db, &k, Some(&want), false, &what);
@@ -274,13 +285,13 @@ fn multi_get_decodes_straight_into_the_result() {
             a
         });
         println!(
-            "opt1_read report: {what}: cached multi_get of the 60,000 B kind 2 value: {} allocs, \
+            "opt1_read report: {what}: cached multi_get of the 12,000 B kind 2 value: {} allocs, \
              net {} B; get: {} allocs, net {} B",
             mg.0, mg.1, g.0, g.1
         );
-        fails.check(mg.1 <= g.1 + 4_096, || {
+        fails.check(mg.1 <= g.1 + SLACK as isize, || {
             format!(
-                "{what}: a cached multi_get of the 60,000 B packed value grew the reader's heap \
+                "{what}: a cached multi_get of the 12,000 B packed value grew the reader's heap \
                  {} B, a get {} B: want no more than the get's + 4 KiB (decoded straight into \
                  the result, no scratch copy)",
                 mg.1, g.1
