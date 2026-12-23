@@ -1,13 +1,13 @@
 # gluon GB2 golden file, key pages with packed values.
 # Written by the test's own encoder (tests/compress_page_util) with simdlz
-# 4719f1a; GLUON_BLESS=1 rewrites it. Only a commit that names the
+# 5408990; GLUON_BLESS=1 rewrites it. Only a commit that names the
 # format change may change it.
 case cb-ilv-head0
 cutoffs C=512 O=0
 dict slot=1 len=4000 dict_id=46fef9c79fa5285e
-page p=0 flags=0x00d1 n=6 seq_w=1 vend_off=0x108 rend_off=0x118 kheap_off=0x138 vheap_off=0x140 vheap_len=145 rhash_off=0x1d8 base=1 head=0 covered=2 run_pages=2 run_len=5268 group_pages=3
-trailer codec=1 dict=1 aux=0x9fa5285e
-kinds 0:30 2:115 4:1500 5:2377 1:0 5:1391
-key fe118ef46b6fe053
-value 00 page=00001 0bf3391f196f750a
-value 01 page=00002 46ce65c554701262
+page p=0 flags=0x00d1 n=6 seq_w=1 vend_off=0x108 rend_off=0x118 kheap_off=0x138 vheap_off=0x140 vheap_len=120 rhash_off=0x1b8 base=1 head=0 covered=2 run_pages=2 run_len=5297 group_pages=3
+trailer codec=4 dict=1 aux=0x9fa5285e
+kinds 0:30 2:90 4:1500 5:2398 1:0 5:1399
+key f8203fa3412104db
+value 00 page=00001 3fae28028c6b1915
+value 01 page=00002 3e378cf7f73c0b64

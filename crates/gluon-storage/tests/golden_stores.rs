@@ -57,7 +57,7 @@ const NAMES: [&str; 6] = [
 /// [`write_the_golden_stores`] has written them. **Never change it** then:
 /// not when a test fails, not when the writer's output changes. Stores of a
 /// later format go in a new version directory with a hash of their own.
-const FROZEN_1_0: u64 = 0;
+const FROZEN_1_0: u64 = 0x2a9e_fa8e_c3f6_8a55;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_stores/1.0")

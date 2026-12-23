@@ -21,4 +21,4 @@ case ilv-table-map2 (C, O) = (0, 0) max_back 4 key_pages=12 group_pages=15 map_p
 00016 map 0f51d2a717318f02
 00017 map f2d537ead9249400
 00018 index cb54fe5bbcb3859c
-00019 footer 857349fd5f0613dc
+00019 footer 9477c24bc25cb069

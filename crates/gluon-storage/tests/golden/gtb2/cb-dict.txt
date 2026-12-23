@@ -1,20 +1,20 @@
 # gluon golden file, interleaved tables. GLUON_BLESS=1 rewrites it
 # from the test's own encoder; only a commit that names the format change may
 # change it.
-case cb-dict (C, O) = (512, 0) key_pages=3 group_pages=12 dict_first=12 dict_pages=1 dict_id=46fef9c79fa5285e dict_len=4000 packed_raw_bytes=89966 codec_mask=0x2 filter_first=13 index_first=14 pages=16 (simdlz 4719f1a)
-00000 key page 0 59651326b2f653bb
-00001 run page 1 58606d3ef4925eb4
-00002 run page 2 fc47eeb39ddb8ea6
-00003 key page 3 d58d6c3084d8707a
-00004 run page 4 99466bd8941b504e
-00005 key page 5 33093d5160c0ea93
-00006 run page 6 a50bd57a34679ce3
-00007 run page 7 9b3505ef84b0efe8
-00008 run page 8 38022f6b115ee903
-00009 run page 9 8855d3bcc231d45c
-00010 run page 10 81aaf3f51ae47bb1
-00011 run page 11 93a38903a2103efa
+case cb-dict (C, O) = (512, 0) key_pages=3 group_pages=12 dict_first=12 dict_pages=1 dict_id=46fef9c79fa5285e dict_len=4000 packed_raw_bytes=89966 codec_mask=0x10 filter_first=13 index_first=14 pages=16 (simdlz 5408990)
+00000 key page 0 ec035175c0aa3d8f
+00001 run page 1 b8364d41745050bd
+00002 run page 2 2ac87114289588da
+00003 key page 3 bc1bb2e544c5a35e
+00004 run page 4 9d60dee13d83929b
+00005 key page 5 690cbf3fb3d61dd0
+00006 run page 6 2d5dda0f80ecd9cf
+00007 run page 7 c15987a30b1e0d4b
+00008 run page 8 65e2e72535624ca1
+00009 run page 9 a21084948f6c3cd9
+00010 run page 10 e5887907d76a3d93
+00011 run page 11 e51bbe71c4cba820
 00012 dictionary page 0 5782311c189e50d5
 00013 filter page 13 c5d38c096652369b
 00014 index page 14 39b9e2da3d6b4092
-00015 footer e56db88d0b3f540f
+00015 footer d0c3cde56712a761

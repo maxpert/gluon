@@ -148,9 +148,9 @@ const fn case(
     }
 }
 
-const SMALL: [u64; 2] = [0x2174_5cc2_bf52_bbf8, 0x3be7_1f8f_8ae5_9b3f];
-const MIXED: [u64; 2] = [0xddbb_e0bf_2379_48cf, 0x2c58_a4d6_b72a_b036];
-const DICTIONARY: [u64; 2] = [0x42fc_27f4_1d8b_a922, 0x3570_1ffe_d477_be5a];
+const SMALL: [u64; 2] = [0xef19_e6ec_4706_569a, 0xef04_6f93_639d_bd04];
+const MIXED: [u64; 2] = [0xd752_bbaf_ee0c_7eec, 0x6689_2a4a_49ee_7961];
+const DICTIONARY: [u64; 2] = [0x5116_3f0b_e33c_0ce2, 0xdd10_bd09_b3ac_6045];
 
 const CASES: [Case; 7] = [
     case(

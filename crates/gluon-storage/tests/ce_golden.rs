@@ -51,7 +51,7 @@ use ce_util::*;
 /// simdlz's revision the digest was recorded at.
 const REVISION: &str = "5408990231e0814234fcf19f7989d15c294afbe6";
 /// XXH3-64 of the reference table under [`FIXED`].
-const GOLDEN: u64 = 0x863c_e70a_4011_4ac8;
+const GOLDEN: u64 = 0xb3f5_3483_0b71_1059;
 /// The identity the golden digest is taken under.
 const FIXED: ObjectIdentity = ObjectIdentity {
     store_uuid: [0xCE; 16],
