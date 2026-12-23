@@ -650,7 +650,7 @@ fn widen_mask(m: uint16x8_t) -> [uint32x4_t; 2] {
 }
 
 /// K17 ([`super::value_rules`]): the plain pass, which also looks for a
-/// packed kind code; a page with one (a codec-1 page) is run again by the
+/// packed kind code; a page with one (a codec-4 page) is run again by the
 /// packed pass. A codec-0 page costs the plain pass and one table lookup per
 /// group.
 #[target_feature(enable = "neon")]
@@ -669,7 +669,7 @@ pub(crate) unsafe fn value_rules_plain(page: &[u8; PAGE_LEN], p: &ValueCheck) ->
     value_rules_k::<false, false>(page, p).0
 }
 
-/// K17 on a codec-1 page: [`super::value_rules`] without the plain pass.
+/// K17 on a codec-4 page: [`super::value_rules`] without the plain pass.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn value_rules_packed(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     value_rules_k::<true, false>(page, p).0

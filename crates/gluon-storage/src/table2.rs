@@ -11824,7 +11824,7 @@ impl CodecCheck {
                 ),
                 crate::compress::DecodeFault::F9 => (
                     Rule::F9,
-                    "the block is not exactly the stored bytes after the varint (F9)",
+                    "the stored bytes after the varint are not the start of a block (F9)",
                 ),
                 crate::compress::DecodeFault::F7 => (
                     Rule::F7,

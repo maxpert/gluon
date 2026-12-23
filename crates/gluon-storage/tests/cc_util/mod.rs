@@ -25,7 +25,7 @@
 //!
 //! # The packed store ([`packed_store`])
 //!
-//! The fixture makes its own codec-1 table, so that a test controls exactly which values are
+//! The fixture makes its own codec-4 table, so that a test controls exactly which values are
 //! packed: the engine writes the entries raw (one flush, `Inline` background), the test reads the
 //! table back entry by entry and writes it again through `Table2Builder` with its packing calls
 //! (`set_dictionary`, `add_packed`), under the same identity, then rewrites the manifest record's

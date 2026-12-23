@@ -258,7 +258,7 @@ impl Kinds {
 
 /// The hand count of one table, from its file: its footer's counts, and
 /// its entries' kinds and stored lengths through `Table2::iter`, a raw
-/// fallback being a raw value of a codec-1 table above `min` and at most
+/// fallback being a raw value of a codec-4 table above `min` and at most
 /// 65,536 B.
 fn count_table(fs: &Arc<dyn Fs>, t: &TableInfo, min: usize) -> (Footed, Kinds) {
     let mut s = Footed::default();

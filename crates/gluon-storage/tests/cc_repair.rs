@@ -101,7 +101,7 @@ fn in_a_lost_range(tr: &TableRepair, k: &[u8], what: &str) {
 
 // ───────────────────────────── clean ─────────────────────────────
 
-/// A codec-1 table repairs whole; its packed values are decoded and salvaged.
+/// A codec-4 table repairs whole; its packed values are decoded and salvaged.
 #[test]
 fn clean_packed_store_repairs_whole() {
     for spec in clean_specs() {

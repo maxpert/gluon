@@ -260,7 +260,7 @@ pub enum Rule {
     F7,
     /// Where a value is stored agrees with its stored length.
     F8,
-    /// A compressed value's block ends exactly where the entry does.
+    /// A compressed value's stored bytes are the start of a block.
     F9,
     /// The footer names only known codecs, and a table without a codec has no
     /// codec fields.

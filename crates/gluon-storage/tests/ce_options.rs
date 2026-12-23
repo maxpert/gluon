@@ -235,16 +235,22 @@ fn compression_on_adds_the_encode_terms_to_both_jobs() {
     );
 }
 
+/// More than 2 threads grow the terms, with and without dictionaries. With
+/// dictionaries the terms hold at least 2 threads' contexts and windows (the
+/// trainer's samples use that room), so 1 thread reserves as much as 2;
+/// without dictionaries 1 thread reserves less.
 #[test]
 fn the_encode_terms_grow_with_threads_and_not_with_the_budget() {
     let ctx = enc_ctx();
-    let at = |threads: u8, budget: u64| {
-        reserve_terms(&with(|o| {
+    let opts = |threads: u8, budget: u64| {
+        with(|o| {
             o.compression.codec = Codec::Simdlz;
             o.compression.threads = threads;
             o.memory_budget = budget;
-        }))
+        })
     };
+    let at = |threads: u8, budget: u64| reserve_terms(&opts(threads, budget));
+    let no_dict = |threads: u8| reserve_terms_no_dictionary(&opts(threads, 1 << 30));
     let (f2, c2) = at(2, 1 << 30);
     let (f4, c4) = at(4, 1 << 30);
     assert!(
@@ -257,8 +263,23 @@ fn the_encode_terms_grow_with_threads_and_not_with_the_budget() {
         (f2, c2),
         "the terms do not depend on memory_budget"
     );
-    let (f1, _) = at(1, 1 << 30);
-    assert!(f1 < f2, "threads 1: a smaller term ({f1} B against {f2} B)");
+    let (f1, c1) = at(1, 1 << 30);
+    assert_eq!(
+        (f1, c1),
+        (f2, c2),
+        "with dictionaries, 1 thread has the terms of 2"
+    );
+    let ((nf1, nc1), (nf2, nc2), (nf4, nc4)) = (no_dict(1), no_dict(2), no_dict(4));
+    assert!(
+        nf1 < nf2 && nc1 < nc2,
+        "without dictionaries, 1 thread has smaller terms than 2: \
+         flush {nf1} and {nf2}, compaction {nc1} and {nc2}"
+    );
+    assert!(
+        nf4 >= nf2 + 2 * ctx && nc4 >= nc2 + 2 * ctx,
+        "without dictionaries, two more encode threads add at least two contexts \
+         ({ctx} B each) to each term: flush {nf2} → {nf4}, compaction {nc2} → {nc4}"
+    );
 }
 
 /// The no-dictionary terms drop exactly the dictionary's parts (at least the prefix, the

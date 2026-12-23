@@ -1051,7 +1051,7 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
 /// So when no entry `i < n` has code 2 or 5 the result is
 /// [`value_rules`]`(page, p)`, field for field; when one does, `ok` is
 /// false. The parsers call it on every page whose trailer codec is 0 (an
-/// index page's always is), and [`value_rules`] on a codec-1 page.
+/// index page's always is), and [`value_rules`] on a codec-4 page.
 pub fn value_rules_plain(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
     value_rules_ref::<false>(page, p)
 }

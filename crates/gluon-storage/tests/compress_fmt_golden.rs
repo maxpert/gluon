@@ -13,7 +13,7 @@
 //!
 //! | Case | Layout | `dict` | Kinds |
 //! |---|---|---|---|
-//! | `cb-inline-dict1` | runs, `p` 0 | 1 | 0, 2 (raw 1,500, 65,536, an `FF` key), 1, 0 at `C` |
+//! | `cb-inline-dict1` | runs, `p` 0 | 1 | 0, 2 (raw 1,500, 600, an `FF` key), 1, 5 (raw 65,536: stored in 2,084 B, over `C`), 0 at `C` |
 //! | `cb-inline-nodict` | the same values packed with no dictionary | 0 | as above |
 //! | `cb-run` | runs, `p` 0 | 1 | 4, 5 (stored > `C`), 5 (an older version, stored ≤ `C` but > `O`), 2, 0 |
 //! | `cb-ilv-head0` | ILV, `p` 0, `head` 0 | 1 | 0, 2, 4, 5, 1, 5 |
@@ -323,12 +323,12 @@ fn golden_cases_have_the_listed_shapes() {
     };
     assert_eq!(
         kinds(&gs[0]),
-        vec![0, 2, 1, 2, 0, 2, 2],
+        vec![0, 2, 1, 5, 0, 2, 2],
         "cb-inline-dict1 kinds"
     );
     assert_eq!(
         kinds(&gs[1]),
-        vec![0, 2, 1, 2, 0, 2, 2],
+        vec![0, 2, 1, 5, 0, 2, 2],
         "cb-inline-nodict kinds"
     );
     assert_eq!(kinds(&gs[2]), vec![4, 5, 5, 2, 5, 0], "cb-run kinds");
@@ -365,7 +365,8 @@ fn golden_cases_have_the_listed_shapes() {
             }
         }
     }
-    // The edges the doc names.
+    // The edges the doc names. The value of raw 65,536 is out of line: a match
+    // copies at most 32 B per token, so it takes at least 2,048 B, over `C`.
     assert_eq!(
         gs[0].raws[3].as_ref().map(Vec::len),
         Some(65_536),

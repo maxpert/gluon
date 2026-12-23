@@ -440,7 +440,7 @@ mod shared {
     }
 
     /// K17 ([`super::super::value_rules`]): the plain pass, which also
-    /// looks for a packed kind code; a page with one (a codec-1 page) is run
+    /// looks for a packed kind code; a page with one (a codec-4 page) is run
     /// again by the packed pass. A codec-0 page costs the plain pass and one
     /// byte shuffle per group.
     #[inline]
