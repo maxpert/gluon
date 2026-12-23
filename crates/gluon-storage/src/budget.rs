@@ -215,6 +215,8 @@ fn flush_base(o: &Options) -> u64 {
 ///             + TRAINER_BYTES                            the trainer while it runs
 /// ```
 ///
+/// With dictionaries, `threads` counts as at least [`MIN_TERM_THREADS`].
+///
 /// The flush and the compaction terms each hold it once (each job has one
 /// output open). A compaction decodes its packed inputs through the
 /// store's decoder pool, which is charged at every open, so it adds nothing
@@ -222,11 +224,27 @@ fn flush_base(o: &Options) -> u64 {
 ///
 /// [`CompressionOptions::is_on`]: crate::compress::CompressionOptions::is_on
 fn encode_term(o: &Options, dict: bool) -> u64 {
+    encode_term_of(o, u64::from(o.compression.threads), dict)
+}
+
+/// The fewest threads whose contexts and windows an encode term with
+/// dictionaries holds. While the trainer runs, the windows are empty and most
+/// contexts unused, and that room carries the trainer's copy of its samples (up
+/// to 4 MiB, see `compress::TRAINER_BYTES`). The room of one thread is too small
+/// for it, and so is that of a repair, which has no encode threads.
+const MIN_TERM_THREADS: u64 = 2;
+
+/// [`encode_term`] of a job with `threads` encode threads.
+fn encode_term_of(o: &Options, threads: u64, dict: bool) -> u64 {
     use crate::compress as c;
     if !o.compression.is_on() {
         return 0;
     }
-    let threads = u64::from(o.compression.threads);
+    let threads = if dict {
+        threads.max(MIN_TERM_THREADS)
+    } else {
+        threads
+    };
     let mut t = threads
         .saturating_add(1)
         .saturating_mul(c::ENCODER_CONTEXT_BYTES)
@@ -242,15 +260,15 @@ fn encode_term(o: &Options, dict: bool) -> u64 {
 }
 
 /// The encode term of a repair in `mode`: the merge encodes on its own thread,
-/// so without the workers' contexts and window. 0 when its outputs (bottommost
-/// tables) are not encoded.
-pub(crate) fn repair_encode_term(o: &Options, mode: crate::compress::WriteMode) -> u64 {
+/// so without the workers' contexts and window. With dictionaries it still
+/// holds those of 2 threads, as room for the trainer. 0 when its
+/// outputs (bottommost tables) are not encoded.
+#[doc(hidden)]
+pub fn repair_encode_term(o: &Options, mode: crate::compress::WriteMode) -> u64 {
     if o.compression.codec_for(true) == crate::compress::Codec::None {
         return 0;
     }
-    let mut o = o.clone();
-    o.compression.threads = 0;
-    encode_term(&o, mode == crate::compress::WriteMode::Dictionaries)
+    encode_term_of(o, 0, mode == crate::compress::WriteMode::Dictionaries)
 }
 
 /// The pages an ILV table builder holds back, as conservative slack: `(130 +

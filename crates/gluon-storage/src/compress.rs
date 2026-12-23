@@ -931,10 +931,11 @@ pub const ENC_DICT_BYTES: u64 = 114_703 + MAX_DICT_LEN as u64;
 /// [`PREFIX_BYTES`], for as long as it runs. No value of the table is encoded
 /// yet then, so the encode windows and the output buffer are empty and most
 /// encode contexts unused: that slack of the job's term carries the copy.
-/// `tests/memory_budget_reserve.rs` measures it with 2 and 4 threads. The
-/// slack shrinks with `compression.threads`: a flush with one thread can pass
-/// its term by under 100 KB, and a repair, which has no windows, by most of the
-/// copy.
+/// The slack shrinks with `compression.threads`, so with dictionaries the term
+/// holds the contexts and windows of at least 2 threads, also for a job with
+/// one thread and for a repair, which has none (`budget::encode_term`).
+/// `tests/memory_budget_reserve.rs` measures flushes and compactions with 1, 2
+/// and 4 threads, and a repair.
 pub const TRAINER_BYTES: u64 = 1_088 << 10;
 
 /// One encode context ([`ValueEncoder`]: its `Compressor` and verify

@@ -196,7 +196,7 @@ These are the limits at the default budget when you change one setting and leave
 | `compression.threads` | 4 | 4 | 8 |
 | `compression.decoder_contexts` | 8 | 15 | 64 |
 
-`Db::compression_mode` tells you what you got: `Dictionaries`, `NoDictionary` or `Off`. If you need a larger block cache and cannot raise the budget, lower `compression.threads`. Each thread less frees about 2.7 MiB.
+`Db::compression_mode` tells you what you got: `Dictionaries`, `NoDictionary` or `Off`. If you need a larger block cache and cannot raise the budget, lower `compression.threads`. Each thread less frees about 2.7 MiB, down to 2 threads. With dictionaries, 1 thread reserves as much as 2, because training a dictionary needs that room.
 
 ## Statistics
 

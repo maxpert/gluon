@@ -27,12 +27,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-use gluon_storage::budget::reserve_terms;
+use gluon_storage::budget::{repair_encode_term, reserve_terms};
+use gluon_storage::compress::WriteMode;
 use gluon_storage::db::Background;
 use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{Fs, StdFs};
 use gluon_storage::key::Kind;
 use gluon_storage::page::{BuilderConfig, ObjectIdentity};
+use gluon_storage::repair::{RepairOptions, repair};
 use gluon_storage::table2::{BuildCharge, MemSink, Table2Builder, Table2Options};
 use gluon_storage::{Db, Options, WriteBatch};
 
@@ -783,6 +785,65 @@ fn compressed_jobs_with_encode_workers_fit_their_reserve_terms() {
     compressed_jobs("reserve-codec-threads", Background::Threads, 4, mid_values);
 }
 
+/// The same with one encode thread, the fewest the options allow: the
+/// trainer's copy of its samples still fits, in a job with one window.
+#[test]
+fn compressed_jobs_with_one_encode_thread_fit_their_reserve_terms() {
+    compressed_jobs("reserve-codec-1", Background::Manual, 1, mid_values);
+}
+
+/// A repair that trains a dictionary per output stays inside its encode term
+/// (`budget::repair_encode_term`). The encoder's share of the peak is what the
+/// repair holds beyond a repair of the same store that writes its outputs
+/// uncompressed: the same cursors, decoders and table builder.
+#[test]
+fn a_repair_that_trains_fits_its_encode_term() {
+    let _serial = serial();
+    let s = scale();
+    let mut on = Options::legacy_runs();
+    on.background = Background::Manual;
+    on.memtable_bytes /= s;
+    on.table_bytes /= s as u64;
+    on.compression.codec = gluon_storage::compress::Codec::Simdlz;
+    let mut off = on.clone();
+    off.compression.codec = gluon_storage::compress::Codec::None;
+    let peak = |name: &str, repaired: &Options| {
+        let scratch = Scratch::new(name);
+        let dir = scratch.0.join("db");
+        let fs: Arc<dyn Fs> = Arc::new(StdFs);
+        let db = Db::open(Arc::clone(&fs), &dir, on.clone()).expect("open");
+        let mut next = 0;
+        fill_one_memtable_text(&db, &mut next, on.memtable_bytes, mid_values);
+        db.flush().expect("flush");
+        db.compact().expect("compact");
+        db.close().expect("close");
+        assert_packed(&dir, true, &format!("{name}: before the repair"));
+        let (r, peak) = peak_of(|| repair(fs, &dir, &RepairOptions::new(repaired.clone())));
+        let r = r.expect("repair");
+        assert!(!r.lost(), "{name}: {}", r.to_json());
+        if repaired.compression.is_on() {
+            assert_packed(&dir, false, &format!("{name}: after the repair"));
+        }
+        peak
+    };
+    let plain = peak("repair-plain", &off);
+    let trained = peak("repair-trained", &on);
+    let term = repair_encode_term(&on, WriteMode::Dictionaries);
+    let held = trained.saturating_sub(plain);
+    eprintln!(
+        "repair: peak {trained} B, uncompressed outputs {plain} B, encoder {held} B; encode \
+         term {term} B"
+    );
+    assert!(
+        held > 4 * MIB,
+        "fixture: the repair buffered a prefix: {held} B"
+    );
+    assert!(
+        held <= term,
+        "a repair's encoder held {held} B, over its encode term {term} B"
+    );
+}
+
 /// The same with values of 700 B.
 #[test]
 fn compressed_jobs_of_700_byte_values_fit_their_reserve_terms() {
@@ -861,6 +922,10 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
     o.l0_stop_trigger = 200;
     o.compression.codec = gluon_storage::compress::Codec::Simdlz;
     o.compression.threads = threads;
+    if mode == Background::Threads {
+        // Four threads and a merge head per L0 table pass the default budget.
+        o.memory_budget *= 2;
+    }
     let (flush_term, compaction_term) = reserve_terms(&o);
     let mut off = o.clone();
     off.compression.codec = gluon_storage::compress::Codec::None;
