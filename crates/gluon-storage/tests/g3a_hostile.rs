@@ -365,10 +365,6 @@ fn hostile_footer_trailers() {
     reseal(&mut b, seed_of(&ID));
     cases.push(("page_type 1", b));
     let mut b = good;
-    b[0xFF5] = 1;
-    reseal(&mut b, seed_of(&ID));
-    cases.push(("codec 1", b));
-    let mut b = good;
     put16(&mut b, 0xFF6, 1);
     reseal(&mut b, seed_of(&ID));
     cases.push(("trailer reserved", b));
@@ -385,6 +381,16 @@ fn hostile_footer_trailers() {
             .unwrap_or_else(|p| panic!("footer {name}: panicked: {p}"));
         assert!(is_corruption(&r), "footer {name}: not Corruption: {r:?}");
     }
+    // Codec 1 is a retired pre-release codec: another build's file, not damage.
+    let mut b = good;
+    b[0xFF5] = 1;
+    reseal(&mut b, seed_of(&ID));
+    let r = no_panic(|| parse_footer(&b, n, &ID))
+        .unwrap_or_else(|p| panic!("footer codec 1: panicked: {p}"));
+    assert!(
+        matches!(r, Err(Error::UnsupportedVersion { .. })),
+        "footer codec 1: not UnsupportedVersion: {r:?}"
+    );
     // Sealed under another object's seed (another nonce).
     let other = ObjectIdentity {
         nonce: ID.nonce ^ 0x55,

@@ -22,7 +22,7 @@
 //! **What each golden pins**: every parser (`parse_key_page`; `validate_key_page` and
 //! `KeyPageView::parse_with_kernels` at every level; `KeyPageView::trusted`) accepts the page; its
 //! entries read back with kinds `PackedValue` (a `ValueLoc::Inline` of the stored bytes) and
-//! `PackedRun` (a `ValueLoc::Run` of `rend[i-1]..rend[i]`); `codec()` is 1 and `dict()` the slot;
+//! `PackedRun` (a `ValueLoc::Run` of `rend[i-1]..rend[i]`); `codec()` is 4 and `dict()` the slot;
 //! `ALL_PLAIN` is clear (a page of inline packed values does not set it); the stored bytes decode,
 //! through `ValueDecoder` with the slot's dictionary, to the raw value. The builder writes the same
 //! bytes for the cases at page 0.
@@ -338,7 +338,7 @@ fn golden_cases_have_the_listed_shapes() {
         let s = &g.spec;
         let e = encode(s);
         assert_eq!(e.flags & ALL_PLAIN, 0, "{}: ALL_PLAIN", g.name);
-        assert_eq!(s.codec(), 1, "{}: codec", g.name);
+        assert_eq!(s.codec(), 4, "{}: codec", g.name);
         assert_eq!(e.flags & HAS_RUN != 0, s.has_run(), "{}: HAS_RUN", g.name);
         for (i, en) in s.entries.iter().enumerate() {
             let lim = if en.same_key { O } else { C };
@@ -456,7 +456,7 @@ fn goldens_read_back_by_both_parsers() {
             0,
             "{w}: ALL_PLAIN on a page of packed values"
         );
-        assert_eq!(kp.codec(), 1, "{w}: codec()");
+        assert_eq!(kp.codec(), 4, "{w}: codec()");
         assert_eq!(kp.dict(), s.dict, "{w}: dict()");
         assert_eq!(kp.run_pages() as usize, e.offs.run_pages, "{w}: run_pages");
         assert_eq!(kp.run_len() as usize, s.run_len(), "{w}: run_len");
@@ -472,7 +472,7 @@ fn goldens_read_back_by_both_parsers() {
                 };
                 let w = format!("{}: view (trusted {trusted}) at {}", g.name, k.level());
                 assert_eq!(v.flags(), e.flags, "{w}: flags");
-                assert_eq!(v.codec(), 1, "{w}: codec()");
+                assert_eq!(v.codec(), 4, "{w}: codec()");
                 assert_eq!(v.dict(), s.dict, "{w}: dict()");
                 let got: Vec<PageEntry> = (0..v.len()).map(|i| v.entry(i)).collect();
                 check_entries(&w, s, &e.page, &got);
@@ -684,7 +684,7 @@ fn add_packed_places_by_stored_length() {
             for i in 0..n {
                 codes.push(lane_kind(pg, i) & 7);
             }
-            assert_eq!(pg[T_CODEC], 1, "{what}: page {}: codec", r.page);
+            assert_eq!(pg[T_CODEC], 4, "{what}: page {}: codec", r.page);
             assert_eq!(
                 (le16(pg, T_DICT), le32(pg, H_AUX)),
                 (0, 0),
@@ -695,7 +695,7 @@ fn add_packed_places_by_stored_length() {
     }
 }
 
-/// A table's key pages that hold a packed value get codec 1, the slot and `aux` (rules F2 and F4);
+/// A table's key pages that hold a packed value get codec 4, the slot and `aux` (rules F2 and F4);
 /// those that hold none keep codec, `dict` and `aux` 0. Every page is accepted under the table's
 /// codec context.
 #[test]
@@ -743,7 +743,7 @@ fn only_pages_with_packed_values_carry_the_codec() {
             .iter()
             .filter(|e| e.kind == ValueKind::PackedValue)
             .count();
-        let want = if has { (1, 1, id as u32) } else { (0, 0, 0) };
+        let want = if has { (4, 1, id as u32) } else { (0, 0, 0) };
         assert_eq!(
             (pg[T_CODEC], le16(pg, T_DICT), le32(pg, H_AUX)),
             want,
