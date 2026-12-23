@@ -369,46 +369,29 @@ pub fn packs_to(target: usize, dict: bool) -> (Vec<u8>, Vec<u8>) {
     panic!("test bug: no value packs to exactly {target} B (dictionary {dict})");
 }
 
-/// The largest stored value, 65,535 B (`PACKED_RUN_MAX`), of a 65,536 B
-/// raw value: noise in which bytes `300..300 + z` repeat bytes
-/// `100..100 + z` (one match of about `z` bytes near the start, before a
-/// stretch of noise makes the parser step over short matches: a block is
-/// `20 + literals + max(32, sequences)` bytes, so `z` = 56 stores 65,535;
-/// noise literals, so no RLE section),
-/// encoded by simdlz directly (the adapter's 12.5% gate would refuse it;
-/// the builder checks only F6), `z` searched; checked to decode back.
+/// The largest stored value, 65,535 B (`PACKED_RUN_MAX`), of a 65,536 B raw
+/// value: noise in which bytes `10..19` repeat bytes `0..9`. The encoder
+/// stores such a value raw, so its block is written by hand (the builder
+/// checks only F6): the op count, 10 literals, the rest after the match as
+/// literals, one offset, one token. It is 4 bytes shorter than the value, and
+/// the varint takes 3. Checked to decode back.
 pub fn stored_65535(dict: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut raw = noise(&mut SimRng::new(0xCD_FFFF), 65_536);
+    raw.copy_within(0..9, 10);
+    let mut out = leb(65_536);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&raw[..10]);
+    out.extend_from_slice(&raw[19..]);
+    out.extend_from_slice(&10u16.to_le_bytes());
+    // The token of a new offset after 10 literals, with a match of 5 bytes
+    // (164) to 11 (170).
+    out.push(168);
+    assert_eq!(out.len(), 65_535, "test bug: the stored length");
     let dbytes = dict.then(fixture_dict);
-    let enc = dbytes
-        .as_ref()
-        .map(|d| simdlz::EncoderDict::new(d).expect("dictionary"));
-    let mut c = simdlz::Compressor::new();
-    // Each change of the stored length: (seed, z, stored).
-    let mut steps: Vec<(u64, usize, usize)> = Vec::new();
-    for seed in 0..8u64 {
-        let base = noise(&mut SimRng::new(0xCD_FFFF ^ seed), 65_536);
-        for z in 8..=200usize {
-            let mut raw = base.clone();
-            raw.copy_within(100..100 + z, 300);
-            let mut out = leb(65_536);
-            c.compress_block_append(&raw, enc.as_ref(), &mut out)
-                .expect("simdlz encode");
-            if steps.len() < 48 && steps.last().is_none_or(|l| l.2 != out.len()) {
-                steps.push((seed, z, out.len()));
-            }
-            if out.len() == 65_535 {
-                let back = unpack(&out, dbytes.as_deref()).unwrap_or_else(|e| {
-                    panic!("test bug: the 65,535 B value does not decode: {e}")
-                });
-                assert!(back == raw, "test bug: the 65,535 B value decodes wrong");
-                return (raw, out);
-            }
-        }
-    }
-    panic!(
-        "test bug: no 65,536 B value stores in exactly 65,535 B (dictionary {dict}); \
-         (seed, z, stored) at each change: {steps:?}"
-    );
+    let back = unpack(&out, dbytes.as_deref())
+        .unwrap_or_else(|e| panic!("test bug: the 65,535 B value does not decode: {e}"));
+    assert!(back == raw, "test bug: the 65,535 B value decodes wrong");
+    (raw, out)
 }
 
 /// Keys the edge spec replaces (none deleted in the `L0` shape).

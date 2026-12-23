@@ -629,7 +629,7 @@ fn a_bad_packed_value_fails_only_the_reads_that_return_it() {
             let base = packed_store(&Spec::new(shape, layout, dict));
             for (i, plant, rule) in [
                 (mid_packed(&base, Ent::is_kind2), Plant::LenPlusOne, "F7"),
-                (mid_packed(&base, Ent::is_kind5), Plant::Trailing, "F9"),
+                (mid_packed(&base, Ent::is_kind5), Plant::NoOps, "F9"),
             ] {
                 let fx = packed_store(&Spec::new(shape, layout, dict).plant(i, plant));
                 let bad = fx.nth_packed(i).key.clone();

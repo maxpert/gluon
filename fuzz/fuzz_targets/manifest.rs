@@ -127,7 +127,7 @@ fn header(i: &mut Input<'_>) -> (Vec<u8>, u64) {
     let ctl = i.u8();
     let nonce = u64::from(ctl & 0x3F);
     let mut b = b"GLUONMAN".to_vec();
-    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&2u64.to_le_bytes());
     b.extend_from_slice(&NUMBER.to_le_bytes());
     b.extend_from_slice(&nonce.to_le_bytes());
     b.resize(0x38, 0);

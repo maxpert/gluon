@@ -7,9 +7,10 @@
 //! the bottom with no snapshot held). With `lean_pages` false it must leave
 //! every bottom entry with its original seq (none is 0), no key page with
 //! `NO_VEND`, and every table file byte-identical to what the same script
-//! wrote before `lean_pages` existed: [`MAIN_DIGESTS`] are the XXH3-64 (seed
-//! 0) of each table file, by table number, recorded then. With `lean_pages`
-//! true the digests must differ.
+//! wrote before `lean_pages` existed, but for the footer's version:
+//! [`MAIN_DIGESTS`] are the XXH3-64 (seed 0) of each table file, by table
+//! number, recorded then ([`digests`]). With `lean_pages` true they must
+//! differ.
 
 use super::*;
 
@@ -71,13 +72,22 @@ pub fn run_script(lean: bool) -> (Store, Vec<(u64, u64)>) {
     (s, digests)
 }
 
-/// `(number, XXH3-64 seed 0 of the file)` of every live table, by number.
+/// `(number, XXH3-64 seed 0 of the file)` of every live table, by number, the
+/// footer's version put back to 2, which it was when [`MAIN_DIGESTS`] were
+/// recorded.
 pub fn digests(s: &Store) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = s
         .tables()
         .iter()
         .map(|t| {
-            let b = file_bytes(&s.fs, &table_path(t.meta.number));
+            let mut b = file_bytes(&s.fs, &table_path(t.meta.number));
+            let f = b.len() - PAGE_SIZE;
+            b[f + 0x08] = 2;
+            let sum = xxhash_rust::xxh3::xxh3_64_with_seed(
+                &b[f..f + 0xFF8],
+                super::identity(&t.meta).seed(),
+            );
+            b[f + 0xFF8..].copy_from_slice(&sum.to_le_bytes());
             (t.meta.number, xxhash_rust::xxh3::xxh3_64_with_seed(&b, 0))
         })
         .collect();

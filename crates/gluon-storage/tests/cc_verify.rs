@@ -10,10 +10,11 @@
 //!   packed value decoded (`packed_values`), under `Runs` and ILV, with a
 //!   dictionary and without, at L0 and at L1;
 //! - F7: a value whose varint says one byte more than its block decodes to
-//!   (kind 2 and kind 5; slot 1, and slot 0 without a dictionary);
-//! - F9: one byte past the block (simdlz's `8 + comp_len` binding);
+//!   (kind 2 and kind 5; slot 1, and slot 0 without a dictionary), and one
+//!   whose block's first match points before the dictionary;
+//! - F9: bytes that are no block: cut to 2 bytes, or an op count of 0;
 //! - F6: a varint not greater than the stored length (key page resealed);
-//! - F1 (`codec_mask` exactness): bit 1 set on a table with no codec-1 key
+//! - F1 (`codec_mask` exactness): bit 4 set on a table with no codec-4 key
 //!   page; F16 (`packed_raw_bytes` exactness): the sum off by one;
 //! - F14: a byte of the dictionary region flipped, and a non-zero byte in
 //!   its zero tail: the problem names slot 1 and the page;
@@ -174,6 +175,22 @@ fn f7_kind5_value_that_decodes_short() {
     }
 }
 
+/// F7 for a match that points before the dictionary, on both kinds.
+#[test]
+fn f7_a_match_before_the_dictionary() {
+    for (dict, slot) in [(true, 1u16), (false, 0)] {
+        let spec = Spec::new(Shape::L0, ValueLayout::Runs, dict);
+        let base = packed_store(&spec);
+        for i in [base.first_kind2(), base.first_kind5()] {
+            let fx = packed_store(&spec.clone().plant(i, Plant::BadOffset));
+            let what = format!("{}: entry {i}", fx.what());
+            let r = verify(&fx);
+            let p = one(&r, &fx, Rule::F7, &what);
+            assert_eq!(p.rule.unwrap().slot, Some(slot), "{what}; {}", show(&r));
+        }
+    }
+}
+
 /// F7 on an ILV table's stream value (kind 5).
 #[test]
 fn f7_on_an_ilv_stream_value() {
@@ -184,21 +201,27 @@ fn f7_on_an_ilv_stream_value() {
     one(&verify(&fx), &fx, Rule::F7, &what);
 }
 
-/// F9: one byte past the block.
+/// F9: the stored bytes are no block: cut to two bytes, or with an op count
+/// of 0.
 #[test]
-fn f9_block_shorter_than_the_stored_bytes() {
+fn f9_the_stored_bytes_are_no_block() {
     let base = packed_store(&dict_spec());
     let i = base.first_kind2();
-    let fx = packed_store(&dict_spec().plant(i, Plant::Trailing));
-    let what = format!("{}: entry {i}", fx.what());
-    let r = verify(&fx);
-    let p = one(&r, &fx, Rule::F9, &what);
-    assert_eq!(
-        p.rule.unwrap().key_page,
-        Some(fx.key_page_of_kind2(i)),
-        "{what}: key page; {}",
-        show(&r)
-    );
+    for plant in [Plant::CutTo2, Plant::NoOps] {
+        let fx = packed_store(&dict_spec().plant(i, plant));
+        let what = format!("{}: entry {i}, {plant:?}", fx.what());
+        let r = verify(&fx);
+        let p = one(&r, &fx, Rule::F9, &what);
+        // Two bytes and a varint are too few to find their key page by.
+        if plant == Plant::NoOps {
+            assert_eq!(
+                p.rule.unwrap().key_page,
+                Some(fx.key_page_of_kind2(i)),
+                "{what}: key page; {}",
+                show(&r)
+            );
+        }
+    }
 }
 
 /// F6: `raw_len` not greater than the stored length, checked before any
@@ -222,11 +245,11 @@ fn f6_raw_len_not_above_the_stored_length() {
 
 // ───────────────────────────── footer exactness ─────────────────────────────
 
-/// F1 (`codec_mask` exactness): bit 1 set, `packed_raw_bytes` 1 (F16's bound at open), on a table
+/// F1 (`codec_mask` exactness): bit 4 set, `packed_raw_bytes` 1 (F16's bound at open), on a table
 /// whose key pages are all codec 0. Reported on the footer page; any other problem is F16's (the
 /// sum is 0).
 #[test]
-fn f1_codec_mask_set_with_no_codec_1_key_page() {
+fn f1_codec_mask_set_with_no_codec_4_key_page() {
     let fs = gluon_storage::fs::SimFs::new();
     {
         let db = gluon_storage::Db::open(
@@ -248,7 +271,7 @@ fn f1_codec_mask_set_with_no_codec_1_key_page() {
     let n = bytes.len();
     {
         let f = &mut bytes[n - 4096..];
-        f[F_CODEC_MASK] = 0b10;
+        f[F_CODEC_MASK] = 1 << 4;
         put64(f, F_PACKED_RAW, 1);
         verify_util::reseal(f, t.identity().seed());
     }
@@ -711,8 +734,8 @@ mod canaries {
     fn skips_codec_mask_exact() {
         verify_canary(
             vc::Canary::CcSkipsCodecMaskExact,
-            "f1_codec_mask_set_with_no_codec_1_key_page",
-            super::f1_codec_mask_set_with_no_codec_1_key_page,
+            "f1_codec_mask_set_with_no_codec_4_key_page",
+            super::f1_codec_mask_set_with_no_codec_4_key_page,
         );
     }
 

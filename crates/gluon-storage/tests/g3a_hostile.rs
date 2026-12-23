@@ -126,8 +126,8 @@ fn hostile_footers() {
     let (_, base) = base_mixed();
     let cases: Vec<(&str, Edit, Raw)> = vec![
         ("magic", no_edit, |b, _| b[0] ^= 1),
-        ("version 1", no_edit, |b, _| put32(b, 0x08, 1)),
-        ("version 3", no_edit, |b, _| put32(b, 0x08, 3)),
+        ("version 2", no_edit, |b, _| put32(b, 0x08, 2)),
+        ("version 4", no_edit, |b, _| put32(b, 0x08, 4)),
         ("flags", no_edit, |b, _| put32(b, 0x0C, 1)),
         ("object_id", |f, _| f.object_id ^= 1, no_raw),
         ("nonce", |f, _| f.nonce ^= 1, no_raw),

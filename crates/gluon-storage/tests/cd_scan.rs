@@ -526,7 +526,7 @@ fn a_bad_packed_value_fails_the_scan_that_reaches_it() {
         let base = packed_store(&Spec::new(Shape::L1, layout, true));
         for (i, p) in [
             (base.first_kind2(), Plant::LenPlusOne),
-            (base.first_kind5(), Plant::Trailing),
+            (base.first_kind5(), Plant::NoOps),
         ] {
             let fx = packed_store(&Spec::new(Shape::L1, layout, true).plant(i, p));
             let bad = fx.nth_packed(i).key.clone();

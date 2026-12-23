@@ -553,7 +553,7 @@ fn the_cache_holds_stored_pages_only() {
 
 /// Corrupt input is an error, never a panic: a get (and a `multi_get`
 /// holding the key) of a packed value that fails F7 (`LenPlusOne`), F9
-/// (`Trailing`) or F6 (`plant_f6`), or whose value page is damaged, is
+/// (`NoOps`) or F6 (`plant_f6`), or whose value page is damaged, is
 /// `Err(Corruption)`; every other key still reads the model.
 #[test]
 fn bad_packed_values_are_corruption_never_a_panic() {
@@ -568,7 +568,7 @@ fn bad_packed_values_are_corruption_never_a_panic() {
         for (i, p) in [
             (k2, Plant::LenPlusOne),
             (k5, Plant::LenPlusOne),
-            (k5, Plant::Trailing),
+            (k5, Plant::NoOps),
         ] {
             let fx = packed_store(&base.clone().plant(i, p));
             let k = fx.nth_packed(i).key.clone();

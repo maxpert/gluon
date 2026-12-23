@@ -2,7 +2,7 @@
 //! minimum budget.
 //!
 //! - **`CompressionOptions::off()`:** both codecs `None`, the other fields the documented values
-//!   (`min_value_bytes` 512, `threads` 2, `decoder_contexts` `DEFAULT_DECODER_CONTEXTS`).
+//!   (`min_value_bytes` 128, `threads` 2, `decoder_contexts` `DEFAULT_DECODER_CONTEXTS`).
 //!   `options_defaults.rs` has the defaults.
 //! - **Validation at open:** `min_value_bytes` outside `64..=65,536` and
 //!   `threads` outside `1..=16` are `InvalidArgument` naming the field and
@@ -10,7 +10,7 @@
 //! - **The reserve:** "compression on" is `codec ≠ None` or `bottommost_codec = Some(Simdlz)`. Off,
 //!   the terms are exactly those without compression; on, the flush and the compaction terms each
 //!   grow by at least the parts whose size is measured or fixed: the prefix buffer (4 MiB + 256
-//!   KiB), the `EncoderDict` (131,135 B), the trainer's peak (591 KB, counted as 591,000 B), and
+//!   KiB), the `EncoderDict` (114,703 B), the trainer's peak with its list of samples (1,065,000 B), and
 //!   per encode thread a `ValueEncoder`'s `memory_bytes()` (its `Compressor` and verify context).
 //!   The compaction term grows by at least the flush term's growth (it adds the input decoders).
 //!   The terms grow with `threads` and depend on the options alone, never on `memory_budget`.
@@ -47,9 +47,10 @@ use ce_util::*;
 /// The prefix buffer, one output at a time.
 const PREFIX: u64 = (4 << 20) + (256 << 10);
 /// The `EncoderDict` (measured).
-const ENC_DICT: u64 = 131_135;
-/// The trainer's peak (591 KB measured), rounded down.
-const TRAINER: u64 = 591_000;
+const ENC_DICT: u64 = 114_703;
+/// The trainer's peak besides its samples (671,799 B measured) and the
+/// longest list of samples (24,576 of 16 B), rounded down.
+const TRAINER: u64 = 1_065_000;
 const MIB: u64 = 1 << 20;
 
 fn enc_ctx() -> u64 {
@@ -61,7 +62,7 @@ fn off_has_no_codec_and_the_documented_numbers() {
     let c = CompressionOptions::off();
     assert_eq!(c.codec, Codec::None, "codec");
     assert_eq!(c.bottommost_codec, None, "bottommost_codec (None = codec)");
-    assert_eq!(c.min_value_bytes, 512, "min_value_bytes");
+    assert_eq!(c.min_value_bytes, 128, "min_value_bytes");
     assert_eq!(c.threads, 2, "threads");
     assert_eq!(
         c.decoder_contexts, DEFAULT_DECODER_CONTEXTS,

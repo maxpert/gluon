@@ -189,7 +189,7 @@ pub fn payload(tags: &[Tag]) -> Vec<u8> {
 /// A valid header for manifest `number` with `nonce`.
 pub fn header(number: u64, nonce: u64) -> Vec<u8> {
     let mut h = b"GLUONMAN".to_vec();
-    put_u32(&mut h, 1);
+    put_u32(&mut h, 2);
     put_u32(&mut h, 0);
     put_u64(&mut h, number);
     put_u64(&mut h, nonce);

@@ -1,4 +1,4 @@
-//! Repair on tables with packed (codec 1) values. The fixture is `tests/cc_util`'s packed store
+//! Repair on tables with packed (codec 4) values. The fixture is `tests/cc_util`'s packed store
 //! (read its module docs).
 //!
 //! - **Clean:** a packed store repairs whole (through the manifest and

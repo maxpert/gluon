@@ -2,7 +2,7 @@
 //!
 //! | Clause | Tests |
 //! |---|---|
-//! | `Codec` 0 / 1, 2 and 3 reserved | `codec_ids` |
+//! | `Codec` 0 / 4; 1 retired, 2 and 3 reserved | `codec_ids` |
 //! | `GLUON_SIMD` → `Isa` | `isa_mapping` |
 //! | Round trip through `pack` and `unpack_*` at 513..65,536 B, with and without a dictionary (slot 0 is `Dict::new(&[])`) | `roundtrip_513_to_65536_with_and_without_dictionary`, `roundtrip_ff_and_zero_values`, `pack_matches_model_differential` |
 //! | `pack`'s bytes: varint(`raw_len`) then one simdlz block | `pack_matches_model_differential`, `golden_pack_bytes` |
@@ -10,10 +10,10 @@
 //! | `out` is appended to, never cleared, and truncated back on Raw | `pack_appends_and_truncates_back_on_raw` |
 //! | An incompressible value returns Raw | `incompressible_value_is_raw` |
 //! | Stored lengths on both sides of the 12.5% cutoff | `gate_cutoff_both_sides` |
-//! | Hostile varints (non-canonical, 0, 1, > 65,536, ≥ stored) and a block whose length disagrees with its stored bytes (rules F6, F7, F9 of `verify`) | `parse_raw_len_rules`, `hostile_stored_values` |
+//! | Hostile varints (non-canonical, 0, 1, > 65,536, ≥ stored) and bytes that are no block of `raw_len` (rules F6, F7, F9 of `verify`) | `parse_raw_len_rules`, `hostile_stored_values` |
 //! | Corrupt input is an error, never a panic | `corrupt_stored_bytes_never_panic`, `wrong_dictionary_never_panics`, `oversize_and_tiny_values_are_raw` |
 //! | Identical bytes across levels and contexts | `identical_bytes_across_levels_and_contexts` |
-//! | `train()` wraps `train_encoder_dictionary` on the candidates; small tables get none | `train_wraps_trainer_on_candidates`, `train_small_table_threshold` |
+//! | `train()` wraps `train_encoder_dictionary` on the candidates, 24,576 at most; small tables get none | `train_wraps_trainer_on_candidates`, `train_takes_at_most_24576_samples`, `train_small_table_threshold` |
 //! | `dict_id` = XXH3-64(`SEED_FILE`) of the bytes | `dictionary_types` |
 //! | Keep rule: keeps on compressible, drops on random; "more than twice its length" | `keep_rule_compressible_and_random`, `keep_rule_threshold_exact` |
 //! | A canary that skips F6 must fail | `canary::skip_f6_fails_the_hostile_suite` (cfg `gluon_canary`) |
@@ -47,7 +47,7 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 /// `coding::SEED_FILE`.
 const SEED_FILE: u64 = u64::from_le_bytes(*b"GLNFILE-");
 
-/// The default `compression.min_value_bytes`.
+/// The `min_value_bytes` most tests pack with (not the default).
 const MIN: usize = 512;
 
 // ---------------------------------------------------------------- support
@@ -218,14 +218,14 @@ fn value_with_stored_len(n: usize, want: usize) -> Vec<u8> {
 #[test]
 fn codec_ids() {
     assert_eq!(Codec::None as u8, 0);
-    assert_eq!(Codec::Simdlz as u8, 1);
+    assert_eq!(Codec::Simdlz as u8, 4);
     assert_eq!(Codec::from_byte(0).unwrap(), Codec::None);
-    assert_eq!(Codec::from_byte(1).unwrap(), Codec::Simdlz);
-    for b in 2..=255u8 {
+    assert_eq!(Codec::from_byte(4).unwrap(), Codec::Simdlz);
+    for b in (1..=255u8).filter(|b| *b != 4) {
         let r = Codec::from_byte(b);
         assert!(
             is_corruption(&r),
-            "codec byte {b} gave {r:?} (2 and 3 are reserved)"
+            "codec byte {b} gave {r:?} (1 is retired, 2 and 3 are reserved)"
         );
     }
 }
@@ -530,8 +530,8 @@ fn oversize_and_tiny_values_are_raw() {
 
 #[test]
 fn gate_cutoff_both_sides() {
-    // Keep iff stored <= raw - raw / 8 (stored counts the varint, the 8 B
-    // header and the payload).
+    // Keep iff stored <= raw - raw / 8 (stored counts the varint and the
+    // whole block).
     let fixtures: Vec<(usize, usize, Vec<u8>, Vec<u8>)> = [600usize, 1024, 4096, 20_000]
         .into_iter()
         .map(|n| {
@@ -653,8 +653,24 @@ fn parse_raw_len_rules() {
     }
 }
 
-/// Hostile stored values, each built around a block simdlz decodes, so only the adapter's own
-/// checks reject them. Shared with the SkipF6 canary.
+/// A block of `raw_len` in 11..=4,096 incompressible bytes, written by hand (the encoder stores
+/// such a value raw): 10 literals, one match of `m` (5 to 11) bytes at offset 10, the rest as
+/// literals. It is `raw_len + 5 - m` bytes long. Returns the value and the block.
+fn hand_block(raw_len: usize, m: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut v = random(&mut SimRng::new(0x7A2), raw_len);
+    v.copy_within(0..m, 10);
+    // The op count; bit 15 clear: offsets of two bytes.
+    let mut b = 1u16.to_le_bytes().to_vec();
+    b.extend_from_slice(&v[..10]);
+    b.extend_from_slice(&v[10 + m..]);
+    b.extend_from_slice(&10u16.to_le_bytes());
+    // The token: a new offset, 10 literals, a match of 5 + (token - 164).
+    b.push(164 + (m - 5) as u8);
+    (v, b)
+}
+
+/// Hostile stored values, built around blocks simdlz decodes (F6) or damaged so that simdlz always
+/// refuses them (F7, F9). Shared with the SkipF6 canary.
 fn hostile_suite() {
     let db = dict_bytes(5);
     let model_enc = EncoderDict::new(&db).unwrap();
@@ -669,13 +685,12 @@ fn hostile_suite() {
     let one = direct_block(&[0x5A], None);
     let big = vec![0xFFu8; 65_536];
     let big_blk = direct_block(&big, None);
-    // stored >= raw_len: a simdlz raw block (type 0) of a random value, and
-    // a compressed block whose entry is exactly raw_len bytes long.
+    // stored >= raw_len: a simdlz raw block (the value itself) of a random
+    // value, and a coded block whose entry is exactly raw_len bytes long.
     let noise = random(&mut SimRng::new(0x7A1), 1000);
     let raw_blk = direct_block(&noise, None);
-    assert_eq!(raw_blk.len(), 1008, "simdlz stores random input raw (+8 B)");
-    let eq = value_with_stored_len(1000, 1000);
-    let eq_blk = direct_block(&eq, None);
+    assert_eq!(raw_blk, noise, "simdlz stores random input as it is");
+    let (eq, eq_blk) = hand_block(1000, 7);
     // simdlz itself decodes every block below: only the adapter's checks
     // (F6) reject the entries built on them.
     let sd = |b: &[u8], n: usize| simdlz::block::decompress(b, n).ok();
@@ -684,21 +699,10 @@ fn hostile_suite() {
     assert_eq!(sd(&big_blk, 65_536).as_deref(), Some(&big[..]));
     assert_eq!(sd(&raw_blk, 1000).as_deref(), Some(&noise[..]));
     assert_eq!(sd(&eq_blk, 1000).as_deref(), Some(&eq[..]));
-    // F7 and F9 are simdlz's own checks: it rejects another raw_len and a block whose length
-    // disagrees with the bytes it is given.
+    // F7 and F9 are simdlz's own checks: it rejects another raw_len.
     assert!(sd(&blk, 999).is_none() && sd(&blk, 1001).is_none());
-    assert!(sd(&[&blk[..], &[0]].concat(), 1000).is_none());
-    assert!(sd(&blk[..blk.len() - 1], 1000).is_none());
     let mut dsd = simdlz::DictDecompressor::new(&simdlz::Dict::new(&db).unwrap());
     assert!(dsd.decompress_block_ref(&blk_d, 1000).ok() == Some(&value[..]));
-    assert!(
-        dsd.decompress_block_ref(&[&blk_d[..], &[0]].concat(), 1000)
-            .is_err()
-    );
-    assert!(
-        dsd.decompress_block_ref(&blk_d[..blk_d.len() - 1], 1000)
-            .is_err()
-    );
 
     let dict = TableDict::new(&db).unwrap();
     for l in levels() {
@@ -741,7 +745,7 @@ fn hostile_suite() {
         // stored >= raw_len.
         let mut s = leb(1000);
         s.extend_from_slice(&raw_blk);
-        check_rejects(&mut d0, &s, &at("raw block, stored = raw_len + 10"));
+        check_rejects(&mut d0, &s, &at("raw block, stored = raw_len + 2"));
         let mut s = leb(1000);
         s.extend_from_slice(&eq_blk);
         assert_eq!(s.len(), 1000);
@@ -761,17 +765,16 @@ fn hostile_suite() {
             check_rejects(&mut dd, &s, &at(&format!("raw_len {wrong}, dict")));
         }
 
-        // F9: the block's length disagrees with the entry's stored bytes.
+        // F9: no block at all: cut to the varint and at most two bytes, or
+        // an op count of 0 (bit 15 of the header is a flag at this length).
         for (g, d, tag) in [(&good, &mut d0, "slot 0"), (&good_d, &mut dd, "dict")] {
-            let mut s = g.clone();
-            s.push(0);
-            check_rejects(d, &s, &at(&format!("one trailing byte, {tag}")));
-            let mut s = g.clone();
-            s.extend_from_slice(&[0u8; 64]);
-            check_rejects(d, &s, &at(&format!("64 trailing bytes, {tag}")));
-            for cut in 0..g.len() {
+            for cut in 0..=4 {
                 check_rejects(d, &g[..cut], &at(&format!("truncated to {cut}, {tag}")));
             }
+            let mut s = g.clone();
+            s[2] = 0;
+            s[3] &= 0x80;
+            check_rejects(d, &s, &at(&format!("op count 0, {tag}")));
         }
     }
 }
@@ -990,7 +993,7 @@ fn pack_matches_model_differential() {
 /// Golden: XXH3-64 of the stored bytes of `golden_input()` with and then without the dictionary,
 /// pinned to the vendored simdlz revision (an encoder golden: regenerated only when simdlz is
 /// updated).
-const GOLDEN_PACK_XXH3: u64 = 0xeb44_8685_ad53_a1f5;
+const GOLDEN_PACK_XXH3: u64 = 0x3834_2ee7_562e_c6d5;
 
 fn golden_input() -> (Vec<u8>, Vec<u8>) {
     let d = dict_bytes(0x601D);
@@ -1080,6 +1083,29 @@ fn train_wraps_trainer_on_candidates() {
         );
         check_unpack(&mut d, &s, &v, &format!("trained dict, value {i}"));
     }
+}
+
+/// The trainer sees at most 24,576 samples: the first candidates, in order.
+#[test]
+fn train_takes_at_most_24576_samples() {
+    const MAX: usize = 24_576;
+    let mut rng = SimRng::new(0x7A57);
+    // Every tenth value is no candidate, and does not count.
+    let vals: Vec<Vec<u8>> = (0..30_000)
+        .map(|i| text(&mut rng, if i % 10 == 9 { 128 } else { 129 }))
+        .collect();
+    let refs: Vec<&[u8]> = vals.iter().map(Vec::as_slice).collect();
+    let cands: Vec<&[u8]> = refs.iter().copied().filter(|v| v.len() > 128).collect();
+    assert!(cands.len() > MAX, "fixture: {} candidates", cands.len());
+    let of = |s: &[&[u8]]| simdlz::train_encoder_dictionary(s, 65_535).unwrap();
+    let want = of(&cands[..MAX]);
+    assert_ne!(want.as_bytes(), of(&cands).as_bytes(), "fixture: the cap");
+    let got = train(&refs, 128).unwrap().expect("3 MiB of candidates");
+    assert!(
+        got.as_bytes() == want.as_bytes(),
+        "train() must train on the first {MAX} of {} candidates",
+        cands.len()
+    );
 }
 
 #[test]
@@ -1289,10 +1315,11 @@ fn keep_rule_strict_with_a_fractional_scaled_saving() {
     assert!(!z.keep(0, u64::MAX), "held_out_raw 0, dict_len 0: drop");
 }
 
-/// The simdlz context sizes `simdlz_smoke` pins (simdlz 4719f1a).
-const COMPRESSOR_BYTES: usize = 125_802;
-const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 131_552;
-const DICT_DECOMPRESSOR_64K_BYTES: usize = 197_087;
+/// The simdlz context sizes `simdlz_smoke` pins.
+const COMPRESSOR_BYTES: usize = 173_704;
+const COMPRESSOR_DICT_64K_BYTES: usize = 341_639;
+const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 65_856;
+const DICT_DECOMPRESSOR_64K_BYTES: usize = 131_391;
 
 /// Each context reserves its buffers at construction, so `memory_bytes` is its full size right
 /// after `new`, before any value: the encoder's `Compressor` plus its verify `DictDecompressor`
@@ -1320,8 +1347,8 @@ fn contexts_reserve_at_creation() {
             "{l}: ValueDecoder::memory_bytes, a 65,535 B dictionary"
         );
     }
-    // Packing does not grow the encoder; its verify context grows once,
-    // on its first bind to a 65,535 B dictionary (131,552 to 197,087 B).
+    // Packing does not grow the encoder; both of its contexts grow once, on
+    // the first value with a 65,535 B dictionary.
     let mut e = ValueEncoder::new().unwrap();
     let before = e.memory_bytes();
     let mut out = Vec::new();
@@ -1333,15 +1360,15 @@ fn contexts_reserve_at_creation() {
     e.pack(&v, Some(&enc), MIN, &mut out);
     assert_eq!(
         e.memory_bytes(),
-        COMPRESSOR_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
-        "after the verify context binds a 65,535 B dictionary"
+        COMPRESSOR_DICT_64K_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
+        "after a value with a 65,535 B dictionary"
     );
     out.clear();
     e.pack(&v, Some(&enc), MIN, &mut out);
     e.pack(&v, None, MIN, &mut out);
     assert_eq!(
         e.memory_bytes(),
-        COMPRESSOR_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
+        COMPRESSOR_DICT_64K_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
         "no further growth"
     );
 }

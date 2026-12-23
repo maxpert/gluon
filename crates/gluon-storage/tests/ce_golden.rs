@@ -1,4 +1,4 @@
-//! One compaction output, its encoder bytes pinned to simdlz `REVISION` (`4719f1a`).
+//! One compaction output, its encoder bytes pinned to simdlz `REVISION` (`5408990`).
 //!
 //! A dictionary is trained on the candidates in the first 4 MiB of an output, its prefix. The input
 //! is built so that the samples are the same whatever exactly counts towards those 4 MiB:
@@ -30,9 +30,11 @@
 //! - `the_compaction_output_is_the_golden_reference`: the engine's compaction output (raw L0 input,
 //!   compression on) equals the reference under the output's identity.
 //!
-//! Run: `cargo test -p gluon-storage --release --test ce_golden`.
+//! Run: `cargo test -p gluon-storage --release --test ce_golden`. `GLUON_BLESS=1` with the test name
+//! `the_reference_is_pinned` records the digest again.
 
 mod audit_util;
+mod bless_util;
 mod cc_util;
 mod cd_util;
 mod ce_util;
@@ -47,7 +49,7 @@ use gluon_storage::table2::{MemSink, Table2Builder, Table2Options};
 use ce_util::*;
 
 /// simdlz's revision the digest was recorded at.
-const REVISION: &str = "4719f1adc6d888307eb8e0dac88173fd7b0164ee";
+const REVISION: &str = "5408990231e0814234fcf19f7989d15c294afbe6";
 /// XXH3-64 of the reference table under [`FIXED`].
 const GOLDEN: u64 = 0x863c_e70a_4011_4ac8;
 /// The identity the golden digest is taken under.
@@ -272,7 +274,7 @@ fn the_reference_is_pinned() {
     let r = reference(&ents, FIXED, Some(&dict));
     let h = xxhash_rust::xxh3::xxh3_64(&r);
     eprintln!("golden: reference {} B, XXH3-64 {h:#018x}", r.len());
-    assert_eq!(h, GOLDEN, "the golden reference's XXH3-64 ({h:#018x})");
+    bless_util::digest("ce_golden.rs", "GOLDEN", GOLDEN, h);
 }
 
 #[test]

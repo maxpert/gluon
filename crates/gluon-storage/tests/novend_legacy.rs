@@ -4,7 +4,11 @@
 //!
 //! `tests/golden/gtb2-v0/` holds copies of the `tests/golden/gtb2/*.gtb`
 //! files written before `NO_VEND` existed (the legacy encoding). They are
-//! never regenerated, whatever happens to `gtb2/`. Each file:
+//! never regenerated, whatever happens to `gtb2/`. Only their footers follow
+//! the table version: `GLUON_BLESS=1 cargo test -p gluon-storage --release
+//! --test novend_legacy the_footers_name_the_current_version` puts version 3
+//! and the footer's new checksum in each file, and nothing else
+//! ([`FROZEN_XXH3`] holds before and after). Each file:
 //!
 //! - opens under its recorded identity, at every SIMD level;
 //! - passes the table checks a reader runs (`Table2::open`: footer,
@@ -24,6 +28,7 @@
 //!
 //! Run: `cargo test -p gluon-storage --release --test novend_legacy`.
 
+mod bless_util;
 mod g1_util;
 mod g2_util;
 mod g3a_util;
@@ -128,6 +133,79 @@ fn every_frozen_file_has_a_case() {
     let mut names: Vec<String> = cases().iter().map(|c| c.0.to_string()).collect();
     names.sort();
     assert_eq!(files, names, "gtb2-v0/ files and the cases");
+}
+
+/// The footer version of `tests/golden/gtb2-v0/`.
+const VERSION: u32 = 3;
+/// Where a footer holds its version and its checksum.
+const VERSION_AT: std::ops::Range<usize> = 0x08..0x0C;
+const CHECKSUM_AT: std::ops::Range<usize> = 0xFF8..0x1000;
+
+/// XXH3-64 (seed 0) over every file by name (name, length, bytes), with the
+/// footer's version and checksum as zeros. **Never change it.**
+const FROZEN_XXH3: u64 = 0x1569_6d48_39a8_20c2;
+
+/// `file` with the footer's version and checksum as zeros.
+fn masked(file: &[u8]) -> Vec<u8> {
+    let mut b = file.to_vec();
+    let at = b.len() - PAGE_SIZE;
+    b[at..][VERSION_AT].fill(0);
+    b[at..][CHECKSUM_AT].fill(0);
+    b
+}
+
+fn frozen_hash(files: &[(&str, Vec<u8>)]) -> u64 {
+    let mut all = Vec::new();
+    for (name, b) in files {
+        all.extend_from_slice(name.as_bytes());
+        all.push(0);
+        all.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        all.extend_from_slice(&masked(b));
+    }
+    xxhash_rust::xxh3::xxh3_64_with_seed(&all, 0)
+}
+
+/// Every file has a footer of version 3 under a right checksum, and every
+/// other byte is as it was first written. `GLUON_BLESS=1` rewrites the
+/// version and the checksum first; a second time changes nothing.
+#[test]
+fn the_footers_name_the_current_version() {
+    let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut seeds = Vec::new();
+    let mut all = cases();
+    all.sort_by_key(|c| c.0);
+    for (name, id, ..) in all {
+        files.push((name, std::fs::read(v0_path(name)).expect(name)));
+        seeds.push(seed_of(&id));
+    }
+    let h = frozen_hash(&files);
+    assert_eq!(
+        h, FROZEN_XXH3,
+        "a byte of gtb2-v0/ besides a footer's version and checksum changed: restore the files \
+         ({h:#018x})"
+    );
+    for ((name, b), seed) in files.iter_mut().zip(seeds) {
+        let at = b.len() - PAGE_SIZE;
+        let sum = |b: &[u8]| {
+            xxhash_rust::xxh3::xxh3_64_with_seed(&b[at..][..CHECKSUM_AT.start], seed).to_le_bytes()
+        };
+        assert_eq!(b[at..][CHECKSUM_AT], sum(b), "{name}: the footer checksum");
+        let v = u32::from_le_bytes(b[at..][VERSION_AT].try_into().unwrap());
+        if bless_util::blessing() && v == VERSION - 1 {
+            let before = b.clone();
+            b[at..][VERSION_AT].copy_from_slice(&VERSION.to_le_bytes());
+            let s = sum(b);
+            b[at..][CHECKSUM_AT].copy_from_slice(&s);
+            assert!(masked(b) == masked(&before), "{name}: another byte changed");
+            std::fs::write(v0_path(name), &*b).expect(name);
+            println!("{name}: version {v} to {VERSION}");
+        } else {
+            assert_eq!(
+                v, VERSION,
+                "{name}: the footer version; GLUON_BLESS=1 sets it"
+            );
+        }
+    }
 }
 
 /// Checks one legacy file; see the module docs.

@@ -1,5 +1,7 @@
 //! A store a newer build wrote is refused with [`Error::UnsupportedVersion`]
-//! and left byte for byte as it was; it is never read as torn or damaged.
+//! and left byte for byte as it was; it is never read as torn or damaged. So
+//! is one with the manifest version, the footer version or the codec byte of
+//! an older format (a whole such store: `old_format_refused.rs`).
 //!
 //! One builder ([`base`]), one list of mutations ([`cases`]), each resealed,
 //! and one checker ([`refused_untouched`]): read-write opens, a read-only
@@ -313,7 +315,8 @@ fn cases(fs: &SimFs) -> Vec<Case> {
     let path = current_manifest(fs);
     let clean = fs.read_all(&path).expect("the manifest");
     for (what, at, v, found) in [
-        ("version 2", 0x08, 2, Found::Version(2, 1)),
+        ("version 1", 0x08, 1, Found::Version(1, 2)),
+        ("version 3", 0x08, 3, Found::Version(3, 2)),
         ("feature bit 0", 0x0C, 1, Found::Bit(1)),
         ("feature bit 31", 0x0F, 0x80, Found::Bit(1 << 31)),
     ] {
@@ -393,7 +396,8 @@ fn cases(fs: &SimFs) -> Vec<Case> {
     // The footer and an index page: (offset in the page, value, found).
     let t = table(fs);
     let footer = [
-        ("version 3", 0x08, 3, Found::Version(3, 2)),
+        ("version 2", 0x08, 2, Found::Version(2, 3)),
+        ("version 4", 0x08, 4, Found::Version(4, 3)),
         (
             "flag bit 2",
             0x0C,
@@ -401,6 +405,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
             Found::Bit(4),
         ),
         ("codec 2", 0xFF5, 2, Found::Is(2)),
+        ("codec_mask bit 1", 0xF1, 2, Found::Bit(2)),
         ("codec_mask bit 2", 0xF1, 4, Found::Bit(4)),
     ];
     for (what, at, v, found) in footer {
@@ -414,12 +419,13 @@ fn cases(fs: &SimFs) -> Vec<Case> {
 }
 
 /// The edits of a key or index page whose flags' high byte is `hi`.
-fn page_edits(hi: u8) -> [(&'static str, usize, u8, Found); 4] {
+fn page_edits(hi: u8) -> [(&'static str, usize, u8, Found); 5] {
     [
         ("layout 3", 0x00, 3, Found::Is(3)),
         ("flag bit 9", 0x03, hi | 2, Found::Bit(1 << 9)),
         ("flag bit 15", 0x03, hi | 0x80, Found::Bit(1 << 15)),
-        ("codec 2", 0xFF5, 2, Found::Is(2)),
+        ("codec 1", 0xFF5, 1, Found::Is(1)),
+        ("codec 5", 0xFF5, 5, Found::Is(5)),
     ]
 }
 
@@ -692,16 +698,16 @@ fn a_newer_file_without_current_is_refused_and_untouched() {
     let fs = empty_store_without_current();
     let path = manifest_path(dir(), newest_manifest(&fs));
     let mut sealed = fs.read_all(&path).expect("the manifest");
-    sealed[0x08] = 2;
+    sealed[0x08] = 3;
     let sum = xxh3(&sealed[..0x38], SEED_FILE);
     put64(&mut sealed, 0x38, sum);
     install(&fs, &path, &sealed);
     let c = Case {
-        what: "a version 2 manifest without CURRENT".to_owned(),
+        what: "a version 3 manifest without CURRENT".to_owned(),
         path,
         sealed,
         stale: Vec::new(),
-        found: Found::Version(2, 1),
+        found: Found::Version(3, 2),
         twin: Twin::Corrupt,
     };
     bad.extend(refused_untouched(&fs, &c, "open", |fs| open(fs, opts())));

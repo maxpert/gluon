@@ -279,9 +279,9 @@ fn tagged() -> Vec<Tagged> {
     };
     vec![
         Tagged {
-            what: "the footer page's trailer codec byte 1",
+            what: "the footer page's trailer codec byte 4",
             want: want(Rule::F1).page(footer),
-            plant: |pages, seed| edit_footer(pages, seed, |b| b[T_CODEC] = 1),
+            plant: |pages, seed| edit_footer(pages, seed, |b| b[T_CODEC] = 4),
         },
         Tagged {
             what: "a window field of the footer non-zero",

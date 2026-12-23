@@ -8,7 +8,7 @@
 //!     decoder_contexts,
 //!     codec: Codec,                           default Codec::Simdlz
 //!     bottommost_codec: Option<Codec>,        default None (= codec)
-//!     min_value_bytes: u32,                   default 512; 64..=65_536
+//!     min_value_bytes: u32,                   default 128; 64..=65_536
 //!     threads: u8,                            default 4; 1..=16
 //! }
 //! gluon_storage::compress::WriteMode { Off, Dictionaries, NoDictionary }
@@ -55,8 +55,8 @@ use crate::verify_util::{self, TableInfo};
 
 /// The cutoff `C` (`inline_value_max`) of the `ce_*` stores: 1,024, the engine's default.
 pub const C: u32 = 1_024;
-/// `compression.min_value_bytes` (the default).
-pub const MIN: usize = 512;
+/// `compression.min_value_bytes` of these stores (`cc_util::opts` sets it).
+pub const MIN: usize = cc_util::MIN_VALUE;
 /// The largest raw length a packed value may have (F6).
 pub const MAX_RAW: usize = 65_536;
 
@@ -293,9 +293,9 @@ pub fn digests(fs: &SimFs) -> BTreeMap<String, u64> {
         .collect()
 }
 
-/// `codec_mask` 0b10: some key page holds a packed value.
+/// `codec_mask` bit 4 alone: some key page holds a packed value.
 pub fn is_packed(t: &TableInfo) -> bool {
-    t.footer.codec.codec_mask == 0b10
+    t.footer.codec.codec_mask == 1 << 4
 }
 
 /// A one-line description of each table: level, name, pages, codec mask,

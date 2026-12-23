@@ -5,8 +5,10 @@
 //!   compaction write, against checked-in digests: only small values, only
 //!   large ones, both, values at the edges (65,535 to 131,073 bytes), and
 //!   large values among the entries a dictionary is trained on. On a
-//!   `SimFs`, whose nonces are a fixed sequence. `GLUON_MEM2_PRINT=1`
-//!   prints the digests instead of checking them.
+//!   `SimFs`, whose nonces are a fixed sequence. Those of the tables without
+//!   a compressed value are from before large values were left on disk, and
+//!   are never recorded again; `GLUON_BLESS=1` records the others, whose
+//!   bytes also depend on the codec.
 //! - `versions_of_large_values`: overwritten and deleted large values, two
 //!   versions of one key held by snapshots, in one memtable and across
 //!   tables, through a flush, a compaction and a full compaction.
@@ -15,6 +17,7 @@
 
 mod audit_util;
 mod bg_util;
+mod bless_util;
 mod mem2_util;
 mod verify_util;
 
@@ -38,6 +41,7 @@ fn opts(layout: ValueLayout, codec: Codec) -> Options {
     o.lean_pages = true;
     o.compression = CompressionOptions::off();
     o.compression.codec = codec;
+    o.compression.min_value_bytes = 512;
     o.memtable_bytes = 32 << 20;
     o.table_bytes = 1 << 20;
     o.l0_compaction_trigger = 64;
@@ -120,6 +124,8 @@ struct Case {
     values: Values,
     /// The recorded digests: the two L0 tables, then L1.
     want: [u64; 2],
+    /// The constant that holds `want`, if the tables hold compressed values.
+    packed: Option<&'static str>,
 }
 
 const fn case(
@@ -129,6 +135,7 @@ const fn case(
     keys: u64,
     values: Values,
     want: [u64; 2],
+    packed: Option<&'static str>,
 ) -> Case {
     Case {
         name,
@@ -137,8 +144,13 @@ const fn case(
         keys,
         values,
         want,
+        packed,
     }
 }
+
+const SMALL: [u64; 2] = [0x2174_5cc2_bf52_bbf8, 0x3be7_1f8f_8ae5_9b3f];
+const MIXED: [u64; 2] = [0xddbb_e0bf_2379_48cf, 0x2c58_a4d6_b72a_b036];
+const DICTIONARY: [u64; 2] = [0x42fc_27f4_1d8b_a922, 0x3570_1ffe_d477_be5a];
 
 const CASES: [Case; 7] = [
     case(
@@ -147,7 +159,8 @@ const CASES: [Case; 7] = [
         Codec::Simdlz,
         3_000,
         small,
-        [0x2174_5cc2_bf52_bbf8, 0x3be7_1f8f_8ae5_9b3f],
+        SMALL,
+        Some("SMALL"),
     ),
     case(
         "large",
@@ -156,6 +169,7 @@ const CASES: [Case; 7] = [
         24,
         large,
         [0x0867_a128_a472_11d0, 0xc456_0a11_431a_7b7d],
+        None,
     ),
     case(
         "large, runs",
@@ -164,6 +178,7 @@ const CASES: [Case; 7] = [
         24,
         large,
         [0x6998_ffbc_cd3d_70c9, 0xc13d_9548_7761_0609],
+        None,
     ),
     case(
         "mixed",
@@ -171,7 +186,8 @@ const CASES: [Case; 7] = [
         Codec::Simdlz,
         1_200,
         mixed,
-        [0xddbb_e0bf_2379_48cf, 0x2c58_a4d6_b72a_b036],
+        MIXED,
+        Some("MIXED"),
     ),
     case(
         "mixed, runs",
@@ -180,6 +196,7 @@ const CASES: [Case; 7] = [
         1_200,
         mixed,
         [0xfd67_bbc6_be10_37f1, 0x08e7_d964_edb4_6e20],
+        None,
     ),
     case(
         "edges",
@@ -188,6 +205,7 @@ const CASES: [Case; 7] = [
         20,
         edges,
         [0xa651_756b_5fbe_30e3, 0x126b_fa9d_e3f2_42d4],
+        None,
     ),
     case(
         "dictionary",
@@ -195,17 +213,23 @@ const CASES: [Case; 7] = [
         Codec::Simdlz,
         4_000,
         dictionary,
-        [0x42fc_27f4_1d8b_a922, 0x3570_1ffe_d477_be5a],
+        DICTIONARY,
+        Some("DICTIONARY"),
     ),
 ];
 
-/// XXH3-64 over each table's level, name and bytes, in order.
+/// XXH3-64 over each table's level, name and bytes, in order. The footer
+/// version counts as 2, the one the digests were first recorded with.
 fn digest(ts: &[TableInfo]) -> u64 {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     for t in ts {
         h.update(&[t.level as u8]);
         h.update(t.name.as_bytes());
-        h.update(&t.bytes);
+        let mut b = t.bytes.clone();
+        let at = b.len() - 4096;
+        b[at + 0x08] = 2;
+        verify_util::reseal(&mut b[at..], t.identity().seed());
+        h.update(&b);
     }
     h.digest()
 }
@@ -271,29 +295,26 @@ fn table_bytes_are_unchanged() {
     for c in &CASES {
         let (flushed, compacted) = tables(c);
         let got = [digest(&flushed), digest(&compacted)];
-        println!(
-            "{:?}: [{:#018x}, {:#018x}], {} outputs",
-            c.name,
-            got[0],
-            got[1],
-            compacted.len()
-        );
-        for (what, (got, want)) in ["flush", "compaction"].iter().zip(got.iter().zip(&c.want)) {
-            if got != want {
-                wrong.push(format!(
-                    "{} ({what}): {got:#018x}, want {want:#018x}",
-                    c.name
-                ));
-            }
+        let name = c.packed.unwrap_or(c.name);
+        if c.packed.is_some() {
+            wrong.extend(bless_util::digests("mem2_guards.rs", name, c.want, got));
+        } else if got != c.want {
+            wrong.push(format!("{name}: got {got:#018x?}, want {:#018x?}", c.want));
         }
-    }
-    if std::env::var_os("GLUON_MEM2_PRINT").is_none() {
-        assert!(
-            wrong.is_empty(),
-            "table bytes changed: {}",
-            wrong.join("; ")
+        assert_eq!(
+            c.packed.is_some(),
+            flushed
+                .iter()
+                .chain(&compacted)
+                .any(|t| t.footer.codec.codec_mask != 0),
+            "{name}: compressed values"
         );
     }
+    assert!(
+        wrong.is_empty(),
+        "table bytes changed: {}",
+        wrong.join("; ")
+    );
 }
 
 // ───────────────────────────── versions ─────────────────────────────

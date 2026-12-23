@@ -1,4 +1,4 @@
-//! The vendored simdlz `4719f1a`: its public API, its memory constants and its
+//! The vendored simdlz `5408990`: its public API, its memory constants and its
 //! package.
 //!
 //! - one 4 KiB block with a 64 KiB (65,535 B) dictionary round-trips with
@@ -8,7 +8,7 @@
 //!   `DictDecompressor` (with a 65,535 B dictionary and with none) and
 //!   `EncoderDict` (which has no `reserve`: pinned at 65,535 B), plus
 //!   `Decompressor`;
-//! - `vendor/simdlz/REVISION` is `4719f1a` and the package came from that
+//! - `vendor/simdlz/REVISION` is `5408990` and the package came from that
 //!   commit (`.cargo_vcs_info.json`);
 //! - no C build: the lock file closure of `simdlz` is `simdlz` and
 //!   `xxhash-rust` only, the vendored manifest has `build = false` and no
@@ -31,8 +31,8 @@ use simdlz::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
-const REVISION_SHORT: &str = "4719f1a";
-const REVISION_FULL: &str = "4719f1adc6d888307eb8e0dac88173fd7b0164ee";
+const REVISION_SHORT: &str = "5408990";
+const REVISION_FULL: &str = "5408990231e0814234fcf19f7989d15c294afbe6";
 
 /// Every level simdlz names; the ones this CPU runs are tested.
 const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
@@ -87,11 +87,11 @@ fn dict_and_block() -> (Vec<u8>, Vec<u8>) {
 /// Golden: XXH3-64 of the encoder's block for `dict_and_block()` (the same on
 /// every level), pinned to the vendored revision. Regenerated only when the
 /// vendored simdlz is updated.
-const GOLDEN_BLOCK_XXH3: u64 = 0x5533_fc67_55e1_6823;
+const GOLDEN_BLOCK_XXH3: u64 = 0x5cd0_96dc_3518_b9f5;
 /// Golden: XXH3-64 of the trained dictionary of `train_samples()`.
 const GOLDEN_TRAINED_XXH3: u64 = 0x01b2_a24d_8650_a533;
 /// Golden: the vendored tree (every file but `REVISION`; see `tree_hash`).
-const GOLDEN_VENDOR_TREE_XXH3: u64 = 0x26be_c1c7_acbc_598d;
+const GOLDEN_VENDOR_TREE_XXH3: u64 = 0xaa5d_2322_08b8_75ec;
 
 #[test]
 fn block_4k_dict_64k_roundtrips_identically_on_every_isa() {
@@ -214,13 +214,16 @@ fn no_dictionary_roundtrips_identically_on_every_isa() {
 const RESERVE: usize = 65_536;
 
 /// The pinned constants: every context calls `reserve(65_536)` at creation,
-/// and `memory_bytes()` is then what the engine charges for it. Derived from
-/// simdlz `4719f1a`'s scratch layout.
-const COMPRESSOR_BYTES: usize = 125_802;
-const DICT_DECOMPRESSOR_64K_BYTES: usize = 197_087;
-const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 131_552;
-const DECOMPRESSOR_BYTES: usize = 65_696;
-const ENCODER_DICT_64K_BYTES: usize = 131_135;
+/// and `memory_bytes()` is then what the engine charges for it; a
+/// `Compressor` grows once more, at its first block with a dictionary (the
+/// dictionary's copy, a block behind it, and its tables). Measured on simdlz
+/// `5408990`.
+const COMPRESSOR_BYTES: usize = 173_704;
+const COMPRESSOR_DICT_64K_BYTES: usize = 341_639;
+const DICT_DECOMPRESSOR_64K_BYTES: usize = 131_391;
+const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 65_856;
+const DECOMPRESSOR_BYTES: usize = 4_288;
+const ENCODER_DICT_64K_BYTES: usize = 114_703;
 
 #[test]
 fn memory_bytes_after_reserve_are_pinned() {
@@ -260,7 +263,16 @@ fn memory_bytes_after_reserve_are_pinned() {
         p.reserve(RESERVE).unwrap();
         assert_eq!(p.memory_bytes(), DECOMPRESSOR_BYTES, "{name}: Decompressor");
 
-        // Work within the reserve does not move the constant.
+        // Work within the reserve does not move the constants.
+        for v in [&block[..], &big[..]] {
+            let mut out0 = Vec::new();
+            c.compress_block_append(v, None, &mut out0).unwrap();
+        }
+        assert_eq!(
+            c.memory_bytes(),
+            COMPRESSOR_BYTES,
+            "{name}: Compressor grew"
+        );
         for v in [&block[..], &big[..]] {
             let mut out = Vec::new();
             c.compress_block_append(v, Some(&enc), &mut out).unwrap();
@@ -271,12 +283,12 @@ fn memory_bytes_after_reserve_are_pinned() {
             let mut dec = Vec::new();
             p.decompress_block_append(&out0, v.len(), &mut dec).unwrap();
             assert_eq!(dec, v);
+            assert_eq!(
+                c.memory_bytes(),
+                COMPRESSOR_DICT_64K_BYTES,
+                "{name}: Compressor(65,535 B)"
+            );
         }
-        assert_eq!(
-            c.memory_bytes(),
-            COMPRESSOR_BYTES,
-            "{name}: Compressor grew"
-        );
         assert_eq!(
             d.memory_bytes(),
             DICT_DECOMPRESSOR_64K_BYTES,
@@ -318,8 +330,8 @@ fn trainer_is_deterministic_and_pinned() {
     assert!(!a.as_bytes().is_empty() && a.as_bytes().len() <= MAX_DICT_SIZE);
     assert_eq!(
         a.memory_bytes(),
-        a.as_bytes().len() + 64 + 65_536,
-        "EncoderDict: the dictionary, 64 B of padding and the 16,384-slot index"
+        a.as_bytes().len() + 49_168,
+        "EncoderDict: the dictionary and its index"
     );
     // The two encodes of one value with the two (identical) dictionaries
     // are identical on every level.
@@ -349,7 +361,7 @@ fn trainer_is_deterministic_and_pinned() {
 }
 
 #[test]
-fn revision_file_names_4719f1a() {
+fn revision_file_names_5408990() {
     let rev =
         std::fs::read_to_string(vendor_dir().join("REVISION")).expect("vendor/simdlz/REVISION");
     let lines: Vec<&str> = rev

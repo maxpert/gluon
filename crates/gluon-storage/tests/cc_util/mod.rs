@@ -83,7 +83,8 @@ use crate::verify_util::{self, TableInfo};
 /// The store's cutoff `C` (`Options::inline_value_max`, the default 512):
 /// a packed value stored in at most this many bytes is kind 2.
 pub const C: usize = 512;
-/// `min_value_bytes` of the packer.
+/// `min_value_bytes` of the fixtures, in the packer and in [`opts`] (not the
+/// default).
 pub const MIN_VALUE: usize = 512;
 /// Keys in the packed table.
 pub const KEYS: u64 = 200;
@@ -201,9 +202,60 @@ pub enum Plant {
     /// `varint(raw_len + 1)` then the right block: the decode gives
     /// `raw_len` bytes, not `raw_len + 1` (F7, simdlz `LengthMismatch`).
     LenPlusOne,
-    /// The right varint and block, then one byte more: the block is not
-    /// `8 + comp_len` long (F9, simdlz `BadHeader`).
-    Trailing,
+    /// The block's first match points before the start of the dictionary
+    /// (F7, simdlz `BadOffset`).
+    BadOffset,
+    /// The block cut to its first two bytes (F9, simdlz `BadHeader`). Such
+    /// a value is stored in 5 bytes at most, so it is always kind 2.
+    CutTo2,
+    /// The op count in the block's header set to 0 (F9, simdlz
+    /// `Unsupported`).
+    NoOps,
+}
+
+/// The stored bytes `s` (`varint raw_len`, one simdlz block) of a value,
+/// written wrong as `p` says.
+pub fn planted(s: &[u8], p: Plant) -> Vec<u8> {
+    let (raw_len, at) = varint(s);
+    let mut out = s.to_vec();
+    match p {
+        Plant::LenPlusOne => {
+            let mut v = leb(raw_len + 1);
+            assert_eq!(v.len(), at, "test bug: the varint's width");
+            v.extend_from_slice(&s[at..]);
+            out = v;
+        }
+        Plant::BadOffset => {
+            // The offsets are written backwards from the tokens, one byte
+            // per op at the block's end: these two bytes are the first
+            // match's offset (or, narrow, most of it).
+            let (ops, _) = block_ops(s);
+            let tokens = s.len() - ops;
+            out[tokens - 2..tokens].fill(0xFF);
+        }
+        Plant::CutTo2 => out.truncate(at + 2),
+        Plant::NoOps => {
+            let (_, narrow) = block_ops(s);
+            out[at] = 0;
+            out[at + 1] = u8::from(narrow) << 7;
+        }
+    }
+    out
+}
+
+/// The op count and the narrow flag in the header of `s`'s block: a `u16`,
+/// whose bit 15 is the flag when `raw_len` is at most 4,096.
+fn block_ops(s: &[u8]) -> (usize, bool) {
+    let (raw_len, at) = varint(s);
+    let h = u16::from_le_bytes([s[at], s[at + 1]]);
+    let narrow = raw_len <= 4096 && h >> 15 == 1;
+    let ops = usize::from(if narrow { h & 0x7FFF } else { h });
+    assert!(
+        ops > 0 && at + 2 + 2 + ops <= s.len(),
+        "not a coded block of the current format: {ops} ops in {} B",
+        s.len() - at
+    );
+    (ops, narrow)
 }
 
 /// How the rewritten table stores each value the packer accepts.
@@ -505,6 +557,7 @@ pub fn opts(layout: ValueLayout) -> Options {
     o.background = Background::Inline;
     o.inline_value_max = C as u32;
     o.value_layout = layout;
+    o.compression.min_value_bytes = MIN_VALUE as u32;
     o
 }
 
@@ -723,18 +776,7 @@ pub fn repack(fs: &SimFs, t: &TableInfo, rs: &RepackSpec<'_>, what: &str) -> Rep
                     n_packed += 1;
                     let stored = match plant {
                         None => out,
-                        Some(Plant::LenPlusOne) => {
-                            let (n, at) = varint(&out);
-                            let mut s = leb(n + 1);
-                            assert_eq!(s.len(), at, "{what}: fixture: varint width");
-                            s.extend_from_slice(&out[at..]);
-                            s
-                        }
-                        Some(Plant::Trailing) => {
-                            let mut s = out;
-                            s.push(0x5A);
-                            s
-                        }
+                        Some(p) => planted(&out, p),
                     };
                     match rs.twin {
                         Twin::Packed => {
@@ -832,7 +874,7 @@ pub fn check_fixture(fx: &Fixture) {
         );
         return;
     }
-    assert_eq!(f.codec.codec_mask, 0b10, "{what}: fixture: codec_mask");
+    assert_eq!(f.codec.codec_mask, 1 << 4, "{what}: fixture: codec_mask");
     assert_eq!(
         f.codec.dicts.len(),
         usize::from(fx.spec.dict),

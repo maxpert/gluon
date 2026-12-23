@@ -15,7 +15,8 @@
 //!   would pack to. Edges: 512 B (not a candidate), 513 B, 65,536 B (packed), 65,537 B (large),
 //!   keys of `FF` bytes. A table whose stored values all fit `C` has no out-of-line value at all.
 //!   The cutoff is `inline_value_max`: a value stored in 600 B at `C` = 512 is kind 5.
-//! - **`min_value_bytes`:** the candidate floor, at 64 and at 2,048.
+//! - **`min_value_bytes`:** the candidate floor, at 64, at the default (128)
+//!   and at 2,048.
 //! - **Dictionaries:** a table under 256 KiB of candidates gets slot 0 (and still packs); a 6 MiB
 //!   table of compressible values keeps one dictionary (every packed entry slot 1, decoding with
 //!   it; two tables of different data train different ones); a 6 MiB table of random values keeps
@@ -53,7 +54,7 @@ mod verify_util;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use gluon_storage::compress::Codec;
+use gluon_storage::compress::{Codec, CompressionOptions};
 use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::page::{KeyPageView, ValueKind};
@@ -193,7 +194,7 @@ fn check_exact(
     );
     assert_eq!(
         t.footer.codec.codec_mask,
-        if packed_raw > 0 { 0b10 } else { 0 },
+        if packed_raw > 0 { 1 << 4 } else { 0 },
         "{what}: table {}: codec_mask",
         t.name
     );
@@ -616,25 +617,21 @@ fn the_cutoff_is_inline_value_max_with_compression_on() {
     );
 }
 
-/// `min_value_bytes` is the candidate floor: raw at or under it, a candidate above it (at 64 and at
-/// 2,048).
+/// `min_value_bytes` is the candidate floor: raw at or under it, a candidate above it (at 64, at the
+/// default, 128, and at 2,048).
 ///
 /// The just-above-the-floor values are a 32-byte random unit repeated to
-/// `min + 1 ..= min + 64` B: simdlz matches no closer than 32 B back
-/// (`MIN_OFF`) and a sequence block carries about 52 B of header and
-/// tail pad, so no value of 65 B can pass the 12.5% gate (stored at most
-/// 57 B), and the oracle (`ce_util::packs`) picks the ones that pack: at
-/// 64 those of about 97 B and up; at 2,048 all of them. Half the values of
-/// exactly `min` B are the same unit, which at 2,048 packs one byte under
-/// the floor (so only the floor keeps them raw); at 64 no 64 B value can
-/// pass the gate, so that half is only the edge itself.
+/// `min + 1 ..= min + 64` B; the oracle (`ce_util::packs`) picks the ones
+/// that pass the 12.5% gate. Half the values of exactly `min` B are the same
+/// unit, which from 128 on packs under a lower floor, so only the floor
+/// keeps them raw.
 #[test]
 fn min_value_bytes_is_the_candidate_floor() {
     let unit = |r: &mut SimRng, n: usize| -> Vec<u8> {
         let u = noise(r, 32);
         u.iter().copied().cycle().take(n).collect()
     };
-    for min in [64usize, 2_048] {
+    for min in [64usize, 128, 2_048] {
         let mut r = SimRng::new(0xCE_9B04 ^ min as u64);
         let mut pairs: Pairs = Vec::new();
         for i in 0..60u64 {
@@ -658,7 +655,7 @@ fn min_value_bytes_is_the_candidate_floor() {
         }
         let what = format!("min_value_bytes {min}");
         // The fixture's premises (the oracle): some values just above the
-        // floor pack; at 2,048 the at-floor units would pack under a lower
+        // floor pack; from 128 on the at-floor units would pack under a lower
         // floor.
         let edge = |v: &[u8]| v.len() > min && v.len() <= min + 64;
         let edge_packs = pairs
@@ -671,7 +668,7 @@ fn min_value_bytes_is_the_candidate_floor() {
             min + 1,
             min + 64
         );
-        if min == 2_048 {
+        if min >= 128 {
             assert!(
                 pairs
                     .iter()
@@ -680,7 +677,10 @@ fn min_value_bytes_is_the_candidate_floor() {
             );
         }
         let mut o = on(ValueLayout::Runs);
-        o.compression.min_value_bytes = min as u32;
+        o.compression.min_value_bytes = match min {
+            128 => CompressionOptions::default().min_value_bytes,
+            _ => min as u32,
+        };
         let mut w = o.clone();
         w.compression.codec = Codec::None;
         let fs = flush_then_compact(std::slice::from_ref(&pairs), &w, &o, &what);

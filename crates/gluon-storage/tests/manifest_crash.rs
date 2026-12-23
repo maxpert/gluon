@@ -272,7 +272,7 @@ fn header_raw(magic: &[u8; 8], version: u32, flags: u32, number: u64, nonce: u64
 }
 
 fn header_bytes(number: u64, nonce: u64) -> Vec<u8> {
-    header_raw(b"GLUONMAN", 1, 0, number, nonce)
+    header_raw(b"GLUONMAN", 2, 0, number, nonce)
 }
 
 /// The 16 hashed frame bytes: `len, type, 3 zero bytes, index`.
@@ -1154,10 +1154,10 @@ fn golden_final() -> Model {
 
 /// Fingerprints (XXH3-64, seed 0) of the test encoding of the fixed data,
 /// with nonce [`GOLDEN_NONCE`].
-const GOLDEN_HEADER_XXH3: u64 = 0xfbb6_4f40_4016_0f14;
+const GOLDEN_HEADER_XXH3: u64 = 0x6333_9305_44a0_85c6;
 const GOLDEN_CURRENT_XXH3: u64 = 0x6b5e_07e7_3886_9f21;
 const GOLDEN_PAYLOADS_XXH3: u64 = 0x85e6_1d31_30ea_a796;
-const GOLDEN_FILE_XXH3: u64 = 0x17fc_b815_070c_3bd4;
+const GOLDEN_FILE_XXH3: u64 = 0x2143_3da8_93e4_1812;
 
 /// The golden manifest as the test encoder writes it: one snapshot edit in
 /// the pinned tag order, then the golden edits.
@@ -1222,7 +1222,7 @@ fn spec_encoder_golden() {
     let h = header_bytes(GOLDEN_NUMBER, GOLDEN_NONCE);
     assert_eq!(h.len(), HDR);
     assert_eq!(&h[..8], b"GLUONMAN");
-    assert_eq!(&h[8..16], &[1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&h[8..16], &[2, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(get_u64(&h, 0x10), GOLDEN_NUMBER);
     assert_eq!(&h[0x18..0x20], &GOLDEN_NONCE.to_le_bytes());
     assert!(h[0x20..0x38].iter().all(|&b| b == 0));
@@ -2077,10 +2077,11 @@ fn header_with_valid_checksum_but_bad_magic_or_version_is_refused() {
         (1, payload(&golden_snapshot().snapshot_tags())),
         (1, payload(&[LogNumber(10)])),
     ];
-    let cases: [(&str, Vec<u8>); 3] = [
-        ("magic", header_raw(b"GLUONMAX", 1, 0, 9, NONCE)),
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("magic", header_raw(b"GLUONMAX", 2, 0, 9, NONCE)),
         ("version 0", header_raw(b"GLUONMAN", 0, 0, 9, NONCE)),
-        ("version 2", header_raw(b"GLUONMAN", 2, 0, 9, NONCE)),
+        ("version 1", header_raw(b"GLUONMAN", 1, 0, 9, NONCE)),
+        ("version 3", header_raw(b"GLUONMAN", 3, 0, 9, NONCE)),
     ];
     for (what, h) in cases {
         // Records hashed with this header's own nonce, so only the header

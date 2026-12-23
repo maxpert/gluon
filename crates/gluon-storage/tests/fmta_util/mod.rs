@@ -5,9 +5,11 @@
 //! other refusal is `Corruption`.
 //!
 //! "Unknown" is a value this build never writes on any page: layout other
-//! than 2, trailer codec above 1, page flag bits 9 and up, footer flag bits
-//! 2 and up, `codec_mask` bits other than 1. A known value in the wrong place
-//! (codec 1 on a footer, `FLAG_ILV` on an index page) stays `Corruption`.
+//! than 2, footer version other than 3, trailer codec other than 0 and 4,
+//! page flag bits 9 and up, footer flag bits 2 and up, `codec_mask` bits
+//! other than 4. Codec 1 (retired) and codecs 2 and 3 (reserved) are among
+//! them. A known value in the wrong place (codec 4 on a footer, `FLAG_ILV`
+//! on an index page) stays `Corruption`.
 //!
 //! Included with `#[path]` by the page judges, so it uses nothing of theirs.
 
@@ -28,6 +30,11 @@ fn u64_at(b: &PageBuf, at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
+/// The codec bytes this build writes: none, and simdlz.
+pub fn known_codec(c: u8) -> bool {
+    c == 0 || c == 4
+}
+
 /// Whether the common trailer verifies.
 pub fn sealed(b: &PageBuf, page_no: u32, object_id: u64, seed: u64, page_type: u8) -> bool {
     xxhash_rust::xxh3::xxh3_64_with_seed(&b[..0xFF8], seed) == u64_at(b, 0xFF8)
@@ -40,7 +47,7 @@ pub fn sealed(b: &PageBuf, page_no: u32, object_id: u64, seed: u64, page_type: u
 /// build's.
 pub fn newer_page(b: &PageBuf, page_no: u32, object_id: u64, seed: u64, page_type: u8) -> bool {
     sealed(b, page_no, object_id, seed, page_type)
-        && (b[0] != 2 || b[0xFF5] > 1 || u16_at(b, 0x02) >> 9 != 0)
+        && (b[0] != 2 || !known_codec(b[0xFF5]) || u16_at(b, 0x02) >> 9 != 0)
 }
 
 /// Whether the footer page `b` of an object of `pages` pages is a newer
@@ -48,10 +55,10 @@ pub fn newer_page(b: &PageBuf, page_no: u32, object_id: u64, seed: u64, page_typ
 pub fn newer_footer(b: &PageBuf, pages: u32, object_id: u64, seed: u64) -> bool {
     sealed(b, pages.wrapping_sub(1), object_id, seed, 6)
         && b[..8] == *b"GLUONTB2"
-        && (u32_at(b, 0x08) != 2
+        && (u32_at(b, 0x08) != 3
             || u32_at(b, 0x0C) & !0b11 != 0
-            || b[0xFF5] > 1
-            || b[0xF1] & !0b10 != 0)
+            || !known_codec(b[0xFF5])
+            || b[0xF1] & !(1 << 4) != 0)
 }
 
 pub fn is_unsupported(e: &Error) -> bool {

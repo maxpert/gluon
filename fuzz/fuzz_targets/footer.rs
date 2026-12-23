@@ -100,7 +100,7 @@ fn seeds() -> Vec<Vec<u8>> {
 /// Feature `plant`: the directory read before `dict_count` is bounded, on a
 /// page with the magic and the codec bit.
 fn planted_directory(b: &PageBuf) {
-    if b[..8] == *b"GLUONTB2" && b[0xF1] == 2 {
+    if b[..8] == *b"GLUONTB2" && b[0xF1] == 1 << 4 {
         for i in 0..usize::from(b[0xF0]) {
             std::hint::black_box(&b[0x900 + 16 * i..][..16]);
         }

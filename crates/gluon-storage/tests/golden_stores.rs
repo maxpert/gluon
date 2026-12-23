@@ -7,8 +7,10 @@
 //! value>`, or `k<key in hex> -` for a key that must be absent (deleted, or
 //! in the record a crash cut). [`Script`]'s model wrote it, not the engine.
 //!
-//! **The files are never written again.** If a test here fails, the code is
-//! wrong. A later format gets a directory of its own beside `1.0`.
+//! **Once written, the files are never written again.** If a test here fails,
+//! the code is wrong. A later format gets a directory of its own beside
+//! `1.0`. (A store from before the format was settled is in
+//! `golden_stores/refused/`: see `old_format_refused.rs`.)
 //!
 //! What is not as a real store on a disk:
 //!
@@ -21,6 +23,7 @@
 
 mod audit_util;
 mod bg_util;
+mod bless_util;
 mod cc_util;
 mod cd_util;
 mod ce_util;
@@ -50,10 +53,11 @@ const NAMES: [&str; 6] = [
     "repaired",
 ];
 
-/// XXH3-64 over every file of `1.0/` ([`frozen_hash`]). **Never change it**:
+/// XXH3-64 over every file of `1.0/` ([`frozen_hash`]), 0 until
+/// [`write_the_golden_stores`] has written them. **Never change it** then:
 /// not when a test fails, not when the writer's output changes. Stores of a
 /// later format go in a new version directory with a hash of their own.
-const FROZEN_1_0: u64 = 0x4aba_2008_9e8e_b38a;
+const FROZEN_1_0: u64 = 0;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_stores/1.0")
@@ -110,7 +114,12 @@ fn files(at: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![(at.to_path_buf(), String::new())];
     while let Some((d, prefix)) = stack.pop() {
-        let list = std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+        let list = std::fs::read_dir(&d).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e} (`write_the_golden_stores` writes the stores)",
+                d.display()
+            )
+        });
         for f in list {
             let f = f.expect("a directory entry");
             let name = f.file_name().into_string().expect("a UTF-8 name");
@@ -457,7 +466,7 @@ fn check_purpose(name: &str, fs: &SimFs) {
             has("get maps", ts.iter().all(|t| t.footer.ilv_map_pages > 0));
             let t = deepest();
             has("dictionary", t.footer.codec.dicts.len() == 1);
-            has("codec bit", t.footer.codec.codec_mask == 2);
+            has("codec bit", t.footer.codec.codec_mask == 1 << 4);
             has("sequence number 0", t.footer.min_seq == 0);
             let kinds = kinds(fs, t);
             // Kind 5 is a compressed value in a value page.
@@ -620,7 +629,7 @@ fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
 
     // The manifest: the header, then the first record, a snapshot.
     for (store, what, at, v) in [
-        ("large", "manifest version", 0x08, 2),
+        ("large", "manifest version", 0x08, 3),
         ("repaired", "manifest required feature", 0x0C, 1),
         ("range_deletes", "manifest record type", 64 + 0x04, 2),
         ("default", "manifest edit tag", 64 + 0x20, 9),
@@ -681,7 +690,7 @@ fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
     // The deepest table: its footer, its first index page, its first key
     // page.
     for (store, what, page, at, v, flags) in [
-        ("default", "footer version", 'f', 0x08, 3, false),
+        ("default", "footer version", 'f', 0x08, 4, false),
         ("default", "footer flags", 'f', 0x0C, 4, true),
         ("default", "footer codec_mask", 'f', 0xF1, 4, true),
         ("default", "footer codec", 'f', 0xFF5, 2, false),
@@ -1129,13 +1138,15 @@ fn describe(name: &str, fs: &SimFs, all: &BTreeMap<PathBuf, Vec<u8>>, want: &Exp
 }
 
 /// The writer of the committed files, kept as the record of how they were
-/// made. Run by hand, once; it refuses to touch an existing directory. A
+/// made. Run by hand, once, with `GLUON_BLESS=1`; it refuses to touch an
+/// existing directory, and puts the files' hash into [`FROZEN_1_0`]. A
 /// store is written only after it was made twice with the same bytes and
 /// passed the checks of every test above, each of which runs whether or not
 /// another failed.
 #[test]
 #[ignore = "writes tests/golden_stores/1.0, once"]
 fn write_the_golden_stores() {
+    assert!(bless_util::blessing(), "GLUON_BLESS=1 writes the stores");
     assert!(
         !root().exists(),
         "{} exists: golden stores are never written again",
@@ -1189,5 +1200,6 @@ fn write_the_golden_stores() {
         std::fs::create_dir_all(p.parent().unwrap()).expect("create_dir_all");
         std::fs::write(&p, b).expect("write");
     }
-    println!("FROZEN_1_0 = {:#018x}", frozen_hash(&out));
+    let h = frozen_hash(&out);
+    bless_util::digest("golden_stores.rs", "FROZEN_1_0", FROZEN_1_0, h);
 }

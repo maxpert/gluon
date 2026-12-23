@@ -7,7 +7,7 @@
 //! The pages are written by the independent encoder of
 //! `tests/compress_page_util`; stored bytes are synthetic (non-zero noise)
 //! where only page-in rules are under test. `(C, O)` = (512, 0) unless a
-//! case says otherwise; the table's codec context is `codec_mask` bit 1 and
+//! case says otherwise; the table's codec context is `codec_mask` bit 4 and
 //! one dictionary (slot 1, [`ID1`]).
 //!
 //! The canary (`--cfg gluon_canary`, `Canary::SkipAuxCheck`) plants a
@@ -113,12 +113,13 @@ fn kinds_at(i: usize) -> usize {
 
 // ───────────────────────────── F1 ─────────────────────────────
 
-/// F1: the trailer codec is 0 or 1; 2, 3 and anything above are rejected.
+/// F1: the trailer codec is 0 or 4; any other, 1 (retired) among them, is
+/// refused as another version's.
 #[test]
-fn f1_codec_above_1_is_rejected() {
-    ok(&mixed(), "mixed, codec 1");
-    ok(&mixed_ilv(), "mixed ILV, codec 1");
-    for codec in [2u8, 3, 4, 0x81, 0xFF] {
+fn f1_codec_other_than_0_and_4_is_rejected() {
+    ok(&mixed(), "mixed, codec 4");
+    ok(&mixed_ilv(), "mixed ILV, codec 4");
+    for codec in [1u8, 2, 3, 5, 0x84, 0xFF] {
         let mut s = mixed();
         s.codec_force = Some(codec);
         bad(&s, &format!("codec {codec}"));
@@ -128,12 +129,12 @@ fn f1_codec_above_1_is_rejected() {
     }
 }
 
-/// F1: codec 1 needs bit 1 of the footer's `codec_mask`.
+/// F1: codec 4 needs bit 4 of the footer's `codec_mask`.
 #[test]
-fn f1_codec_1_needs_mask_bit_1() {
+fn f1_codec_4_needs_mask_bit_4() {
     let s = mixed();
     let page = encode(&s).page;
-    for mask in [0u8, 0b01, 0b100, 0x80] {
+    for mask in [0u8, 0b01, 0b10, 0b100, 0x80] {
         let codec = CodecContext {
             codec_mask: mask,
             ..codec_one(ID1)
@@ -149,7 +150,7 @@ fn f1_codec_1_needs_mask_bit_1() {
         &page,
         0,
         &cx_of(&s, C, O, codec_one(ID1)),
-        "codec_mask 0b10",
+        "codec_mask 1 << 4",
     );
 }
 
@@ -173,7 +174,7 @@ fn fs_with(
 
 /// F1: on a page that is not a key page (a filter page, an index page, the footer) codec and `dict`
 /// stay 0: a table with either byte set on one of them, resealed, fails to open with `Corruption`.
-/// Codec 2, which no page has, is `UnsupportedVersion` on an index page or the footer.
+/// Codecs 1 and 2, which no page has, are `UnsupportedVersion` on an index page or the footer.
 #[test]
 fn f1_non_key_pages_have_codec_and_dict_0() {
     use gluon_storage::table2::{MemSink, Table2, Table2Builder, Table2Options, parse_footer};
@@ -201,14 +202,20 @@ fn f1_non_key_pages_have_codec_and_dict_0() {
         ("footer", n - 1),
     ];
     for (what, p) in targets {
-        for (at, v) in [(T_CODEC, 1u8), (T_CODEC, 2), (T_DICT, 1), (T_DICT + 1, 1)] {
+        for (at, v) in [
+            (T_CODEC, 4u8),
+            (T_CODEC, 1),
+            (T_CODEC, 2),
+            (T_DICT, 1),
+            (T_DICT + 1, 1),
+        ] {
             let mut t = pages.clone();
             t[p as usize][at] = v;
             reseal(&mut t[p as usize]);
             let (fs, path) = fs_with(&t);
             let r = no_panic(|| Table2::open(&fs, &path, n, ID).map(|_| ()))
                 .unwrap_or_else(|p| panic!("{what}: open panicked: {p}"));
-            let newer = (at, v) == (T_CODEC, 2) && what != "filter";
+            let newer = at == T_CODEC && v != 4 && what != "filter";
             let what = format!("{what} page {p}: byte {at:#x} = {v}");
             match r {
                 Err(e) => compress_page_util::fmta_util::check_refusal(&e, newer, &what),
@@ -235,7 +242,7 @@ fn f2_codec_exactly_when_packed() {
             bad(&s, &format!("packed lanes, codec 0, dict {dict}"));
         }
     }
-    // Only kind 2, only kind 5: still codec 1 required.
+    // Only kind 2, only kind 5: still codec 4 required.
     let only2 = one(V::Packed(noise(7, 50)), false);
     let only5 = one(V::PackedRun(noise(8, 700)), false);
     ok(&only2, "one kind 2 lane");
@@ -247,13 +254,13 @@ fn f2_codec_exactly_when_packed() {
         s.aux_force = Some(0);
         bad(&s, "one packed lane, codec 0");
     }
-    // No packed lane under codec 1 (with the slot and its aux, or none).
+    // No packed lane under codec 4 (with the slot and its aux, or none).
     for (dict, aux) in [(1u16, ID1 as u32), (0, 0)] {
         let mut s = plain();
-        s.codec_force = Some(1);
+        s.codec_force = Some(4);
         s.dict_force = Some(dict);
         s.aux_force = Some(aux);
-        bad(&s, &format!("no packed lane, codec 1, dict {dict}"));
+        bad(&s, &format!("no packed lane, codec 4, dict {dict}"));
     }
     // Codec 0 with dict or aux.
     ok(&plain(), "plain, codec 0");
@@ -292,7 +299,7 @@ fn f4_dict_above_dict_count() {
             *id = ID1 + i as u64;
         }
         let codec = CodecContext {
-            codec_mask: 0b10,
+            codec_mask: 1 << 4,
             dict_count: count,
             dict_ids: ids,
         };
@@ -317,7 +324,7 @@ fn f4_dict_above_dict_count() {
             *id = ID1 + i as u64;
         }
         let codec = CodecContext {
-            codec_mask: 0b10,
+            codec_mask: 1 << 4,
             dict_count: count,
             dict_ids: ids,
         };
@@ -338,7 +345,7 @@ fn f4_dict_above_dict_count() {
     ids[1] = ID2;
     ids[7] = ID2 ^ 0xFFFF;
     let codec = CodecContext {
-        codec_mask: 0b10,
+        codec_mask: 1 << 4,
         dict_count: 8,
         dict_ids: ids,
     };
@@ -625,11 +632,13 @@ fn f6_raw_len_rules_at_decode() {
     decode_fails(vec![0x80, 0x80], "a cut varint");
 }
 
-/// F7, F9: the decoder gets exactly the bytes after the varint and must
-/// consume the whole block to `raw_len`: a block one byte short, one byte
-/// long, or with its header's length disagreeing, fails.
+/// F7, F9: the decoder gets exactly the bytes after the varint, and they
+/// must decode to exactly `raw_len`: a block of two bytes, one with an op
+/// count of 0, one whose first match points before the value, and a `raw_len`
+/// off by one fail. (Any other damage may decode, to `raw_len` wrong bytes:
+/// [`flipped_and_cut_blocks_never_panic`].)
 #[test]
-fn f7_f9_the_block_is_bound_to_the_entry() {
+fn f7_f9_bytes_that_are_no_block_of_raw_len() {
     for raw_len in [600usize, 20_000] {
         let mut raw = text(&mut Mix(raw_len as u64), raw_len);
         raw[..50].copy_from_slice(&noise(3, 50));
@@ -639,18 +648,102 @@ fn f7_f9_the_block_is_bound_to_the_entry() {
             st.extend_from_slice(b);
             st
         };
-        decode_fails(
-            mk(&block[..block.len() - 1]),
-            &format!("{raw_len}: block short by one"),
-        );
-        let mut long = block.clone();
-        long.push(0x00);
-        decode_fails(mk(&long), &format!("{raw_len}: block long by one"));
-        decode_fails(mk(&block[..8]), &format!("{raw_len}: the header alone"));
+        decode_fails(mk(&block[..2]), &format!("{raw_len}: cut to 2 bytes"));
+        // The header is the op count; bit 15 is a flag up to 4,096 raw.
+        let mut b = block.clone();
+        b[0] = 0;
+        b[1] &= if raw_len <= 4096 { 0x80 } else { 0 };
+        decode_fails(mk(&b), &format!("{raw_len}: op count 0"));
+        // The first match's offset ends where the tokens, one per op, begin.
+        let mut b = block.clone();
+        let ops = u16::from_le_bytes([b[0], b[1]]) & if raw_len <= 4096 { 0x7FFF } else { !0 };
+        let tokens = b.len() - usize::from(ops);
+        b[tokens - 2..tokens].fill(0xFF);
+        decode_fails(mk(&b), &format!("{raw_len}: a match before the value"));
         // `raw_len` off by one against the block.
-        let mut st = leb(raw_len as u64 - 1);
-        st.extend_from_slice(&block);
-        decode_fails(st, &format!("{raw_len}: raw_len one short"));
+        for wrong in [raw_len - 1, raw_len + 1] {
+            let mut st = leb(wrong as u64);
+            st.extend_from_slice(&block);
+            decode_fails(st, &format!("{raw_len}: raw_len {wrong}"));
+        }
+    }
+}
+
+/// A block has no checksum of its own. Whatever byte of a packed value is
+/// flipped and wherever it is cut, the decoder gives exactly `raw_len` bytes
+/// or `Corruption` with `out` empty, the same at every level, and never
+/// panics. The values take both offset widths (up to 4,096 B without a
+/// dictionary, and the rest).
+#[test]
+fn flipped_and_cut_blocks_never_panic() {
+    let dict = dict_bytes();
+    for (raw_len, with) in [
+        (600usize, false),
+        (4_096, false),
+        (4_097, false),
+        (20_000, false),
+        (600, true),
+        (6_000, true),
+    ] {
+        let raw = text(&mut Mix(raw_len as u64 ^ 0xF11), raw_len);
+        let good = pack(&raw, with.then_some(&dict[..]));
+        let what = format!("{raw_len} B, dictionary {with}");
+        let v = if good.len() <= C {
+            V::Packed(good.clone())
+        } else {
+            V::PackedRun(good.clone())
+        };
+        let id = if with { dict_id_of(&dict) } else { 0 };
+        let s = one(v, false).with_dict(u16::from(with), id);
+        let codec = if with { codec_one(id) } else { codec_nodict() };
+        accept(&encode(&s).page, 0, &cx_of(&s, C, O, codec), &what);
+
+        let table_dict = match with {
+            true => TableDict::new(&dict).expect("dictionary"),
+            false => TableDict::none(),
+        };
+        let mut decoders: Vec<ValueDecoder> = levels()
+            .iter()
+            .map(|k| ValueDecoder::with_level(&table_dict, k.level()).expect("decoder"))
+            .collect();
+        let mut check = |bad: &[u8], what: &str| {
+            let mut first: Option<Option<Vec<u8>>> = None;
+            for d in &mut decoders {
+                let mut out = b"left over".to_vec();
+                let r = no_panic(|| d.unpack_into(bad, &mut out))
+                    .unwrap_or_else(|p| panic!("{what}: panicked: {p}"));
+                let got = match r {
+                    Ok(()) => {
+                        let n = gluon_storage::compress::parse_raw_len(bad)
+                            .expect("raw_len")
+                            .0;
+                        assert_eq!(out.len(), n, "{what}: not raw_len bytes");
+                        Some(out)
+                    }
+                    Err(Error::Corruption(_)) => {
+                        assert!(out.is_empty(), "{what}: out not emptied");
+                        None
+                    }
+                    Err(e) => panic!("{what}: {e:?}, want Corruption"),
+                };
+                match &first {
+                    None => first = Some(got),
+                    Some(f) => assert!(*f == got, "{what}: the levels disagree"),
+                }
+            }
+            first.flatten()
+        };
+        assert_eq!(check(&good, &what).as_ref(), Some(&raw), "{what}: control");
+        let mut errors = 0;
+        for at in 0..good.len() {
+            for x in [0x01u8, 0x80, 0xFF] {
+                let mut bad = good.clone();
+                bad[at] ^= x;
+                errors += u32::from(check(&bad, &format!("{what}: byte {at} ^ {x:#x}")).is_none());
+            }
+            errors += u32::from(check(&good[..at], &format!("{what}: cut to {at}")).is_none());
+        }
+        assert!(errors > 0, "test bug: {what}: no damage was an error");
     }
 }
 

@@ -364,7 +364,7 @@ fn a_segments_number_at_the_limit_is_refused() {
 fn strays(fs: &SimFs) -> Vec<(PathBuf, Vec<u8>)> {
     let table = sim_tables(fs).remove(0).bytes;
     let mut manifest = fs.read_all(&current(fs)).unwrap();
-    manifest[8] = 2;
+    manifest[8] = 3;
     let sum = xxh3(&manifest[..0x38], SEED_FILE);
     put64(&mut manifest, 0x38, sum);
     let mut out = Vec::new();

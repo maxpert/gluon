@@ -228,7 +228,7 @@ fn render(c: &Golden) -> String {
     out.push_str(
         "# gluon GB2 golden file, key pages with packed values.\n\
          # Written by the test's own encoder (tests/compress_page_util) with simdlz\n\
-         # 4719f1a; GLUON_BLESS=1 rewrites it. Only a commit that names the\n\
+         # 5408990; GLUON_BLESS=1 rewrites it. Only a commit that names the\n\
          # format change may change it.\n",
     );
     writeln!(out, "case {}", c.name).unwrap();

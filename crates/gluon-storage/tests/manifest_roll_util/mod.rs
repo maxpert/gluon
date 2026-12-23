@@ -332,7 +332,7 @@ pub fn parse_manifest(b: &[u8]) -> Result<ManImage, String> {
     if &b[..8] != b"GLUONMAN" {
         return Err("header magic".into());
     }
-    if get_u32(b, 8) != 1 || get_u32(b, 12) != 0 {
+    if get_u32(b, 8) != 2 || get_u32(b, 12) != 0 {
         return Err("header version or flags".into());
     }
     if b[0x20..0x38].iter().any(|&x| x != 0) {

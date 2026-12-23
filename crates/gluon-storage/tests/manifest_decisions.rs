@@ -172,7 +172,7 @@ fn header_from(body: [u8; 0x38]) -> Vec<u8> {
 fn header_body(number: u64, nonce: u64) -> [u8; 0x38] {
     let mut b = [0u8; 0x38];
     b[..8].copy_from_slice(b"GLUONMAN");
-    b[8..12].copy_from_slice(&1u32.to_le_bytes());
+    b[8..12].copy_from_slice(&2u32.to_le_bytes());
     b[0x10..0x18].copy_from_slice(&number.to_le_bytes());
     b[0x18..0x20].copy_from_slice(&nonce.to_le_bytes());
     b
@@ -446,7 +446,7 @@ const PINNED_NONCE: u64 = 0x0011_2233_4455_6677;
 
 /// XXH3-64 (seed 0) of the whole manifest `create` writes for
 /// `unsorted_snapshot` as number 0x31 under `PINNED_NONCE`.
-const PINNED_SNAPSHOT_FILE_XXH3: u64 = 0xb83a_4a78_09c5_7c2a;
+const PINNED_SNAPSHOT_FILE_XXH3: u64 = 0xb3ca_8549_db27_05d4;
 
 #[test]
 fn snapshot_encoding_is_pinned() {

@@ -30,7 +30,7 @@ const FIX_KEYS: u8 = 1 << 0;
 const ILV: u8 = 1 << 1;
 /// Bits 2-3: the table's `(C, O)`.
 const CUTOFFS: [(usize, usize); 4] = [(512, 0), (0, 0), (2048, 2048), (64, 32)];
-/// The footer has `codec_mask` bit 1 and one dictionary.
+/// The footer has `codec_mask` bit 4 and one dictionary.
 const CODEC: u8 = 1 << 4;
 /// `group_pages` ends right after this page's own run-less group.
 const LAST_GROUP: u8 = 1 << 5;
@@ -41,7 +41,7 @@ fn context(flags: u8, page_no: u32) -> TableContext {
     let (c, o) = CUTOFFS[usize::from(flags >> 2 & 3)];
     let mut codec = CodecContext::NONE;
     if flags & CODEC != 0 {
-        codec.codec_mask = 0b10;
+        codec.codec_mask = 1 << 4;
         codec.dict_count = 1;
         codec.dict_ids[0] = DICT_ID;
     }

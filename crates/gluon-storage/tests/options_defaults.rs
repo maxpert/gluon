@@ -7,8 +7,8 @@
 //!   `compression.threads` 4; a default store on real files starts its
 //!   encode workers and joins them.
 //! - **The budget:** the defaults open at the default `memory_budget` (the
-//!   minimum, 256 MiB) in `WriteMode::Dictionaries`. The limits
-//!   `COMPRESSION.md` gives for that budget are exact: the largest block
+//!   minimum, 256 MiB) in `WriteMode::Dictionaries`. The sizes and limits
+//!   `COMPRESSION.md` gives for that budget are read from it and are exact: the largest block
 //!   cache, `compression.threads` and `compression.decoder_contexts` that
 //!   keep dictionaries, and the largest that open. Past those the open is
 //!   refused, naming `memory_budget`. A 32 MiB cache still opens.
@@ -32,8 +32,10 @@ mod verify_util;
 
 use std::collections::BTreeMap;
 
-use gluon_storage::budget::{MIN_MEMORY_BUDGET, background_reserve};
-use gluon_storage::compress::{Codec, CompressionOptions, WriteMode, encode_worker_threads};
+use gluon_storage::budget::{MIN_MEMORY_BUDGET, background_reserve, decoder_pool_bytes};
+use gluon_storage::compress::{
+    Codec, CompressionOptions, DECODER_CONTEXT_BYTES, WriteMode, encode_worker_threads,
+};
 use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::{SimFs, SimRng, StdFs};
 use gluon_storage::repair::{RepairOptions, repair};
@@ -68,7 +70,7 @@ fn defaults_equal_the_options_table() {
     let c = o.compression;
     assert_eq!(c.codec, Codec::Simdlz, "compression.codec");
     assert_eq!(c.bottommost_codec, None, "compression.bottommost_codec");
-    assert_eq!(c.min_value_bytes, 512, "compression.min_value_bytes");
+    assert_eq!(c.min_value_bytes, 128, "compression.min_value_bytes");
     assert_eq!(c.threads, 4, "compression.threads");
     assert_eq!(c.decoder_contexts, 8, "compression.decoder_contexts");
     assert_eq!(CompressionOptions::default(), c, "the two defaults agree");
@@ -96,7 +98,12 @@ fn the_default_budget_holds_the_dictionary_mode() {
     let o = Options::default();
     assert_eq!(o.memory_budget, MIN_MEMORY_BUDGET, "the minimum budget");
     let reserve = background_reserve(&o);
-    assert_eq!(reserve, 38_889_772, "the reserve `budget.rs` documents");
+    let documented =
+        include_str!("../src/budget.rs").contains(&format!("({} B)", grouped(reserve)));
+    assert!(
+        documented,
+        "`budget.rs` documents another reserve than {reserve}"
+    );
     let db = open(&SimFs::new(), o, "defaults");
     assert_eq!(db.compression_mode(), WriteMode::Dictionaries, "defaults");
     assert_eq!(db.memory_usage().background.limit, reserve, "the full one");
@@ -127,31 +134,96 @@ fn mode_with(what: &str, set: impl FnOnce(&mut Options)) -> Option<WriteMode> {
     }
 }
 
+/// `n` with thousands separators.
+fn grouped(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The cells after the first of `COMPRESSION.md`'s table row that starts
+/// with `| name |`, in its "Memory" section.
+#[track_caller]
+fn memory_row(name: &str) -> Vec<&'static str> {
+    let doc = include_str!("../../../COMPRESSION.md");
+    let at = doc.find("\n## Memory\n").expect("a Memory section") + 1;
+    let section = &doc[at..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |e| e + 3)];
+    let start = format!("| {name} |");
+    let mut rows = section.lines().filter(|l| l.starts_with(&start));
+    let row = rows.next().unwrap_or_else(|| panic!("no row {name:?}"));
+    assert!(rows.next().is_none(), "two rows {name:?}");
+    row.trim_matches('|')
+        .split('|')
+        .skip(1)
+        .map(str::trim)
+        .collect()
+}
+
+/// The sizes in `COMPRESSION.md`, "Memory".
+#[test]
+fn the_documented_sizes_are_the_budgets() {
+    let mib = |b: u64| b as f64 / f64::from(1 << 20);
+    let o = Options::default();
+    let pool = decoder_pool_bytes(&o);
+    let each = grouped(DECODER_CONTEXT_BYTES as u64);
+    assert_eq!(
+        memory_row("Decoders, also with compression off"),
+        [format!(
+            "{each} bytes each, about {:.2} MiB for 8",
+            mib(pool)
+        )]
+    );
+    assert_eq!(
+        memory_row("Flushes and compactions, compression on, 4 threads"),
+        [format!("about {:.1} MiB", mib(background_reserve(&o)))]
+    );
+}
+
 /// The limits in `COMPRESSION.md`, "Memory": one setting changed at a time,
 /// at the default budget. Each is probed at the limit and one past it.
 #[test]
 fn the_documented_limits_at_the_default_budget_are_exact() {
+    type Set = fn(&mut Options, u64);
     let (dict, plain) = (Some(WriteMode::Dictionaries), Some(WriteMode::NoDictionary));
-    for (bytes, want) in [
-        (9_865_180, dict),
-        (9_865_181, plain),
-        (21_268_568, plain),
-        (21_268_569, None),
-    ] {
-        let what = format!("block_cache_bytes {bytes}");
-        let got = mode_with(&what, |o| o.block_cache_bytes = bytes);
-        assert_eq!(got, want, "{what}");
-    }
-    for (threads, want) in [(4, dict), (5, plain), (8, plain), (9, None)] {
-        let what = format!("compression.threads {threads}");
-        let got = mode_with(&what, |o| o.compression.threads = threads);
-        assert_eq!(got, want, "{what}");
-    }
-    // 64 is the most `compression.decoder_contexts` accepts.
-    for (contexts, want) in [(15, dict), (16, plain), (64, plain)] {
-        let what = format!("compression.decoder_contexts {contexts}");
-        let got = mode_with(&what, |o| o.compression.decoder_contexts = contexts);
-        assert_eq!(got, want, "{what}");
+    let settings: [(&str, u64, Set); 3] = [
+        ("block_cache_bytes", u64::MAX, |o, v| {
+            o.block_cache_bytes = v
+        }),
+        ("compression.threads", 16, |o, v| {
+            o.compression.threads = v as u8
+        }),
+        // 64 is the most `compression.decoder_contexts` accepts.
+        ("compression.decoder_contexts", 64, |o, v| {
+            o.compression.decoder_contexts = v as u8
+        }),
+    ];
+    for (name, most, set) in settings {
+        let row = memory_row(&format!("`{name}`"));
+        let [_, keeps, opens] = row[..] else {
+            panic!("{name}: {row:?}: want default, most with dictionaries, most that opens")
+        };
+        let number = |s: &str| s.replace(',', "").parse::<u64>().expect("a number");
+        let (keeps, opens) = (number(keeps), number(opens));
+        assert!(keeps < opens && opens <= most, "{name}: {row:?}");
+        for (v, want) in [
+            (keeps, dict),
+            (keeps + 1, plain),
+            (opens, plain),
+            (opens + 1, None),
+        ] {
+            if v > most {
+                continue;
+            }
+            let what = format!("{name} {v}");
+            assert_eq!(mode_with(&what, |o| set(o, v)), want, "{what}");
+        }
     }
 }
 
@@ -181,8 +253,8 @@ fn a_default_store_starts_its_encode_workers_and_joins_them() {
 
 /// Value sizes: empty, small, around `min_value_bytes` and `C`, value
 /// pages, the largest packable value and the large region.
-const SIZES: [usize; 12] = [
-    0, 40, 512, 600, 1_024, 1_025, 1_800, 2_500, 5_000, 20_000, 65_536, 70_000,
+const SIZES: [usize; 13] = [
+    0, 40, 128, 129, 600, 1_024, 1_025, 1_800, 2_500, 5_000, 20_000, 65_536, 70_000,
 ];
 
 /// Value `i` of `round`: one in five is noise, the rest text.

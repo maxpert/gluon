@@ -4,7 +4,7 @@
 //! **The pool** (`compress::DecoderPool`):
 //!
 //! - N is `1..=64`: 0 and 65 are `InvalidArgument`;
-//! - its charge is `N × DECODER_CONTEXT_BYTES` (197,087 B: a context after
+//! - its charge is `N × DECODER_CONTEXT_BYTES` (131,391 B: a context after
 //!   `reserve(65_536)` bound to a 65,535 B dictionary, `simdlz_smoke`), the
 //!   same through rebinds to dictionaries of 0, 1 and 65,535 B and under 8
 //!   threads; each checked-out context reports the constant;
@@ -104,7 +104,7 @@ fn pool_size_is_1_to_64() {
     }
     assert_eq!(usize::from(MAX_DECODER_CONTEXTS), 64);
     assert_eq!(
-        DECODER_CONTEXT_BYTES, 197_087,
+        DECODER_CONTEXT_BYTES, 131_391,
         "the pinned constant (simdlz_smoke: a context bound to a 65,535 B dictionary)"
     );
 }

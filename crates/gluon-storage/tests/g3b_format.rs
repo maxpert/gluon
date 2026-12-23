@@ -45,7 +45,7 @@ const GOLDEN_NONCE: u64 = 0x0123_4567_89ab_cdef;
 /// The golden manifest's number.
 const GOLDEN_NUMBER: u64 = 0x31;
 /// XXH3-64 (seed 0) of the golden manifest file.
-const GOLDEN_FILE_XXH3: u64 = 0xa4bb_c001_b833_9f21;
+const GOLDEN_FILE_XXH3: u64 = 0x74c6_a5ae_132a_2040;
 /// XXH3-64 (seed 0) of its record 0 payload (the snapshot).
 const GOLDEN_SNAPSHOT_XXH3: u64 = 0xdc96_04b4_9875_87b1;
 
@@ -716,7 +716,7 @@ const GOLDEN_TAG8_NUMBER: u64 = 0x51;
 /// then one edit with a tag 7 record and tag 8 records with `bound_flags` 0, 1
 /// (entry-free) and 2. Computed from the test encoder (`tag8_spec_encoding`
 /// checks it without the writer).
-const GOLDEN_TAG8_FILE_XXH3: u64 = 0xa6f7_7f99_1b36_ed75;
+const GOLDEN_TAG8_FILE_XXH3: u64 = 0x4a29_27ec_d094_eae8;
 
 /// The tag 8 golden edit's tables, in edit order, with their levels: a
 /// tag 7 table, then tag 8 tables with `bound_flags` 0 (`rd_covered` 0),

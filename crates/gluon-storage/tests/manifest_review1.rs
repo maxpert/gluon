@@ -194,7 +194,7 @@ fn payload(tags: &[Tag]) -> Vec<u8> {
 fn header_body(number: u64, nonce: u64) -> [u8; 0x38] {
     let mut b = [0u8; 0x38];
     b[..8].copy_from_slice(b"GLUONMAN");
-    b[8..12].copy_from_slice(&1u32.to_le_bytes());
+    b[8..12].copy_from_slice(&2u32.to_le_bytes());
     b[0x10..0x18].copy_from_slice(&number.to_le_bytes());
     b[0x18..0x20].copy_from_slice(&nonce.to_le_bytes());
     b

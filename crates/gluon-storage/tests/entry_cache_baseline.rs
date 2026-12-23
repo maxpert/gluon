@@ -3,7 +3,8 @@
 //!
 //! - **Bytes on disk with the cache off**: the fixed workload of `entry_cache_util/base.rs` over
 //!   the default options (the share defaults to 0), pinned by a golden XXH3 of every file. Any
-//!   change to a format, or to what the engine writes, changes it. A second golden pins the same
+//!   change to a format, or to what the engine writes, changes it; only the versions in the
+//!   manifest's header and the tables' footers do not ([`with_first_versions`]). A second golden pins the same
 //!   files with the store key taken out of the log's headers. `entry_cache_off.rs` checks the same
 //!   workload with the cache on writes the same bytes.
 //! - **The control of `entry_cache_engine.rs`'s hit test:** with the cache
@@ -24,6 +25,7 @@ use bg_util::{Ev, HookFs, is_table};
 use gluon_simd::{Kernels, SimdLevel};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
+use gluon_storage::page::ObjectIdentity;
 use gluon_storage::table2::Table2Options;
 
 /// The workload with the cache off, at 10,000 millibits of filter per key, with the store key taken
@@ -58,6 +60,42 @@ fn without_store_keys(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// `files` with manifest version 1 and table version 2, the ones the goldens were recorded with, and
+/// the two checksums over them made right again.
+fn with_first_versions(mut files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    let sum = |b: &[u8], seed| xxhash_rust::xxh3::xxh3_64_with_seed(b, seed).to_le_bytes();
+    let file_seed = u64::from_le_bytes(*b"GLNFILE-");
+    let (mut manifests, mut tables) = (0, 0);
+    for (p, b) in &mut files {
+        if p.contains("MANIFEST-") {
+            assert_eq!(b[0x38..0x40], sum(&b[..0x38], file_seed), "{p}: checksum");
+            b[0x08] = 1;
+            let s = sum(&b[..0x38], file_seed);
+            b[0x38..0x40].copy_from_slice(&s);
+            manifests += 1;
+        } else if p.ends_with(".gtb") {
+            let at = b.len() - 4096;
+            let f = &mut b[at..];
+            let id = ObjectIdentity {
+                store_uuid: f[0x20..0x30].try_into().unwrap(),
+                origin_shard: u32::from_le_bytes(f[0x30..0x34].try_into().unwrap()),
+                object_id: u64::from_le_bytes(f[0x10..0x18].try_into().unwrap()),
+                nonce: u64::from_le_bytes(f[0x18..0x20].try_into().unwrap()),
+            };
+            assert_eq!(f[0xFF8..], sum(&f[..0xFF8], id.seed()), "{p}: checksum");
+            f[0x08] = 2;
+            let s = sum(&f[..0xFF8], id.seed());
+            f[0xFF8..].copy_from_slice(&s);
+            tables += 1;
+        }
+    }
+    assert!(
+        manifests > 0 && tables > 0,
+        "{manifests} and {tables} files"
+    );
+    files
+}
+
 /// The golden of the default filter density, without the store key. The
 /// store's options carry no filter density (a flush takes
 /// `Table2Options::default()`), so the density cannot be pinned here: each
@@ -72,7 +110,7 @@ fn golden_off() -> u64 {
 
 #[test]
 fn bytes_on_disk_with_the_cache_off_match_the_golden_hash() {
-    let f = files(&workload(base_options(Background::Inline)));
+    let f = with_first_versions(files(&workload(base_options(Background::Inline))));
     assert!(
         f.iter().any(|(p, _)| p.ends_with(".gtb")),
         "the workload made tables"

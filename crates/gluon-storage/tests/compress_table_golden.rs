@@ -168,7 +168,7 @@ fn assemble(key_pages: &[Vec<Row>], dict: Option<&[u8]>) -> Built {
     let codec = FooterCodec {
         dict_first,
         dict_pages,
-        codec_mask: if any_packed { 0b10 } else { 0 },
+        codec_mask: if any_packed { 1 << 4 } else { 0 },
         packed_raw_bytes: rows
             .iter()
             .filter_map(|(_, r)| r.as_ref().map(|r| r.len() as u64))
@@ -352,7 +352,7 @@ fn golden_table_matches_the_frozen_file() {
     let header = format!(
         "case cb-dict (C, O) = ({C}, {O}) key_pages={} group_pages={} dict_first={} dict_pages={} \
          dict_id={:016x} dict_len={} packed_raw_bytes={} codec_mask={:#x} filter_first={} \
-         index_first={} pages={} (simdlz 4719f1a)",
+         index_first={} pages={} (simdlz 5408990)",
         t.footer.key_pages,
         t.footer.group_pages,
         t.footer.codec.dict_first,
@@ -405,6 +405,30 @@ fn golden_table_shape() {
     );
     assert!(region[d.len()..].iter().all(|&b| b == 0), "a zero tail");
     assert!(f.codec.packed_raw_bytes > 0);
+    check_format_bytes(&t.pages);
+}
+
+/// The bytes that name the format in a runs table whose key pages all hold a
+/// packed value: footer version 3, the codec bit 4 alone, codec byte 4 on
+/// every key page and 0 on every other sealed page, and zeros in the
+/// footer's reserved 0x44..0x50.
+#[track_caller]
+fn check_format_bytes(pages: &[PageBuf]) {
+    let f = pages.last().expect("a footer");
+    assert_eq!(le32(f, 0x08), 3, "the footer version");
+    assert_eq!(f[F_CODEC_MASK], 1 << 4, "codec_mask");
+    assert_eq!(f[0x44..0x50], [0; 12], "footer bytes 0x44..0x50");
+    let mut key_pages = 0;
+    for (p, b) in pages.iter().enumerate() {
+        let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&b[..0xFF8], seed_of(&ID));
+        if sum != le64(b, 0xFF8) {
+            continue;
+        }
+        let key_page = b[0xFF4] == 1;
+        key_pages += u32::from(key_page);
+        assert_eq!(b[T_CODEC], if key_page { 4 } else { 0 }, "page {p}: codec");
+    }
+    assert_eq!(key_pages, le32(f, 0x34), "fixture: key pages seen");
 }
 
 // ───────────────────────────── open ─────────────────────────────
@@ -620,6 +644,7 @@ fn the_builder_writes_the_assembled_table() {
         let what = format!("dict {with_dict}");
         assert_eq!(footer, want.footer, "{what}: footer");
         same_pages(&got, &want, &what);
+        check_format_bytes(&got);
         open_ok(&got, &what);
     }
 }
@@ -794,14 +819,14 @@ fn the_golden_footer_parses() {
 }
 
 /// F10: `codec_mask` 0 implies every new field is 0; the mask has no bit
-/// but bit 1 (another bit is a newer build's: `UnsupportedVersion`).
+/// but bit 4 (another bit is another version's: `UnsupportedVersion`).
 #[test]
 fn f10_codec_mask_0_means_no_codec_fields() {
     Ft::golden().accept("control: the golden footer");
     Ft::golden()
         .byte(F_CODEC_MASK, 0)
         .reject("mask 0 with a dictionary");
-    for m in [0b01u8, 0b11, 0b110, 0x80, 0xFF] {
+    for m in [0b10u8, 0b1_0001, 0b1_0010, 0b100, 0x80, 0xFF] {
         Ft::golden()
             .byte(F_CODEC_MASK, m)
             .reject(&format!("mask {m:#x}"));
@@ -851,8 +876,8 @@ fn f11_count_and_pages() {
     Ft::golden().byte(F_CODEC_MASK, 0).reject("count 1, mask 0");
     // A codec table without a dictionary is valid (dict 0 on every page).
     let nd = assemble(&[parity_rows(None)], None);
-    let c = Ft::of(&nd).accept("codec 1, no dictionary").codec;
-    assert_eq!((c.codec_mask, c.dicts.len(), c.dict_pages), (0b10, 0, 0));
+    let c = Ft::of(&nd).accept("codec 4, no dictionary").codec;
+    assert_eq!((c.codec_mask, c.dicts.len(), c.dict_pages), (1 << 4, 0, 0));
 }
 
 /// F12: `dict_first = group + large` and `filter_first = group + large +
@@ -907,17 +932,17 @@ fn f12_tiling() {
     let mut f = Ft::of(&t);
     f.set(F_LARGE_FIRST, g + 1)
         .reject("large_first after the region");
-    // A codec-1 table with no dictionary has no region (`dict_pages` 0), so `dict_first` must be 0:
+    // A codec-4 table with no dictionary has no region (`dict_pages` 0), so `dict_first` must be 0:
     // `group_pages` there, where a region would start, is rejected too.
     let nd = assemble(&[parity_rows(None)], None);
     let ng = nd.footer.group_pages;
-    Ft::of(&nd).accept("control: codec 1, no dictionary");
+    Ft::of(&nd).accept("control: codec 4, no dictionary");
     Ft::of(&nd)
         .set(F_DICT_FIRST, ng)
-        .reject("codec 1, no dictionary, dict_first = group_pages");
+        .reject("codec 4, no dictionary, dict_first = group_pages");
     Ft::of(&nd)
         .set(F_DICT_FIRST, 1)
-        .reject("codec 1, no dictionary, dict_first 1");
+        .reject("codec 4, no dictionary, dict_first 1");
     let _ = F_GROUP_PAGES;
 }
 
@@ -1037,7 +1062,7 @@ fn f17_entry_free_footer_zero_list() {
         (F_DICT_FIRST, 1u8),
         (F_DICT_PAGES, 1),
         (F_DICT_COUNT, 1),
-        (F_CODEC_MASK, 2),
+        (F_CODEC_MASK, 1 << 4),
         (F_PACKED_RAW, 1),
         (F_DIR, 1),
         (F_DIR + 15, 1),
@@ -1065,7 +1090,7 @@ fn ilv_footer_with_a_dictionary_region() {
     let codec = FooterCodec {
         dict_first: g,
         dict_pages: 1,
-        codec_mask: 0b10,
+        codec_mask: 1 << 4,
         packed_raw_bytes: 1000,
         dicts: vec![DictEntry {
             dict_id: 0xD1C7,

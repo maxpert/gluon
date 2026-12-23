@@ -30,14 +30,13 @@
 //! header's `aux` at `0x28`. It is the encoder of `tests/ilv_page_util` with the two packed kinds
 //! added: a kind 2 entry's stored bytes sit in the value heap like a kind 0 value's, a kind 5
 //! entry's in the run (or the stream) like a kind 4 value's; `ALL_PLAIN` needs every entry to be
-//! kind 0 with 4 head bytes, `HAS_RUN` some kind 4 or 5. By default the trailer codec is 1 exactly
+//! kind 0 with 4 head bytes, `HAS_RUN` some kind 4 or 5. By default the trailer codec is 4 exactly
 //! when some entry is packed (F2), `dict` is the [`PageSpec`]'s slot and `aux` the low 32 bits of
 //! the slot's `dict_id` (0 with slot 0) (F4); each knob can be forced for a hostile page.
 //!
-//! Packed values are real: `varint raw_len` then one simdlz block v1, written with simdlz directly
+//! Packed values are real: `varint raw_len` then one simdlz block, written with simdlz directly
 //! ([`pack`]) and the fixed dictionary [`dict_bytes`]. The encoder is deterministic per pinned
-//! simdlz revision, so goldens that hold packed bytes are tied to `vendor/simdlz/REVISION`
-//! (`4719f1a`).
+//! simdlz revision, so goldens that hold packed bytes are tied to `vendor/simdlz/REVISION`.
 
 #![allow(dead_code, unused_imports)]
 
@@ -128,7 +127,7 @@ pub fn dict_id_of(bytes: &[u8]) -> u64 {
     xxh3(bytes, SEED_FILE)
 }
 
-/// A packed value's stored bytes: `varint raw_len` then one simdlz block v1 of `raw`, with `dict`'s
+/// A packed value's stored bytes: `varint raw_len` then one simdlz block of `raw`, with `dict`'s
 /// encoder index or none. Panics (a test bug) unless the result is smaller than `raw`.
 pub fn pack(raw: &[u8], dict: Option<&[u8]>) -> Vec<u8> {
     let out = try_pack(raw, dict);
@@ -408,7 +407,7 @@ impl PageSpec {
     /// The trailer codec as written.
     pub fn codec(&self) -> u8 {
         self.codec_force
-            .unwrap_or(if self.any_packed() { 1 } else { 0 })
+            .unwrap_or(if self.any_packed() { 4 } else { 0 })
     }
 
     pub fn dict_written(&self) -> u16 {
@@ -701,22 +700,22 @@ pub fn encode(s: &PageSpec) -> Encoded {
 
 // ───────────────────────────── contexts ─────────────────────────────
 
-/// The codec context of a table whose footer has `codec_mask` bit 1 and
+/// The codec context of a table whose footer has `codec_mask` bit 4 and
 /// one directory entry (slot 1) with `dict_id`.
 pub fn codec_one(dict_id: u64) -> CodecContext {
     let mut ids = [0u64; 8];
     ids[0] = dict_id;
     CodecContext {
-        codec_mask: 0b10,
+        codec_mask: 1 << 4,
         dict_count: 1,
         dict_ids: ids,
     }
 }
 
-/// The codec context of a table with `codec_mask` bit 1 and no dictionary.
+/// The codec context of a table with `codec_mask` bit 4 and no dictionary.
 pub fn codec_nodict() -> CodecContext {
     CodecContext {
-        codec_mask: 0b10,
+        codec_mask: 1 << 4,
         dict_count: 0,
         dict_ids: [0; 8],
     }

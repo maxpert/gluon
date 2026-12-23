@@ -228,7 +228,7 @@ pub fn encode_footer(f: &Footer, page_no: u32, id: &ObjectIdentity) -> PageBuf {
 pub fn encode_footer_raw(f: &Footer) -> PageBuf {
     let mut b = [0u8; PAGE_SIZE];
     b[0..8].copy_from_slice(b"GLUONTB2");
-    put32(&mut b, 0x08, 2);
+    put32(&mut b, 0x08, 3);
     // Flag bit 0 and the `rd_*` fields only when `rd` is `Some`, so a footer
     // without them is byte-identical.
     put32(&mut b, 0x0C, u32::from(f.rd.is_some()));

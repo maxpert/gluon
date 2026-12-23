@@ -692,14 +692,21 @@ fn text_value(id: u64, n: usize) -> Vec<u8> {
     v
 }
 
-/// Writes 16-byte keys with 1,500-2,500 B compressible values from `*next`
-/// until a memtable is sealed: until sealed memtables plus L0 tables grow
+/// The length of the value of key `id`.
+type LenOf = fn(u64) -> usize;
+
+/// 1,500 to 2,499 B.
+fn mid_values(id: u64) -> usize {
+    1_500 + (id % 1_000) as usize
+}
+
+/// Writes 16-byte keys with compressible values from `*next` until a memtable is sealed: until sealed memtables plus L0 tables grow
 /// (a flush turns a sealed memtable into an L0 table, and these stores
 /// never compact L0 on their own), since under `Threads` the worker may
 /// flush a sealed memtable before `imms` is read, or keep `imms` at
 /// `max_imms` while writes stall on it. Bounded: a memtable of
 /// `memtable_bytes` seals well before twice its bytes are written.
-fn fill_one_memtable_text(db: &Db, next: &mut u64, memtable_bytes: usize) {
+fn fill_one_memtable_text(db: &Db, next: &mut u64, memtable_bytes: usize, len_of: LenOf) {
     let sealed = |db: &Db| {
         let s = db.shape();
         s.imms + s.tables.first().copied().unwrap_or(0)
@@ -714,7 +721,7 @@ fn fill_one_memtable_text(db: &Db, next: &mut u64, memtable_bytes: usize) {
         let mut b = WriteBatch::new();
         for id in *next..*next + 256 {
             let k = format!("c{id:015}");
-            let v = text_value(id, 1_500 + (id % 1_000) as usize);
+            let v = text_value(id, len_of(id));
             written += k.len() + v.len();
             b.put(k.as_bytes(), &v);
         }
@@ -723,7 +730,7 @@ fn fill_one_memtable_text(db: &Db, next: &mut u64, memtable_bytes: usize) {
     }
 }
 
-/// Every table file in `dir` is packed (`codec_mask` bit 1, the `u8` at
+/// Every table file in `dir` is packed (`codec_mask` bit 4, the `u8` at
 /// `0xF1` of the footer page), and (`all_dict`) every one, or else at
 /// least one, keeps a dictionary (`dict_count`, the `u8` at `0xF0`): the
 /// jobs measured did encode and train.
@@ -737,7 +744,7 @@ fn assert_packed(dir: &Path, all_dict: bool, when: &str) {
         let b = std::fs::read(&p).expect("read a table");
         let f = &b[b.len() - 4096..];
         assert!(
-            f[0xF1] == 0b10 && (!all_dict || f[0xF0] == 1),
+            f[0xF1] == 1 << 4 && (!all_dict || f[0xF0] == 1),
             "{when}: {} has codec_mask {:#b} and dict_count {}: the job did not encode \
              (with a dictionary)",
             p.display(),
@@ -757,7 +764,15 @@ fn assert_packed(dir: &Path, all_dict: bool, when: &str) {
 /// terms. `Manual` mode: every encode runs on the job's thread.
 #[test]
 fn compressed_jobs_fit_their_reserve_terms() {
-    compressed_jobs("reserve-codec", Background::Manual, 2);
+    compressed_jobs("reserve-codec", Background::Manual, 2, mid_values);
+}
+
+/// The same with values of 129 B, the shortest the default options compress:
+/// the most samples a table can train on (over 24,576 values in its first
+/// 4 MiB), and the most values per encoded byte.
+#[test]
+fn compressed_jobs_of_the_shortest_values_fit_their_reserve_terms() {
+    compressed_jobs("reserve-codec-129", Background::Manual, 2, |_| 129);
 }
 
 /// The same under `Threads` with 4 encode workers: the encode-ahead window is
@@ -765,10 +780,10 @@ fn compressed_jobs_fit_their_reserve_terms() {
 /// beside the one measured.
 #[test]
 fn compressed_jobs_with_encode_workers_fit_their_reserve_terms() {
-    compressed_jobs("reserve-codec-threads", Background::Threads, 4);
+    compressed_jobs("reserve-codec-threads", Background::Threads, 4, mid_values);
 }
 
-fn compressed_jobs(name: &str, mode: Background, threads: u8) {
+fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
     let _serial = serial();
     let scratch = Scratch::new(name);
     let s = scale();
@@ -797,13 +812,13 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8) {
         // A sealed memtable is flushed by the worker at once, so only the
         // compaction is measured here.
         for _ in 0..3 {
-            fill_one_memtable_text(&db, &mut next, o.memtable_bytes);
+            fill_one_memtable_text(&db, &mut next, o.memtable_bytes, len_of);
         }
         db.flush().expect("flush");
         assert_packed(&dir, false, &format!("{name}: after the flushes"));
     } else {
         for i in 0..3 {
-            fill_one_memtable_text(&db, &mut next, o.memtable_bytes);
+            fill_one_memtable_text(&db, &mut next, o.memtable_bytes, len_of);
             let meta_before = db.memory_usage().metadata.live;
             let (r, peak) = peak_of(|| db.run_background_once());
             assert!(r.expect("flush"), "a sealed memtable to flush");
