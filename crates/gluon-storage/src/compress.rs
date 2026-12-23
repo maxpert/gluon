@@ -1010,6 +1010,19 @@ struct EncodeQueue {
 struct EncodeShared {
     queue: std::sync::Mutex<EncodeQueue>,
     ready: std::sync::Condvar,
+    /// What goes wrong with the next task a worker takes.
+    #[cfg(test)]
+    fault: std::sync::Mutex<Option<EncodeFault>>,
+}
+
+/// A fault a test plants in an encode worker ([`EncodePool::plant`]).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncodeFault {
+    /// The worker panics while it encodes the task.
+    Panic,
+    /// The worker cannot make its encoder.
+    NoEncoder,
 }
 
 impl EncodeShared {
@@ -1050,6 +1063,8 @@ impl EncodePool {
                     closed: false,
                 }),
                 ready: std::sync::Condvar::new(),
+                #[cfg(test)]
+                fault: std::sync::Mutex::new(None),
             }),
             handles: std::sync::Mutex::new(Vec::with_capacity(threads)),
             threads,
@@ -1100,6 +1115,12 @@ impl EncodePool {
         Ok(())
     }
 
+    /// The next task a worker takes meets `fault`.
+    #[cfg(test)]
+    pub(crate) fn plant(&self, fault: EncodeFault) {
+        *self.shared.fault.lock().unwrap() = Some(fault);
+    }
+
     /// Stops the workers once the tasks queued are done, and joins them.
     /// Idempotent.
     pub(crate) fn shutdown(&self) {
@@ -1144,7 +1165,17 @@ fn encode_worker(shared: &EncodeShared) {
             min_value_bytes,
             reply,
         } = task;
+        #[cfg(test)]
+        let fault = shared.fault.lock().unwrap().take();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            match fault {
+                Some(EncodeFault::Panic) => panic!("planted: a panic in an encode worker"),
+                Some(EncodeFault::NoEncoder) => {
+                    return Err(Error::InvalidArgument("planted: no encoder".to_owned()));
+                }
+                None => {}
+            }
             encode_one(&mut enc, &value, dict.as_deref(), min_value_bytes)
         }))
         .unwrap_or_else(|_| {

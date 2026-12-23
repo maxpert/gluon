@@ -990,6 +990,9 @@ impl Packer {
 }
 
 #[cfg(test)]
+mod window_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
