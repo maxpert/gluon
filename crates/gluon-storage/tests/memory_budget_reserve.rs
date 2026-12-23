@@ -783,6 +783,72 @@ fn compressed_jobs_with_encode_workers_fit_their_reserve_terms() {
     compressed_jobs("reserve-codec-threads", Background::Threads, 4, mid_values);
 }
 
+/// The same with values of 700 B.
+#[test]
+fn compressed_jobs_of_700_byte_values_fit_their_reserve_terms() {
+    compressed_jobs("reserve-codec-700", Background::Manual, 2, |_| 700);
+}
+
+/// A flush and a compaction with 4 encode workers that do keep a dictionary,
+/// each measured from its start: the workers' contexts and windows are live
+/// while the prefix is buffered and the trainer runs. The budget is raised
+/// with the L0 triggers, which take a merge head per table from it.
+#[test]
+fn dictionary_jobs_with_encode_workers_fit_their_reserve_terms() {
+    let _serial = serial();
+    let scratch = Scratch::new("reserve-codec-workers");
+    let s = scale();
+    let mut o = Options::legacy_runs();
+    o.background = Background::Threads;
+    o.memory_budget *= 2;
+    o.memtable_bytes /= s;
+    o.table_bytes /= s as u64;
+    o.l0_compaction_trigger = 100;
+    o.l0_stop_trigger = 200;
+    o.compression.codec = gluon_storage::compress::Codec::Simdlz;
+    o.compression.threads = 4;
+    let (flush_term, compaction_term) = reserve_terms(&o);
+    let dir = scratch.0.join("db");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let db = Db::open(fs, &dir, o.clone()).expect("open");
+    let fill = |db: &Db, next: &mut u64| {
+        // Short of a memtable, so that only `flush` seals it.
+        let mut written = 0;
+        while written < o.memtable_bytes / 2 {
+            let mut b = WriteBatch::new();
+            for id in *next..*next + 256 {
+                let v = text_value(id, mid_values(id));
+                written += 16 + v.len();
+                b.put(format!("c{id:015}").as_bytes(), &v);
+            }
+            db.write(&b, false).expect("write");
+            *next += 256;
+        }
+    };
+    let mut next = 0;
+    for i in 0..3 {
+        fill(&db, &mut next);
+        let meta = db.memory_usage().metadata.live;
+        let (r, peak) = peak_of(|| db.flush());
+        r.expect("flush");
+        let u = db.memory_usage();
+        let working = peak.saturating_sub(u.metadata.live.saturating_sub(meta));
+        eprintln!("workers: flush {i}: working {working} B; flush term {flush_term} B");
+        assert!(working <= flush_term, "flush {i}: {working} > {flush_term}");
+    }
+    assert_packed(&dir, true, "after the flushes");
+    let (r, peak) = peak_of(|| db.compact());
+    r.expect("compact");
+    let working = peak.saturating_sub(db.memory_usage().metadata.live);
+    eprintln!("workers: compaction: working {working} B; compaction term {compaction_term} B");
+    assert!(
+        working <= compaction_term,
+        "compaction: {working} > {compaction_term}"
+    );
+    db.close().expect("close");
+    assert_packed(&dir, true, "after the compaction");
+}
+
 fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
     let _serial = serial();
     let scratch = Scratch::new(name);
