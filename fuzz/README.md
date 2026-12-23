@@ -15,7 +15,7 @@ is recomputed.
 
 | Target | Input | Recomputed |
 |---|---|---|
-| `packed` | a packed value's `raw_len`, block type and payload, with a dictionary slot | the block header (`comp_len`, check byte); optionally `raw_len` and the zero tail |
+| `packed` | a packed value's `raw_len`, op count and the rest of its block, with a dictionary slot | the block header; optionally `raw_len`, so that the lengths of the ops add up |
 | `key_pages` | a runs or interleaved key page and its table's context | the page trailer; optionally the tags, hints and `prefix16` |
 | `footer` | a table's footer page and its page count | the page trailer; optionally the identity, the section tiling and the reserved bytes |
 | `index_pages` | an index page, its level and the footer fields it is checked against | the page trailer; optionally the tags, hints and `prefix16` |

@@ -1,9 +1,9 @@
 //! Packed values (FORMAT.md §6): hostile stored bytes through the engine's
 //! decode path.
 //!
-//! Input: `[flags, raw_len - 2 (u16), block type, payload..]`. The target builds
-//! `varint(raw_len) | 8-byte block header | payload` with a correct `comp_len` and header check
-//! (the reseal), so a mutated payload reaches the section parser and the sequence loops. Flags:
+//! Input: `[flags, raw_len - 2 (u16), block header (u16), rest of the block..]`. The target builds
+//! `varint(raw_len) | header | rest`. With [`FIT`], the op count fits the block and `raw_len` is
+//! what its ops add up to, so that a mutated block reaches the op loops and their last check. Flags:
 //! bits 0-1 the dictionary slot (0 and 3: none), [`VERBATIM`], [`FIT`].
 //!
 //! Checks: no panic and nothing AddressSanitizer reports; every error is `Corruption` (or
@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::sync::LazyLock;
 
-use gluon_fuzz::{SimRng, le32, tally, text, write_seeds};
+use gluon_fuzz::{SimRng, tally, text, write_seeds};
 use gluon_simd::SimdLevel;
 use gluon_storage::Error;
 use gluon_storage::compress::{
@@ -23,15 +23,59 @@ use gluon_storage::compress::{
 };
 use libfuzzer_sys::fuzz_target;
 
-/// The bytes after the flags are the stored bytes as they are: the raw length
-/// and the header check.
+/// The bytes after the flags are the stored bytes as they are.
 const VERBATIM: u8 = 1 << 2;
-/// `raw_len` and the zero tail are set to what the block's sequences ask for, so the block is
-/// accepted unless an offset or a section is bad.
+/// `raw_len` is set to what the block's tokens ask for, so the block is accepted unless an offset
+/// or a section is bad.
 const FIT: u8 = 1 << 3;
 
-/// Slack zero bytes a sequence block ends with (block v1, `SLACK`).
-const SLACK: usize = 32;
+/// Bit 15 of the header of a block of at most [`NARROW_MAX`] bytes: 12-bit offsets.
+const NARROW: u16 = 1 << 15;
+const NARROW_MAX: usize = 4096;
+/// The most bytes one op gives.
+const MAX_OP: usize = 48;
+
+/// Whether an op takes a new offset, its literals, and the ranges of its match lengths.
+type Row = (bool, usize, &'static [(usize, usize)]);
+
+/// Tokens 0 to 237 (FORMAT.md §6).
+#[rustfmt::skip]
+const ROWS: [Row; 20] = [
+    (true, 0, &[(5, 32)]),
+    (true, 1, &[(5, 19), (30, 32)]),
+    (true, 2, &[(5, 18), (30, 30), (32, 32)]),
+    (true, 3, &[(5, 20), (22, 22), (28, 28), (30, 32)]),
+    (true, 4, &[(5, 16), (18, 19), (21, 21), (30, 32)]),
+    (true, 5, &[(5, 18), (20, 20), (25, 25), (29, 29), (32, 32)]),
+    (true, 6, &[(5, 17), (19, 19), (25, 25), (28, 28)]),
+    (true, 7, &[(5, 14), (16, 16)]),
+    (true, 8, &[(5, 15)]),
+    (true, 9, &[(5, 11)]),
+    (true, 10, &[(5, 11)]),
+    (true, 11, &[(5, 10)]),
+    (true, 12, &[(5, 10)]),
+    (true, 13, &[(5, 9)]),
+    (true, 14, &[(5, 10)]),
+    (true, 15, &[(5, 9)]),
+    (false, 0, &[(1, 32)]),
+    (false, 1, &[(5, 7), (15, 15), (32, 32)]),
+    (false, 2, &[(6, 6)]),
+    (false, 9, &[(7, 7)]),
+];
+
+/// For each token: whether it takes an offset from the block, and its match length.
+static TOKENS: LazyLock<[(bool, usize); 256]> = LazyLock::new(|| {
+    // Tokens 238 and up have neither.
+    let mut out = [(false, 0); 256];
+    let ops = ROWS.iter().flat_map(|&(new, _, lens)| {
+        lens.iter()
+            .flat_map(move |&(a, b)| (a..=b).map(move |m| (new, m)))
+    });
+    for (t, op) in out.iter_mut().zip(ops) {
+        *t = op;
+    }
+    out
+});
 
 struct Dict {
     bytes: Vec<u8>,
@@ -76,73 +120,50 @@ thread_local! {
     static ZERO: RefCell<ZeroDecoder> = RefCell::new(ZeroDecoder::new().unwrap());
 }
 
-/// `varint(raw_len)`, a sealed block header, `payload`.
-fn seal(raw_len: usize, typ: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(11 + payload.len());
+/// `varint(raw_len)`, the block's `header`, its `rest`.
+fn stored(raw_len: usize, header: u16, rest: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + rest.len());
     let mut v = raw_len;
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
     }
     out.push(v as u8);
-    let c = (payload.len() as u32).to_le_bytes();
-    let h = u64::from_le_bytes([typ, 0, 0, c[0], c[1], c[2], c[3], 0]);
-    const G: u64 = 0x9E37_79B9_7F4A_7C15;
-    let check = (h ^ G).wrapping_mul(G) >> 56;
-    out.extend_from_slice(&(h | check << 56).to_le_bytes());
-    out.extend_from_slice(payload);
+    out.extend_from_slice(&header.to_le_bytes());
+    out.extend_from_slice(rest);
     out
 }
 
-/// One length extra of the sequence section, a copy of simdlz's `rvarint`. `plant`: the 2-byte
-/// form's end check is left out.
-fn extra(ext: &[u8], at: &mut usize) -> Option<usize> {
-    let b0 = usize::from(*ext.get(*at)?);
-    let byte = |i: usize| -> Option<usize> {
-        if cfg!(feature = "plant") {
-            Some(usize::from(ext[*at + i]))
-        } else {
-            ext.get(*at + i).map(|&b| usize::from(b))
-        }
-    };
-    let (v, len) = match b0 {
-        0..0x80 => (b0, 1),
-        0x80..0xC0 => (b0 & 0x3F | byte(1)? << 6, 2),
-        0xC0..0xE0 => (b0 & 0x1F | byte(1)? << 5 | byte(2)? << 13, 3),
-        _ => return None,
-    };
-    *at += len;
-    Some(v)
-}
-
-/// The raw length a sequence block's payload decodes to, and the payload with exactly the zero
-/// tail it needs.
-fn fit(p: &[u8]) -> Option<(usize, Vec<u8>)> {
-    let (n_seq, n_lit) = (le32(p, 0)?, le32(p, 4)?);
-    let (rle, width) = (*p.get(8)? == 1, if *p.get(11)? == 1 { 1 } else { 2 });
-    let (q, sec): (usize, usize) = if rle { (16, le32(p, 12)?) } else { (12, n_lit) };
+/// The raw length a block unpacks to, and its header with an op count that fits `rest`. `None` if
+/// the offsets do not fit, or the block is too long for its header.
+fn fit(header: u16, rest: &[u8]) -> Option<(usize, u16)> {
+    let narrow = header & NARROW != 0;
+    let mut n_ops = usize::from(header & !NARROW);
     if cfg!(feature = "plant-alloc") {
         // An allocation sized from an unchecked field.
-        std::hint::black_box(Vec::<u8>::with_capacity(n_lit));
+        std::hint::black_box(Vec::<[u8; MAX_OP]>::with_capacity(n_ops));
     }
-    let tok = p.get(q.checked_add(sec)?..)?;
-    let ext = tok.get(n_seq.checked_mul(1 + width)?..)?;
-    let (mut at, mut raw) = (0, n_lit);
-    for &t in tok.get(..n_seq)? {
-        if t >> 4 == 15 {
-            extra(ext, &mut at)?;
-        }
-        raw += 5 + usize::from(t & 15);
-        if t & 15 == 15 {
-            raw += extra(ext, &mut at)?;
-        }
+    if !cfg!(feature = "plant") {
+        n_ops = n_ops.min(rest.len());
     }
-    let mut out = p[..p.len() - ext.len() + at].to_vec();
-    out.resize(
-        out.len() + SLACK.saturating_sub(n_seq * (1 + width) + at),
-        0,
-    );
-    Some((raw, out))
+    // With `plant`, an op count past the block is not checked.
+    let tokens = &rest[rest.len() - n_ops..];
+    let (mut n_off, mut matches) = (0, 0);
+    for &t in tokens {
+        let (new, len) = TOKENS[usize::from(t)];
+        n_off += usize::from(new);
+        matches += len;
+    }
+    let offsets = if narrow {
+        (3 * n_off).div_ceil(2)
+    } else {
+        2 * n_off
+    };
+    let raw = (rest.len() - n_ops).checked_sub(offsets)? + matches;
+    if narrow && raw > NARROW_MAX {
+        return None;
+    }
+    Some((raw, n_ops as u16 | header & NARROW))
 }
 
 /// The stored bytes and the dictionary slot of an input.
@@ -152,16 +173,17 @@ fn stored_of(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     if flags & VERBATIM != 0 {
         return Some((rest.to_vec(), slot));
     }
-    let [lo, hi, typ, payload @ ..] = rest else {
+    let [r0, r1, h0, h1, rest @ ..] = rest else {
         return None;
     };
-    let raw_len = usize::from(u16::from_le_bytes([*lo, *hi])) + 2;
+    let raw_len = usize::from(u16::from_le_bytes([*r0, *r1])) + 2;
+    let header = u16::from_le_bytes([*h0, *h1]);
     if flags & FIT != 0
-        && let Some((raw, fitted)) = fit(payload)
+        && let Some((raw, header)) = fit(header, rest)
     {
-        return Some((seal(raw, *typ, &fitted), slot));
+        return Some((stored(raw, header, rest), slot));
     }
-    Some((seal(raw_len, *typ, payload), slot))
+    Some((stored(raw_len, header, rest), slot))
 }
 
 fn seeds() -> Vec<Vec<u8>> {
@@ -177,7 +199,7 @@ fn seeds() -> Vec<Vec<u8>> {
             vec![b'a'; 400],
             [vec![0; 90], text(&mut rng, 200), vec![b'x'; 300]].concat(),
         ];
-        // Long literals, then a long match: both length escapes.
+        // Long literals, then a long match: many ops each.
         let noise: Vec<u8> = (0..300).map(|_| rng.next_u64() as u8).collect();
         values.push([&noise[..], &noise[..], &noise[..]].concat());
         for v in values {
@@ -187,8 +209,8 @@ fn seeds() -> Vec<Vec<u8>> {
                 let block = &stored[at..];
                 let [lo, hi] = ((raw - 2) as u16).to_le_bytes();
                 for flags in [0, FIT] {
-                    let mut s = vec![slot as u8 | flags, lo, hi, block[0]];
-                    s.extend_from_slice(&block[8..]);
+                    let mut s = vec![slot as u8 | flags, lo, hi];
+                    s.extend_from_slice(block);
                     out.push(s);
                 }
                 if v.len() < 400 {
