@@ -31,7 +31,7 @@ use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::{Kind, Seq};
 use gluon_storage::manifest::TableMeta;
 use gluon_storage::page::BuilderConfig;
-use gluon_storage::table2::{MemSink, ObjectIdentity, Table2Builder, Table2Options};
+use gluon_storage::table2::{MemSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Options};
 use gluon_storage::{Db, Options, Snapshot, WriteBatch};
 
 const DIR: &str = "/db";
@@ -458,6 +458,16 @@ fn a_flushed_tombstone_still_hides_data_below_l0() {
 // ---------------------------------------------------------------------------
 // No format change
 
+/// The identity the manifest records for table `m`.
+fn identity(m: &TableMeta) -> ObjectIdentity {
+    ObjectIdentity {
+        store_uuid: m.store_uuid,
+        origin_shard: m.origin_shard,
+        object_id: m.number,
+        nonce: m.nonce,
+    }
+}
+
 /// The bytes `Table2Builder` writes for `entries` under the identity the
 /// manifest records for `m`, with the writer numbers of `o` (`S` and `R` at
 /// their defaults).
@@ -471,13 +481,7 @@ fn builder_bytes(entries: &[V], m: &TableMeta, o: &Options) -> Vec<u8> {
         },
         ..Table2Options::default()
     };
-    let id = ObjectIdentity {
-        store_uuid: m.store_uuid,
-        origin_shard: m.origin_shard,
-        object_id: m.number,
-        nonce: m.nonce,
-    };
-    let mut b = Table2Builder::new(MemSink::default(), options, id).unwrap();
+    let mut b = Table2Builder::new(MemSink::default(), options, identity(m)).unwrap();
     for v in entries {
         b.add(&v.key, v.seq, v.kind(), v.value.as_deref().unwrap_or(b""))
             .unwrap();
@@ -488,8 +492,9 @@ fn builder_bytes(entries: &[V], m: &TableMeta, o: &Options) -> Vec<u8> {
 
 /// A memtable with nothing to drop flushes to exactly the bytes `Table2Builder`
 /// writes for its entries (whose bytes `tests/g3a_golden.rs` pins), and to the
-/// golden [`GOLDEN_V2`]. Without a golden the test prints `(number, length,
-/// xxh3)`. (`SimFs` nonces are deterministic, so the identity is too.)
+/// golden [`GOLDEN_V2`], but for the footer's version ([`as_version_2`]).
+/// Without a golden the test prints `(number, length, xxh3)`. (`SimFs` nonces
+/// are deterministic, so the identity is too.)
 #[test]
 fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
     for mode in MODES {
@@ -511,7 +516,8 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
             "{ctx}: the flushed table ({} B) is not the builder's bytes for its entries",
             bytes.len()
         );
-        let got = (m.number, bytes.len(), xxhash_rust::xxh3::xxh3_64(&bytes));
+        let old = as_version_2(bytes, &m);
+        let got = (m.number, old.len(), xxhash_rust::xxh3::xxh3_64(&old));
         eprintln!("{ctx}: flushed table (number, length, xxh3) = {got:?}");
         if let Some(want) = golden_v2() {
             assert_eq!(
@@ -520,6 +526,16 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
             );
         }
     }
+}
+
+/// The table file `b` with its footer's version put back to 2, which it was
+/// when the goldens were recorded, under a right checksum.
+fn as_version_2(mut b: Vec<u8>, m: &TableMeta) -> Vec<u8> {
+    let f = b.len() - PAGE_SIZE;
+    b[f + 0x08] = 2;
+    let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&b[f..f + 0xFF8], identity(m).seed());
+    b[f + 0xFF8..].copy_from_slice(&sum.to_le_bytes());
+    b
 }
 
 /// The table's golden `(number, length, xxh3)` at 10,000 filter millibits per
