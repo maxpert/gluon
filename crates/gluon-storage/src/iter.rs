@@ -546,7 +546,7 @@ pub(crate) fn unpack(
         None => {
             out.clear();
             Err(Error::corruption(
-                "a packed value (codec 1) in a table whose footer names no codec",
+                "a packed value (codec 4) in a table whose footer names no codec",
             ))
         }
     }

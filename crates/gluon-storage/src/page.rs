@@ -35,7 +35,7 @@ mod layout;
 mod parse;
 mod view;
 
-pub(crate) use layout::{is_newer, newer_error};
+pub(crate) use layout::{is_newer, newer_error, unknown_codec};
 
 pub use builder::GroupBuilder;
 pub(crate) use canary::Canary;
@@ -94,7 +94,7 @@ pub enum ValueKind {
     /// Kind 1: a deletion; no value.
     Tombstone = 1,
     /// Kind 2, `PackedValue`: the entry's bytes in the value heap are a packed
-    /// value (`varint raw_len`, then one simdlz block v1), encoded with the
+    /// value (`varint raw_len`, then one simdlz block), encoded with the
     /// page's dictionary (`dict`).
     PackedValue = 2,
     /// Kind 3: an extent in the large region; the value heap holds its
@@ -385,8 +385,8 @@ pub struct TableContext {
 /// table written with codec 0 everywhere (`codec_mask` 0, no dictionary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CodecContext {
-    /// The footer's `codec_mask` (`0xF1`): bit 1 set exactly when some key
-    /// page has trailer codec 1. F1: a key page with codec 1 needs bit 1.
+    /// The footer's `codec_mask` (`0xF1`): bit 4 set exactly when some key
+    /// page has trailer codec 4. F1: a key page with codec 4 needs bit 4.
     pub codec_mask: u8,
     /// The footer's `dict_count` (`0xF0`), `0..=8`. F4: a key page's
     /// `dict` is at most this.
@@ -406,8 +406,8 @@ impl CodecContext {
     };
 
     /// F1 and F4 on a key page's trailer `codec`, trailer `dict` and header
-    /// `aux`, against the footer's fields: `codec` is 0 or 1 (2, 3 and above
-    /// are rejected); codec 1 needs bit 1 of `codec_mask`; codec 0 has `dict`
+    /// `aux`, against the footer's fields: `codec` is 0 or 4 (every other
+    /// one is rejected); codec 4 needs bit 4 of `codec_mask`; codec 0 has `dict`
     /// 0 and `aux` 0; `dict` is at most `dict_count` (and 8); with `dict ≥ 1`,
     /// `aux` is the low 32 bits of that slot's `dict_id`, with `dict` 0, `aux`
     /// is 0. F2's "codec ≠ 0 exactly when a used lane is packed" needs the
@@ -430,9 +430,9 @@ impl CodecContext {
                     return Err("codec 0 with a dict slot or aux");
                 }
             }
-            1 => {
+            CODEC_SIMDLZ => {
                 if self.codec_mask & CODEC_MASK_SIMDLZ == 0 {
-                    return Err("codec 1 without bit 1 of the footer's codec_mask");
+                    return Err("codec 4 without bit 4 of the footer's codec_mask");
                 }
                 let count = u16::from(self.dict_count).min(MAX_DICTS as u16);
                 if dict > count {
@@ -447,15 +447,18 @@ impl CodecContext {
                     return Err("aux is not the low 32 bits of the dict slot's dict_id");
                 }
             }
-            _ => return Err("trailer codec above 1 (2 and 3 are reserved)"),
+            _ => return Err("trailer codec other than 0 and 4"),
         }
         Ok(())
     }
 }
 
-/// Bit 1 of the footer's `codec_mask`, set when some key page has trailer
-/// codec 1 (simdlz block v1).
-pub const CODEC_MASK_SIMDLZ: u8 = 1 << 1;
+/// The codec byte of a key page with packed values.
+pub(crate) const CODEC_SIMDLZ: u8 = crate::compress::Codec::Simdlz as u8;
+
+/// The bit of the footer's `codec_mask` set when some key page has trailer
+/// codec 4: bit `n` stands for codec `n`.
+pub const CODEC_MASK_SIMDLZ: u8 = 1 << CODEC_SIMDLZ;
 
 /// The most dictionaries a table's directory holds.
 pub const MAX_DICTS: usize = 8;

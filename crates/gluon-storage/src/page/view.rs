@@ -744,7 +744,7 @@ fn check_body<const STOP: u8, const ILV: bool>(
         Role::Index { .. } => ValueRole::IndexUpper,
     };
     // Every offset and length here was bounded by the page above. Split once
-    // per page on the trailer codec (F1 left it 0 or 1; an index page's is 0).
+    // per page on the trailer codec (F1 left it 0 or 4; an index page's is 0).
     // A codec-0 page runs K17's plain loop, which rejects kinds 2 and 5: F2's
     // "codec 0 has no packed entry".
     let values = k.value_rules_codec(
@@ -902,8 +902,8 @@ fn check_body<const STOP: u8, const ILV: bool>(
         return Err(at("key suffixes do not fill the key heap"));
     }
     // F2: codec ≠ 0 exactly when an entry is packed. On codec 0 (every index
-    // page) K17's plain loop refused the packed kinds; a codec-1 page (F1 left
-    // codec 0 or 1) needs one.
+    // page) K17's plain loop refused the packed kinds; a codec-4 page (F1 left
+    // codec 0 or 4) needs one.
     if codec != 0
         && !(0..n).any(|i| {
             let kb = b[GROUPS_OFF + GROUP_SIZE * (i / 16) + G_KINDS + i % 16];
@@ -944,15 +944,15 @@ fn check_body<const STOP: u8, const ILV: bool>(
 }
 
 /// The rule a key page's `codec`, `dict` and `aux` that
-/// `CodecContext::check_page` refused break: F1 (codec above 1, or 1 without
-/// the footer's bit), F2 (codec 0 with a slot or `aux`), F4 (the slot or its
+/// `CodecContext::check_page` refused break: F1 (an unknown codec, or codec 4
+/// without the footer's bit), F2 (codec 0 with a slot or `aux`), F4 (the slot or its
 /// `aux`).
 #[cold]
 fn codec_page_rule(codec: u8, ctx: &TableContext) -> crate::verify::Rule {
     use crate::verify::Rule as R;
     match codec {
         0 => R::F2,
-        1 if ctx.codec.codec_mask & super::CODEC_MASK_SIMDLZ != 0 => R::F4,
+        super::CODEC_SIMDLZ if ctx.codec.codec_mask & super::CODEC_MASK_SIMDLZ != 0 => R::F4,
         _ => R::F1,
     }
 }
@@ -1578,7 +1578,7 @@ impl<'a> KeyPageView<'a> {
         Some(u64::from_le_bytes(*h))
     }
 
-    /// The trailer's `codec` byte (`0xFF5`): 0 none, 1 simdlz block v1.
+    /// The trailer's `codec` byte (`0xFF5`): 0 none, 4 simdlz.
     pub fn codec(&self) -> u8 {
         self.page[T_CODEC]
     }

@@ -1,4 +1,4 @@
-//! Table version 2: page groups, large region, `GF2` filter pages, index tree
+//! Table version 3: page groups, large region, `GF2` filter pages, index tree
 //! and footer.
 //!
 //! # The object
@@ -130,7 +130,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use gluon_simd::Kernels;
 
 use crate::cache::Priority;
-use crate::error::{Error, Result, Unknown};
+use crate::error::{Error, FOOTER_CODEC, Result, TABLE_CODEC_MASK, Unknown};
 use crate::fence::{FenceIndex, FenceKeys};
 use crate::filter::SALT;
 use crate::fs::{BlockBuf, Fs, ReadableFile, WritableFile};
@@ -163,7 +163,7 @@ pub const PAGE_TYPE_FOOTER: u8 = 6;
 /// The footer's magic.
 pub const FOOTER_MAGIC: [u8; 8] = *b"GLUONTB2";
 /// The footer's `version`.
-pub const TABLE_VERSION: u32 = 2;
+pub const TABLE_VERSION: u32 = 3;
 /// `GF2` slots per page per plane: a page holds `126 × planes` slots.
 pub const FILTER_SLOTS_PER_PLANE: u32 = 126;
 /// Filter density by default: 11 bits per key, as `GF1` (10 bits gave 1.27%
@@ -398,7 +398,7 @@ pub struct FooterCodec {
     pub dict_first: u32,
     /// Pages of the dictionary region, at most 128 (F11).
     pub dict_pages: u32,
-    /// Bit 1 set exactly when some key page has trailer codec 1; other
+    /// Bit 4 set exactly when some key page has trailer codec 4; other
     /// bits 0 (F1, F10).
     pub codec_mask: u8,
     /// The sum of `raw_len` over every packed entry (kinds 2 and 5); 0
@@ -1477,9 +1477,9 @@ fn in_table(e: Error, file: &dyn ReadableFile, object_id: u64) -> Error {
     })
 }
 
-/// What a newer build wrote in the footer `b` of a table of `pages` pages,
-/// whose trailer and magic verify: another version, or a flag, codec or
-/// `codec_mask` bit no format version has used.
+/// What another version wrote in the footer `b` of a table of `pages` pages,
+/// whose trailer and magic verify: its version, or a flag, codec or
+/// `codec_mask` bit this build does not know.
 #[cold]
 fn unknown_footer(b: &PageBuf, pages: u32, id: &ObjectIdentity, k: &Kernels) -> Option<Unknown> {
     let sealed = k.xxh3_4088(b.first_chunk::<T_CHECKSUM>()?, id.seed()) == le64(b, T_CHECKSUM)
@@ -1496,11 +1496,15 @@ fn unknown_footer(b: &PageBuf, pages: u32, id: &ObjectIdentity, k: &Kernels) -> 
         ("table version", le32(b, F_VERSION), TABLE_VERSION)
     } else if flags & !known != 0 {
         ("table flags", flags, known)
-    } else if b[T_CODEC] > 1 {
-        ("footer codec", b[T_CODEC].into(), 1)
+    } else if crate::page::unknown_codec(b[T_CODEC]) {
+        (
+            FOOTER_CODEC,
+            b[T_CODEC].into(),
+            crate::page::CODEC_SIMDLZ.into(),
+        )
     } else if b[F_CODEC_MASK] & !crate::page::CODEC_MASK_SIMDLZ != 0 {
         let known = crate::page::CODEC_MASK_SIMDLZ;
-        ("table codec mask", b[F_CODEC_MASK].into(), known.into())
+        (TABLE_CODEC_MASK, b[F_CODEC_MASK].into(), known.into())
     } else {
         return None;
     };
@@ -1575,7 +1579,7 @@ fn parse_footer_known(
         return bad(Rule::P4, "bad magic");
     }
     if le32(b, F_VERSION) != TABLE_VERSION {
-        return bad(Rule::P4, "version is not 2");
+        return bad(Rule::P4, "version is not 3");
     }
     // Flag bit 0 (`HAS_RANGE_DELS`); bit 1 (`ILV_TABLE`).
     let flags = le32(b, F_FLAGS);
@@ -1839,7 +1843,7 @@ fn parse_footer_known(
 
 /// The footer's codec fields and directory (`dict_count` already bounded by 8,
 /// the bytes after the directory checked zero), with the rules that need no
-/// other field: F10 (`codec_mask` 0 implies every codec field 0; only bit 1
+/// other field: F10 (`codec_mask` 0 implies every codec field 0; only bit 4
 /// may be set), F11 (`dict_count` 0 exactly when `dict_pages` 0, `dict_pages ≤
 /// 128`, a dictionary needs the mask) and F13 (the entries tile the region in
 /// order from page 0 to `dict_pages`, `1 ≤ len ≤ 65,535`, distinct ids). F12
@@ -1867,7 +1871,7 @@ fn parse_footer_codec(
             .collect(),
     };
     if codec_mask & !crate::page::CODEC_MASK_SIMDLZ != 0 {
-        return Err((Rule::F10, "codec_mask has a bit other than bit 1 (F10)"));
+        return Err((Rule::F10, "codec_mask has a bit other than bit 4 (F10)"));
     }
     if codec_mask == 0
         && (c.dict_first != 0 || c.dict_pages != 0 || dict_count != 0 || c.packed_raw_bytes != 0)
@@ -2423,11 +2427,11 @@ impl<S: PageSink> Table2Builder<S> {
 
     /// Appends one packed value, as `GroupBuilder::add_packed` places it (by
     /// its stored length: kind 2 at or under the entry's cutoff, kind 5
-    /// above). `stored` is `varint raw_len` then one simdlz block v1, encoded
+    /// above). `stored` is `varint raw_len` then one simdlz block, encoded
     /// with the table's dictionary when [`Table2Builder::set_dictionary`] gave
     /// one, else with none. The footer counts it as the table holds it:
     /// `stored.len()` in `raw_value_bytes` (and in `run_value_bytes` for
-    /// kind 5) (F15), `raw_len` in `packed_raw_bytes` (F16), and codec 1 in
+    /// kind 5) (F15), `raw_len` in `packed_raw_bytes` (F16), and codec 4 in
     /// `codec_mask`. `InvalidArgument` (the builder unchanged) for a `stored`
     /// whose `raw_len` fails F6 or whose length is outside `2..=65,535`.
     pub fn add_packed(&mut self, key: &[u8], seq: Seq, stored: &[u8]) -> Result<()> {
@@ -2751,7 +2755,7 @@ impl<S: PageSink> Table2Builder<S> {
         // The dictionary region, between the large region and the filter: the
         // dictionary's bytes zero-padded to whole pages, no trailers. Written
         // only when a packed value was added (F11: a dictionary needs
-        // `codec_mask`, which needs a codec-1 key page).
+        // `codec_mask`, which needs a codec-4 key page).
         let packed = self.packed_raw_bytes > 0;
         let mut dict_pages = 0u32;
         let mut dicts = Vec::new();
@@ -3746,7 +3750,7 @@ pub(crate) struct EntryCounts {
     pub inline_values: u64,
     /// Kinds 3, 4 and 5: a run, the value stream, the large region.
     pub out_of_line_values: u64,
-    /// Raw `Value` entries (kinds 0 and 4) of a table with codec 1 above
+    /// Raw `Value` entries (kinds 0 and 4) of a table with codec 4 above
     /// the open options' `min_value_bytes` and at most `MAX_RAW_LEN`
     /// bytes: candidates the writer stored raw (a table records no
     /// candidate floor).
@@ -10762,7 +10766,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 /// footer, a key page or an index page of the table file `file`. Reads every
 /// page once, [`NEWER_SCAN_PAGES`] at a time, so that a repair decides before
 /// it salvages or moves anything; a page is hashed only when its trailer names
-/// itself, and judged only when it verifies. `listed` is the identity the
+/// itself, and judged only when it verifies. The footer is judged first: its
+/// version says more than a page written under it. `listed` is the identity the
 /// manifest records, if it lists the table; the one the last page names itself
 /// is tried too, so a table with neither has no page that verifies. What does
 /// not read is left to the salvage.
@@ -10782,6 +10787,9 @@ pub(crate) fn refuse_newer_table(
         .is_ok()
         .then(|| footer_identity(&b));
     let ids = [listed, own.filter(|o| Some(*o) != listed)];
+    for id in ids.iter().flatten() {
+        newer_page_of(&b, last, id, k).map_err(|e| e.in_file(|| path.to_path_buf()))?;
+    }
     let mut buf = vec![[0u8; PAGE_SIZE]; NEWER_SCAN_PAGES.min(pages) as usize];
     let mut first = 0u32;
     while first < pages {
@@ -11640,7 +11648,7 @@ fn verify_inner(
 /// What `Db::verify` checks of a table whose `codec_mask` is not 0, beside the
 /// codec-0 checks: every directory slot's dictionary (F14, once per slot),
 /// every packed value (kinds 2 and 5) decoded through the store's decoder pool
-/// (F6, F7, F9), `codec_mask` exactness (F1: some key page has codec 1) and
+/// (F6, F7, F9), `codec_mask` exactness (F1: some key page has codec 4) and
 /// `packed_raw_bytes` exactness (F16: the sum of the `raw_len`s).
 ///
 /// A context is checked out only once a value's stored bytes are in
@@ -11664,7 +11672,7 @@ struct CodecCheck {
     /// parsed (`sum_known`).
     raw_sum: u64,
     sum_known: bool,
-    /// Key pages with codec 1 (F1's exactness).
+    /// Key pages with codec 4 (F1's exactness).
     codec_pages: u64,
     /// Packed values that decoded.
     packed_values: u64,
@@ -11742,7 +11750,7 @@ impl CodecCheck {
         }))
     }
 
-    /// Key page `v` at `at` (bytes `page`), verified, with codec 1: each
+    /// Key page `v` at `at` (bytes `page`), verified, with codec 4: each
     /// packed value's stored bytes gathered from the key page, its run
     /// pages or its covered pages (ILV), its `raw_len` summed and the value
     /// decoded. A failure is reported with its rule, key page and slot,
@@ -11951,7 +11959,7 @@ impl CodecCheck {
         })
     }
 
-    /// After the walk: F1 (`codec_mask` set, no key page has codec 1) and
+    /// After the walk: F1 (`codec_mask` set, no key page has codec 4) and
     /// F16 (`packed_raw_bytes` is not the sum of the `raw_len`s), on the
     /// footer page, when every key page verified (`all_ok`) and every
     /// value header parsed.
@@ -11965,7 +11973,7 @@ impl CodecCheck {
                 P::Structure,
                 page_off(footer_no),
                 format!(
-                    "footer: codec_mask {:#04x} names simdlz, but no key page has codec 1 (F1)",
+                    "footer: codec_mask {:#04x} names simdlz, but no key page has codec 4 (F1)",
                     f.codec.codec_mask
                 ),
                 RuleFault {
@@ -12793,7 +12801,7 @@ fn verify_groups(
             }
         }
 
-        // Its packed values, decoded (codec 1 only: a codec-0 key page costs
+        // Its packed values, decoded (codec 4 only: a codec-0 key page costs
         // this one branch).
         if v.codec() != 0
             && let Some(c) = codec.as_deref_mut()

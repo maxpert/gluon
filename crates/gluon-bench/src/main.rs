@@ -96,7 +96,7 @@ ENGINE (sizes take K/M/G suffixes):
   --bottommost-codec none|simdlz
                             Gluon: compression.bottommost_codec (default unset: the same
                             as --codec)
-  --min-value-bytes N       Gluon: compression.min_value_bytes, 64..=65536 (default 512)
+  --min-value-bytes N       Gluon: compression.min_value_bytes, 64..=65536 (default 128)
   --compression-threads N   Gluon: compression.threads, 1..=16 (default 4)
   --decoder-contexts N      Gluon: compression.decoder_contexts, 1..=64 (default 8)
                             Every knob above is recorded in the meta line's settings.

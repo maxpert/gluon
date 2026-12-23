@@ -86,7 +86,8 @@
 //! # Newer versions
 //!
 //! What a newer build wrote, in bytes whose checksums verify, is
-//! [`Error::UnsupportedVersion`]: another header version, a bit of 0x0C, a
+//! [`Error::UnsupportedVersion`]: another header version (also version 1, of
+//! pre-release builds, which has no migration), a bit of 0x0C, a
 //! record type other than 1, a tag above 8, and a `CURRENT` of another form
 //! whose last line is still the hash of everything before it. A bit of 0x20 is
 //! no error; `recover_all` reports it. The version is judged first, then the
@@ -149,7 +150,7 @@ use crate::key::{MAX_SEQ, Seq};
 /// Header magic.
 const MAGIC: &[u8; 8] = b"GLUONMAN";
 /// Header format version.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Header length.
 const HEADER_LEN: usize = 64;
 /// Offset of the header's `number`.

@@ -1,17 +1,18 @@
 //! Instruction-set levels and the private kernel tables.
 //!
-//! The codec's leaf operations (a 16-byte compare, a 32-byte copy) run once per sequence, so a
+//! The codec's leaf operations (copies of 16 and 32 bytes) run once per op, so a
 //! call per leaf would cost more than the leaf. The tables therefore hold whole-block entry
-//! points (`encode`, the decode entries, the replay index build, the self-test): each is one
+//! points (the encode and decode loops, the self-test): each is one
 //! function per level, compiled with that level's `#[target_feature]`s, in which the generic,
 //! plain-Rust codec body (`enc`, `dec`) is monomorphised over the level's [`Simd`] primitives
 //! and inlined. The primitives are the only SIMD code.
 //!
-//! Every level produces identical bytes: encoder output, index tables and decoder results
+//! Every level produces identical bytes: encoder output and decoder results
 //! (including the error on corrupt input) equal the scalar level's. The scalar implementation
 //! of each primitive defines its semantics.
 
-use crate::dec::Spl;
+use core::mem::MaybeUninit;
+
 use crate::enc::{EncScratch, IndexRef};
 use crate::{Error, Isa};
 
@@ -33,61 +34,25 @@ pub(crate) mod x86;
 /// they name `#[target_feature]` code.
 pub(crate) struct Kernels {
     pub(crate) isa: Isa,
-    /// Encodes `src` into `dst` (`cap` bytes); see `enc::encode_impl`.
-    pub(crate) encode: EncodeFn,
-    /// Decodes into a `[dictionary | block | tail]` buffer, then copies the block to `out`.
-    pub(crate) dec_own_into: OwnIntoFn,
-    /// Decodes into a `[dictionary | block | tail]` buffer and leaves the block there.
-    pub(crate) dec_own_ref: OwnRefFn,
-    /// Decodes a block without a dictionary into exactly `out`.
-    pub(crate) dec_exact: ExactFn,
-    /// Decodes a block without a dictionary into `n + ZPAD` writable, possibly uninitialised
-    /// bytes.
-    pub(crate) dec_append: AppendFn,
-    /// The replay-built dictionary index (`dict.rs`).
-    pub(crate) build_replay: unsafe fn(&[u8], &[u8]) -> Vec<u32>,
+    /// Encodes a block without a dictionary into `dst` (`cap` bytes); see `enc::encode_plain`.
+    pub(crate) encode_plain: EncodePlainFn,
+    /// Encodes a block with a dictionary; see `enc::encode_dict`.
+    pub(crate) encode_dict: EncodeDictFn,
+    /// Decodes the ops of a block with 16-bit offsets; see `dec::ops_wide`.
+    pub(crate) ops_wide: OpsWideFn,
+    /// The same with 12-bit offsets and no dictionary; see `dec::ops_narrow`.
+    pub(crate) ops_narrow: OpsNarrowFn,
     /// The primitive self-test (`--cfg simdlz_internal`).
     #[cfg(simdlz_internal)]
     pub(crate) selftest: unsafe fn() -> Result<u64, String>,
 }
 
-pub(crate) type EncodeFn =
+pub(crate) type EncodePlainFn =
+    unsafe fn(&mut EncScratch, &[u8], *mut u8, usize) -> Result<usize, Error>;
+pub(crate) type EncodeDictFn =
     unsafe fn(&mut EncScratch, &[u8], &IndexRef<'_>, *mut u8, usize) -> Result<usize, Error>;
-pub(crate) type OwnIntoFn =
-    unsafe fn(&mut Vec<u8>, &mut [u8], usize, &[u8], &mut [u8]) -> Result<(), Error>;
-pub(crate) type OwnRefFn =
-    unsafe fn(&mut Vec<u8>, &mut [u8], usize, &[u8], usize) -> Result<(), Error>;
-pub(crate) type ExactFn = unsafe fn(&mut Vec<u8>, &[u8], &mut [u8]) -> Result<(), Error>;
-pub(crate) type AppendFn = unsafe fn(&mut Vec<u8>, &[u8], usize, *mut u8) -> Result<(), Error>;
-
-/// aarch64 parse loop: one streak of four probes unrolled (same bytes as the rolled loop; x86
-/// keeps the rolled one, because the unrolled loop spills registers there).
-pub(crate) const UNROLL_PROBES: bool = cfg!(target_arch = "aarch64");
-/// x86 parse: each exit of the search loop (in-block candidate; dictionary tag only) enters its
-/// own copy of the candidate code, with the in-block-candidate flag a constant, and the dictionary
-/// range check (`probe_rest`) moves into that code's dictionary branch (a failed check is a
-/// miss either way: same decisions, same bytes). With one shared copy on x86, the
-/// in-block-candidate test after the two merged exits mispredicts often. aarch64 keeps one copy.
-pub(crate) const SPLIT_EXITS: bool = cfg!(target_arch = "x86_64");
-/// aarch64 copy-out after a dictionary decode: the level's 32-byte copies; x86 keeps libc
-/// `memcpy` (`rep movsb`, faster on Ivy Bridge).
-pub(crate) const SIMD_COPY_OUT: bool = cfg!(target_arch = "aarch64");
-/// aarch64 decode loop: the plain capacity; x86 hides it from the optimiser (with a constant
-/// capacity LLVM rewrites the cursor as base + index, one more add per update).
-pub(crate) const PLAIN_CAP: bool = cfg!(target_arch = "aarch64");
-/// x86 exact-size decode (`MODE_EXACT`): the sequence whose 4x batch reserve failed is decoded
-/// by `seq_exact` at the failed reserve, inside the batch loop; aarch64 records it and decodes
-/// it after the loop. Each choice runs fewer instructions per block on its architecture.
-pub(crate) const EXACT_SEQ_IN_LOOP: bool = cfg!(target_arch = "x86_64");
-/// x86 `MODE_UNINIT` in-output offsets 2..=31: the byte-by-byte copy is inlined as a cold loop
-/// instead of called. On x86-64 a value live across a call needs one of the six callee-saved
-/// registers, and the batch keeps more than six live: with calls in the loop it spills the
-/// offsets word, the offset cursor and the sequence count. aarch64 (ten callee-saved registers) keeps the call.
-pub(crate) const INLINE_OVERLAP_BYTES: bool = cfg!(target_arch = "x86_64");
-/// x86 `MODE_UNINIT`: the 4x batch room test compares against the precomputed bound, as the
-/// other modes do, instead of recomputing the distance, which costs more instructions and
-/// cycles there (aarch64 keeps the distance form, one value fewer live).
-pub(crate) const UNINIT_ROOM_BOUND: bool = cfg!(target_arch = "x86_64");
+pub(crate) type OpsWideFn = unsafe fn(&[u8], usize, *mut u8, usize, usize, usize) -> bool;
+pub(crate) type OpsNarrowFn = unsafe fn(&[u8], usize, *mut u8, usize, usize) -> bool;
 
 impl Kernels {
     /// The table of `isa`, if this CPU runs it.
@@ -114,8 +79,8 @@ impl Kernels {
         Kernels::for_isa(Isa::detect()).unwrap_or(&scalar::KERNELS)
     }
 
-    /// Test-only table: scalar primitives driven through the AVX2 level's control flow
-    /// (32-byte compare width, 32-then-16 RLE prefilter chunks). Reports `Isa::Scalar`.
+    /// Test-only table: scalar primitives with the control flow of the vector levels (12-bit offsets
+    /// eight at a time). Reports `Isa::Scalar`.
     #[cfg(simdlz_internal)]
     pub(crate) fn scalar_w32() -> &'static Kernels {
         &scalar::KERNELS_W32
@@ -142,119 +107,136 @@ pub(crate) fn is_available(isa: Isa) -> bool {
 /// # Safety
 /// Callers guarantee the pointer ranges each method documents are valid.
 pub(crate) trait Simd: Copy + 'static {
-    /// Width of [`Simd::mismatch_w`]: 16, or 32 for AVX2.
-    const CMP_W: usize;
-    /// Decode loop shape (x86 tuning; the aarch64 levels keep the defaults): bit `1 << MODE`
-    /// (`dec::MODE_*`) set bounds that mode's SAFE 4x batch loop (offsets checked) by the token
-    /// end pointer instead of a sequence count, which frees the count's register (or its stack
-    /// slot and the reload) across the batch. Same bytes, same checks. Set per level and mode,
-    /// because it speeds up some and slows down others.
-    const DEC_TOKEN_END_SAFE: u8 = 0;
-    /// As `DEC_TOKEN_END_SAFE`, for the FAST 4x loop (offsets past the floor check).
-    const DEC_TOKEN_END_FAST: u8 = 0;
-    /// Decode loop shape (x86 tuning; the aarch64 levels and x86 scalar keep the default): each
-    /// sequence of a 4x batch loads its own offset (one 1- or 2-byte load) instead of
-    /// extracting it from the batch's offsets word, which then is not kept live across the
-    /// batch. Same bytes read, same checks.
-    const DEC_OFF_LOADS: bool = false;
-    /// Index of the first `i < CMP_W` with `a[i] != b[i]`, or `CMP_W` if all equal.
-    /// Reads `CMP_W` bytes from each.
-    unsafe fn mismatch_w(a: *const u8, b: *const u8) -> usize;
-    /// Loads 16 bytes from `s`, then stores them at `d` (ranges may overlap).
-    unsafe fn copy16(d: *mut u8, s: *const u8);
-    /// Loads 32 bytes from `s`, then stores them at `d` (all loads before any store).
-    unsafe fn copy32(d: *mut u8, s: *const u8);
-    /// Stores 16 copies of `v` at `d`.
-    unsafe fn fill16(d: *mut u8, v: u8);
-    /// `dst[i] = src[i] as u8` (truncation) for i < n.
-    unsafe fn narrow_u16(dst: *mut u8, src: *const u16, n: usize);
-    /// Counts positions `i` with `p[i] == p[i+1] == p[i+2] == p[i+3]` for i in 0..end, where
-    /// `end` is any value the impl picks with `end + 3 <= n`; returns `(count, end)`.
-    /// The caller counts the rest. (Scalar steps eight positions at a time in integer code.)
-    unsafe fn run4_count(p: *const u8, n: usize) -> (usize, usize);
-    /// `off` in 2..=31, `ml` <= 32: builds `p[i] = *(dst - off + i % off)` for i < 32 (reads 32
-    /// bytes at dst - off; uses only the first `off`), then stores `p[..16]` at dst if
-    /// `ml <= 16`, else `p[..32]`.
-    unsafe fn overlap_short(dst: *mut u8, off: usize, ml: usize);
-    /// `off` in 2..=31: the same 32-byte `p`, stored at dst + k for k = 0, st, 2 st, ... while
-    /// k < ml, st = `STRIDE32[off]`.
-    unsafe fn overlap_run32(dst: *mut u8, off: usize, ml: usize);
-    /// The decoder's sequence loop (`dec::spl_impl`), not inlined, compiled with this level's
-    /// features.
-    unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(
-        s: &Spl<'_>,
-        dst: *mut u8,
-        cap: usize,
-        dn: usize,
-    ) -> Result<*const u8, Error>;
+    /// 16 bytes as the level holds them in a register. With an array, a copy may be compiled to one by
+    /// way of the stack.
+    type Block: Copy;
+    /// Loads 16 bytes from `s`, then stores them at `d` (ranges may overlap). The bytes may be
+    /// uninitialised; the copies then are too.
+    #[inline(always)]
+    unsafe fn copy16(d: *mut u8, s: *const u8) {
+        // SAFETY: caller guarantees 16 readable bytes at s, 16 writable at d.
+        unsafe { store(d, load::<Self::Block>(s)) }
+    }
+    /// Loads 32 bytes from `s`, then stores them at `d` (all loads before any store). The bytes may
+    /// be uninitialised; the copies then are too.
+    #[inline(always)]
+    unsafe fn copy32(d: *mut u8, s: *const u8) {
+        // SAFETY: caller guarantees 32 readable bytes at s, 32 writable at d; both loads first.
+        unsafe {
+            let (a, b) = (load::<Self::Block>(s), load::<Self::Block>(s.add(16)));
+            store(d, a);
+            store(d.add(16), b);
+        }
+    }
+    /// Reads `n` offsets of 12 bits, stored downwards from `end`, and writes them as u16, downwards
+    /// from `out` as well: offset `i` at `out - 1 - i`.
+    ///
+    /// The bytes `first..end` are readable, and nothing else is read. An offset with a byte before
+    /// `first`, or in the 3 bytes from there on, may come out as 0. Writes up to
+    /// [`OFFSETS_OVERRUN`] more values below the last one.
+    unsafe fn offsets12(end: *const u8, first: *const u8, n: usize, out: *mut u16);
 }
 
-/// `MASKS32[off][i] = i % off` for offsets 1..31 (the overlap shuffles).
-#[repr(align(32))]
-pub(crate) struct Masks32(pub(crate) [[u8; 32]; 32]);
-pub(crate) static MASKS32: Masks32 = {
-    let mut m = [[0u8; 32]; 32];
-    let mut off = 1;
-    while off < 32 {
-        let mut i = 0;
-        while i < 32 {
-            m[off][i] = (i % off) as u8;
-            i += 1;
-        }
-        off += 1;
-    }
-    Masks32(m)
-};
-/// The largest multiple of `off` <= 32 (overlap store stride).
-pub(crate) static STRIDE32: [u8; 32] = {
-    let mut s = [32u8; 32];
-    let mut off = 2;
-    while off < 32 {
-        s[off] = ((32 / off) * off) as u8;
-        off += 1;
-    }
-    s
-};
+/// Loads a `T` whose bytes may be uninitialised. The type is what allows that: a `MaybeUninit` may
+/// hold such bytes, an integer or a vector register type (`uint8x16_t`, `__m128i`) may not.
+///
+/// # Safety
+/// `size_of::<T>()` readable bytes at `s`.
+#[inline(always)]
+pub(crate) unsafe fn load<T>(s: *const u8) -> MaybeUninit<T> {
+    // SAFETY: caller contract; any bytes are a valid MaybeUninit.
+    unsafe { s.cast::<MaybeUninit<T>>().read_unaligned() }
+}
 
-/// Generates a level's entry points and its out-of-line decoder loop. With a feature string
-/// every function gets `#[target_feature(enable = ...)]`.
+/// Stores what [`load`] has loaded.
+///
+/// # Safety
+/// `size_of::<T>()` writable bytes at `d`.
+#[inline(always)]
+pub(crate) unsafe fn store<T>(d: *mut u8, v: MaybeUninit<T>) {
+    // SAFETY: caller contract.
+    unsafe { d.cast::<MaybeUninit<T>>().write_unaligned(v) }
+}
+
+/// How many values [`Simd::offsets12`] may write below the last one.
+pub(crate) const OFFSETS_OVERRUN: usize = 8;
+
+/// The end of [`Simd::offsets12`], two offsets at a time, for every level: `n` offsets that are left.
+///
+/// # Safety
+/// As [`Simd::offsets12`].
+#[inline(always)]
+pub(crate) unsafe fn offsets12_by_two(
+    mut end: *const u8,
+    first: *const u8,
+    n: usize,
+    mut out: *mut u16,
+) {
+    // SAFETY: 3 bytes are read only if they are behind `first`. n rounded up to even u16 are written.
+    unsafe {
+        for _ in 0..n.div_ceil(2) {
+            let mut v = 0;
+            if end.offset_from(first) >= 3 {
+                end = end.sub(3);
+                v = u32::from_le_bytes([*end, *end.add(1), *end.add(2), 0]);
+            }
+            out = out.sub(2);
+            // The first of the two is in the high bits. A wide block has its offsets in this order.
+            out.add(1).write_unaligned(((v >> 12) as u16).to_le());
+            out.write_unaligned(((v & 0xFFF) as u16).to_le());
+        }
+    }
+}
+
+/// Generates a level's entry points and its out-of-line encoder and decoder loops. With a feature
+/// string every function gets `#[target_feature(enable = ...)]`.
 macro_rules! level_entries {
     ($S:ty $(, $feat:literal)?) => {
+        #[inline(never)]
         $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn encode(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
+        unsafe fn plain_loop<const BITS: u32>(e: &mut $crate::enc::EncScratch, src: &[u8], dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
             // SAFETY: forwarded caller contract (the table's level is available).
-            unsafe { $crate::enc::encode_impl::<$S>(e, src, ix, dst, cap) }
+            unsafe { $crate::enc::encode_plain::<$S, BITS, { $crate::enc::PLAIN_AT }>(e, src, dst, cap) }
         }
-        $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn dec_own_into(rle: &mut Vec<u8>, buf: &mut [u8], dn: usize, src: &[u8], out: &mut [u8]) -> Result<(), $crate::Error> {
-            // SAFETY: forwarded caller contract.
-            unsafe { $crate::dec::own_into_impl::<$S>(rle, buf, dn, src, out) }
-        }
-        $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn dec_own_ref(rle: &mut Vec<u8>, buf: &mut [u8], dn: usize, src: &[u8], n: usize) -> Result<(), $crate::Error> {
-            // SAFETY: forwarded caller contract.
-            unsafe { $crate::dec::own_ref_impl::<$S>(rle, buf, dn, src, n) }
-        }
-        $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn dec_exact(rle: &mut Vec<u8>, src: &[u8], out: &mut [u8]) -> Result<(), $crate::Error> {
-            // SAFETY: forwarded caller contract.
-            unsafe { $crate::dec::exact_impl::<$S>(rle, src, out) }
-        }
-        $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn dec_append(rle: &mut Vec<u8>, src: &[u8], n: usize, dst: *mut u8) -> Result<(), $crate::Error> {
-            // SAFETY: forwarded caller contract.
-            unsafe { $crate::dec::append_impl::<$S>(rle, src, n, dst) }
+        pub(crate) unsafe fn encode_plain(e: &mut $crate::enc::EncScratch, src: &[u8], dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
+            // SAFETY: forwarded caller contract; the table size is that of the block.
+            unsafe {
+                match $crate::enc::table_bits(src.len()) {
+                    $crate::enc::BITS_1K => plain_loop::<{ $crate::enc::BITS_1K }>(e, src, dst, cap),
+                    $crate::enc::BITS_4K => plain_loop::<{ $crate::enc::BITS_4K }>(e, src, dst, cap),
+                    _ => plain_loop::<{ $crate::enc::BITS_64K }>(e, src, dst, cap),
+                }
+            }
         }
         #[inline(never)]
         $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn spl<const DICT: bool, const OFF8: bool, const MODE: u8>(s: &$crate::dec::Spl<'_>, dst: *mut u8, cap: usize, dn: usize) -> Result<*const u8, $crate::Error> {
-            // SAFETY: forwarded caller contract (dec.rs).
-            unsafe { $crate::dec::spl_impl::<$S, DICT, OFF8, MODE>(s, dst, cap, dn) }
-        }
-        $(#[target_feature(enable = $feat)])?
-        pub(crate) unsafe fn build_replay(dict: &[u8], prefix: &[u8]) -> Vec<u32> {
+        unsafe fn dict_loop<const BITS: u32, const UNDO: bool>(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
             // SAFETY: forwarded caller contract.
-            unsafe { $crate::dict::replay_impl::<$S>(dict, prefix) }
+            unsafe { $crate::enc::encode_dict::<$S, BITS, UNDO>(e, src, ix, dst, cap) }
+        }
+        pub(crate) unsafe fn encode_dict(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
+            // SAFETY: forwarded caller contract; the table size is that of the block.
+            unsafe {
+                if src.len() <= $crate::enc::UNDO_MAX {
+                    return dict_loop::<{ $crate::enc::IX_SMALL_BITS }, true>(e, src, ix, dst, cap);
+                }
+                match $crate::enc::dict_table_bits(src.len()) {
+                    $crate::enc::IX_SMALL_BITS => dict_loop::<{ $crate::enc::IX_SMALL_BITS }, false>(e, src, ix, dst, cap),
+                    _ => dict_loop::<{ $crate::enc::IX_LARGE_BITS }, false>(e, src, ix, dst, cap),
+                }
+            }
+        }
+        #[inline(never)]
+        $(#[target_feature(enable = $feat)])?
+        pub(crate) unsafe fn ops_wide(src: &[u8], n_ops: usize, dst: *mut u8, dn: usize, n: usize, cap: usize) -> bool {
+            // SAFETY: forwarded caller contract.
+            unsafe { $crate::dec::ops_wide::<$S>(src, n_ops, dst, dn, n, cap) }
+        }
+        #[inline(never)]
+        $(#[target_feature(enable = $feat)])?
+        pub(crate) unsafe fn ops_narrow(src: &[u8], n_ops: usize, dst: *mut u8, n: usize, cap: usize) -> bool {
+            // SAFETY: forwarded caller contract.
+            unsafe { $crate::dec::ops_narrow::<$S>(src, n_ops, dst, n, cap) }
         }
         #[cfg(simdlz_internal)]
         $(#[target_feature(enable = $feat)])?
@@ -271,12 +253,10 @@ macro_rules! kernels_of {
     ($isa:expr, $m:ident) => {
         $crate::simd::Kernels {
             isa: $isa,
-            encode: $m::encode,
-            dec_own_into: $m::dec_own_into,
-            dec_own_ref: $m::dec_own_ref,
-            dec_exact: $m::dec_exact,
-            dec_append: $m::dec_append,
-            build_replay: $m::build_replay,
+            encode_plain: $m::encode_plain,
+            encode_dict: $m::encode_dict,
+            ops_wide: $m::ops_wide,
+            ops_narrow: $m::ops_narrow,
             #[cfg(simdlz_internal)]
             selftest: $m::selftest,
         }

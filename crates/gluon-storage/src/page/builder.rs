@@ -405,7 +405,7 @@ impl GroupBuilder {
     /// Test hook: the dictionary slot that the packed values added from now on
     /// were encoded with (0: none; `1..=8`: the footer's directory entry), and
     /// that slot's `dict_id`. A key page holding a packed value gets trailer
-    /// codec 1, trailer `dict` = `slot` and header `aux` = the low 32 bits of
+    /// codec 4, trailer `dict` = `slot` and header `aux` = the low 32 bits of
     /// `dict_id` (0 with slot 0); a key page holding none keeps codec, `dict`
     /// and `aux` 0 (F2). Called before the first `add` or `add_packed`, else
     /// `InvalidArgument`; `InvalidArgument` for a slot above 8, or a slot of 0
@@ -429,7 +429,7 @@ impl GroupBuilder {
     }
 
     /// Test hook: appends one packed value, `stored` being its stored bytes
-    /// (`varint raw_len`, then one simdlz block v1), in internal order as
+    /// (`varint raw_len`, then one simdlz block), in internal order as
     /// [`GroupBuilder::add`]. Placed by `stored.len()` against the entry's
     /// cutoff (`C`, or `O` for an older version of the previous key): at or
     /// under it, kind 2 (`PackedValue`) in the value heap; above it, kind 5
@@ -1104,7 +1104,7 @@ impl GroupBuilder {
             debug_assert_eq!(self.pages.len(), slot + 1 + run_pages);
         }
         let rhash = self.rhash;
-        // A key page with a packed value has trailer codec 1, the builder's
+        // A key page with a packed value has trailer codec 4, the builder's
         // dictionary slot and, with a slot, `aux` = its `dict_id`'s low 32
         // bits; any other page 0, 0, 0.
         let packed = self.mode == Mode::Key
@@ -1112,7 +1112,11 @@ impl GroupBuilder {
                 .open
                 .iter()
                 .any(|e| matches!(e.vk, ValueKind::PackedValue | ValueKind::PackedRun));
-        let (codec, dict) = if packed { (1, self.dict_slot) } else { (0, 0) };
+        let (codec, dict) = if packed {
+            (super::CODEC_SIMDLZ, self.dict_slot)
+        } else {
+            (0, 0)
+        };
         let key_aux = if packed && self.dict_slot > 0 {
             self.dict_id as u32
         } else {

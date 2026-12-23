@@ -1,5 +1,10 @@
 //! Dictionary training (FastCover-like): segment 1024, k-mer 7, step 2, 2^16 counters, segments
 //! ordered by score. Plain Rust on every level: training is not a hot loop.
+//!
+//! Derived from zstd's dictionary builder, `lib/dictBuilder/fastcover.c` and `cover.c`
+//! (Copyright (c) Meta Platforms, Inc. and affiliates, BSD License; see LICENSE-THIRD-PARTY): the
+//! counts of hashed k-mers, the sliding window that finds the best segment of each epoch, the end
+//! after a run of epochs without a score, and how the last segment is cut to the room that is left.
 
 use core::hint::cold_path;
 use std::borrow::Cow;
@@ -15,7 +20,25 @@ const F: u32 = 16;
 /// out of registers on x86-64 and take more instructions. aarch64 keeps the plain loops.
 const SPLIT_LOOPS: bool = cfg!(target_arch = "x86_64");
 
-/// Dictionary-training parameters. Every setter validates.
+/// Settings for dictionary training.
+///
+/// Training counts how often each short byte sequence occurs in the samples, and builds the
+/// dictionary from the segments of the samples that contain the most frequent ones. The defaults
+/// are a good start; the best values depend on the data.
+///
+/// ```
+/// use simdlz::TrainParams;
+///
+/// let samples: Vec<Vec<u8>> = (0..500)
+///     .map(|i| format!("user={i} action=login result=ok\n").into_bytes())
+///     .collect();
+/// let samples: Vec<&[u8]> = samples.iter().map(|s| &s[..]).collect();
+///
+/// let params = TrainParams::new(8192)?.segment(256)?.step(1)?;
+/// let dictionary = simdlz::train_dictionary_with(&samples, &params)?;
+/// # assert!(!dictionary.is_empty() && dictionary.len() <= 8192);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct TrainParams {
     size: usize,
@@ -25,8 +48,12 @@ pub struct TrainParams {
 }
 
 impl TrainParams {
-    /// Parameters for a dictionary of at most `max_size` bytes (1..=[`MAX_DICT_SIZE`]), with
-    /// the defaults: segment 1024, k-mer 7, step 2.
+    /// Default settings for a dictionary of at most `max_size` bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParams`] if `max_size` is 0, and [`Error::DictTooLarge`] if it is more than
+    /// [`MAX_DICT_SIZE`].
     pub fn new(max_size: usize) -> Result<TrainParams, Error> {
         if max_size == 0 {
             return Err(Error::InvalidParams);
@@ -41,8 +68,13 @@ impl TrainParams {
             cstep: 2,
         })
     }
-    /// Segment size in bytes (default 1024): at least the k-mer length, at most 65,536. A
-    /// segment longer than the dictionary's `max_size` is trained as `max_size` bytes.
+    /// Sets the length of a segment in bytes. The default is 1024. A segment longer than the
+    /// dictionary is shortened to its size.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParams`] if `bytes` is more than 65,536 or less than the current
+    /// [`TrainParams::kmer`] length. For segments of less than 7 bytes, set that first.
     pub fn segment(mut self, bytes: usize) -> Result<TrainParams, Error> {
         if bytes < self.d || bytes > MAX_BLOCK_SIZE {
             return Err(Error::InvalidParams);
@@ -50,7 +82,12 @@ impl TrainParams {
         self.k = bytes;
         Ok(self)
     }
-    /// k-mer length (default 7): 1..=8, and at most the segment size.
+    /// Sets the length in bytes of the sequences that are counted. The default is 7.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParams`] if `d` is not in 1 to 8, or is more than the current
+    /// [`TrainParams::segment`] length.
     pub fn kmer(mut self, d: usize) -> Result<TrainParams, Error> {
         if d == 0 || d > 8 || d > self.k {
             return Err(Error::InvalidParams);
@@ -58,7 +95,12 @@ impl TrainParams {
         self.d = d;
         Ok(self)
     }
-    /// Counting step (default 2): count every `c`-th position, 1..=65,536.
+    /// Counts the sequences at every `c`-th position of the samples only. The default is 2. A
+    /// larger step counts less, so training takes less time but sees less of the samples.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidParams`] if `c` is not in 1 to 65,536.
     pub fn step(mut self, c: usize) -> Result<TrainParams, Error> {
         if c == 0 || c > MAX_BLOCK_SIZE {
             return Err(Error::InvalidParams);

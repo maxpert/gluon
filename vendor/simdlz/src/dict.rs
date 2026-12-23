@@ -1,24 +1,30 @@
-//! Dictionaries: [`Dict`] (decode side), [`EncoderDict`] (encode side: bytes and match index),
+//! Dictionaries: [`Dict`] (decode side), [`EncoderDict`] (encode side: bytes and match indexes),
 //! the two index builds (replay of the training data; most-frequent-content from the bytes
 //! alone) and the encoder-dictionary blob.
 
 use core::fmt;
+use std::sync::Arc;
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::enc::{common, hmul, IndexRef, DPAD, IX_BITS, IX_HSH, IX_SLOTS};
-use crate::simd::Simd;
+use crate::enc::{common, hmul, IndexRef, IX_HSH, IX_LARGE_BITS, IX_SMALL_BITS};
 use crate::{Error, MAX_DICT_SIZE};
 
-/// Decode-side dictionary: validated dictionary bytes. Immutable; `Send + Sync`.
+/// A dictionary for decompression, used by [`DictDecompressor`](crate::DictDecompressor).
+///
+/// It holds a copy of the bytes, never changes, and can be shared between threads.
 #[derive(Clone)]
 pub struct Dict {
     bytes: Vec<u8>,
 }
 
 impl Dict {
-    /// Copies `bytes`. Any bytes are a valid dictionary; `Err(DictTooLarge)` past
-    /// [`MAX_DICT_SIZE`].
+    /// Creates a dictionary with a copy of `bytes`, which must be the ones used to compress. Any
+    /// bytes are valid, and they may be empty.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DictTooLarge`] if `bytes` is longer than [`MAX_DICT_SIZE`].
     pub fn new(bytes: &[u8]) -> Result<Dict, Error> {
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
@@ -27,19 +33,26 @@ impl Dict {
             bytes: bytes.to_vec(),
         })
     }
-    /// The dictionary bytes.
+    /// Returns the bytes of the dictionary.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
-    /// Heap bytes held.
+    /// Returns the heap memory in use, in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.bytes.capacity()
     }
 
-    /// The dictionary bytes stored in an encoder-dictionary blob ([`EncoderDict::to_bytes`]),
-    /// of this or of any later blob version: the blob's prefix (magic, version, dictionary
-    /// length, dictionary) never changes, so a decoder can always be built from a saved blob.
-    /// A blob of a version this release writes is also checksum-verified.
+    /// Reads the dictionary from the output of [`EncoderDict::to_bytes`].
+    ///
+    /// This works for the output of any release, including later ones that
+    /// [`EncoderDict::from_bytes`] cannot load.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BadHeader`] if `blob` is not a saved encoder dictionary.
+    /// - [`Error::DictTooLarge`] if the stored length is more than [`MAX_DICT_SIZE`].
+    /// - [`Error::Corrupt`] if `blob` is cut short or its checksum is wrong. The checksum is not
+    ///   checked if a later version of the format is used.
     pub fn from_encoder_blob(blob: &[u8]) -> Result<Dict, Error> {
         if blob.len() < BLOB_FIXED || blob[..4] != BLOB_MAGIC {
             return Err(Error::BadHeader);
@@ -51,7 +64,8 @@ impl Dict {
         let Some(bytes) = blob.get(BLOB_FIXED..BLOB_FIXED + n) else {
             return Err(Error::Corrupt);
         };
-        if blob[4] == BLOB_VERSION && !checksum_ok(blob) {
+        // Version 1 ended with the same checksum.
+        if matches!(blob[4], 1..=BLOB_VERSION) && !checksum_ok(blob) {
             return Err(Error::Corrupt);
         }
         Dict::new(bytes)
@@ -77,69 +91,120 @@ fn checksum_ok(blob: &[u8]) -> bool {
     xxh3_64(body) == u64::from_le_bytes(s8)
 }
 
-/// Encode-side dictionary: the dictionary bytes (with zero padding for the match extension)
-/// and the match index. Read-only and `Send + Sync`: share one between threads with `Arc` or
-/// a reference.
+/// A dictionary for compression, used by [`Compressor`](crate::Compressor).
+///
+/// It holds the bytes of the dictionary and two indexes to find matches in them, for short and for
+/// long blocks. It never changes and can be shared between threads, by reference or in an `Arc`.
+///
+/// Make one with [`EncoderDict::new`] from existing bytes, or with
+/// [`train_encoder_dictionary`](crate::train_encoder_dictionary) from samples.
+///
+/// ```
+/// use simdlz::{Compressor, Dict, EncoderDict};
+///
+/// let encoder_dict = EncoderDict::new(b"the quick brown fox jumps over the lazy dog")?;
+/// let mut block = Vec::new();
+/// let data = b"the lazy dog jumps over the quick brown fox";
+/// Compressor::new().compress_block_append(data, Some(&encoder_dict), &mut block)?;
+///
+/// // To decompress, use the same bytes.
+/// let dict = Dict::new(encoder_dict.as_bytes())?;
+/// # let mut decompressor = simdlz::DictDecompressor::new(&dict);
+/// # assert_eq!(decompressor.decompress_block_ref(&block, data.len())?, data);
+/// # Ok::<(), simdlz::Error>(())
+/// ```
 pub struct EncoderDict {
-    /// The dictionary bytes, then `DPAD` zero bytes.
-    d: Vec<u8>,
-    n: usize,
-    tab: Box<[u32; IX_SLOTS]>,
+    bytes: Vec<u8>,
+    /// 2^`IX_SMALL_BITS` and 2^`IX_LARGE_BITS` slots: 0 (empty), or a position in `bytes` with 6
+    /// bytes behind it. The encoder relies on that ([`IndexRef`]), so every constructor ensures it.
+    small: Vec<u16>,
+    large: Vec<u16>,
+    /// Tells a [`Compressor`](crate::Compressor) whether it used this dictionary last.
+    id: Arc<()>,
 }
 
 impl EncoderDict {
-    /// Builds the match index from the dictionary bytes alone. Any bytes are a valid
-    /// dictionary; `Err(DictTooLarge)` past [`MAX_DICT_SIZE`]. When the training samples are at
-    /// hand, [`crate::train_encoder_dictionary`] builds a better index for data like them.
+    /// Prepares `bytes` for compression. Any bytes are valid, and they may be empty.
+    ///
+    /// If you have the samples that the dictionary was trained on,
+    /// [`train_encoder_dictionary`](crate::train_encoder_dictionary) usually gives slightly smaller
+    /// blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DictTooLarge`] if `bytes` is longer than [`MAX_DICT_SIZE`].
     pub fn new(bytes: &[u8]) -> Result<EncoderDict, Error> {
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }
         let d = padded(bytes);
-        let tab = freq3(&d, bytes.len());
         Ok(EncoderDict {
-            d,
-            n: bytes.len(),
-            tab,
+            bytes: bytes.to_vec(),
+            small: freq3(&d, bytes.len(), IX_SMALL_BITS),
+            large: freq3(&d, bytes.len(), IX_LARGE_BITS),
+            id: Arc::new(()),
         })
     }
 
-    /// The dictionary a decoder needs ([`crate::Dict::new`] of these bytes).
+    /// Returns the bytes of the dictionary. Keep them, and pass them to [`Dict::new`] to
+    /// decompress.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.d[..self.n]
+        &self.bytes
     }
 
-    /// Heap bytes held (dictionary copy and index).
+    /// Returns the heap memory in use, in bytes: the dictionary and its indexes.
     pub fn memory_bytes(&self) -> usize {
-        self.d.capacity() + IX_SLOTS * 4
+        // The identity is the two counters of an `Arc`.
+        self.bytes.capacity()
+            + (self.small.capacity() + self.large.capacity()) * 2
+            + 2 * size_of::<usize>()
     }
 
-    /// The versioned, checksummed encoder-dictionary blob: the dictionary bytes and the index
-    /// as built. [`EncoderDict::from_bytes`] of it encodes exactly like `self`.
+    /// Saves the dictionary and its indexes, with a version and a checksum. An `EncoderDict` loaded
+    /// with [`EncoderDict::from_bytes`] compresses to the same bytes as this one.
     ///
-    /// The blob is an encoder cache, not the dictionary of record: a later release may not
-    /// load it ([`Error::UnsupportedVersion`]). Keep [`EncoderDict::as_bytes`] as well (or
-    /// recover them with [`Dict::from_encoder_blob`], which reads every blob version), and when
-    /// `from_bytes` fails rebuild with [`EncoderDict::new`] of those bytes.
+    /// A later release may be unable to load the result. Its dictionary can still be read with
+    /// [`Dict::from_encoder_blob`], and prepared again with [`EncoderDict::new`].
+    ///
+    /// ```
+    /// use simdlz::{Dict, EncoderDict};
+    ///
+    /// let dict = EncoderDict::new(b"the quick brown fox")?;
+    /// let saved = dict.to_bytes();
+    ///
+    /// let loaded = match EncoderDict::from_bytes(&saved) {
+    ///     Err(simdlz::Error::UnsupportedVersion(_)) => {
+    ///         EncoderDict::new(Dict::from_encoder_blob(&saved)?.as_bytes())?
+    ///     }
+    ///     result => result?,
+    /// };
+    /// assert_eq!(loaded.as_bytes(), dict.as_bytes());
+    /// # Ok::<(), simdlz::Error>(())
+    /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(BLOB_FIXED + self.n + IX_SLOTS * 4 + 8);
+        let mut b = Vec::with_capacity(BLOB_FIXED + self.bytes.len() + BLOB_SLOTS * 2 + 8);
         b.extend_from_slice(&BLOB_MAGIC);
-        b.extend_from_slice(&[BLOB_VERSION, BLOB_INDEX_CONFIG, IX_BITS as u8, 0]);
-        b.extend_from_slice(&(self.n as u32).to_le_bytes());
-        b.extend_from_slice(&self.d[..self.n]);
-        for &s in self.tab.iter() {
-            b.extend_from_slice(&s.to_le_bytes());
+        b.extend_from_slice(&[BLOB_VERSION, BLOB_INDEX_CONFIG, IX_LARGE_BITS as u8, 0]);
+        b.extend_from_slice(&(self.bytes.len() as u32).to_le_bytes());
+        b.extend_from_slice(&self.bytes);
+        for &pos in self.large.iter().chain(&self.small) {
+            b.extend_from_slice(&pos.to_le_bytes());
         }
         let h = xxh3_64(&b);
         b.extend_from_slice(&h.to_le_bytes());
         b
     }
 
-    /// Loads a blob written by [`EncoderDict::to_bytes`]. A damaged blob is an error; every
-    /// index slot is checked against the dictionary bytes, so even a blob with a valid
-    /// checksum cannot make the encoder probe outside its dictionary. A blob of another
-    /// version, or of an index configuration this release does not build, is
-    /// `Err(UnsupportedVersion)`.
+    /// Loads the output of [`EncoderDict::to_bytes`].
+    ///
+    /// The indexes are checked against the dictionary, so `blob` may come from an untrusted source.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BadHeader`] if `blob` is not a saved encoder dictionary.
+    /// - [`Error::UnsupportedVersion`] if this release cannot load the version.
+    /// - [`Error::DictTooLarge`] if the stored length is more than [`MAX_DICT_SIZE`].
+    /// - [`Error::Corrupt`] if `blob` is damaged.
     pub fn from_bytes(blob: &[u8]) -> Result<EncoderDict, Error> {
         if blob.len() < 5 || blob[..4] != BLOB_MAGIC {
             return Err(Error::BadHeader);
@@ -153,7 +218,7 @@ impl EncoderDict {
         if !checksum_ok(blob) {
             return Err(Error::Corrupt);
         }
-        if blob[5] != BLOB_INDEX_CONFIG || blob[6] != IX_BITS as u8 {
+        if blob[5] != BLOB_INDEX_CONFIG || blob[6] != IX_LARGE_BITS as u8 {
             return Err(Error::UnsupportedVersion(blob[4]));
         }
         if blob[7] != 0 {
@@ -164,50 +229,40 @@ impl EncoderDict {
         if n > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }
-        if body.len() != BLOB_FIXED + n + IX_SLOTS * 4 {
+        if body.len() != BLOB_FIXED + n + BLOB_SLOTS * 2 {
             return Err(Error::Corrupt);
         }
-        let bytes = &body[BLOB_FIXED..BLOB_FIXED + n];
+        let (bytes, slots) = body[BLOB_FIXED..].split_at(n);
+        let (large, small) = slots.split_at(2 << IX_LARGE_BITS);
         let d = padded(bytes);
-        let mut tab = empty_tab();
-        for (i, c) in body[BLOB_FIXED + n..].as_chunks::<4>().0.iter().enumerate() {
-            let s = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            if !slot_is_valid(&d, n, i, s) {
-                return Err(Error::Corrupt);
-            }
-            tab[i] = s;
-        }
-        Ok(EncoderDict { d, n, tab })
+        Ok(EncoderDict {
+            bytes: bytes.to_vec(),
+            small: load_index(&d, n, small, IX_SMALL_BITS)?,
+            large: load_index(&d, n, large, IX_LARGE_BITS)?,
+            id: Arc::new(()),
+        })
     }
 
-    /// The index as the encoder reads it.
+    /// The dictionary as the encoder reads it. It must not be empty.
     pub(crate) fn index(&self) -> IndexRef<'_> {
         IndexRef {
-            d: &self.d,
-            n: self.n,
-            tab: &self.tab,
+            dict: &self.bytes,
+            small: &self.small,
+            large: &self.large,
+            id: &self.id,
         }
     }
 
     /// The replay-built encoder dictionary of `bytes` over the training data `prefix`.
-    pub(crate) fn with_replay(
-        bytes: &[u8],
-        prefix: &[u8],
-        build: unsafe fn(&[u8], &[u8]) -> Vec<u32>,
-    ) -> Result<EncoderDict, Error> {
+    pub(crate) fn with_replay(bytes: &[u8], prefix: &[u8]) -> Result<EncoderDict, Error> {
         if bytes.len() > MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }
-        // SAFETY: `build` is a kernel table entry, handed out only for an available level.
-        let v = unsafe { build(bytes, prefix) };
-        let tab: Box<[u32; IX_SLOTS]> = v
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| Error::Corrupt)?;
         Ok(EncoderDict {
-            d: padded(bytes),
-            n: bytes.len(),
-            tab,
+            bytes: bytes.to_vec(),
+            small: replay(bytes, prefix, IX_SMALL_BITS),
+            large: replay(bytes, prefix, IX_LARGE_BITS),
+            id: Arc::new(()),
         })
     }
 }
@@ -215,19 +270,24 @@ impl EncoderDict {
 impl fmt::Debug for EncoderDict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EncoderDict")
-            .field("len", &self.n)
+            .field("len", &self.bytes.len())
             .field("memory_bytes", &self.memory_bytes())
             .finish_non_exhaustive()
     }
 }
 
-/// The blob's fixed part: magic, version, index configuration, index bits, reserved,
+/// The blob's fixed part: magic, version, index configuration, bits of the large index, reserved,
 /// dictionary length.
 const BLOB_FIXED: usize = 12;
 const BLOB_MAGIC: [u8; 4] = *b"SDLD";
-const BLOB_VERSION: u8 = 1;
-/// The index configuration byte: 0 is the only index this release builds.
+const BLOB_VERSION: u8 = 2;
+/// The index configuration byte: 0 is the only pair of indexes this release builds.
 const BLOB_INDEX_CONFIG: u8 = 0;
+/// The slots of both indexes.
+const BLOB_SLOTS: usize = (1 << IX_LARGE_BITS) + (1 << IX_SMALL_BITS);
+
+/// Zero bytes after the dictionary bytes in the copy the index builds read.
+const DPAD: usize = 64;
 
 /// The dictionary bytes followed by `DPAD` zero bytes (8-byte reads at every position).
 fn padded(dict: &[u8]) -> Vec<u8> {
@@ -244,57 +304,74 @@ fn rd64(d: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b)
 }
 
+/// The slot of the first 6 bytes of `x` in an index of 2^`bits` slots.
 #[inline(always)]
-fn bucket(x: u64) -> usize {
-    (hmul(x, IX_HSH) >> (64 - IX_BITS)) as usize
+fn bucket(x: u64, bits: u32) -> usize {
+    (hmul(x, IX_HSH) >> (64 - bits)) as usize
 }
 
-/// The slot value for dictionary position `pos`: `(tag << 16) | pos`.
-#[inline(always)]
-fn slot_of(d: &[u8], pos: usize) -> u32 {
-    let h = hmul(rd64(d, pos), IX_HSH);
-    let tag = ((h >> (64 - IX_BITS - 16)) & 0xFFFF) as u32;
-    (tag << 16) | pos as u32
-}
-
-/// A loaded slot is empty, or names a hashed position (<= n - 6) of the bucket it sits in,
-/// with that position's tag: exactly the slots both builds produce.
-fn slot_is_valid(d: &[u8], n: usize, b: usize, s: u32) -> bool {
-    if s == u32::MAX {
-        return true;
+/// Reads and checks an index of 2^`bits` slots: a slot is 0, or a hashed position (<= n - 6) that
+/// belongs there. The builds give nothing else. `d` is the padded copy of the `n` bytes.
+fn load_index(d: &[u8], n: usize, slots: &[u8], bits: u32) -> Result<Vec<u16>, Error> {
+    let mut index = vec![0u16; 1 << bits];
+    for (b, (to, from)) in index.iter_mut().zip(slots.as_chunks::<2>().0).enumerate() {
+        let pos = u16::from_le_bytes(*from);
+        let p = pos as usize;
+        if p != 0 && (p + 6 > n || bucket(rd64(d, p), bits) != b) {
+            return Err(Error::Corrupt);
+        }
+        *to = pos;
     }
-    let pos = (s & 0xFFFF) as usize;
-    n >= 6 && pos <= n - 6 && bucket(rd64(d, pos)) == b && slot_of(d, pos) == s
+    Ok(index)
 }
 
-const NONE: u32 = u32::MAX;
+/// No position: the ones in the chains are at most `MAX_DICT_SIZE` - 6.
+const NONE: u16 = u16::MAX;
 
-/// An index with every slot empty, built on the heap (64 KiB: not through the stack).
-fn empty_tab() -> Box<[u32; IX_SLOTS]> {
-    match vec![u32::MAX; IX_SLOTS].into_boxed_slice().try_into() {
-        Ok(b) => b,
-        Err(_) => unreachable!("IX_SLOTS elements"),
+/// The positions of the `n`-byte dictionary by their slot in an index of 2^`bits` slots, as chains
+/// from the newest to the oldest: the first of each slot, and the one after each position. `d` is
+/// the padded copy, and `n >= 6`.
+fn chains(d: &[u8], n: usize, bits: u32) -> (Vec<u16>, Vec<u16>) {
+    let mut head = vec![NONE; 1 << bits];
+    let mut next = vec![NONE; n];
+    for (i, nx) in next[..=n - 6].iter_mut().enumerate() {
+        let b = bucket(rd64(d, i), bits);
+        *nx = head[b];
+        head[b] = i as u16;
     }
+    (head, next)
 }
 
-/// The index from the dictionary bytes alone (bits 14, group 64, cap 64): per bucket, among the
-/// newest 64 chain entries, the one whose exact 6 bytes recur most among them wins; ties go to the
-/// largest summed common prefix (capped at 64 bytes, clipped at the dictionary end) with those
-/// copies, then to the newest. `d` is the padded copy of an `n`-byte dictionary.
-fn freq3(d: &[u8], n: usize) -> Box<[u32; IX_SLOTS]> {
+/// A position for slot `b` when nothing tells its positions apart: one of them by a hash of `b`.
+///
+/// The newest of each would leave the start of a dictionary without slots, because the positions
+/// there nearly always have a newer one in their chain. Chosen like this, the slots are spread evenly
+/// over the dictionary. The chain of `b` must not be empty.
+fn spread(head: &[u16], next: &[u16], b: usize) -> u16 {
+    let chain = || {
+        core::iter::successors(Some(head[b]), |&c| {
+            Some(next[c as usize]).filter(|&c| c != NONE)
+        })
+    };
+    let len = chain().count() as u32;
+    // 16 bits of hash and a length below 2^16.
+    let k = (((b as u32).wrapping_mul(0x9E37_79B1) >> 16) * len) >> 16;
+    chain().nth(k as usize).unwrap_or(head[b])
+}
+
+/// The index from the dictionary bytes alone, with 2^`bits` slots (group 64, cap 64): per bucket,
+/// among the newest 64 chain entries, the one whose exact 6 bytes recur most among them wins; ties
+/// go to the largest summed common prefix (capped at 64 bytes, clipped at the dictionary end) with those
+/// copies, then to the newest. If none of them recurs, [`spread`] chooses. `d` is the padded copy of
+/// an `n`-byte dictionary.
+fn freq3(d: &[u8], n: usize, bits: u32) -> Vec<u16> {
     const MAXG: usize = 64;
     const CAP: usize = 64;
-    let mut tab = empty_tab();
+    let mut tab = vec![0u16; 1 << bits];
     if n < 6 {
         return tab;
     }
-    let mut head = vec![NONE; IX_SLOTS];
-    let mut next = vec![NONE; n];
-    for (i, nx) in next[..=n - 6].iter_mut().enumerate() {
-        let b = bucket(rd64(d, i));
-        *nx = head[b];
-        head[b] = i as u32;
-    }
+    let (head, next) = chains(d, n, bits);
     // Common prefix of d[i..] and d[j..], at most lim (<= 64 and <= n - max(i, j)) bytes;
     // the 8-byte reads stay inside the 64 bytes of padding.
     let lcp_w = |i: usize, j: usize, lim: usize| -> usize {
@@ -312,7 +389,7 @@ fn freq3(d: &[u8], n: usize) -> Box<[u32; IX_SLOTS]> {
     let mut key = [0u64; MAXG];
     let mut cnt = [0u32; MAXG];
     let mut cons = [0u32; MAXG];
-    for b in 0..IX_SLOTS {
+    for b in 0..1 << bits {
         let mut g = 0;
         let mut c = head[b];
         while c != NONE && g < MAXG {
@@ -344,7 +421,11 @@ fn freq3(d: &[u8], n: usize) -> Box<[u32; IX_SLOTS]> {
                 bi = ii;
             }
         }
-        tab[b] = slot_of(d, ent[bi]);
+        tab[b] = if cnt[bi] == 0 {
+            spread(&head, &next, b)
+        } else {
+            ent[bi] as u16
+        };
     }
     tab
 }
@@ -358,24 +439,16 @@ const MM: usize = 5;
 
 /// Index replay: chains of the dictionary's 6-byte hashes; every 16th position of the training
 /// data `prefix` probes up to 4 chain entries and credits the longest match (>= 5, capped at
-/// 64) to its entry; each bucket keeps its most credited entry (the newest when none is).
-/// Called only through a level's entry point (`common` uses the level's compare).
-#[inline(always)]
-pub(crate) unsafe fn replay_impl<S: Simd>(dict: &[u8], prefix: &[u8]) -> Vec<u32> {
+/// 64) to its entry; each of the 2^`bits` buckets keeps its most credited entry (the one that
+/// [`spread`] chooses when none is).
+fn replay(dict: &[u8], prefix: &[u8], bits: u32) -> Vec<u16> {
     let n = dict.len();
     let d = padded(dict);
-    let mut tab = vec![u32::MAX; IX_SLOTS];
+    let mut tab = vec![0u16; 1 << bits];
     if n < 6 {
         return tab;
     }
-    const NO: u16 = u16::MAX; // positions <= n - 6 <= 65529
-    let mut head = vec![NO; IX_SLOTS];
-    let mut next = vec![NO; n];
-    for (i, nx) in next[..=n - 6].iter_mut().enumerate() {
-        let b = bucket(rd64(&d, i));
-        *nx = head[b];
-        head[b] = i as u16;
-    }
+    let (head, next) = chains(&d, n, bits);
     let mut score = vec![0u32; n];
     if prefix.len() > 16 {
         // A credit is at most RP_LCAP per probed position: below 2^32 in all, no score can
@@ -385,46 +458,47 @@ pub(crate) unsafe fn replay_impl<S: Simd>(dict: &[u8], prefix: &[u8]) -> Vec<u32
         // n >= 6, head/next/score as built above.
         unsafe {
             if total < u32::MAX as usize {
-                replay_credit::<S, false>(&d, n, prefix, &head, &next, &mut score);
+                replay_credit::<false>(&d, n, prefix, &head, &next, &mut score, bits);
             } else {
-                replay_credit::<S, true>(&d, n, prefix, &head, &next, &mut score);
+                replay_credit::<true>(&d, n, prefix, &head, &next, &mut score, bits);
             }
         }
     }
-    for b in 0..IX_SLOTS {
+    for b in 0..1 << bits {
         let mut c = head[b];
-        let (mut bs, mut bc) = (0u32, head[b]);
-        while c != NO {
+        if c == NONE {
+            continue;
+        }
+        let (mut bs, mut bc) = (0u32, c);
+        while c != NONE {
             if score[c as usize] > bs {
                 bs = score[c as usize];
                 bc = c;
             }
             c = next[c as usize];
         }
-        if bc != NO {
-            tab[b] = slot_of(&d, bc as usize);
-        }
+        tab[b] = if bs == 0 { spread(&head, &next, b) } else { bc };
     }
     tab
 }
 
-/// The probe pass of [`replay_impl`]: every `RP_STEP`-th position of `prefix` credits its
+/// The probe pass of [`replay`]: every `RP_STEP`-th position of `prefix` credits its
 /// longest chain match (>= `MM`) to that chain entry's score; `SAT` saturates the add (needed
 /// only when the credits could sum past `u32::MAX`).
 ///
 /// # Safety
-/// `d` is `padded` of an `n`-byte dictionary, `n >= 6`; `head` has `IX_SLOTS` entries and
-/// `next` and `score` `n`, every chain entry `<= n - 6`; `common::<S>` is available.
+/// `d` is `padded` of an `n`-byte dictionary, `n >= 6`; `head` has 2^`bits`
+/// entries and `next` and `score` `n`, every chain entry `<= n - 6`.
 #[inline(always)]
-unsafe fn replay_credit<S: Simd, const SAT: bool>(
+unsafe fn replay_credit<const SAT: bool>(
     d: &[u8],
     n: usize,
     prefix: &[u8],
     head: &[u16],
     next: &[u16],
     score: &mut [u32],
+    bits: u32,
 ) {
-    const NO: u16 = u16::MAX;
     let pl = prefix.len();
     let pp = prefix.as_ptr();
     let dpp = d.as_ptr();
@@ -432,17 +506,17 @@ unsafe fn replay_credit<S: Simd, const SAT: bool>(
     while p + 8 <= pl {
         // SAFETY: p + 8 <= pl; chain entries ci <= n - 6 so dpp + ci + 4 is inside d
         // (n + 64 bytes); common reads lim - 4 <= min(n - ci, pl - p) - 4 bytes past ci + 4
-        // and p + 4, inside d and prefix; head/next indexes are < IX_SLOTS / n.
+        // and p + 4, inside d and prefix; head/next indexes are < 2^bits / n.
         unsafe {
             let x = u64::from_le(core::ptr::read_unaligned(pp.add(p) as *const u64));
-            let mut c = *head.get_unchecked(bucket(x));
-            let (mut best, mut bc, mut cnt) = (0usize, NO, 0);
-            while c != NO && cnt < RP_MAXC {
+            let mut c = *head.get_unchecked(bucket(x, bits));
+            let (mut best, mut bc, mut cnt) = (0usize, NONE, 0);
+            while c != NONE && cnt < RP_MAXC {
                 let ci = c as usize;
                 if u32::from_le(core::ptr::read_unaligned(dpp.add(ci) as *const u32)) == x as u32 {
                     let lim = RP_LCAP.min(n - ci).min(pl - p);
                     let l = if lim > 4 {
-                        4 + common::<S>(dpp.add(ci + 4), pp.add(p + 4), lim - 4, lim - 4)
+                        4 + common(dpp.add(ci + 4), pp.add(p + 4), lim - 4)
                     } else {
                         lim
                     };

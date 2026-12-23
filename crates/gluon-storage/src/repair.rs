@@ -534,7 +534,7 @@
 //
 // # Codec tables
 //
-// A codec-1 table's key pages parse under its footer's codec context. A
+// A codec-4 table's key pages parse under its footer's codec context. A
 // packed entry (kind 2 or 5) is salvaged only decoded: its stored bytes
 // verified (as any value's), its slot's dictionary read at the cursor's
 // open and checked (F14), the value decoded (F6, F7, F9) into the
@@ -944,7 +944,8 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 /// which one is meant ([`Error::InvalidArgument`]), the merge cannot fit the
 /// budget ([`Error::OverBudget`]), or an I/O error. A failed repair leaves the
 /// old store in place, but may have moved damaged log segments to `lost/`. A
-/// store in which a newer build wrote anything is
+/// store in which a newer build, or one from before the format was settled,
+/// wrote anything is
 /// [`Error::UnsupportedVersion`], before the first write.
 ///
 /// The steps, on the caller's thread, in a fixed order:
@@ -991,7 +992,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let wal_names = list_or_empty(&*fs, &wal_dir)?;
     let lost_names = list_or_empty(&*fs, &dir.join(db::LOST_DIR))?;
 
-    // Nothing below may touch a store a newer build wrote.
+    // Nothing below may touch a store another version wrote.
     let live = match read_manifest(&fs, dir) {
         Err(e @ Error::UnsupportedVersion { .. }) => return Err(e),
         // The manifest-lost path does not need it to read.
@@ -1654,8 +1655,8 @@ fn identity_of(m: &TableMeta) -> ObjectIdentity {
 
 /// The manifest's version, or `None` when it does not read (`CURRENT` or
 /// the manifest missing or damaged). An I/O error other than a missing or
-/// short file is returned, and so is `UnsupportedVersion`: a newer build's
-/// manifest is not a lost one.
+/// short file is returned, and so is `UnsupportedVersion`: another
+/// version's manifest is not a lost one.
 fn read_manifest(fs: &Arc<dyn Fs>, dir: &Path) -> Result<Option<VersionState>> {
     match manifest::recover(fs, dir) {
         Ok(st) => Ok(Some(st)),
@@ -2644,7 +2645,7 @@ fn partial_span(got: &[SalvagedFrag], first_read: bool) -> KeyRange {
 /// the last group and that page. The pages after the last key page that parsed
 /// are taken as the dictionary region, and the group region ends before them,
 /// only when they tile exactly into dictionaries (`dictionary_region`) whose
-/// ids' low 32 bits are the `aux` of the walk's codec-1 key pages; otherwise
+/// ids' low 32 bits are the `aux` of the walk's codec-4 key pages; otherwise
 /// they stay in the group region (damaged group pages: their keys a lost
 /// range).
 fn group_end_by_walk(
@@ -2662,7 +2663,7 @@ fn group_end_by_walk(
         runs: false,
     };
     // One past the last parsed group, and the `aux` (a dictionary id's low 32
-    // bits) of each codec-1 key page with a dictionary slot.
+    // bits) of each codec-4 key page with a dictionary slot.
     let mut parsed_end = 0u32;
     let mut auxes: Vec<u32> = Vec::new();
     while p < last {
@@ -3722,7 +3723,7 @@ impl TableReader {
             .large_first
             .saturating_add(t.large_pages)
             .min(t.pages.saturating_sub(1));
-        // The footer's codec context, so a codec-1 key page parses (it was
+        // The footer's codec context, so a codec-4 key page parses (it was
         // junk under `NONE`).
         let codec = t
             .footer
@@ -4212,14 +4213,14 @@ fn load_dicts(
 
 /// With no footer, the codec context a key page's own trailer `codec`, `dict`
 /// and header `aux` imply (the trailer byte at `0xFF5`, the slot at `0xFF6`,
-/// `aux` at `0x28`), so a codec-1 page still parses and its raw entries are
+/// `aux` at `0x28`), so a codec-4 page still parses and its raw entries are
 /// salvaged. Its slot-0 packed entries are decoded (no dictionary); those of
 /// slots 1 and up are lost: the directory went with the footer.
 fn page_codec(b: &PageBuf) -> crate::page::CodecContext {
     let codec = b[0xFF5];
     let dict = u16::from_le_bytes([b[0xFF6], b[0xFF7]]);
     let aux = u32::from_le_bytes([b[0x28], b[0x29], b[0x2A], b[0x2B]]);
-    if codec != 1 {
+    if codec != crate::page::CODEC_SIMDLZ {
         return crate::page::CodecContext::NONE;
     }
     let mut ids = [0u64; crate::page::MAX_DICTS];

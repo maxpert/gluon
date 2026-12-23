@@ -371,7 +371,7 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// filter hash per distinct key, and an output is cut at
 /// `max(table_bytes / 48 + 1, 8192)` keys: what fits it of the measured
 /// worst case (16-byte key and value), and at least one hash chunk.
-/// Defaults: 37.1 MiB (38,889,772 B): 14,657,712 B of the formula above,
+/// Defaults: 38.1 MiB (39,971,020 B): 14,657,712 B of the formula above,
 /// and the last two terms, for each of the two jobs. The list cap is
 /// `memtable_range_del_bytes` in effect: a cap above the largest derived
 /// one (256 KiB) adds its range tombstone flush work's bound
@@ -447,7 +447,7 @@ pub(crate) fn write_mode(o: &Options) -> crate::compress::WriteMode {
     }
 }
 
-/// The decoder pool's size: `compression.decoder_contexts` × 197,087
+/// The decoder pool's size: `compression.decoder_contexts` × 131,391
 /// bytes. A function of the options alone; taken
 /// from the metadata share's remainder ([`MemoryUsage::decoder_pool`]).
 pub fn decoder_pool_bytes(o: &Options) -> u64 {

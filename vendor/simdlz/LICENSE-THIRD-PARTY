@@ -1,11 +1,12 @@
 Third-party notices for simdlz
 ==============================
 
-The simdlz block format (FORMAT.md) is derived from the ZXC 1.1.0 block format (format v9), and
-simdlz's decode loop is a port of the structure of ZXC's decode loop
-(zxc_decode_block_spl_impl). ZXC's C source files are not distributed with simdlz. ZXC is
-licensed under the BSD 3-Clause License, reproduced below from the zxc-compress-sys 1.1.0
-crate (https://github.com/hellobertrand/zxc).
+simdlz's present block format (FORMAT.md), encoder and decoder are new. Their structure was inspired by
+ZXC 1.1.0: separate sections for tokens, offsets and literals, and a fast decode loop with safety
+margins, followed by a careful one for the end of the block. Earlier versions of simdlz were a port
+of the ZXC 1.1.0 block format (format v9) and of its decode loop (zxc_decode_block_spl_impl). ZXC's
+C source files are not distributed with simdlz. ZXC is licensed under the BSD 3-Clause License,
+reproduced below from the zxc-compress-sys 1.1.0 crate (https://github.com/hellobertrand/zxc).
 
 ==============================================================================
 ZXC
@@ -41,3 +42,46 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+Zstandard (zstd)
+License: BSD-3-Clause
+Source: https://github.com/facebook/zstd
+==============================================================================
+
+simdlz's dictionary trainer, simdlz/src/train.rs (src/train.rs in the published crate), is derived
+from zstd's dictionary builder, lib/dictBuilder/fastcover.c and lib/dictBuilder/cover.c: it is a
+modified version of its selection of segments, written in Rust. zstd's C source files are not
+distributed with simdlz. zstd is licensed under the BSD License (or, at the user's choice, the GPLv2);
+simdlz uses it under the BSD License, reproduced below from the LICENSE file of zstd 1.5.7.
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

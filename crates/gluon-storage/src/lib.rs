@@ -108,7 +108,7 @@
 //!
 //! # Compression
 //!
-//! Values of more than 512 bytes are compressed by default.
+//! Values of more than 128 bytes are compressed by default.
 //! [`Options::compression`] holds the settings; this turns it off:
 //!
 //! ```

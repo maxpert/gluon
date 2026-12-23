@@ -506,7 +506,7 @@ fn parse_key_page_as<const ILV: bool>(
     if vprev != vheap_len {
         return Err(at("value slots do not fill the value heap"));
     }
-    // F2: codec ≠ 0 exactly when an entry is packed (F1 left codec 0 or 1);
+    // F2: codec ≠ 0 exactly when an entry is packed (F1 left codec 0 or 4);
     // `packed` was set by the entry loop's packed arms.
     if (codec != 0) != packed {
         return Err(at("trailer codec disagrees with the packed entries (F2)"));
@@ -666,7 +666,7 @@ impl KeyPage {
         self.page_no
     }
 
-    /// The trailer's `codec` byte (`0xFF5`): 0 none, 1 simdlz block v1.
+    /// The trailer's `codec` byte (`0xFF5`): 0 none, 4 simdlz.
     pub fn codec(&self) -> u8 {
         self.codec
     }

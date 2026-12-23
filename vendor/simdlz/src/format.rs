@@ -1,35 +1,20 @@
-//! Block v1: header, limits and section parsing. Plain Rust.
+//! The block format (the format specification, section 1): limits, header, tokens. Plain Rust.
 
-use crate::simd::Simd;
 use crate::{Error, MAX_BLOCK_SIZE};
 
-/// The longest block a conforming encoder writes (`raw_len + 8`).
-pub(crate) const MAX_BLOCK_BYTES: usize = MAX_BLOCK_SIZE + 8;
-/// Bytes that follow the literal section in every sequence block (the tail pad); the decoder
-/// over-reads literals into them.
-pub(crate) const SLACK: usize = 32;
-/// RLE literal scratch past `n_lit`: 16-byte run copies over-write up to 15 bytes, and the
-/// decode loop over-reads `SLACK` zeroed bytes.
-pub(crate) const RLE_ROOM: usize = 160;
+/// Bytes of the header of a coded block.
+pub(crate) const HEADER: usize = 2;
+/// Bit 15 of the header of a block of at most [`NARROW_MAX`] bytes: its offsets have 12 bits, and it
+/// has no dictionary.
+pub(crate) const NARROW: u16 = 1 << 15;
+/// The largest content of a narrow block.
+pub(crate) const NARROW_MAX: usize = 4096;
+/// The shortest match with a new offset.
+pub(crate) const MIN_MATCH: usize = 5;
+/// The longest match of one op.
+pub(crate) const MAX_OP_MATCH: usize = 32;
 
-const G: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// The header check: `((x ^ G) * G) >> 56`, `x` = the header as LE u64 with byte 7 taken as 0.
-#[inline]
-pub(crate) fn hdr_check(h: &[u8; 8]) -> u8 {
-    let mut b = *h;
-    b[7] = 0;
-    ((u64::from_le_bytes(b) ^ G).wrapping_mul(G) >> 56) as u8
-}
-
-/// Builds a sealed 8-byte header.
-#[inline]
-pub(crate) fn header(typ: u8, comp_len: u32) -> [u8; 8] {
-    let c = comp_len.to_le_bytes();
-    let mut h = [typ, 0, 0, c[0], c[1], c[2], c[3], 0];
-    h[7] = hdr_check(&h);
-    h
-}
+// ------------------------------------------------------------------ blocks
 
 /// `raw_len` limits: 1..=MAX_BLOCK_SIZE.
 #[inline]
@@ -43,194 +28,314 @@ pub(crate) fn check_raw_len(n: usize) -> Result<(), Error> {
     }
 }
 
-/// A block's payload by type.
-pub(crate) enum Block<'a> {
-    Raw(&'a [u8]),
-    Seq(&'a [u8]),
+/// What a block is, by its length and header.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Kind {
+    /// The content itself.
+    Raw,
+    /// Literals, offsets and `n_ops` tokens. There are at least 3 bytes, and the tokens fit behind
+    /// the header.
+    Ops { n_ops: usize, narrow: bool },
 }
 
-/// Header checks, the block length limit and the type.
-#[inline]
-pub(crate) fn block(src: &[u8]) -> Result<Block<'_>, Error> {
-    let Some(h) = src.first_chunk::<8>() else {
-        return Err(Error::BadHeader);
-    };
-    if h[1] != 0 || h[2] != 0 || h[7] != hdr_check(h) {
-        return Err(Error::BadHeader);
-    }
-    let comp = u32::from_le_bytes([h[3], h[4], h[5], h[6]]) as usize;
-    if src.len() - 8 != comp {
-        return Err(Error::BadHeader);
-    }
-    if src.len() > MAX_BLOCK_BYTES {
-        return Err(Error::InputTooLarge);
-    }
-    let p = &src[8..];
-    match h[0] {
-        0 => Ok(Block::Raw(p)),
-        1 => Ok(Block::Seq(p)),
-        _ => Err(Error::Unsupported),
-    }
-}
-
-/// The sections of a sequence block.
-pub(crate) struct Spl<'a> {
-    pub(crate) n_seq: usize,
-    /// The literals, then at least `SLACK` readable bytes.
-    pub(crate) lits: &'a [u8],
-    pub(crate) n_lit: usize,
-    pub(crate) tok: &'a [u8],
-    pub(crate) off: &'a [u8],
-    pub(crate) off8: bool,
-    /// Extras and tail pad (everything after the offsets).
-    pub(crate) ext: &'a [u8],
-}
-
+/// Tells the kind of the block `src` of `n` (1..=MAX_BLOCK_SIZE) decoded bytes. An op count of 0 is
+/// reserved for later kinds, which are to be told apart here.
 #[inline(always)]
-fn rd32(p: &[u8], i: usize) -> usize {
-    u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]) as usize
-}
-
-/// RLE literal decode of the section `p[q..q + sl]` into `rle` (n bytes +
-/// `RLE_ROOM` of scratch, grow-only). `p` has at least `SLACK` bytes after the section.
-#[inline(always)]
-fn rle_decode<S: Simd>(
-    p: &[u8],
-    q: usize,
-    sl: usize,
-    n: usize,
-    rle: &mut Vec<u8>,
-) -> Result<(), Error> {
-    debug_assert!(q + sl + SLACK <= p.len());
-    let sec = &p[q..q + sl];
-    rle.clear();
-    rle.reserve(n + RLE_ROOM);
-    let dst = rle.as_mut_ptr();
-    // The 16-byte literal copies read up to 15 bytes past the section: the source pointer is
-    // derived from the whole payload, which holds them.
-    // SAFETY: q + sl <= p.len().
-    let sp = unsafe { p.as_ptr().add(q) };
-    let (mut r, mut w) = (0usize, 0usize);
-    while r < sl && w < n {
-        let t = sec[r];
-        r += 1;
-        if t < 0x80 {
-            let len = t as usize + 1;
-            if w + len > n || r + len > sl {
-                return Err(Error::Corrupt);
-            }
-            // SAFETY: reads sp[r .. r + roundup16(len)] <= sl + 15 < sl + SLACK, inside p (the
-            // caller guarantees SLACK bytes after the section); writes dst[w .. w + roundup16(len)] <= n + 15
-            // < capacity n + RLE_ROOM.
-            unsafe {
-                let mut k = 0;
-                while k < len {
-                    S::copy16(dst.add(w + k), sp.add(r + k));
-                    k += 16;
-                }
-            }
-            r += len;
-            w += len;
+pub(crate) fn kind(src: &[u8], n: usize) -> Result<Kind, Error> {
+    if src.len() >= n {
+        return if src.len() == n {
+            Ok(Kind::Raw)
         } else {
-            let len = (t & 0x7F) as usize + 4;
-            if w + len > n || r >= sl {
-                return Err(Error::Corrupt);
-            }
-            let v = sec[r];
-            r += 1;
-            // SAFETY: writes dst[w .. w + roundup16(len)] <= n + 15 < capacity.
-            unsafe {
-                let mut k = 0;
-                while k < len {
-                    S::fill16(dst.add(w + k), v);
-                    k += 16;
-                }
-            }
-            w += len;
-        }
+            Err(Error::InputTooLarge)
+        };
     }
-    if w != n || r != sl {
-        return Err(Error::Corrupt);
+    if src.len() <= HEADER {
+        return Err(Error::BadHeader);
     }
-    // SAFETY: n + SLACK <= capacity; bytes 0..n were written above, the slack is zeroed here so
-    // the decode loop's over-reads see defined bytes.
-    unsafe {
-        core::ptr::write_bytes(dst.add(n), 0, SLACK);
-        rle.set_len(n + SLACK);
-    }
-    Ok(())
-}
-
-/// Parses a sequence block's payload for a block of `n` (1..=MAX_BLOCK_SIZE) bytes: the fixed
-/// part, the `n_seq` and `n_lit` limits, and the section bounds. Decodes RLE literals into
-/// `rle`.
-#[inline(always)]
-pub(crate) fn parse_spl<'a, S: Simd>(
-    p: &'a [u8],
-    rle: &'a mut Vec<u8>,
-    n: usize,
-) -> Result<Spl<'a>, Error> {
-    if p.len() < 12 {
-        return Err(Error::Corrupt);
-    }
-    let n_seq = rd32(p, 0);
-    let n_lit = rd32(p, 4);
-    let (lit_enc, b9, b10, ow) = (p[8], p[9], p[10], p[11]);
-    if lit_enc > 1 || ow > 1 {
+    let h = u16::from_le_bytes([src[0], src[1]]);
+    let narrow = n <= NARROW_MAX && h & NARROW != 0;
+    let n_ops = if narrow { h & !NARROW } else { h } as usize;
+    if n_ops == 0 {
         return Err(Error::Unsupported);
     }
-    if b9 != 0 || b10 != 0 {
+    if n_ops > src.len() - HEADER {
         return Err(Error::Corrupt);
     }
-    if n_seq > n / 5 || n_lit > n {
-        return Err(Error::Corrupt);
-    }
-    let (q, lit_sec) = if lit_enc == 1 {
-        if p.len() < 16 {
-            return Err(Error::Corrupt);
-        }
-        (16, rd32(p, 12))
-    } else {
-        (12, n_lit)
-    };
-    let w = if ow == 1 { 1 } else { 2 };
-    let after = p.len() - q;
-    // n_seq <= 13,107 and lit_sec < 2^32: no overflow in usize >= 32 bits beyond the first
-    // comparison, which guards the subtraction.
-    if lit_sec > after || after - lit_sec < SLACK || n_seq * (1 + w) > after - lit_sec {
-        return Err(Error::Corrupt);
-    }
-    let rest = &p[q + lit_sec..];
-    let (tok, rest) = rest.split_at(n_seq);
-    let (off, ext) = rest.split_at(n_seq * w);
-    let lits: &'a [u8] = if lit_enc == 0 {
-        &p[q..]
-    } else {
-        rle_decode::<S>(p, q, lit_sec, n_lit, rle)?;
-        &rle[..]
-    };
-    Ok(Spl {
-        n_seq,
-        lits,
-        n_lit,
-        tok,
-        off,
-        off8: ow == 1,
-        ext,
-    })
+    Ok(Kind::Ops { n_ops, narrow })
 }
 
-/// The end-of-block rules new in block v1: the extras are fully consumed (`used` bytes) and followed
-/// by exactly `pad_len` zero bytes.
+/// Bytes of `n` stored offsets.
 #[inline(always)]
-pub(crate) fn check_tail(s: &Spl<'_>, used: usize) -> Result<(), Error> {
-    let w = if s.off8 { 1 } else { 2 };
-    let Some(rest) = s.ext.get(used..) else {
-        return Err(Error::Corrupt);
-    };
-    let pad = SLACK.saturating_sub(s.n_seq * (1 + w) + used);
-    if rest.len() != pad || rest.iter().any(|&b| b != 0) {
-        return Err(Error::Corrupt);
+pub(crate) const fn offsets_len(n: usize, narrow: bool) -> usize {
+    if narrow {
+        (3 * n).div_ceil(2)
+    } else {
+        2 * n
     }
-    Ok(())
+}
+
+// ------------------------------------------------------------------ tokens
+
+/// A row of [`ROWS`].
+type Row = (bool, u8, &'static [(u8, u8)]);
+
+/// The tokens with a match, 0 to 237: whether the match repeats the last offset, the literals, and
+/// ranges (both ends included) of match lengths.
+#[rustfmt::skip]
+const ROWS: [Row; 20] = [
+    (false, 0, &[(5, 32)]),
+    (false, 1, &[(5, 19), (30, 32)]),
+    (false, 2, &[(5, 18), (30, 30), (32, 32)]),
+    (false, 3, &[(5, 20), (22, 22), (28, 28), (30, 32)]),
+    (false, 4, &[(5, 16), (18, 19), (21, 21), (30, 32)]),
+    (false, 5, &[(5, 18), (20, 20), (25, 25), (29, 29), (32, 32)]),
+    (false, 6, &[(5, 17), (19, 19), (25, 25), (28, 28)]),
+    (false, 7, &[(5, 14), (16, 16)]),
+    (false, 8, &[(5, 15)]),
+    (false, 9, &[(5, 11)]),
+    (false, 10, &[(5, 11)]),
+    (false, 11, &[(5, 10)]),
+    (false, 12, &[(5, 10)]),
+    (false, 13, &[(5, 9)]),
+    (false, 14, &[(5, 10)]),
+    (false, 15, &[(5, 9)]),
+    (true, 0, &[(1, 32)]),
+    (true, 1, &[(5, 7), (15, 15), (32, 32)]),
+    (true, 2, &[(6, 6)]),
+    (true, 9, &[(7, 7)]),
+];
+/// The first token of a match that repeats the last offset.
+pub(crate) const FIRST_REPEAT: u8 = 199;
+/// The first token without a match.
+pub(crate) const FIRST_LITERAL: u8 = 238;
+/// 32 literals, and 48.
+pub(crate) const LITERALS_32: u8 = 238;
+pub(crate) const LITERALS_48: u8 = 239;
+/// This token plus 1 to 16 is an op of that many literals.
+pub(crate) const LITERALS: u8 = 239;
+
+/// What a token stands for, as the decoder needs it. In bits 0..8 the length of the match; in 8..16
+/// the literals, but at most 16; in 16..18 the bytes of its offset, 0 or 2; in 18..24 the literals
+/// after the first 16; in 24..32 all of its output.
+#[derive(Clone, Copy)]
+pub(crate) struct Op(u32);
+
+impl Op {
+    const fn new(lits: u32, more: u32, matched: u32, new: bool) -> Op {
+        let offset = if new { 2 } else { 0 };
+        Op(matched | lits << 8 | offset << 16 | more << 18 | (lits + more + matched) << 24)
+    }
+    /// The literals, at most 16.
+    #[inline(always)]
+    pub(crate) const fn lits(self) -> usize {
+        self.0 as usize >> 8 & 0xFF
+    }
+    /// The literals after the first 16: 0, 16 or 32.
+    #[inline(always)]
+    pub(crate) const fn more_lits(self) -> usize {
+        self.0 as usize >> 18 & 63
+    }
+    /// The length of the match, 0 to 32.
+    #[inline(always)]
+    pub(crate) const fn matched(self) -> usize {
+        self.0 as usize & 0xFF
+    }
+    /// The length of all of its output, 1 to 48.
+    #[inline(always)]
+    pub(crate) const fn output(self) -> usize {
+        self.0 as usize >> 24
+    }
+    /// 2 if the op takes a new offset, else 0.
+    #[inline(always)]
+    pub(crate) const fn offset_bytes(self) -> usize {
+        self.0 as usize >> 16 & 3
+    }
+}
+
+/// The op of each token.
+pub(crate) static OPS: [Op; 256] = {
+    let mut t = [Op(0); 256];
+    let (mut at, mut row) = (0, 0);
+    while row < ROWS.len() {
+        let (repeat, lits, lengths) = ROWS[row];
+        let mut i = 0;
+        while i < lengths.len() {
+            let mut m = lengths[i].0;
+            while m <= lengths[i].1 {
+                t[at] = Op::new(lits as u32, 0, m as u32, !repeat);
+                at += 1;
+                m += 1;
+            }
+            i += 1;
+        }
+        row += 1;
+    }
+    assert!(at == FIRST_LITERAL as usize);
+    t[LITERALS_32 as usize] = Op::new(16, 16, 0, false);
+    t[LITERALS_48 as usize] = Op::new(16, 32, 0, false);
+    let mut n = 1;
+    while n <= 16 {
+        t[LITERALS as usize + n] = Op::new(n as u32, 0, 0, false);
+        n += 1;
+    }
+    t
+};
+
+/// The tokens for some literals and a match at one offset: one token if there is one for both, else
+/// two.
+#[derive(Clone, Copy)]
+pub(crate) struct Tokens(u32);
+
+impl Tokens {
+    /// Both tokens, the first in the low byte. The second is 0 if there is only one.
+    #[inline(always)]
+    pub(crate) fn bytes(self) -> u16 {
+        self.0 as u16
+    }
+    /// How many: 1 or 2.
+    #[inline(always)]
+    pub(crate) fn count(self) -> usize {
+        (self.0 >> 16 & 0xFF) as usize
+    }
+    /// 2 if they take a new offset, else 0.
+    #[inline(always)]
+    pub(crate) fn offset_bytes(self) -> usize {
+        (self.0 >> 24) as usize
+    }
+}
+
+/// `TOKENS[repeat][literals][match length]`: how to write 0 to 15 literals and a match of 1 to 32
+/// bytes, which has at least [`MIN_MATCH`] if its offset is new.
+pub(crate) static TOKENS: [[[Tokens; MAX_OP_MATCH + 1]; 16]; 2] = {
+    // The token of each op, or NONE.
+    const NONE: u32 = u32::MAX;
+    let mut token = [[[NONE; MAX_OP_MATCH + 1]; 16]; 2];
+    let mut i = 0;
+    while i < FIRST_LITERAL as usize {
+        let op = OPS[i];
+        token[(op.offset_bytes() == 0) as usize][op.lits()][op.matched()] = i as u32;
+        i += 1;
+    }
+    let mut t = [[[Tokens(0); MAX_OP_MATCH + 1]; 16]; 2];
+    let mut repeat = 0;
+    while repeat < 2 {
+        let (shortest, offset) = if repeat == 1 {
+            (1, 0)
+        } else {
+            (MIN_MATCH, 2 << 24)
+        };
+        let mut lits = 0;
+        while lits < 16 {
+            let mut m = shortest;
+            while m <= MAX_OP_MATCH {
+                // The longest match that has a token with these literals.
+                let mut k = m;
+                while k > 0 && token[repeat][lits][k] == NONE {
+                    k -= 1;
+                }
+                let (first, second) = if k == m {
+                    (token[repeat][lits][m], NONE)
+                } else if k > 0 {
+                    // The rest of the match at the same offset.
+                    (token[repeat][lits][k], token[1][0][m - k])
+                } else {
+                    // The literals apart.
+                    (LITERALS as u32 + lits as u32, token[repeat][0][m])
+                };
+                t[repeat][lits][m] = Tokens(if second == NONE {
+                    first | 1 << 16 | offset
+                } else {
+                    first | second << 8 | 2 << 16 | offset
+                });
+                m += 1;
+            }
+            lits += 1;
+        }
+        repeat += 1;
+    }
+    t
+};
+
+/// The token of `m` (1 to 32) bytes at the last offset.
+pub(crate) const fn repeat_token(m: usize) -> u8 {
+    debug_assert!(m >= 1 && m <= MAX_OP_MATCH);
+    FIRST_REPEAT - 1 + m as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digest of the table in the format specification, section 1.4.
+    #[test]
+    fn the_token_table_is_that_of_the_format() {
+        let mut b = Vec::new();
+        for op in &OPS[..FIRST_LITERAL as usize] {
+            assert_eq!((op.output(), op.more_lits()), (op.lits() + op.matched(), 0));
+            b.extend([
+                (op.offset_bytes() == 0) as u8,
+                op.lits() as u8,
+                op.matched() as u8,
+            ]);
+        }
+        assert_eq!(xxhash_rust::xxh3::xxh3_64(&b), 0x6822_6743_4751_87B0);
+        for (t, n) in [(238, 32), (239, 48)]
+            .into_iter()
+            .chain((240..).zip(1..=16))
+        {
+            let op = OPS[t];
+            assert_eq!((op.matched(), op.offset_bytes()), (0, 0));
+            assert_eq!((op.output(), op.lits() + op.more_lits()), (n, n));
+        }
+    }
+
+    /// The tokens that the encoder takes stand for the literals and the match that it asks for.
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn encoder_tokens_add_up() {
+        for repeat in [false, true] {
+            for lits in 0..16 {
+                for m in if repeat { 1 } else { MIN_MATCH }..=MAX_OP_MATCH {
+                    let t = TOKENS[repeat as usize][lits][m];
+                    let ops: Vec<Op> = t.bytes().to_le_bytes()[..t.count()]
+                        .iter()
+                        .map(|&b| OPS[b as usize])
+                        .collect();
+                    let sum = |f: fn(Op) -> usize| ops.iter().map(|&o| f(o)).sum::<usize>();
+                    let ctx = format!("{repeat} {lits} {m}");
+                    assert_eq!((sum(Op::lits), sum(Op::matched)), (lits, m), "{ctx}");
+                    assert_eq!(sum(Op::offset_bytes), t.offset_bytes(), "{ctx}");
+                    assert_eq!(t.offset_bytes(), if repeat { 0 } else { 2 }, "{ctx}");
+                    // The literals are in front, and so is the new offset of the first match.
+                    assert_eq!(ops[0].lits(), lits, "{ctx}");
+                    if ops[0].matched() > 0 {
+                        assert_eq!(ops[0].offset_bytes(), t.offset_bytes(), "{ctx}");
+                    }
+                }
+            }
+        }
+        for m in 1..=MAX_OP_MATCH {
+            let op = OPS[repeat_token(m) as usize];
+            assert_eq!((op.lits(), op.matched(), op.offset_bytes()), (0, m, 0));
+        }
+    }
+
+    #[test]
+    fn kinds() {
+        let ops = |n_ops, narrow| Ok(Kind::Ops { n_ops, narrow });
+        assert_eq!(kind(&[1, 2, 3], 3), Ok(Kind::Raw));
+        assert_eq!(kind(&[1, 2, 3], 2), Err(Error::InputTooLarge));
+        assert_eq!(kind(&[1, 0], 3), Err(Error::BadHeader));
+        for h in [[0, 0], [0, 0x80]] {
+            assert_eq!(kind(&[h[0], h[1], 9], 4096), Err(Error::Unsupported));
+        }
+        assert_eq!(kind(&[1, 0x80, 9], 4096), ops(1, true));
+        assert_eq!(kind(&[1, 0, 9], 4096), ops(1, false));
+        assert_eq!(kind(&[2, 0x80, 9], 4096), Err(Error::Corrupt));
+        // Above 4,096 bytes bit 15 belongs to the count.
+        assert_eq!(kind(&[1, 0x80, 9], 4097), Err(Error::Corrupt));
+        let mut long = vec![0; 40_000];
+        long[1] = 0x80;
+        assert_eq!(kind(&long, 65_536), ops(32_768, false));
+    }
 }

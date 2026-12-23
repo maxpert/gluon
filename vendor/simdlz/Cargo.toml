@@ -28,14 +28,15 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "LZ77-family block compressor for small blocks with an optional shared dictionary and run-time SIMD dispatch (NEON, SSE4.2, AVX2)"
+description = "Compression for small blocks (up to 64 KiB), with shared dictionaries and SIMD (NEON, SSE4.2, AVX2)"
 documentation = "https://docs.rs/simdlz"
 readme = "README.md"
 keywords = [
     "compression",
+    "decompression",
+    "dictionary",
     "lz77",
     "simd",
-    "dictionary",
 ]
 categories = ["compression"]
 license = "MIT"

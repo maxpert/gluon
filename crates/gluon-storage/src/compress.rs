@@ -1,7 +1,7 @@
 //! The value-compression adapter: the only module of Gluon that names
 //! `simdlz`.
 //!
-//! - [`Codec`]: the codec ids (0 none, 1 simdlz block v1; 2 and 3 reserved).
+//! - [`Codec`]: the codec ids (0 none, 4 simdlz; 1 retired, 2 and 3 reserved).
 //! - [`ValueEncoder::pack`] packs one value. It appends `varint(raw_len)` and
 //!   one simdlz block to the caller's buffer, keeps it only if `stored <=
 //!   raw - raw / 8` and the verify decode gives the value back, and otherwise
@@ -38,6 +38,11 @@ pub const MAX_DICT_LEN: usize = 65_535;
 /// keeps no dictionary (slot 0).
 pub const MIN_TRAIN_BYTES: usize = 256 * 1024;
 
+/// The most samples [`train`] takes: the first ones, in order. It bounds the
+/// list of them (16 B each) that [`TRAINER_BYTES`] covers. Only a prefix of
+/// values under about 170 B holds more.
+pub const MAX_TRAIN_SAMPLES: usize = 24_576;
+
 /// The held-out candidates the keep rule scores, at most this many bytes, just
 /// after the prefix.
 pub const HELD_OUT_BYTES: usize = 256 * 1024;
@@ -55,20 +60,22 @@ const _: () = assert!(MAX_DICT_LEN == simdlz::MAX_DICT_SIZE);
 pub enum Codec {
     /// Values stored raw.
     None = 0,
-    /// Compressed with simdlz, an LZ4-class block codec (its block format 1).
-    Simdlz = 1,
+    /// Compressed with simdlz, an LZ4-class block codec.
+    // A byte names one bitstream for ever: 1 was the block format of
+    // pre-release builds.
+    Simdlz = 4,
 }
 
 impl Codec {
-    /// Parses the codec byte of a key page: 0 and 1; every other byte is
+    /// Parses the codec byte of a key page: 0 and 4; every other byte is
     /// `Corruption`.
-    // 2 and 3 are reserved.
+    // 1 is retired, 2 and 3 are reserved.
     #[doc(hidden)]
     pub fn from_byte(b: u8) -> Result<Codec> {
         match b {
             0 => Ok(Codec::None),
-            1 => Ok(Codec::Simdlz),
-            2 | 3 => Err(Error::corruption(format!("reserved codec byte {b}"))),
+            4 => Ok(Codec::Simdlz),
+            1..=3 => Err(Error::corruption(format!("reserved codec byte {b}"))),
             _ => Err(Error::corruption(format!("unknown codec byte {b}"))),
         }
     }
@@ -164,8 +171,7 @@ pub fn parse_raw_len(stored: &[u8]) -> Result<(usize, usize)> {
 pub enum Packed {
     /// Store the value raw: `out` is exactly as it was.
     Raw,
-    /// This many bytes (the varint, the block's 8 B header and its
-    /// payload) were appended to `out`.
+    /// This many bytes (the varint and the block) were appended to `out`.
     Stored(usize),
 }
 
@@ -247,23 +253,35 @@ impl std::fmt::Debug for TableDict {
 }
 
 /// Trains the table's dictionary from the prefix's values. The samples are the
-/// values above `min_value_bytes` raw, whole, in order; under
-/// [`MIN_TRAIN_BYTES`] of them, `Ok(None)` (slot 0). Otherwise
+/// first [`MAX_TRAIN_SAMPLES`] values above `min_value_bytes` raw, whole, in
+/// order; under [`MIN_TRAIN_BYTES`] of them, `Ok(None)` (slot 0). Otherwise
 /// `simdlz::train_encoder_dictionary(&candidates, 65_535)`.
+///
+/// `samples` is used as it is when it holds the candidates and nothing else,
+/// as the packer's list does; only another one is copied.
 ///
 /// The trainer has no `with_isa`: it runs on simdlz's detected level, which
 /// gives the same bytes as every other level.
 pub fn train(samples: &[&[u8]], min_value_bytes: usize) -> Result<Option<TableEncDict>> {
-    let candidates: Vec<&[u8]> = samples
-        .iter()
-        .copied()
-        .filter(|v| v.len() > min_value_bytes)
-        .collect();
-    let bytes: usize = candidates.iter().map(|v| v.len()).sum();
+    let candidates = || {
+        samples
+            .iter()
+            .copied()
+            .filter(|v| v.len() > min_value_bytes)
+            .take(MAX_TRAIN_SAMPLES)
+    };
+    let (n, bytes) = candidates().fold((0usize, 0usize), |(n, b), v| (n + 1, b + v.len()));
     if bytes < MIN_TRAIN_BYTES {
         return Ok(None);
     }
-    let enc = simdlz::train_encoder_dictionary(&candidates, MAX_DICT_LEN)
+    let picked: Vec<&[u8]>;
+    let list = if n == samples.len() {
+        samples
+    } else {
+        picked = candidates().collect();
+        &picked[..]
+    };
+    let enc = simdlz::train_encoder_dictionary(list, MAX_DICT_LEN)
         .map_err(|e| ctx_err("dictionary training", e))?;
     Ok(Some(TableEncDict::wrap(enc)))
 }
@@ -472,8 +490,8 @@ impl ValueEncoder {
             return Packed::Raw;
         }
         let stored = out.len() - start;
-        // The 12.5% gate; `stored < n` (F6) follows from it for n >= 8 and
-        // from the 9-byte minimum block below that, but is cheap to state.
+        // The 12.5% gate; `stored < n` (F6) follows from it for n >= 8, but is
+        // cheap to state. It also drops simdlz's raw blocks (`n` bytes).
         if stored > n - n / 8 || stored >= n {
             out.truncate(start);
             return Packed::Raw;
@@ -497,10 +515,9 @@ impl ValueEncoder {
     }
 
     /// The context's heap bytes, the `Compressor`'s and the verify
-    /// `DictDecompressor`'s `memory_bytes()`. Fixed from construction, since
-    /// both reserve `CONTEXT_RESERVE` there; the verify context's dictionary
-    /// copy grows once, on its first bind to a dictionary longer than any
-    /// before.
+    /// `DictDecompressor`'s `memory_bytes()`. Both reserve `CONTEXT_RESERVE`
+    /// at construction; each grows again only for a dictionary longer than any
+    /// before, which it copies ([`ENCODER_CONTEXT_BYTES`] at most).
     pub fn memory_bytes(&self) -> usize {
         self.c.memory_bytes() + self.verify.memory_bytes()
     }
@@ -571,8 +588,9 @@ impl ValueDecoder {
     }
 
     /// [`ValueDecoder::unpack_ref`] with the rule a failure
-    /// breaks: F6 on the varint, F9 for simdlz's `BadHeader`, F7 for any
-    /// other decoder error.
+    /// breaks: F6 on the varint; F9 for simdlz's `BadHeader` (under 3
+    /// bytes) and `Unsupported` (an op count of 0), where the block's start is
+    /// not one it reads; F7 for any other decoder error.
     pub(crate) fn unpack_ruled(
         &mut self,
         stored: &[u8],
@@ -585,7 +603,7 @@ impl ValueDecoder {
         self.d
             .decompress_block_ref(&stored[at.min(stored.len())..], raw_len)
             .map_err(|e| match e {
-                simdlz::Error::BadHeader => DecodeFault::F9,
+                simdlz::Error::BadHeader | simdlz::Error::Unsupported => DecodeFault::F9,
                 _ => DecodeFault::F7,
             })
     }
@@ -750,10 +768,10 @@ impl std::fmt::Debug for ValueDecoder {
 /// The bytes one pool
 /// context is charged at, fixed from its creation: a `DictDecompressor`
 /// after `reserve(CONTEXT_RESERVE)` with room for a 65,535 B dictionary
-/// (the `simdlz_smoke` figure for simdlz 4719f1a). A rebind never grows a
+/// (the `simdlz_smoke` figure for simdlz 5408990). A rebind never grows a
 /// context past it, so the pool's charge is `N × DECODER_CONTEXT_BYTES`
 /// for its whole life.
-pub const DECODER_CONTEXT_BYTES: usize = 197_087;
+pub const DECODER_CONTEXT_BYTES: usize = 131_391;
 
 /// The largest `compression.decoder_contexts`.
 pub const MAX_DECODER_CONTEXTS: u8 = 64;
@@ -783,7 +801,7 @@ pub struct CompressionOptions {
     /// The codec of a compaction with no table below its output; `None`, the
     /// default, is the same as `codec`.
     pub bottommost_codec: Option<Codec>,
-    /// Only values longer than this are compressed. Default 512;
+    /// Only values longer than this are compressed. Default 128;
     /// `64..=65_536`.
     pub min_value_bytes: u32,
     /// The encoder threads that flushes and compactions share, `1..=16`.
@@ -820,7 +838,7 @@ impl CompressionOptions {
             decoder_contexts: DEFAULT_DECODER_CONTEXTS,
             codec: Codec::None,
             bottommost_codec: None,
-            min_value_bytes: 512,
+            min_value_bytes: 128,
             threads: 2,
         }
     }
@@ -901,19 +919,29 @@ pub const PREFIX_BUFFER_BYTES: u64 = (PREFIX_BYTES + HELD_OUT_BYTES) as u64;
 /// (`compaction::ENTRY_OVERHEAD`).
 pub const PREFIX_ENTRY_OVERHEAD: usize = 16;
 
-/// The `EncoderDict` (dictionary and index, 131,135 B measured) and the table
+/// The `EncoderDict` (dictionary and indexes, 114,703 B measured) and the table
 /// builder's copy of the dictionary bytes (at most 65,535 B).
-pub const ENC_DICT_BYTES: u64 = 131_135 + MAX_DICT_LEN as u64;
+pub const ENC_DICT_BYTES: u64 = 114_703 + MAX_DICT_LEN as u64;
 
-/// The trainer while it runs (591 KB peak measured), with the sample list it
-/// is given (16 B per sample: at most 4 MiB / 513 B of them), rounded up.
-pub const TRAINER_BYTES: u64 = 1 << 20;
+/// The trainer's own tables and output (671,799 B measured) and the list of
+/// samples it is given (16 B for each of [`MAX_TRAIN_SAMPLES`] at most, 393,216
+/// B), rounded up to 1,088 KiB. The rest is room for the held-out list.
+///
+/// Not counted: the trainer also copies its samples into one buffer, up to
+/// [`PREFIX_BYTES`], for as long as it runs. No value of the table is encoded
+/// yet then, so the encode windows and the output buffer are empty and most
+/// encode contexts unused: that slack of the job's term carries the copy.
+/// `tests/memory_budget_reserve.rs` measures it with 2 and 4 threads. The
+/// slack shrinks with `compression.threads`: a flush with one thread can pass
+/// its term by under 100 KB, and a repair, which has no windows, by most of the
+/// copy.
+pub const TRAINER_BYTES: u64 = 1_088 << 10;
 
 /// One encode context ([`ValueEncoder`]: its `Compressor` and verify
 /// `DictDecompressor`) at its largest: after 64 KiB values and a bind to a
-/// 65,535 B dictionary. Measured 257,354 B fresh and 322,889 B at most
-/// (`encoder_context_bytes_cover_a_context`, NEON); rounded up to 384 KiB.
-pub const ENCODER_CONTEXT_BYTES: u64 = 384 << 10;
+/// 65,535 B dictionary. Measured 239,560 B fresh and 473,030 B at most
+/// (`encoder_context_bytes_cover_a_context`, NEON); rounded up to 480 KiB.
+pub const ENCODER_CONTEXT_BYTES: u64 = 480 << 10;
 
 /// The encode-ahead window of one encode thread: the raw value bytes (keys
 /// included) a job may have queued for the workers per thread.

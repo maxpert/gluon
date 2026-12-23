@@ -14,7 +14,7 @@
 //!    only its reference is buffered ([`Prefix::larges`]).
 //! 2. **Decision.** The samples are the prefix's candidates (`Value`
 //!    entries above `min_value_bytes` raw and at most 65,536 B), whole, in
-//!    order. Under 256 KiB of them, or with no held-out candidate (a table
+//!    order, the first [`compress::MAX_TRAIN_SAMPLES`] of them. Under 256 KiB of them, or with no held-out candidate (a table
 //!    that ends inside the prefix: the keep rule has no evidence,
 //!    `KeepScore::keep` with `held_out_raw` 0), the table gets no dictionary
 //!    (slot 0). Otherwise `compress::train`, then the keep rule
@@ -706,9 +706,9 @@ impl Packer {
         self.feeding = p.held();
         let min = self.cfg.min_value_bytes;
         let end = p.prefix_end.unwrap_or(p.arena.len());
-        let mut samples: Vec<&[u8]> = Vec::new();
-        let mut held: Vec<&[u8]> = Vec::new();
+        // Counted first, so that each list is allocated once, at its size.
         let (mut sample_bytes, mut cand) = (0u64, 0u64);
+        let (mut n_samples, mut n_held) = (0usize, 0usize);
         for r in entries(&p.arena) {
             let (at, e) = r?;
             if !is_candidate(e.kind, e.value.len(), min) {
@@ -717,20 +717,40 @@ impl Packer {
             cand += e.value.len() as u64;
             if at < end {
                 sample_bytes += e.value.len() as u64;
-                samples.push(e.value);
+                n_samples += 1;
             } else {
-                held.push(e.value);
+                n_held += 1;
             }
         }
         // Buffering cut short by an entry that would pass the
         // buffer (a large value near the 4 MiB mark) leaves no held-out entry,
         // yet the table goes on: the keep rule's evidence is then the buffered
         // candidates' last ones, at most `HELD_OUT_BYTES`, and the rest are
-        // the samples.
-        if held.is_empty() && !ended {
+        // the samples. So the list then holds every candidate at first; the
+        // trainer, whose term it is in, does not run yet.
+        let tail = n_held == 0 && !ended;
+        if !tail {
+            n_samples = n_samples.min(compress::MAX_TRAIN_SAMPLES);
+        }
+        let mut samples: Vec<&[u8]> = Vec::with_capacity(n_samples);
+        let mut held: Vec<&[u8]> = Vec::with_capacity(n_held);
+        for r in entries(&p.arena) {
+            let (at, e) = r?;
+            if !is_candidate(e.kind, e.value.len(), min) {
+                continue;
+            }
+            if at >= end {
+                held.push(e.value);
+            } else if samples.len() < n_samples {
+                samples.push(e.value);
+            }
+        }
+        if tail {
             let moved;
             (held, moved) = hold_out_tail(&mut samples);
             sample_bytes -= moved;
+            samples.truncate(compress::MAX_TRAIN_SAMPLES);
+            samples.shrink_to_fit();
         }
         // Under 256 KiB of samples `train` keeps nothing; with no held-out
         // candidate the keep rule has no evidence and keeps nothing either

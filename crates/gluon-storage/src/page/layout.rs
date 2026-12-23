@@ -4,10 +4,10 @@
 use gluon_simd::Kernels;
 
 use crate::coding::xxh3;
-use crate::error::{Error, Unknown};
+use crate::error::{Error, PAGE_CODEC, Unknown};
 use crate::key::HEAD_PAD;
 
-use super::{PAGE_SIZE, PAYLOAD_END, PageBuf};
+use super::{CODEC_SIMDLZ, PAGE_SIZE, PAYLOAD_END, PageBuf};
 
 pub(super) const LAYOUT_GB2: u8 = 0x02;
 pub(super) const KIND_KEY_PAGE: u8 = 0;
@@ -32,21 +32,24 @@ pub(super) const FLAGS_KNOWN: u16 = 0x7F;
 /// `NO_VEND`); bit 9 and up are unknown.
 pub(super) const FLAGS_KNOWN_KEY: u16 = FLAGS_KNOWN | FLAG_ILV | FLAG_NO_VEND;
 
-/// The newest codec byte any page carries.
-pub(super) const CODEC_NEWEST: u8 = 1;
-
-/// Whether a key or index page whose trailer verifies was written by a newer
-/// build: a layout byte, codec or flag no format version has used. A known
-/// value where it does not belong (`FLAG_ILV` on an index page, a codec the
-/// footer does not name) is damage, not this.
+/// Whether a key or index page whose trailer verifies was written by another
+/// version: a layout byte, codec or flag this build does not know, the retired
+/// codec 1 included. A known value where it does not belong (`FLAG_ILV` on an
+/// index page, a codec the footer does not name) is damage, not this.
 ///
 /// Run once per page-in, in the parse that hashes the whole page: never on
 /// a page the cache holds, and never per lookup.
 #[inline(always)]
 pub(crate) fn is_newer(b: &PageBuf) -> bool {
     b[H_LAYOUT] != LAYOUT_GB2
-        || b[T_CODEC] > CODEC_NEWEST
+        || unknown_codec(b[T_CODEC])
         || rd16(b, H_FLAGS) & !FLAGS_KNOWN_KEY != 0
+}
+
+/// Whether no page of this version carries codec byte `c`.
+#[inline(always)]
+pub(crate) fn unknown_codec(c: u8) -> bool {
+    c != 0 && c != CODEC_SIMDLZ
 }
 
 /// The refusal of a page [`is_newer`] found. It names no file: whoever read
@@ -56,8 +59,8 @@ pub(crate) fn is_newer(b: &PageBuf) -> bool {
 pub(crate) fn newer_error(b: &PageBuf) -> Error {
     let (what, found, supported) = if b[H_LAYOUT] != LAYOUT_GB2 {
         ("page layout", b[H_LAYOUT].into(), LAYOUT_GB2.into())
-    } else if b[T_CODEC] > CODEC_NEWEST {
-        ("page codec", b[T_CODEC].into(), CODEC_NEWEST.into())
+    } else if unknown_codec(b[T_CODEC]) {
+        (PAGE_CODEC, b[T_CODEC].into(), CODEC_SIMDLZ.into())
     } else {
         let flags = rd16(b, H_FLAGS);
         ("page flags", flags.into(), FLAGS_KNOWN_KEY.into())
