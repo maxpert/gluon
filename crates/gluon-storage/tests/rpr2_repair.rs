@@ -36,8 +36,8 @@ use audit_util::{
     WAL_HEADER_LEN, WAL_RECORD_HEADER_LEN, tree, wal_records, wal_rekey, wal_store_key,
 };
 use bg_util::{Ev, HookFs};
-use gluon_storage::budget::{background_reserve, reserve_terms};
-use gluon_storage::compress::Codec;
+use gluon_storage::budget::{background_reserve, repair_encode_term, reserve_terms};
+use gluon_storage::compress::{Codec, WriteMode};
 use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::repair::{RepairOptions, RepairReport, repair};
@@ -484,9 +484,11 @@ fn three_places(o: &Options, what: &str) -> (SimFs, BTreeMap<Vec<u8>, Vec<u8>>) 
     (fs, want)
 }
 
-/// Repair's merge holds the memory of one encoder. Cursors that fit the
-/// background share, but not beside that encoder, are `OverBudget` before
-/// anything is written. The same store repairs with a larger share.
+/// Repair's merge holds the memory of one encoder, at least the one without
+/// dictionaries. Cursors that fit the background share, but not beside that
+/// smaller encoder, are `OverBudget` before anything is written. The same
+/// store repairs with a larger share. (Cursors that fit beside the smaller
+/// encoder only are repaired without dictionaries: `memory_budget_reserve.rs`.)
 #[test]
 fn the_encoder_is_reserved_in_the_repairs_budget() {
     // At least 64 value pages in a table: a cursor holds a whole group, 65
@@ -504,7 +506,13 @@ fn the_encoder_is_reserved_in_the_repairs_budget() {
     let share = background_reserve(&o);
     let term = reserve_terms(&o).0 - reserve_terms(&small(ce_util::off(runs))).0;
     assert!(term > 8 * WINDOW, "fixture: an encode term of {term} B");
-    let n = (share - term / 2) / WINDOW;
+    let encoder = repair_encode_term(&o, WriteMode::NoDictionary);
+    let n = (share - encoder / 2) / WINDOW;
+    let cursors = n * WINDOW;
+    assert!(
+        cursors <= share && cursors + encoder > share,
+        "fixture: {n} cursors, {cursors} B, an encoder of {encoder} B, a share of {share} B"
+    );
 
     let fs = SimFs::new();
     let mut build = ce_util::off(runs);
@@ -530,10 +538,7 @@ fn the_encoder_is_reserved_in_the_repairs_budget() {
         "fixture: tables"
     );
 
-    let what = format!(
-        "{n} cursors, {} B, a share of {share} B, an encode term of {term} B",
-        n * WINDOW
-    );
+    let what = format!("{n} cursors, {cursors} B, a share of {share} B, an encoder of {encoder} B");
     let before = image(&fs, dir());
     match repair(arc(&fs), dir(), &RepairOptions::new(o.clone())) {
         Err(Error::OverBudget(_)) => {}
@@ -545,7 +550,7 @@ fn the_encoder_is_reserved_in_the_repairs_budget() {
     let mut larger = o;
     larger.table_bytes = 128 << 20;
     let share = background_reserve(&larger);
-    assert!(share > n * WINDOW + 2 * term, "fixture: {share} B");
+    assert!(share > cursors + 2 * term, "fixture: {share} B");
     let r = repair(arc(&fs), dir(), &RepairOptions::new(larger.clone()));
     let r = r.unwrap_or_else(|e| panic!("{what}: with {share} B: {e}"));
     assert!(!r.lost(), "{what}: {}", r.to_json());
