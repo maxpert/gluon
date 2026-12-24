@@ -115,7 +115,9 @@ pub struct MemoryUsage {
     pub metadata: Share,
     /// Metadata's live bytes exceed its limit: the tables that cannot
     /// be evicted (L0's, and those a read or a compaction holds) need more
-    /// than the share.
+    /// than the share. Or, for a moment, a memtable just flushed that a call
+    /// in progress still holds: its bytes count here until the call ends, and
+    /// no table is evicted for them.
     pub over: bool,
     /// The metadata charge every table the current version holds loaded
     /// would take in its Full form: a Full table's charge; a shell's, its

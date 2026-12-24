@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 mod memory_budget_util;
 
@@ -328,6 +329,21 @@ fn check_peak(meter: &Meter, o: &Options, last: Option<&MemoryUsage>, ctx: &str)
     );
 }
 
+/// The usage once metadata is within its share, or after a minute as it is.
+/// Nothing writes or reads meanwhile. A flushed memtable (24 MiB, more than
+/// the share) that a scan held at its flush's install is charged to metadata
+/// until that flush returns, so `over` may be set for that long.
+fn settled_usage(db: &Db) -> MemoryUsage {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let u = db.memory_usage();
+        if !u.over || Instant::now() >= end {
+            return u;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// The mixed workload in `mode`; see the module docs.
 fn bounded(mode: Background, test: &str) {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -350,7 +366,7 @@ fn bounded(mode: Background, test: &str) {
     keys.write(&db, (0..n).step_by(2), true, mode);
     scan_all(&db);
     scan_all(&db);
-    let u = db.memory_usage();
+    let u = settled_usage(&db);
     check_usage(&u, &o, &format!("{ctx}: memtables and cache full"));
     assert!(
         !u.over,
@@ -374,7 +390,7 @@ fn bounded(mode: Background, test: &str) {
     // 5. Fill the cache again and read every key range.
     scan_all(&db);
     keys.verify(&db, 31, &format!("{ctx}: after reopen"));
-    let u = db.memory_usage();
+    let u = settled_usage(&db);
     check_usage(&u, &o, &format!("{ctx}: end"));
     assert!(
         !u.over,

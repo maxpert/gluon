@@ -5,7 +5,11 @@
 //! operations and at quiescence:
 //!
 //! - `metadata.live ≤ limit` with `over` clear (the fixture keeps L0 and
-//!   held tables far below the share: the writer's memtables are 128 KiB);
+//!   held tables far below the share: the writer's memtables are 128 KiB and
+//!   writes wait at 4 L0 tables). While the writer runs, `live` may pass the
+//!   limit by one memtable: a flushed memtable that a get in progress held
+//!   at the install is charged to metadata with no eviction, until its flush
+//!   returns (see "Reader-held bytes" in `budget.rs`);
 //! - `block_cache.live ≤` its limit;
 //! - per block cache shard, the `Meta` charge ≤ its `meta_page_share` cap
 //!   (`Db::cache_meta_usage`);
@@ -35,6 +39,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gluon_storage::budget::MemoryUsage;
 use gluon_storage::db::Background;
+use gluon_storage::key::Kind;
+use gluon_storage::memtable::Memtable;
 use gluon_storage::{Db, Error, Options};
 
 use meta_util::named;
@@ -115,13 +121,15 @@ const SLACK: i64 = 64 << 20;
 
 // ---------------------------------------------------------------------------
 
-/// The checks every 1,000 operations.
+/// The shares hold. `passing`: the most a flushed memtable that a call in
+/// progress held may add to metadata now, 0 if no flush can be running.
 #[track_caller]
-fn check_usage(db: &Db, ctx: &str) {
+fn check_usage(db: &Db, passing: u64, ctx: &str) {
     let u: MemoryUsage = db.memory_usage();
     assert!(
-        u.metadata.live <= u.metadata.limit && !u.over,
-        "{ctx}: metadata {:?}, over {}",
+        u.metadata.live <= u.metadata.limit + passing
+            && u.over == (u.metadata.live > u.metadata.limit),
+        "{ctx}: metadata {:?} and a memtable of at most {passing} B, over {}",
         u.metadata,
         u.over
     );
@@ -138,6 +146,13 @@ fn check_usage(db: &Db, ctx: &str) {
     }
 }
 
+/// The writer's `memtable_bytes`.
+const MEMTABLE: usize = 128 << 10;
+
+fn writer_key(j: u64) -> Vec<u8> {
+    format!("w{j:015}").into_bytes()
+}
+
 /// The shares hold at `share`: loads, gets, scans and a writer with
 /// background flushes and compactions, checked every 1,000 operations and at
 /// quiescence.
@@ -149,8 +164,25 @@ fn shares_hold(share: Share) {
     ARMED.store(true, Ordering::Relaxed);
     let (db, _fs) = s.open_with(share, Cache::Warm, |o| {
         o.background = Background::Threads;
-        o.memtable_bytes = 128 << 10;
+        o.memtable_bytes = MEMTABLE;
+        // L0's tables are pinned: however slow the compactions, at most 5 of
+        // them (4, and one more from the sealed memtable), which every share
+        // here holds.
+        o.l0_stop_trigger = 4;
+        // At most one retired memtable is held at a check. This thread is then
+        // in no call. The flush worker holds the one it is flushing. A put
+        // holds at most the one sealed memtable of its version: the active one
+        // is not flushed before that put seals it.
+        o.max_imms = 1;
     });
+    // A put seals a memtable that holds `MEMTABLE` bytes, so it holds less than
+    // that plus one entry.
+    let passing = {
+        let m = Memtable::new();
+        let k = writer_key(0);
+        m.insert(&k, 1, Kind::Value, &value(&k, 9, 100));
+        MEMTABLE as u64 - 1 + m.approximate_bytes() as u64
+    };
     let budget = db.memory_usage().budget;
     let db = Arc::new(db);
     let writer = {
@@ -159,7 +191,7 @@ fn shares_hold(share: Share) {
             // Debug: fewer flushes, so L0 (pinned, Full) stays far below the
             // share below the shells of the smaller debug fixture.
             for j in 0..if RELEASE { 30_000u64 } else { 2_000 } {
-                let k = format!("w{j:015}").into_bytes();
+                let k = writer_key(j);
                 db.put(&k, &value(&k, 9, 100)).unwrap();
             }
         })
@@ -178,7 +210,7 @@ fn shares_hold(share: Share) {
             }
             ops += 1;
         }
-        check_usage(&db, &format!("{ctx}, after {ops} operations"));
+        check_usage(&db, passing, &format!("{ctx}, after {ops} operations"));
         if ops > 400_000 {
             break;
         }
@@ -186,7 +218,8 @@ fn shares_hold(share: Share) {
     writer.join().unwrap();
     db.flush().unwrap();
     db.compact().unwrap();
-    check_usage(&db, &format!("{ctx}, quiescent"));
+    // No call was in progress at the last flush's install.
+    check_usage(&db, 0, &format!("{ctx}, quiescent"));
     named::assert_charges_exact(s, &db, Cache::Warm, &format!("{ctx}, quiescent"));
     ARMED.store(false, Ordering::Relaxed);
     let peak = PEAK.load(Ordering::Relaxed) - base;

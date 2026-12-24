@@ -59,6 +59,9 @@
 //   `MetaCharge::set`, which first evicts the least recently used unpinned
 //   table until the growth fits the share, under the cache lock, so
 //   `metadata.live` never passes the limit while something could be evicted.
+//   One exception: a flushed memtable that only calls in progress hold is
+//   charged with no eviction (`ReaderCharge::set_passing`), so `live` may pass
+//   the limit by its bytes until they, and its flush, let go of it.
 //   Pinned tables (below) are never evicted. A table a read or compaction
 //   holds by `Arc` is evicted only when no idle one is left: it leaves its
 //   slot, and its bytes stay live (and `over` set) until its last holder drops

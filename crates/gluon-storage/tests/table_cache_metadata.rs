@@ -7,7 +7,10 @@
 //! show `metadata.live` within its limit and `over` clear: the tables that
 //! cannot be evicted (L0's, and those a running read or compaction holds)
 //! stay far below the share here, so the "pinned tables alone exceed it"
-//! exception never applies.
+//! exception never applies. In `Threads` mode the samples taken beside a flush
+//! allow one memtable (1 MiB) more: one that a call in progress held when its
+//! flush installed is charged to metadata, with no eviction, until that flush
+//! returns.
 //!
 //! A counting global allocator, as in `memory_budget_bound.rs`, checks
 //! that the real heap of the whole process stays within `memory_budget +
@@ -37,6 +40,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gluon_storage::budget::MemoryUsage;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng, StdFs};
+use gluon_storage::key::Kind;
+use gluon_storage::memtable::Memtable;
 use gluon_storage::{Db, Options, WriteBatch};
 use table_cache_util::{TempDir, nonempty_levels, table_count};
 
@@ -212,19 +217,25 @@ fn background_limit(o: &Options, fs: &SimFs) -> u64 {
     u.background.limit
 }
 
-fn check_metadata(u: &MemoryUsage, ctx: &str) {
+/// `passing`: the most a flushed memtable that a call in progress held may add
+/// now, 0 if no flush can be running.
+fn check_metadata(u: &MemoryUsage, passing: u64, ctx: &str) {
     assert_eq!(
         u.metadata.limit, METADATA_FLOOR,
         "{ctx}: fixture: the metadata share must be at its floor; {u:?}"
     );
     assert!(
-        u.metadata.live <= u.metadata.limit,
-        "{ctx}: metadata live {} B above its {} B share, with no pinned table \
-         set large enough to excuse it; {u:?}",
+        u.metadata.live <= u.metadata.limit + passing,
+        "{ctx}: metadata live {} B above its {} B share and a memtable of at most \
+         {passing} B, with no pinned table set large enough to excuse it; {u:?}",
         u.metadata.live,
         u.metadata.limit
     );
-    assert!(!u.over, "{ctx}: `over` set; {u:?}");
+    assert_eq!(
+        u.over,
+        u.metadata.live > u.metadata.limit,
+        "{ctx}: `over`; {u:?}"
+    );
 }
 
 fn check_peak(meter: &Meter, ctx: &str) {
@@ -349,6 +360,18 @@ fn bounded(mode: Background, test: &str) {
     let n = (160 * MIB) / KEY_LEN as u64 / scale();
     let ctx = format!("{mode:?}, {n} keys of {KEY_LEN} B");
     let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    // This thread writes, reads and samples, so at a sample only the flush
+    // worker can hold a retired memtable, the one it is flushing: `memtable_bytes`
+    // and less than one batch more.
+    let passing = if mode == Background::Threads {
+        let m = Memtable::new();
+        for id in 0..16 {
+            m.insert(&key(id), id + 1, Kind::Value, &value(id, 1));
+        }
+        (o.memtable_bytes + m.approximate_bytes()) as u64
+    } else {
+        0
+    };
 
     // 1. Load in key order, sampling memory_usage as it goes.
     {
@@ -356,10 +379,12 @@ fn bounded(mode: Background, test: &str) {
         let db = Db::open(Arc::clone(&fs), &dir, o.clone())
             .unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
         let c = format!("{ctx}: load");
-        write_range(&db, 0..n, 1, &c, || check_metadata(&db.memory_usage(), &c));
+        write_range(&db, 0..n, 1, &c, || {
+            check_metadata(&db.memory_usage(), passing, &c)
+        });
         db.flush().unwrap_or_else(|e| panic!("{c}: flush: {e}"));
         db.compact().unwrap_or_else(|e| panic!("{c}: compact: {e}"));
-        check_metadata(&db.memory_usage(), &format!("{c}: settled"));
+        check_metadata(&db.memory_usage(), 0, &format!("{c}: settled"));
         assert!(
             // Depends on the scale: about 44 tables at the debug scale of 4.
             nonempty_levels(&db) >= 1 && table_count(&db) as u64 >= (100 / scale()).max(20),
@@ -384,8 +409,8 @@ fn bounded(mode: Background, test: &str) {
     let db =
         Db::open(Arc::clone(&fs), &dir, o.clone()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
     let c = format!("{ctx}: reads");
-    let sample = || check_metadata(&db.memory_usage(), &c);
-    check_metadata(&db.memory_usage(), &format!("{c}: at open"));
+    let sample = || check_metadata(&db.memory_usage(), passing, &c);
+    check_metadata(&db.memory_usage(), 0, &format!("{c}: at open"));
     scan_all(&db, n, |_| 1, &c, sample);
     let mut rng = SimRng::new(0x0292);
     random_reads(&db, n, |_| 1, &mut rng, &c, sample);
@@ -478,6 +503,7 @@ fn pinned_l0_over_the_share_sets_over_and_never_fails_a_read() {
     );
     check_metadata(
         &db.memory_usage(),
+        0,
         &format!("{ctx}, after compact and reads"),
     );
     db.close().unwrap();
