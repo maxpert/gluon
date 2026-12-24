@@ -947,23 +947,24 @@ fn threads_purge_on_drop_iter() {
     threads_purge_on_drop(PinKind::Iter);
 }
 
-/// The size of the hidden versions in [`hidden_growth`].
-const HIDDEN: usize = 1 << 20;
+/// The size of the hidden versions in [`hidden_growth`]: near the most a
+/// source copies as it steps (a value above 64 KiB stays in its table).
+const HIDDEN: usize = 60 << 10;
 
 /// Buffer growth during `next` is charged within that `next`.
 ///
 /// One L0 table holds `a00..a19`, `m-key` and `z00..z19` (small values,
-/// under a snapshot), and, written after the snapshot, a 1 MiB version of
-/// `m-key` and a 1 MiB `zz-hidden`: both hidden at the snapshot.
+/// under a snapshot), and, written after the snapshot, a 60 KiB version of
+/// `m-key` and a 60 KiB `zz-hidden`: both hidden at the snapshot.
 ///
 /// - **Landing** (`exhaust` false): an iterator at the snapshot steps
-///   from `a19` to `m-key`, past the hidden 1 MiB version (its table
+///   from `a19` to `m-key`, past the hidden 60 KiB version (its table
 ///   source copies it): within that same `next`,
-///   `memory_usage().metadata.live` rises by at least 1 MiB. The value it
+///   `memory_usage().metadata.live` rises by about 60 KiB. The value it
 ///   lands on is small, and fewer than 64 `next` calls ran.
 /// - **Exhausting** (`exhaust` true): an iterator at the snapshot from
 ///   `z` steps from `z19` past the hidden `zz-hidden` and is exhausted:
-///   that exhausting `next` updates the charge (at least 1 MiB more).
+///   that exhausting `next` updates the charge (about 60 KiB more).
 ///
 /// Each case also records the charge with the buffers resynced (a
 /// `seek`) as a fixture check that the buffers do hold the hidden bytes.
@@ -1031,14 +1032,16 @@ fn hidden_growth(mode: Background, exhaust: bool) {
             after.saturating_sub(before),
             resynced.saturating_sub(before)
         );
+        // The buffer already held a small value, so it grows by the few bytes
+        // of that value's room less than the hidden one's length.
         assert!(
-            resynced >= before + HIDDEN as u64,
+            resynced >= before + HIDDEN as u64 - 64,
             "{ctx}: fixture: the buffers hold {} B more after passing the hidden version",
             resynced.saturating_sub(before)
         );
         assert!(
-            after >= before + HIDDEN as u64,
-            "{ctx}: the next past a hidden 1 MiB version charged {} B within that next (the \
+            after >= before + HIDDEN as u64 - 64,
+            "{ctx}: the next past a hidden 60 KiB version charged {} B within that next (the \
              buffers hold {} B more): the growth is off the ledger while parked",
             after.saturating_sub(before),
             resynced.saturating_sub(before)
