@@ -601,7 +601,8 @@ pub(crate) fn unpack(
 
 /// A source's current packed entry, not decoded: its stored bytes, its table
 /// (`None`: one with no codec) and its slot. The reverse resolver copies it
-/// into its saved entry instead of decoding every visible version it passes.
+/// into its saved entry instead of decoding every visible version it passes,
+/// and `scan_with` decodes it into the pair it returns.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PackedRef<'s> {
     pub stored: &'s [u8],
@@ -1920,10 +1921,13 @@ enum Step {
 /// [`scan`], comparing keys through `kernels`.
 ///
 /// Only returned pairs are copied, and of the large values only theirs are
-/// read, each straight into its pair. Versions of the key last returned are
-/// recognised by comparing with the result's last key; a visible tombstone
-/// makes the merge skip its key in every source in place
-/// ([`MergingIter::skip_user_key`]), so no key is kept aside.
+/// read, each straight into its pair. A packed value is decoded once, into its
+/// pair and not into the source's buffer first; without a dictionary the pair's
+/// vector keeps the decoder's working room (192 B) as spare capacity.
+///
+/// Versions of the key last returned are recognised by comparing with the
+/// result's last key; a visible tombstone makes the merge skip its key in every
+/// source in place ([`MergingIter::skip_user_key`]), so no key is kept aside.
 fn scan_with(
     sources: Vec<Source<'_>>,
     snapshot: Seq,
@@ -1955,7 +1959,15 @@ fn scan_with(
         } else {
             match s.kind() {
                 Kind::Value => {
-                    out.push((key.to_vec(), s.value()?.into_vec()?));
+                    let v = match s.packed() {
+                        Some(p) => {
+                            let mut v = Vec::new();
+                            unpack(p.table.map(|t| &**t), p.dict, p.stored, &mut v)?;
+                            v
+                        }
+                        None => s.value()?.into_vec()?,
+                    };
+                    out.push((key.to_vec(), v));
                     Step::Take
                 }
                 Kind::Tombstone => Step::Drop,
