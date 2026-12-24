@@ -52,7 +52,7 @@
 //! - **A carry that can never fit is refused**:
 //!   `carry_refusal_text_does_not_name_049e`: on the store of
 //!   `carry_cases::refusal_fixture` (a snapshot below every delete, so GC
-//!   drops nothing), `compact()` is refused with `OverBudget`, counted, the
+//!   drops nothing, and an oldest L0 table too large alone), `compact()` is refused with `OverBudget`, counted, the
 //!   store not poisoned, and the refusal's text names no internal work item.
 //!
 //! Every body runs under a watchdog (a channel wait, no sleeps).
@@ -619,7 +619,8 @@ fn section_buffer_control_fits() {
 // ---------------------------------------------------------------------------
 // A carry that can never fit is refused
 
-/// A store whose whole-list carry can never fit: `compact()` is refused
+/// A store whose carry can never fit, not even that of L0's oldest table
+/// alone: `compact()` is refused
 /// (counted, no poison), and the text names no internal work item.
 #[test]
 fn carry_refusal_text_does_not_name_049e() {

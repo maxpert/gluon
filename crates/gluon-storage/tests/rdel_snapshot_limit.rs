@@ -13,7 +13,8 @@
 //!   and after it, no retry while nothing changes.
 //! - `compact_all_beside_the_workers_refusal`: the call and the worker try
 //!   the same compaction.
-//! - `own_l0_tables_are_not_a_transient_shortage`: the refusal's text.
+//! - `own_l0_tables_are_not_a_transient_shortage`: the text of L0's refusal,
+//!   and `compact`, which merges the same tables in parts.
 //! - `a_refused_merge_is_not_retried_after_every_move`: refusals per level.
 //! - `the_depth_does_not_rise_*`: `compact_all`, called again and again under
 //!   a snapshot, leaves the data where it is.
@@ -292,56 +293,81 @@ fn compact_all_beside_the_workers_refusal() {
 /// L0 alone, and only its own tables hold the room its merge lacks: with
 /// 200-byte bounds the merge takes about 490 B a fragment, and the pinned
 /// tables keep about 880 B, which fills the metadata share. Nobody else can
-/// give that back, so the text must not call it transient, and it names the
-/// snapshot.
+/// give that back, so neither the refused step nor the write behind it may
+/// call the shortage transient, and both name the snapshot. `compact` then
+/// merges the same tables a few at a time.
 #[test]
 fn own_l0_tables_are_not_a_transient_shortage() {
     let name = "the refusal's text: L0's own tables";
     watch(name, Duration::from_secs(60), move |_| {
+        const LEN: usize = 200;
         let ctx = name;
         let mut o = small(Background::Manual);
         o.memtable_bytes = 2 << 20;
         o.memtable_range_del_bytes = 256 << 10;
         o.wal_segment_bytes = 8 << 20;
+        // Every memtable stays sealed until the steps below.
         o.max_imms = 64;
-        o.l0_compaction_trigger = 1_000;
-        o.l0_stop_trigger = 1_000;
+        o.l0_compaction_trigger = 2;
+        o.l0_stop_trigger = 2;
         let bg = open_ok(&SimFs::new(), &o, ctx)
             .memory_usage()
             .background
             .limit;
         o.metadata_limit = Some(bg / 5 * 8);
-        let fs = SimFs::new();
-        let db = open_ok(&fs, &o, ctx);
-        let _snap = db.snapshot();
+        let db = open_ok(&SimFs::new(), &o, ctx);
         // The merge needs more than the shares have beside L0's tables, and
         // less than they have without them (`need <= most`, below).
         let n = bg / 510;
-        for (j, &i) in shuffled(n, SEED).iter().enumerate() {
-            delete(&db, i, 200).unwrap();
-            if j % 1_000 == 999 {
-                db.flush().unwrap();
-            }
+        puts(&db, n, LEN);
+        let snap = db.snapshot();
+        for &i in &shuffled(n, SEED) {
+            delete(&db, i, LEN).unwrap();
         }
-        let u = db.memory_usage();
-        let r = db.compact();
+        // The steps flush every sealed memtable, then try L0's merge.
+        let r = loop {
+            match db.run_background_once() {
+                Ok(true) => {}
+                r => break r,
+            }
+        };
+        let (u, l0) = (db.memory_usage(), db.shape().tables[0]);
         let most = bg + (bg - reserve_terms(&o).1);
         eprintln!(
-            "{ctx}: {n} deletes, background share {bg} B, {most} B at most for a carry, metadata \
-             {} of {} B: {r:?}",
+            "{ctx}: {n} deletes, {l0} tables in L0, background share {bg} B, {most} B at most \
+             for a carry, metadata {} of {} B: {r:?}",
             u.metadata.live, u.metadata.limit
         );
-        let Err(Error::OverBudget(msg)) = r else {
-            panic!("{ctx}: fixture: compact() is refused: {r:?}")
+        let Err(Error::OverBudget(step)) = r else {
+            panic!("{ctx}: fixture: L0's merge is refused: {r:?}")
         };
-        let need: u64 = msg
+        let need: u64 = step
             .split_once("carry needs ")
             .and_then(|(_, m)| m.split_once(" B"))
             .and_then(|(n, _)| n.parse().ok())
             .expect("the text says what the carry needs");
         assert!(need <= most, "{ctx}: fixture: {need} B of {most} B");
-        assert!(!msg.contains("transient"), "{ctx}: {msg}");
-        assert!(msg.contains("1 snapshot(s)"), "{ctx}: {msg}");
+        let r = db.put(b"refused", b"v");
+        let Err(Error::OverBudget(write)) = r else {
+            panic!("{ctx}: a write with L0 at its stop trigger is refused: {r:?}")
+        };
+        for text in [step, write] {
+            assert!(!text.contains("transient"), "{ctx}: {text}");
+            assert!(text.contains("1 snapshot(s)"), "{ctx}: {text}");
+        }
+
+        let refused = db.memory_usage().carry_refusals;
+        db.compact().unwrap();
+        let shape = db.shape();
+        assert_eq!(shape.tables[0], 0, "{ctx}: {shape:?}");
+        assert!(
+            db.memory_usage().carry_refusals > refused,
+            "{ctx}: fixture: all of L0 fits now"
+        );
+        reads(&db, n, LEN, Some(&snap), ctx);
+        assert_eq!(db.get(b"refused").unwrap(), None, "{ctx}");
+        db.put(b"after", b"v").unwrap();
+        assert!(db.verify().unwrap().is_clean(), "{ctx}");
     });
 }
 
@@ -491,7 +517,7 @@ fn a_pair_that_cannot_be_merged_does_not_sink_the_store() {
         for i in shuffled(NARROW, SEED) {
             range(&db, &mut m, &dkey(i, b'a'), Some(&dkey(i, b'b')), ctx);
         }
-        // Apart from the wide ones: L0's own tables must fit together.
+        // Into L1, so that the wide ones come to lie in the level above.
         db.flush().unwrap();
         db.compact().unwrap();
         step.at("the wide deletes");

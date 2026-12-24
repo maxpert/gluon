@@ -944,22 +944,30 @@ pub fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'sta
 }
 
 /// The refusal's store: a snapshot held; `F` identical deletes of
-/// `[a, z)` flushed to one L0 table (one fragment of `F` sequences);
-/// `M` single-key deletes inside it flushed to a second. Their merge is
-/// about `2·F·M` sequences (36 MB at 1,500 each), far above the
-/// background share (`budget::background_reserve`, a few MiB), and the
-/// pruning keeps them all (the snapshot is below every one).
-pub const F: u64 = 1500;
-pub const M: u64 = 1500;
+/// `[a, z)` and `M` single-key deletes inside it flushed to one L0 table,
+/// about `2·F·M` sequences (1.2 MB); one more delete of `[a, z)` flushed
+/// to a second. A compaction has room for 1.6 MB (the background share less
+/// its reserves; the metadata share lends nothing):
+/// - while the snapshot, which is below every delete, is held, all sequences
+///   stay. The first table alone needs its list and an output piece as large,
+///   so merging L0 in parts, oldest first, does not help `compact()` either;
+/// - once it drops, the first step prunes that list, which it has room for,
+///   to one sequence per fragment, and the merge fits.
+pub const F: u64 = 500;
+pub const M: u64 = 150;
 
 pub fn refusal_opts(mode: Background) -> Options {
     let mut o = small(mode);
-    o.memtable_bytes = 8 << 20;
-    o.memtable_range_del_bytes = 1 << 20;
-    o.wal_segment_bytes = 8 << 20;
+    // One memtable holds the first table's deletes (the cap on their list is
+    // at most an eighth of it).
+    o.memtable_bytes = 16 << 20;
+    o.memtable_range_del_bytes = 2 << 20;
+    o.wal_segment_bytes = 16 << 20;
     o.l0_compaction_trigger = 2;
     o.l0_stop_trigger = 4;
     o.max_imms = 2;
+    // Nothing to borrow.
+    o.metadata_limit = Some(1);
     o
 }
 
@@ -989,15 +997,27 @@ pub fn refusal_fixture(db: &Arc<Db>, m: &mut Model, ctx: &str) -> gluon_storage:
             ctx,
         );
     }
-    let d = Arc::clone(db);
-    let r = within(&format!("{ctx}: first flush"), move || d.flush());
-    r.unwrap_or_else(|e| panic!("{ctx}: first flush: {e}"));
     for i in 0..M {
         let k = format!("b{i:05}").into_bytes();
         let mut e = k.clone();
         e.push(0);
         write(db, m, &[Op::Range(k, Some(e))], false, ctx);
     }
+    let d = Arc::clone(db);
+    let r = within(&format!("{ctx}: first flush"), move || d.flush());
+    r.unwrap_or_else(|e| panic!("{ctx}: first flush: {e}"));
+    assert_eq!(
+        db.shape().tables.first().copied(),
+        Some(1),
+        "{ctx}: fixture: one L0 table holds the first deletes"
+    );
+    write(
+        db,
+        m,
+        &[Op::Range(b"a".to_vec(), Some(b"z".to_vec()))],
+        false,
+        ctx,
+    );
     let d = Arc::clone(db);
     let r = within(&format!("{ctx}: second flush"), move || d.flush());
     assert!(
@@ -1018,7 +1038,8 @@ fn gtb_files(fs: &SimFs) -> Vec<String> {
 
 /// The carry's `TooLarge` (a merged charge that does not fit the
 /// background share) ends the job before any output, with `OverBudget`,
-/// and does not poison: `compact()` and `compact_all()` return it; no
+/// and does not poison: `compact()` and `compact_all()` return it, as not
+/// even L0's oldest table fits alone ([`refusal_fixture`]); no
 /// table file is written; writes and reads go on; the refusal counter
 /// (`memory_usage().carry_refusals`) counts it. The scheduler does not
 /// retry the pick while `oldest` and the version are unchanged
