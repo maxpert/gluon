@@ -48,8 +48,9 @@ const _: () = assert!(
         <= SEGMENT_PAGES
 );
 
-/// A large value where a compaction's input table holds it: what its
-/// reference says, and the table's file.
+/// A large value where a table holds it, unread: what its reference says, and
+/// the table's file. A compaction copies it from there into its output; a
+/// reader reads it when its bytes are asked for ([`LargeInput::read_into`]).
 ///
 /// It holds the file as `Table2` reads it, not the table, so the table
 /// cache can still evict the table's metadata. In a store that file opens
@@ -58,10 +59,10 @@ const _: () = assert!(
 #[derive(Debug, Clone)]
 pub(crate) struct LargeInput {
     file: Arc<dyn ReadableFile>,
-    /// The input table's number and object seed.
+    /// The table's number and object seed.
     object_id: u64,
     seed: u64,
-    /// The extent's first page, a logical page of the input table.
+    /// The extent's first page, a logical page of the table.
     first: u32,
     len: u32,
     check: u64,
@@ -105,6 +106,52 @@ impl LargeInput {
             len: self.len,
             check: self.check,
         }
+    }
+
+    /// Reads the value into `out` (replacing it), in one read, and checks it
+    /// there. Every check of [`super::check_large`] runs on every byte before
+    /// this returns; on any error `out` is empty.
+    ///
+    /// The directory goes to a small buffer of its own and the segments
+    /// straight to `out`'s memory (what the file system can do; see
+    /// [`ReadableFile::read_split`]), so the value is neither zeroed first
+    /// nor copied.
+    pub(crate) fn read_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let r = self.read_checked(out);
+        if r.is_err() {
+            out.clear();
+        }
+        r
+    }
+
+    fn read_checked(&self, out: &mut Vec<u8>) -> Result<()> {
+        let r = self.local();
+        let base = u64::from(self.first);
+        let shape = Shape::of(self.len());
+        let mut head = AlignedBuf::zeroed(shape.dir_pages * PAGE_SIZE, PAGE_SIZE)?;
+        self.file.read_split(
+            base * PAGE_SIZE as u64,
+            &mut head,
+            out,
+            shape.data_pages * PAGE_SIZE,
+        )?;
+        let mut dir = Vec::with_capacity(shape.segments);
+        for (d, b) in head.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            check_large_dir_page(&r, self.object_id, self.seed, base, d, b, &mut dir)
+                .map_err(|f| f.error)?;
+        }
+        check_large_directory(&r, base, &dir).map_err(|f| f.error)?;
+        // One entry for each segment, and every segment there: the pairs below
+        // then cover every byte.
+        if dir.len() != shape.segments || out.len() != shape.data_pages * PAGE_SIZE {
+            return Err(Error::corruption("large value: not read whole"));
+        }
+        for (j, (&want, padded)) in dir.iter().zip(out.chunks(SEGMENT_SIZE)).enumerate() {
+            let no = base + (shape.dir_pages + j * SEGMENT_PAGES) as u64;
+            check_large_segment(&r, no, j, want, padded).map_err(|f| f.error)?;
+        }
+        out.truncate(self.len());
+        Ok(())
     }
 
     /// Reads, checks and hands on the extent, piece by piece. Every check

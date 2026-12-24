@@ -206,6 +206,17 @@ impl ReadableFile for CountingReader {
         self.count(len);
         Ok(b)
     }
+    fn read_split(
+        &self,
+        offset: u64,
+        head: &mut [u8],
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        self.inner.read_split(offset, head, out, len)?;
+        self.count(head.len() + len);
+        Ok(())
+    }
     fn len(&self) -> u64 {
         self.inner.len()
     }

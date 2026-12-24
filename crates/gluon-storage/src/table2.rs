@@ -139,7 +139,7 @@ use crate::page::index::IndexContext;
 use crate::page::{
     BuildError, Canary, DIR_ENTRIES, FullMeta, GroupBuilder, INLINE_LIMIT, KeyCollect, KeyPageView,
     KeyRef, LARGE_VALUE_MAX, LargeInput, LargeSource, MAX_DICTS, MAX_ENTRIES, MAX_RUN_PAGES,
-    PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta, count_check, planted, read_large,
+    PageEntry, RUN_VALUE_MAX, SEGMENT_SIZE, ViewMeta, count_check, planted,
 };
 use crate::pipeline::point::{
     DEFAULT_READ_GAP_PAGES, FrameArena, MAX_READ_GAP_PAGES, MAX_READ_PAGES, MAX_VALUE_PAGES, Point,
@@ -6376,27 +6376,11 @@ impl Table2 {
         ))
     }
 
-    /// Reads and verifies the large extent `r` into `out` (replacing it).
+    /// Reads and verifies the large extent `r` into `out` (replacing it), in
+    /// one read; `out` is empty after an error.
     fn read_large_into(&self, r: &LargeRef, out: &mut Vec<u8>) -> Result<()> {
-        let pages = large_extent_pages(r, self.footer.large_pages)?;
-        let first = u64::from(self.footer.large_first) + u64::from(r.first_page);
-        let mut ext = vec![[0u8; PAGE_SIZE]; pages as usize];
-        self.file
-            .read_exact_at(first * PAGE_SIZE as u64, ext.as_flattened_mut())?;
-        // `read_large` addresses the region from its first page: give it
-        // the extent as a region of its own, starting at the extent's
-        // logical page, so directory trailers check their true `page_no`.
-        let ctx = TableContext {
-            group_pages: u32::try_from(first).map_err(|_| corrupt("a large extent past 2^32"))?,
-            large_pages: pages as u32,
-            ..self.context()
-        };
-        let local = LargeRef {
-            first_page: 0,
-            ..*r
-        };
-        *out = read_large(&local, &ext, &ctx)?;
-        Ok(())
+        out.clear();
+        self.large_input(r)?.read_into(out)
     }
 
     /// An iterator over every entry in internal order, reading the file

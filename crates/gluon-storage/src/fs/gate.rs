@@ -1025,6 +1025,18 @@ impl ReadableFile for GatedRead {
             self.inner.read_block(offset, len, spare)
         })
     }
+    fn read_split(
+        &self,
+        offset: u64,
+        head: &mut [u8],
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        let n = head.len().saturating_add(len) as u64;
+        self.g.op(IoKind::Read, n, || {
+            self.inner.read_split(offset, head, out, len)
+        })
+    }
     fn len(&self) -> u64 {
         self.inner.len()
     }
@@ -1045,6 +1057,16 @@ impl ReadableFile for CountedRead {
     fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
         self.g.ungated.op(len as u64);
         self.inner.read_block(offset, len, spare)
+    }
+    fn read_split(
+        &self,
+        offset: u64,
+        head: &mut [u8],
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        self.g.ungated.op(head.len().saturating_add(len) as u64);
+        self.inner.read_split(offset, head, out, len)
     }
     fn len(&self) -> u64 {
         self.inner.len()

@@ -165,6 +165,27 @@ pub trait ReadableFile: Send + Sync + Debug {
         self.read_exact_at(offset, &mut buf[..len])?;
         BlockBuf::new(buf, 0, len)
     }
+    /// One read of `head.len() + len` bytes at `offset`: the first fill
+    /// `head`, and the other `len` replace what `out` holds. A short file is
+    /// an `UnexpectedEof` error, and after any error `out` is empty.
+    ///
+    /// The default reads with [`ReadableFile::read_block`] and copies.
+    /// [`StdFs`] reads straight into `out`'s memory, so a wrapper
+    /// `ReadableFile` should forward this call too.
+    fn read_split(
+        &self,
+        offset: u64,
+        head: &mut [u8],
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        out.clear();
+        let n = head.len().checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "read larger than memory")
+        })?;
+        let b = self.read_block(offset, n, None)?;
+        split_block(&b, head, out)
+    }
     /// File length in bytes.
     fn len(&self) -> u64;
     /// The file's path, if the handle knows it: only names
@@ -176,6 +197,18 @@ pub trait ReadableFile: Send + Sync + Debug {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Copies the block `b` of a [`ReadableFile::read_split`] to its two places.
+fn split_block(b: &[u8], head: &mut [u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let (h, rest) = b
+        .split_at_checked(head.len())
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    head.copy_from_slice(h);
+    out.clear();
+    out.reserve_exact(rest.len());
+    out.extend_from_slice(rest);
+    Ok(())
 }
 
 /// A held lock from [`Fs::lock`]. Dropping it releases the

@@ -287,6 +287,19 @@ impl ReadableFile for StdReadable {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.file.read_exact_at(buf, offset)
     }
+    fn read_split(
+        &self,
+        offset: u64,
+        head: &mut [u8],
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        let any = Alignment {
+            offset: 1,
+            memory: 1,
+        };
+        gluon_sys::pread_split(self.file.as_fd(), offset, head, out, len, any)
+    }
     fn len(&self) -> u64 {
         self.len
     }
@@ -472,6 +485,44 @@ impl ReadableFile for AlignedReadable {
         }
         let (b, start) = self.read_aligned(offset, len, spare.map(BlockBuf::into_inner))?;
         BlockBuf::new(b, start, len)
+    }
+
+    /// An aligned range (the offset, both lengths and `head`'s address) is
+    /// read straight into `head` and `out`, in one OS read: the one
+    /// [`AlignedReadable::read_aligned`] would issue. Any other is read as a
+    /// block and copied.
+    fn read_split(
+        &self,
+        offset: u64,
+        head: &mut [u8],
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        out.clear();
+        let n = head.len().checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "read larger than memory")
+        })?;
+        if !self.is_aligned(offset, head) || !len.is_multiple_of(self.align.offset) {
+            let b = self.read_block(offset, n, None)?;
+            return super::split_block(&b, head, out);
+        }
+        // Checked before a buffer is made, as every read here.
+        u64::try_from(n)
+            .ok()
+            .and_then(|n| offset.checked_add(n))
+            .filter(|&e| e <= self.len)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "read of {n} B at {offset} past the end of a {} B file",
+                        self.len
+                    ),
+                )
+            })?;
+        let r = gluon_sys::pread_split(self.file.as_fd(), offset, head, out, len, self.align);
+        self.after_read(offset, n);
+        r
     }
 
     fn len(&self) -> u64 {

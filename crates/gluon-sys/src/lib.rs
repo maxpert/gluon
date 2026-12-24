@@ -31,6 +31,8 @@
 //!   table reads. [`record_preads`] records the calls the current thread
 //!   makes through it (offset, length and buffer address): that is how the
 //!   tests observe that every uncached read reaching the OS is aligned.
+//! - [`pread_split`] reads a range into two places at once, the second a
+//!   `Vec` it returns: a large value lands in the caller's memory.
 //!
 //! [`WiredFrames`] is an arena of 4 KiB cache frames wired with `mlock` slab
 //! by slab (macOS); [`PageFrame`] is the engine's 8-byte cache frame (an arena
@@ -1093,6 +1095,174 @@ pub fn pread(fd: BorrowedFd<'_>, buf: &mut [u8], offset: u64) -> io::Result<usiz
     // SAFETY: `buf` is a live, writable slice of `buf.len()` bytes, borrowed
     // uniquely for the call.
     unsafe { pread_raw(fd, buf.as_mut_ptr(), buf.len(), offset) }
+}
+
+/// Fills `head` and then `out` with the bytes from `offset` of `fd` on, in
+/// one `preadv(2)`: `out` is replaced by exactly `len` bytes. They land where
+/// they stay, in memory that is not zeroed first.
+///
+/// `align` is what the descriptor's reads need (1 and 1 for none): `offset`,
+/// `head.len()` and `len` must be multiples of `align.offset` and `head` must
+/// start at a multiple of `align.memory`, or this is an `InvalidInput` error.
+/// A `Vec`'s own address need not be aligned. If it is not (allocators
+/// usually align large blocks to a page, but none promises to), `out` gets
+/// room for `align.memory` more bytes, and the bytes are read at the first
+/// aligned address and moved to the front.
+///
+/// A range past the end of the file is `UnexpectedEof`. On any error `out` is
+/// empty. While [`record_preads`] runs on this thread, the call is recorded as
+/// one read, at the address of its first buffer.
+#[cfg(unix)]
+pub fn pread_split(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    head: &mut [u8],
+    out: &mut Vec<u8>,
+    len: usize,
+    align: Alignment,
+) -> io::Result<()> {
+    out.clear();
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, what.to_owned());
+    let Alignment {
+        offset: a,
+        memory: m,
+    } = align;
+    if !a.is_power_of_two() || !m.is_power_of_two() {
+        return Err(invalid("an alignment that is not a power of two"));
+    }
+    let total = head
+        .len()
+        .checked_add(len)
+        .filter(|&t| isize::try_from(t).is_ok())
+        .ok_or_else(|| invalid("a read larger than memory"))?;
+    if !offset.is_multiple_of(a as u64)
+        || !head.len().is_multiple_of(a)
+        || !len.is_multiple_of(a)
+        || (!head.is_empty() && !head.as_ptr().addr().is_multiple_of(m))
+    {
+        return Err(invalid("a split read that is not aligned"));
+    }
+    let shift = aligned_room(out, len, m)?;
+    let step = a.max(m);
+    let mut got = 0;
+    while got < total {
+        // What is left of the two parts, from byte `got` on.
+        let h = got.min(head.len());
+        let d = got - h;
+        let (hp, hn) = (head.as_mut_ptr().wrapping_add(h), head.len() - h);
+        let (dp, dn) = (out.as_mut_ptr().wrapping_add(shift + d), len - d);
+        // SAFETY: `hp` starts the last `hn` bytes of `head`, borrowed
+        // uniquely. `dp` starts `dn` bytes that end at `shift + len` of
+        // `out`'s allocation, which `aligned_room` made at least that long;
+        // `out` is borrowed uniquely and has no element (its length is 0), so
+        // no reference covers them. The two do not overlap.
+        let n = unsafe { preadv_raw(fd, (hp, hn), (dp, dn), offset + got as u64) }?;
+        // A count above what was asked for is a broken kernel's.
+        if n > total - got {
+            return Err(io::Error::other(format!(
+                "preadv returned {n} B for {} B asked",
+                total - got
+            )));
+        }
+        got += n;
+        // Short only at the end of the file; it is continued only from a
+        // position that keeps the read aligned.
+        if n == 0 || (got < total && !got.is_multiple_of(step)) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("read {got} B of {total} B at {offset}"),
+            ));
+        }
+    }
+    if shift > 0 {
+        let p = out.as_mut_ptr();
+        // SAFETY: both ranges lie in `out`'s allocation (`shift + len` is at
+        // most its capacity) and may overlap, which `copy` allows. The source
+        // was filled by the reads above.
+        unsafe { std::ptr::copy(p.add(shift), p, len) };
+    }
+    // SAFETY: `len` is at most the capacity, and the first `len` bytes were
+    // written: the loop ends only once every byte of both parts was read, and
+    // a shifted read was moved to the front.
+    unsafe { out.set_len(len) };
+    Ok(())
+}
+
+/// Makes room in the empty `out` for `len` bytes at a multiple of `mem` (a
+/// power of two), and returns how far into it they start: 0 unless the
+/// allocation itself is not aligned.
+#[cfg(unix)]
+fn aligned_room(out: &mut Vec<u8>, len: usize, mem: usize) -> io::Result<usize> {
+    // What is asked of the allocator: just the bytes, then room to shift them.
+    for room in [Some(len), len.checked_add(mem - 1)] {
+        let shift = out.as_ptr().addr().wrapping_neg() & (mem - 1);
+        if shift.checked_add(len).is_some_and(|n| n <= out.capacity()) {
+            return Ok(shift);
+        }
+        // The old buffer goes first: the two never live together.
+        *out = Vec::new();
+        room.ok_or(io::ErrorKind::InvalidInput)
+            .and_then(|n| {
+                out.try_reserve_exact(n)
+                    .map_err(|_| io::ErrorKind::OutOfMemory)
+            })
+            .map_err(|k| io::Error::new(k, format!("a read buffer of {len} B")))?;
+    }
+    // `len + mem - 1` bytes hold `len` at a multiple of `mem` wherever
+    // they start.
+    Ok(out.as_ptr().addr().wrapping_neg() & (mem - 1))
+}
+
+/// One `preadv(2)` into two buffers, given as pointer and length, either of
+/// which may be empty or uninitialised. `EINTR` is retried.
+///
+/// # Safety
+///
+/// Each pointer must be valid for writes of its length for the whole call, and
+/// nothing else may access those bytes meanwhile.
+#[cfg(unix)]
+unsafe fn preadv_raw(
+    fd: BorrowedFd<'_>,
+    first: (*mut u8, usize),
+    second: (*mut u8, usize),
+    offset: u64,
+) -> io::Result<usize> {
+    let off = libc::off_t::try_from(offset).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("read offset {offset} does not fit off_t"),
+        )
+    })?;
+    let iov = [first, second].map(|(p, n)| libc::iovec {
+        iov_base: p.cast(),
+        iov_len: n,
+    });
+    // An empty first buffer is left out.
+    let iov = if first.1 == 0 { &iov[1..] } else { &iov[..] };
+    let raw = fd.as_raw_fd();
+    let _ = RECORDING.try_with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.push(Pread {
+                fd: raw,
+                offset,
+                len: first.1 + second.1,
+                addr: iov[0].iov_base as usize,
+            });
+        }
+    });
+    loop {
+        // SAFETY: `fd` is a descriptor borrowed open for this call; `iov`
+        // is one or two entries, each valid for writes of its length (the
+        // caller's contract). The kernel keeps no pointer after the call.
+        let r = unsafe { libc::preadv(raw, iov.as_ptr(), iov.len() as libc::c_int, off) };
+        if let Ok(n) = usize::try_from(r) {
+            return Ok(n);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 /// [`pread`] into `len` bytes at `ptr`, which may be uninitialised: the

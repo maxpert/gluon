@@ -2765,6 +2765,18 @@ impl ReadableFile for SlotFile {
             .map_err(to_io)
     }
 
+    fn read_split(
+        &self,
+        offset: u64,
+        head: &mut [u8],
+        out: &mut Vec<u8>,
+        len: usize,
+    ) -> io::Result<()> {
+        self.slot
+            .read(&self.cache, |f| f.read_split(offset, head, out, len))
+            .map_err(to_io)
+    }
+
     fn len(&self) -> u64 {
         self.len
     }
