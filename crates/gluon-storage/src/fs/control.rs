@@ -889,7 +889,7 @@ impl Controller {
         // The `g` climb: a Steady round past the model's measures its slot of
         // the cycle; then the next round's probe.
         if ran == IoMode::Steady && self.steady_rounds > MODEL_ROUNDS {
-            let rate = (acc.ops > 0).then(|| acc.ops as f64 / span as f64);
+            let rate = (acc.ops > 0).then_some(acc.ops as f64 / span as f64);
             self.climb_round(rate);
         }
         self.probe = self.next_probe();

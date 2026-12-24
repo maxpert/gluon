@@ -206,7 +206,7 @@ impl DbStats {
             .log_bytes
             .saturating_add(self.background.flushes.bytes_written)
             .saturating_add(self.background.compactions_total().bytes_written);
-        (user > 0).then(|| written as f64 / user as f64)
+        (user > 0).then_some(written as f64 / user as f64)
     }
 }
 

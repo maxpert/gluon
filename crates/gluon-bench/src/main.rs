@@ -707,7 +707,7 @@ fn sample_threads<T>(f: impl FnOnce() -> T) -> (T, Option<u64>) {
 
 /// CPU time over wall time: the cores the process kept busy.
 fn cores(cpu_ns: u64, wall_ns: u64) -> Option<f64> {
-    (wall_ns > 0).then(|| cpu_ns as f64 / wall_ns as f64)
+    (wall_ns > 0).then_some(cpu_ns as f64 / wall_ns as f64)
 }
 
 /// [`open_store`], with the resident set sampled around it.
