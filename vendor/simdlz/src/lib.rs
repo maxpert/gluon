@@ -21,6 +21,7 @@
 //! - [`Compressor`] and [`Decompressor`]: for many blocks. They keep their working memory between
 //!   calls. Use one of each per thread.
 //! - [`EncoderDict`] and [`DictDecompressor`]: for blocks that share a dictionary.
+//! - [`MultiDictDecompressor`]: to decompress blocks when the dictionary changes often.
 //! - `simdlz::frame` (feature `frame`): for data of any length. A frame stores the lengths and, by
 //!   default, a check of each block.
 //!
@@ -93,7 +94,7 @@ pub mod frame;
 pub use dict::{Dict, EncoderDict};
 pub use train::TrainParams;
 
-use dec::{BTAIL, COPY_MAX, ZPAD};
+use dec::{APART, BEHIND_SEAM, BTAIL, COPY_MAX, SEAM, ZPAD};
 use enc::{EncScratch, DIRECT_ROOM};
 use format::check_raw_len;
 
@@ -796,6 +797,9 @@ const BLOCK_LINE_OFFSET: usize = 32;
 /// It holds a copy of one dictionary, which [`DictDecompressor::rebind`] replaces. Reuse one for
 /// many blocks. Blocks compressed without a dictionary decompress correctly too.
 ///
+/// This is the fastest way to decompress many blocks with one dictionary. If the dictionary changes
+/// every few blocks, use a [`MultiDictDecompressor`], which does not copy it.
+///
 /// The first block larger than any before it reallocates the memory and copies the dictionary
 /// again; [`DictDecompressor::reserve`] avoids that.
 ///
@@ -990,6 +994,212 @@ impl DictDecompressor {
     }
 }
 
+/// Decodes the block `src` of `n` bytes, compressed with `dict`, to `buf[SEAM..SEAM + n]`. The rest of
+/// `buf` is working room, best of [`ZPAD`] bytes: what it holds afterwards is unspecified.
+#[inline(always)]
+fn dec_behind_seam(
+    k: &'static Kernels,
+    dict: &[u8],
+    src: &[u8],
+    n: usize,
+    buf: &mut [u8],
+) -> Result<(), Error> {
+    let Some(cap) = buf.len().checked_sub(SEAM).filter(|&cap| cap >= n) else {
+        return Err(Error::OutputTooSmall);
+    };
+    if let Some(last) = dict.last_chunk::<SEAM>() {
+        buf[..SEAM].copy_from_slice(last);
+    } else {
+        buf[SEAM - dict.len()..SEAM].copy_from_slice(dict);
+    }
+    // SAFETY: the table's level is available; behind the first SEAM bytes, whose last ones are now
+    // those of the dictionary, buf has cap >= n bytes.
+    unsafe { dec::decode_in_place::<BEHIND_SEAM>(k, src, buf.as_mut_ptr().add(SEAM), dict, n, cap) }
+}
+
+/// Decompresses blocks that were compressed with a dictionary, which is given with each block.
+///
+/// It reads the dictionary where it is, instead of a copy, so another dictionary for each block costs
+/// next to nothing. Use it if the dictionary changes every few blocks. For many blocks in a row with
+/// the same one, a [`DictDecompressor`] is a few percent faster.
+///
+/// Reuse one for many blocks: it keeps its working memory between calls. Blocks compressed without a
+/// dictionary decompress correctly with any. To get the result in a `Vec`,
+/// [`MultiDictDecompressor::decompress_block_append`] writes straight into it.
+///
+/// A block does not record its dictionary. With the wrong one, the result can be wrong bytes
+/// without an error.
+///
+/// ```
+/// use simdlz::{Compressor, Dict, EncoderDict, MultiDictDecompressor};
+///
+/// let dictionaries = [&b"the quick brown fox jumps over"[..], b"a lazy dog sleeps in the sun"];
+/// let texts = [&b"the brown fox jumps over the quick brown fox"[..], b"the lazy dog sleeps in the sun"];
+///
+/// let mut compressor = Compressor::new();
+/// let mut decompressor = MultiDictDecompressor::new();
+/// for (dictionary, text) in dictionaries.into_iter().zip(texts) {
+///     let mut block = Vec::new();
+///     compressor.compress_block_append(text, Some(&EncoderDict::new(dictionary)?), &mut block)?;
+///
+///     let dict = Dict::new(dictionary)?;
+///     assert_eq!(decompressor.decompress_block_ref(&block, text.len(), &dict)?, text);
+/// }
+/// # Ok::<(), simdlz::Error>(())
+/// ```
+pub struct MultiDictDecompressor {
+    k: &'static Kernels,
+    /// `[lead | SEAM | block | BTAIL | unused]`, zero-initialised, or empty.
+    buf: Vec<u8>,
+    lead: usize,
+    /// Largest block reserved or seen.
+    n_max: usize,
+}
+
+impl MultiDictDecompressor {
+    /// Creates a decompressor that uses the best instruction set of this CPU. Allocates nothing until
+    /// the first block, or [`MultiDictDecompressor::reserve`].
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> MultiDictDecompressor {
+        MultiDictDecompressor::on(Kernels::detect())
+    }
+    /// Creates a decompressor that uses `isa`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::IsaUnavailable`] if `isa` is not available.
+    pub fn with_isa(isa: Isa) -> Result<MultiDictDecompressor, Error> {
+        Ok(MultiDictDecompressor::on(Kernels::for_isa(isa)?))
+    }
+    fn on(k: &'static Kernels) -> MultiDictDecompressor {
+        MultiDictDecompressor {
+            k,
+            buf: Vec::new(),
+            lead: 0,
+            n_max: 0,
+        }
+    }
+    /// Replaces the buffer with one for blocks of `n` bytes. The block starts where it does in a
+    /// [`DictDecompressor`].
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, n: usize) {
+        self.buf = Vec::new();
+        self.buf = vec![0; LINE + SEAM + n + BTAIL];
+        let at = (self.buf.as_ptr() as usize).wrapping_add(SEAM) % LINE;
+        self.lead = (BLOCK_LINE_OFFSET + LINE - at) % LINE;
+        self.n_max = n;
+    }
+    /// Allocates the working memory for blocks of up to `max_raw_len` decompressed bytes. Later
+    /// calls for such blocks allocate nothing, whatever their dictionaries.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE`].
+    pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
+        if max_raw_len > MAX_BLOCK_SIZE {
+            return Err(Error::InputTooLarge);
+        }
+        if max_raw_len > self.n_max {
+            self.grow(max_raw_len);
+        }
+        Ok(())
+    }
+    /// Decompresses the block `src`, compressed with `dict`, into `dst[..raw_len]` and returns
+    /// `raw_len`.
+    ///
+    /// `src` must be exactly one block, and `raw_len` its exact decompressed length. `dst` needs
+    /// `raw_len` bytes. The block is decompressed in internal memory and then copied;
+    /// [`MultiDictDecompressor::decompress_block_ref`] avoids the copy. The bytes of `dst` after
+    /// `raw_len`, and all of `dst` after an error, are unspecified.
+    ///
+    /// # Errors
+    ///
+    /// As [`DictDecompressor::decompress_block_into`].
+    #[inline]
+    pub fn decompress_block_into(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        dict: &Dict,
+        dst: &mut [u8],
+    ) -> Result<usize, Error> {
+        check_dst(raw_len, dst)?;
+        dst[..raw_len].copy_from_slice(self.decompress_block_ref(src, raw_len, dict)?);
+        Ok(raw_len)
+    }
+    /// Decompresses the block `src`, compressed with `dict`, in internal memory and returns the
+    /// `raw_len` bytes, which stay valid until the decompressor is used again.
+    ///
+    /// `src` must be exactly one block, and `raw_len` its exact decompressed length.
+    ///
+    /// # Errors
+    ///
+    /// As [`DictDecompressor::decompress_block_ref`].
+    #[inline]
+    pub fn decompress_block_ref(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        dict: &Dict,
+    ) -> Result<&[u8], Error> {
+        check_raw_len(raw_len)?;
+        if raw_len > self.n_max {
+            self.grow(raw_len);
+        }
+        let buf = &mut self.buf[self.lead..][..SEAM + raw_len + ZPAD];
+        dec_behind_seam(self.k, dict.as_bytes(), src, raw_len, buf)?;
+        Ok(&buf[SEAM..][..raw_len])
+    }
+    /// Decompresses the block `src`, compressed with `dict`, and appends its `raw_len` bytes to `out`.
+    ///
+    /// It writes straight into the spare capacity of `out`, and does not use the memory that
+    /// [`MultiDictDecompressor::reserve`] allocates. `src` must be exactly one block, and `raw_len` its
+    /// exact decompressed length. The existing contents of `out` are kept. After an error they are
+    /// unchanged, but the capacity may have grown.
+    ///
+    /// It reserves [`decompressed_buffer_len`]`(raw_len)` bytes of spare capacity, except for a block
+    /// stored uncompressed. If `out` has that much already, nothing is allocated.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decompressor::decompress_block_append`].
+    pub fn decompress_block_append(
+        &mut self,
+        src: &[u8],
+        raw_len: usize,
+        dict: &Dict,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        check_raw_len(raw_len)?;
+        let len = out.len();
+        if src.len() == raw_len {
+            // A raw block needs no working room.
+            out.extend_from_slice(src);
+            return Ok(());
+        }
+        out.reserve(raw_len + ZPAD);
+        // SAFETY: the table's level is available; the spare capacity has raw_len + ZPAD bytes, which
+        // may be uninitialised, and APART asks for nothing before them. After an error the length
+        // stays. On Ok, the decoder has written the first raw_len bytes, with initialised ones.
+        unsafe {
+            let dst = out.as_mut_ptr().add(len);
+            let cap = raw_len + ZPAD;
+            dec::decode_in_place::<APART>(self.k, src, dst, dict.as_bytes(), raw_len, cap)?;
+            out.set_len(len + raw_len);
+        }
+        Ok(())
+    }
+    /// Returns the instruction set in use.
+    pub fn isa(&self) -> Isa {
+        self.k.isa
+    }
+    /// Returns the heap memory in use, in bytes. The dictionaries are not part of it.
+    pub fn memory_bytes(&self) -> usize {
+        self.buf.capacity()
+    }
+}
+
 // ------------------------------------------------------------------ Debug (opaque)
 
 impl fmt::Debug for Compressor {
@@ -1016,6 +1226,15 @@ impl fmt::Debug for DictDecompressor {
         f.debug_struct("DictDecompressor")
             .field("isa", &self.k.isa)
             .field("dict_len", &self.dn)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for MultiDictDecompressor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiDictDecompressor")
+            .field("isa", &self.k.isa)
             .field("memory_bytes", &self.memory_bytes())
             .finish_non_exhaustive()
     }
@@ -1214,6 +1433,40 @@ pub mod __internal {
         }
         fn dict_copy(&mut self) {
             self.set(DecodePath::DictCopy);
+        }
+    }
+    /// Decodes a block as a `MultiDictDecompressor` does, to `buf[32..][..n]`, with the working room
+    /// that is left in `buf`.
+    pub fn decompress_in_place(
+        k: KernelSet,
+        dict: &[u8],
+        src: &[u8],
+        n: usize,
+        buf: &mut [u8],
+    ) -> Result<(), Error> {
+        crate::check_raw_len(n)?;
+        if dict.len() > crate::MAX_DICT_SIZE {
+            return Err(Error::DictTooLarge);
+        }
+        crate::dec_behind_seam(table(k)?, dict, src, n, buf)
+    }
+    /// Decodes a block as `MultiDictDecompressor::decompress_block_append` does, to `dst[..n]`, with the
+    /// working room that is left in `dst`.
+    pub fn decompress_into(
+        k: KernelSet,
+        dict: &[u8],
+        src: &[u8],
+        n: usize,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        crate::check_dst(n, dst)?;
+        if dict.len() > crate::MAX_DICT_SIZE {
+            return Err(Error::DictTooLarge);
+        }
+        let (k, cap) = (table(k)?, dst.len());
+        // SAFETY: the table's level is available; dst has cap >= n bytes.
+        unsafe {
+            crate::dec::decode_in_place::<{ crate::APART }>(k, src, dst.as_mut_ptr(), dict, n, cap)
         }
     }
     /// Primitive self-test of `k` against scalar; the number of cases checked.

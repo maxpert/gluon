@@ -7,7 +7,8 @@
 //! [`ops_at_end`], which copies exactly the bytes asked for.
 //!
 //! Both are generic over the level's [`Simd`] primitives and compiled once per level, for 12-bit and
-//! for 16-bit offsets. A dictionary makes no difference to them: it is output that came before.
+//! for 16-bit offsets. A dictionary right before the output makes no difference to them: it is output
+//! that came before. For one that is elsewhere they are compiled twice more: see [`SEAM`].
 //!
 //! The output may be memory that nothing has written, such as the spare capacity of a `Vec`. A copy of
 //! 32 bytes from a match closer than that also copies bytes which the block has not written yet. That
@@ -40,6 +41,24 @@ pub(crate) const BTAIL: usize = ZPAD + 64;
 /// Up to this length, a block without working room behind its destination is decoded elsewhere and
 /// copied. That is faster than to take many of its last ops one by one.
 pub(crate) const COPY_MAX: usize = 4096;
+/// As many bytes as a match copy reads. A match is not longer than that.
+///
+/// So where a dictionary is in another place than right before the output, a match that starts at
+/// least `SEAM` bytes before its end is copied from the dictionary, and the copy reads nothing else.
+/// One that starts later may run on into the output. It is copied from a place that has the last
+/// `SEAM` bytes of the dictionary and then the start of the output: see [`BEHIND_SEAM`] and [`APART`].
+pub(crate) const SEAM: usize = 32;
+
+// Where the dictionary is: a const parameter of the loops.
+/// Right before the output.
+const JOINED: u8 = 0;
+/// Anywhere, and its last [`SEAM`] bytes, or all if it has fewer, are also right before the output.
+/// That is the faster way for a buffer that has room for them.
+pub(crate) const BEHIND_SEAM: u8 = 1;
+/// Anywhere, and nothing is known about what is before the output. The loops keep the last [`SEAM`]
+/// bytes of the dictionary and the first `SEAM` bytes of the output in an array.
+pub(crate) const APART: u8 = 2;
+
 /// The largest offset.
 const MAX_OFFSET: usize = 0xFFFF;
 
@@ -83,7 +102,29 @@ pub(crate) unsafe fn ops_wide<S: Simd>(
     // them.
     unsafe {
         let offsets = src.as_ptr().add(src.len() - n_ops);
-        ops::<S, false>(src, n_ops, offsets, dst, dn, n, cap)
+        let dict = core::slice::from_raw_parts(dst.sub(dn), dn);
+        ops::<S, false, JOINED>(src, n_ops, offsets, dst, dict, n, cap)
+    }
+}
+
+/// As [`ops_wide`], with the dictionary in any place: `DICT` is [`BEHIND_SEAM`] or [`APART`].
+///
+/// # Safety
+/// As [`ops_wide`], but the dictionary does not have to be before `dst`. With `BEHIND_SEAM`, the last
+/// [`SEAM`] bytes of it, or all if it has fewer, are there, in the allocation of `dst`.
+#[inline(always)]
+pub(crate) unsafe fn ops_in_place<S: Simd, const DICT: u8>(
+    src: &[u8],
+    n_ops: usize,
+    dst: *mut u8,
+    dict: &[u8],
+    n: usize,
+    cap: usize,
+) -> bool {
+    // SAFETY: caller contract; the offsets are as in `ops_wide`.
+    unsafe {
+        let offsets = src.as_ptr().add(src.len() - n_ops);
+        ops::<S, false, DICT>(src, n_ops, offsets, dst, dict, n, cap)
     }
 }
 
@@ -109,22 +150,23 @@ pub(crate) unsafe fn ops_narrow<S: Simd>(
         let end = wide.as_mut_ptr().add(wide.len()) as *mut u16;
         let tokens = src.as_ptr().add(src.len() - n_ops);
         S::offsets12(tokens, src.as_ptr(), n_ops, end);
-        ops::<S, true>(src, n_ops, end as *const u8, dst, 0, n, cap)
+        ops::<S, true, JOINED>(src, n_ops, end as *const u8, dst, &[], n, cap)
     }
 }
 
-/// The body of both. `offsets` is the end of the offsets: the first one is right before it.
+/// The body of all three. `offsets` is the end of the offsets: the first one is right before it.
 ///
 /// # Safety
-/// As [`ops_wide`]; with `NARROW`, there are `n_ops` offsets of 16 bits before `offsets`, in the
+/// As [`ops_wide`], where `dict` is the `dn` bytes before `dst`, or if `DICT` is not
+/// [`JOINED`], as [`ops_in_place`]; with `NARROW`, there are `n_ops` offsets of 16 bits before `offsets`, in the
 /// order and the byte order of a wide block.
 #[inline(always)]
-unsafe fn ops<S: Simd, const NARROW: bool>(
+unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
     src: &[u8],
     n_ops: usize,
     offsets: *const u8,
     dst: *mut u8,
-    dn: usize,
+    dict: &[u8],
     n: usize,
     cap: usize,
 ) -> bool {
@@ -146,13 +188,23 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
     // - That comparison is right because the subtraction does not wrap: if the output starts in the
     //   first 64 KiB of the address space, the loops are not used. No test shows that, because the
     //   systems that the tests run on do not give a program memory there.
+    // - Matches in a dictionary that is not JOINED: an address below the output stands for the byte of
+    //   the dictionary that is as far from its end. The comparison with the floor is the same, so there
+    //   is one. If the match starts more than SEAM bytes before the output, the 32 bytes from that byte
+    //   on end inside the dictionary. Otherwise it starts in the SEAM bytes before the output or, with
+    //   APART, in the first half of `edge`. The 32 bytes from there on end inside what the op may write,
+    //   or inside `edge`, which has twice that length.
+    // - `edge` is right when a match is copied from it: its second half is copied from the output right
+    //   before that, until there are 32 bytes of output, and then once more. They do not change after
+    //   that. If a loop stops before there are so many, there is no room for the loops after it either.
+    //   That copy reads the first 32 bytes of the output, which has at least OP_ROOM.
     //
     // Why dst[..n] is initialised in a valid block, whatever was there before: after each op, all bytes
     // before d are. Its literals are bytes of the block. The bytes of its match come from before the
     // match, since the offset is not less than the length, and so from the ops before it, its own
-    // literals or the dictionary. The copies are at least as long as the lengths by which d advances,
-    // and what they write past the new d, initialised or not, is overwritten: the next op writes from
-    // d on, and the last literals go up to n.
+    // literals or the dictionary, some by way of `edge`. The copies are at least as long as the lengths
+    // by which d advances, and what they write past the new d, initialised or not, is overwritten: the
+    // next op writes from d on, and the last literals go up to n.
     //
     // SAFETY: caller contract, and the reasons above.
     unsafe {
@@ -162,7 +214,24 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
         let (mut o, mut d) = (offsets, dst);
         // Its top bit is set once an offset was less than the length of its match.
         let mut bad = 0usize;
-        let floor = dst as usize - dn;
+        let dn = dict.len();
+        let floor = if DICT == JOINED {
+            dst as usize - dn
+        } else {
+            // The output may have a lower address than the dictionary is long: then no loops.
+            (dst as usize).saturating_sub(dn)
+        };
+        // Added to the address of a match below `seam`, `moved` gives its place in the dictionary.
+        let seam = (dst as usize).wrapping_sub(SEAM);
+        let moved = dict.as_ptr().wrapping_add(dn).wrapping_sub(dst as usize);
+        // With APART, `moved_edge` does the same for one between `seam` and the output, in `edge`.
+        let mut edge = [MaybeUninit::new(0u8); 2 * SEAM];
+        let edge = edge.as_mut_ptr() as *mut u8;
+        if DICT == APART {
+            let k = dn.min(SEAM);
+            ptr::copy_nonoverlapping(dict.as_ptr().add(dn - k), edge.add(SEAM - k), k);
+        }
+        let moved_edge = edge.wrapping_sub(seam);
         if floor > MAX_OFFSET && cap >= OP_ROOM && src.len() >= OP_ROOM {
             // An op needs d <= d_last, l <= l_last and o >= o_last.
             let (d_last, l_last) = (dst.add(cap - OP_ROOM), t_end.sub(OP_ROOM));
@@ -184,7 +253,7 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
             // If the next op still has no match, there is no room for it, and so none for the loops.
 
             macro_rules! op {
-                ($check_reach:expr) => {
+                ($check_reach:expr, $first:expr) => {
                     let op = *OPS.get_unchecked(*t as usize);
                     t = t.add(1);
                     S::copy16(d, l);
@@ -201,10 +270,40 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
                     }
                     bad |= offset.wrapping_sub(op.matched());
                     let more = op.more_lits();
-                    S::copy32(to, select_unpredictable(more == 0, from as *const u8, l));
+                    let mut from = from as *const u8;
+                    let at = from as usize;
+                    if DICT == BEHIND_SEAM {
+                        from = select_unpredictable(at < seam, moved.wrapping_add(at), from);
+                    }
+                    if DICT == APART {
+                        if $first && at.wrapping_sub(seam) < SEAM {
+                            cold_path();
+                            S::copy32(edge.add(SEAM), dst);
+                        }
+                        let there = select_unpredictable(at < seam, moved, moved_edge);
+                        from =
+                            select_unpredictable(at < dst as usize, there.wrapping_add(at), from);
+                    }
+                    S::copy32(to, select_unpredictable(more == 0, from, l));
                     l = l.add(more);
                     d = d.add(op.output());
                 };
+            }
+            macro_rules! one_by_one {
+                ($more:expr, $first:expr) => {
+                    while $more
+                        && t < t_end
+                        && d <= d_last
+                        && l <= l_last
+                        && (NARROW || o >= o_last)
+                    {
+                        op!(true, $first);
+                    }
+                };
+            }
+            if DICT == APART {
+                one_by_one!(d < dst.add(SEAM), true);
+                S::copy32(edge.add(SEAM), dst);
             }
             if cap >= STEP * OP_ROOM && src.len() >= STEP * OP_ROOM {
                 let (d_last, l_last) = (
@@ -219,10 +318,10 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
                             && l <= l_last
                             && (NARROW || o >= o_last)
                         {
-                            op!($check_reach);
-                            op!($check_reach);
-                            op!($check_reach);
-                            op!($check_reach);
+                            op!($check_reach, false);
+                            op!($check_reach, false);
+                            op!($check_reach, false);
+                            op!($check_reach, false);
                         }
                     };
                 }
@@ -233,16 +332,14 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
                     steps!(true);
                 }
             }
-            while t < t_end && d <= d_last && l <= l_last && (NARROW || o >= o_last) {
-                op!(true);
-            }
+            one_by_one!(true, false);
             if (bad as isize) < 0 {
                 return false;
             }
         }
         if t < t_end {
             let mut c = Cursor { t, l, o, d };
-            if !ops_at_end::<S, NARROW>(&mut c, src, offsets, dst, dn, n, cap) {
+            if !ops_at_end::<S, NARROW, DICT>(&mut c, src, offsets, dst, dict, n, cap) {
                 return false;
             }
             Cursor { l, o, d, .. } = c;
@@ -273,18 +370,21 @@ unsafe fn ops<S: Simd, const NARROW: bool>(
 /// As [`ops`], with `c` where its loops stopped, or at the start.
 #[cold]
 #[inline(never)]
-unsafe fn ops_at_end<S: Simd, const NARROW: bool>(
+unsafe fn ops_at_end<S: Simd, const NARROW: bool, const DICT: u8>(
     c: &mut Cursor,
     src: &[u8],
     offsets: *const u8,
     dst: *mut u8,
-    dn: usize,
+    dict: &[u8],
     n: usize,
     cap: usize,
 ) -> bool {
     // SAFETY: before each copy, the lengths and the offset are compared with what is left of the block
     // and of the output, and with what is before the match. The pointers to compare are in one
-    // allocation each, and none is past its end.
+    // allocation each, and none is past its end. A match in a dictionary that is not JOINED starts
+    // `before` bytes before its end, at most all of it. If that is SEAM or more, the 32 bytes of a copy
+    // are inside it. Otherwise the match takes no more than those `before` bytes, and the rest from the
+    // start of the output: that is not more than there is so far, since the offset is not less than m.
     unsafe {
         let t_end = src.as_ptr().add(src.len());
         while c.t < t_end {
@@ -316,14 +416,29 @@ unsafe fn ops_at_end<S: Simd, const NARROW: bool>(
                 return false;
             }
             let offset = le16(c.o);
-            if offset < m || offset > done + lits + dn {
+            if offset < m || offset > done + lits + dict.len() {
                 return false;
             }
+            // How far before the output the match starts, or 0.
+            let before = offset.saturating_sub(done + lits);
+            let from = if DICT == JOINED || before == 0 {
+                c.d.sub(offset) as *const u8
+            } else {
+                let from = dict.as_ptr().add(dict.len() - before);
+                if before < SEAM {
+                    let k = before.min(m);
+                    ptr::copy_nonoverlapping(from, c.d, k);
+                    ptr::copy_nonoverlapping(dst, c.d.add(k), m - k);
+                    c.d = c.d.add(m);
+                    continue;
+                }
+                from
+            };
             if cap - (done + lits) >= 32 {
-                S::copy32(c.d, c.d.sub(offset));
+                S::copy32(c.d, from);
             } else {
                 // Not longer than its offset: no overlap.
-                ptr::copy_nonoverlapping(c.d.sub(offset), c.d, m);
+                ptr::copy_nonoverlapping(from, c.d, m);
             }
             c.d = c.d.add(m);
         }
@@ -429,6 +544,42 @@ pub(crate) unsafe fn decode(
                 Err(error_of(src, n_ops, narrow, dn, n))
             }
         }
+    }
+}
+
+/// As [`decode`], with the dictionary in any place: `DICT` is [`BEHIND_SEAM`] or [`APART`].
+///
+/// # Safety
+/// As [`decode`], but before `dst` there are only the bytes that [`ops_in_place`] asks for.
+#[inline(always)]
+pub(crate) unsafe fn decode_in_place<const DICT: u8>(
+    k: &'static Kernels,
+    src: &[u8],
+    dst: *mut u8,
+    dict: &[u8],
+    n: usize,
+    cap: usize,
+) -> Result<(), Error> {
+    debug_assert!(cap >= n);
+    match kind(src, n)? {
+        Kind::Ops {
+            n_ops,
+            narrow: false,
+        } => {
+            let ops = if DICT == APART {
+                k.ops_apart
+            } else {
+                k.ops_behind_seam
+            };
+            // SAFETY: forwarded caller contract; `kind` has accepted the block.
+            if unsafe { ops(src, n_ops, dst, dict, n, cap) } {
+                Ok(())
+            } else {
+                Err(error_of(src, n_ops, false, dict.len(), n))
+            }
+        }
+        // SAFETY: forwarded caller contract. A raw or a narrow block has no dictionary.
+        _ => unsafe { decode(k, src, dst, 0, n, cap) },
     }
 }
 

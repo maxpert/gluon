@@ -10,7 +10,8 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::enc::{common, hmul, IndexRef, IX_HSH, IX_LARGE_BITS, IX_SMALL_BITS};
 use crate::{Error, MAX_DICT_SIZE};
 
-/// A dictionary for decompression, used by [`DictDecompressor`](crate::DictDecompressor).
+/// A dictionary for decompression, used by [`DictDecompressor`](crate::DictDecompressor) and
+/// [`MultiDictDecompressor`](crate::MultiDictDecompressor).
 ///
 /// It holds a copy of the bytes, never changes, and can be shared between threads.
 #[derive(Clone)]

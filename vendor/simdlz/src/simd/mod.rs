@@ -40,6 +40,10 @@ pub(crate) struct Kernels {
     pub(crate) encode_dict: EncodeDictFn,
     /// Decodes the ops of a block with 16-bit offsets; see `dec::ops_wide`.
     pub(crate) ops_wide: OpsWideFn,
+    /// The same with the dictionary in any place; see `dec::ops_in_place` and `dec::BEHIND_SEAM`.
+    pub(crate) ops_behind_seam: OpsInPlaceFn,
+    /// The same with nothing before the output; see `dec::APART`.
+    pub(crate) ops_apart: OpsInPlaceFn,
     /// The same with 12-bit offsets and no dictionary; see `dec::ops_narrow`.
     pub(crate) ops_narrow: OpsNarrowFn,
     /// The primitive self-test (`--cfg simdlz_internal`).
@@ -52,6 +56,7 @@ pub(crate) type EncodePlainFn =
 pub(crate) type EncodeDictFn =
     unsafe fn(&mut EncScratch, &[u8], &IndexRef<'_>, *mut u8, usize) -> Result<usize, Error>;
 pub(crate) type OpsWideFn = unsafe fn(&[u8], usize, *mut u8, usize, usize, usize) -> bool;
+pub(crate) type OpsInPlaceFn = unsafe fn(&[u8], usize, *mut u8, &[u8], usize, usize) -> bool;
 pub(crate) type OpsNarrowFn = unsafe fn(&[u8], usize, *mut u8, usize, usize) -> bool;
 
 impl Kernels {
@@ -234,6 +239,18 @@ macro_rules! level_entries {
         }
         #[inline(never)]
         $(#[target_feature(enable = $feat)])?
+        pub(crate) unsafe fn ops_behind_seam(src: &[u8], n_ops: usize, dst: *mut u8, dict: &[u8], n: usize, cap: usize) -> bool {
+            // SAFETY: forwarded caller contract.
+            unsafe { $crate::dec::ops_in_place::<$S, { $crate::dec::BEHIND_SEAM }>(src, n_ops, dst, dict, n, cap) }
+        }
+        #[inline(never)]
+        $(#[target_feature(enable = $feat)])?
+        pub(crate) unsafe fn ops_apart(src: &[u8], n_ops: usize, dst: *mut u8, dict: &[u8], n: usize, cap: usize) -> bool {
+            // SAFETY: forwarded caller contract.
+            unsafe { $crate::dec::ops_in_place::<$S, { $crate::dec::APART }>(src, n_ops, dst, dict, n, cap) }
+        }
+        #[inline(never)]
+        $(#[target_feature(enable = $feat)])?
         pub(crate) unsafe fn ops_narrow(src: &[u8], n_ops: usize, dst: *mut u8, n: usize, cap: usize) -> bool {
             // SAFETY: forwarded caller contract.
             unsafe { $crate::dec::ops_narrow::<$S>(src, n_ops, dst, n, cap) }
@@ -256,6 +273,8 @@ macro_rules! kernels_of {
             encode_plain: $m::encode_plain,
             encode_dict: $m::encode_dict,
             ops_wide: $m::ops_wide,
+            ops_behind_seam: $m::ops_behind_seam,
+            ops_apart: $m::ops_apart,
             ops_narrow: $m::ops_narrow,
             #[cfg(simdlz_internal)]
             selftest: $m::selftest,
