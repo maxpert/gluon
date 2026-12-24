@@ -170,7 +170,7 @@
 //   the compaction stops waiting and hands its inputs (their numbers and
 //   `Weak` handles) to the store's `DeferredTables`, then returns. The
 //   wait's stop condition reads the pin count under the cache lock, and
-//   a new pin wakes the cache's waiters while a compaction waits, so no
+//   a new pin wakes the cache's waiters while a thread waits, so no
 //   wakeup is lost.
 // - **The purge** (`Core::purge`) takes out every deferred compaction's
 //   inputs once none of their handles is alive
@@ -180,9 +180,19 @@
 //   then the manifest told they are gone (`ManifestWriter::tables_deleted`;
 //   until then every roll carries their proof). It runs at the end of every
 //   flush and compaction, in `run_background_once`, on the compaction worker
-//   when a long-lived pin drops (`Threads`), and in `close`. Dropping a pin
-//   does no I/O. A poisoned store purges nothing, and a crash or a `Drop`
-//   without `close` leaves the deferred inputs to the next open (rule (a)).
+//   (`Threads`, below), and in `close`. Dropping a pin does no I/O. A poisoned
+//   store purges nothing, and a crash or a `Drop` without `close` leaves the
+//   deferred inputs to the next open (rule (a)).
+// - **No pin left, but a call in progress still holds an input** (a get; the
+//   flush that wrote the input, until it returns): that purge takes nothing.
+//   In `Threads` the compaction worker is asked to purge when a pin drops, and
+//   by a compaction that deferred and then finds no pin live
+//   (`Core::request_purge`). It waits first, as in the first case
+//   (`Core::purge_released`), so the inputs go when the call ends, with no
+//   later step. The wait stops when a pin is taken (whose drop asks again), on
+//   poison and at shutdown. The worker runs no compaction while it waits, but
+//   holds no claim, so other threads can. `Inline` and `Manual` have no worker:
+//   the inputs go at the next of the purges above.
 //
 // With no long-lived pin ever live, the deferred list stays empty and a
 // compaction's waits, deletions and order of `Fs` calls do not change.
@@ -1463,7 +1473,7 @@ impl TableCache {
     /// lock; whoever makes it true then calls [`TableCache::wake_waiters`],
     /// which takes the cache lock before it notifies, so no wakeup is lost.
     /// The store's `stop` also holds once a long-lived pin is live; a new pin
-    /// wakes the waiters while a compaction waits (see "Deleting tables" in
+    /// wakes the waiters while a thread waits here (see "Deleting tables" in
     /// the notes at the top).
     pub(crate) fn wait_unreferenced(
         &self,
@@ -1523,12 +1533,19 @@ impl DeferredTables {
             bytes,
             handles,
         });
-        self.len.store(l.len() as u64, Ordering::Release);
+        // SeqCst, here and in `is_empty`: see `Core::request_purge`.
+        self.len.store(l.len() as u64, Ordering::SeqCst);
     }
 
     /// Whether no deletion is deferred.
     pub(crate) fn is_empty(&self) -> bool {
-        self.len.load(Ordering::Acquire) == 0
+        self.len.load(Ordering::SeqCst) == 0
+    }
+
+    /// The handles of every deferred table.
+    pub(crate) fn handles(&self) -> Vec<Weak<TableHandle>> {
+        let l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        l.iter().flat_map(|d| d.handles.iter().cloned()).collect()
     }
 
     /// The size of the files whose deletion is deferred.

@@ -912,6 +912,147 @@ per_mode!(
     pin_dropped_between_the_loads
 );
 
+/// A call in progress that holds an input of a compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Passing {
+    /// A `get`, stopped after it loaded the version.
+    Get,
+    /// The flush that wrote the input, stopped in its last step (the removal
+    /// of the WAL segment): `Db::flush` returned when its table was installed,
+    /// and the compaction can run meanwhile.
+    Flush,
+}
+
+/// `Threads`: a compaction of two tables, both held by a long-lived pin, and
+/// one or both by `by`, a call in progress that outlasts it. The pin drops at
+/// `CompactionPinsChecked`, so the compaction defers its inputs, and its own
+/// purge finds one still held. They must go once the call ends, with no later
+/// flush, compaction, background step or `close`.
+///
+/// With `again`, a new pin is taken before the call ends. The worker must then
+/// not wait for the call: it compacts two more tables. The inputs of both
+/// compactions go once the call and the pin are gone.
+fn deferred_inputs_go_when_a_call_ends(by: Passing, again: bool) {
+    let ctx = format!("deferred inputs held by a call in progress ({by:?}, again {again})");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let gate = bg_util::Gate::new();
+        let hook_fs = bg_util::HookFs::over(&sim);
+        let removes = Arc::new(AtomicU64::new(0));
+        {
+            let (gate, removes) = (Arc::clone(&gate), Arc::clone(&removes));
+            hook_fs.set_hook(move |ev| {
+                // Each flush removes one segment: the second is round 1's.
+                if let bg_util::Ev::Remove(p) = ev
+                    && is_wal(p)
+                    && removes.fetch_add(1, Ordering::SeqCst) == 1
+                    && by == Passing::Flush
+                {
+                    gate.pass();
+                }
+                Ok(())
+            });
+        }
+        let mut o = pin_opts(Background::Threads);
+        // The entry cache on: the hook needs it.
+        o.block_cache_bytes = 16 << 20;
+        o.entry_cache_share = 25;
+        let db = Arc::new(open_on(hook_fs.clone(), &o, &ctx));
+        let _open = bg_util::OpenOnDrop(Arc::clone(&gate));
+        let mut m = Model::new();
+        round(&db, &mut m, 0, &ctx);
+        let first = table_numbers(&sim);
+        assert_eq!(first.len(), 1, "{ctx}: fixture: one L0 table after round 0");
+
+        let slot = Arc::new(Mutex::new(Some(db.pin_version())));
+        let at_hook: Arc<Mutex<Option<BTreeSet<u64>>>> = Arc::new(Mutex::new(None));
+        let hook: Hook = {
+            let (slot, at_hook) = (Arc::clone(&slot), Arc::clone(&at_hook));
+            let (gate, sim) = (Arc::clone(&gate), sim.clone());
+            Arc::new(move |p: Point| match p {
+                Point::GetSeqLoaded if std::thread::current().name() == Some("passing get") => {
+                    gate.pass();
+                }
+                Point::CompactionPinsChecked => {
+                    let pin = slot.lock().unwrap().take();
+                    if pin.is_some() {
+                        *at_hook.lock().unwrap() = Some(table_numbers(&sim));
+                    }
+                    drop(pin);
+                }
+                _ => {}
+            })
+        };
+        db.set_entry_cache_hook(Some(hook));
+        let get = (by == Passing::Get).then(|| {
+            let db = Arc::clone(&db);
+            let get = std::thread::Builder::new().name("passing get".into());
+            let get = get.spawn(move || db.get(b"key0000").unwrap()).unwrap();
+            assert!(gate.wait_waiters(1, HANG / 2), "fixture: no get held");
+            get
+        });
+        round(&db, &mut m, 1, &ctx);
+        assert!(
+            wait_until(HANG / 2, || at_hook.lock().unwrap().is_some()),
+            "{ctx}: fixture: the compaction never reached the hook with the pin live"
+        );
+        // Returns once no compaction runs: this one has deferred and purged.
+        db.compact().unwrap();
+        assert!(gate.wait_waiters(1, HANG / 2), "{ctx}: fixture: no {by:?}");
+        let seen = at_hook.lock().unwrap().clone().unwrap();
+        let flushed = *seen.difference(&first).next().expect("round 1's table");
+        let mut inputs: Vec<u64> = first.iter().copied().chain([flushed]).collect();
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: while held"));
+
+        if again {
+            let pin = db.pin_version();
+            let before = table_numbers(&sim);
+            round(&db, &mut m, 2, &ctx);
+            round(&db, &mut m, 3, &ctx);
+            // By the worker: nothing here runs a compaction.
+            assert!(
+                wait_until(HANG / 2, || l0(&db.shape()) == 0),
+                "{ctx}: the worker still waits for the call with a pin live"
+            );
+            assert_on_disk(&sim, &inputs, &format!("{ctx}: with the new pin"));
+            // The first compaction's output, an input of the second.
+            inputs.push(*before.iter().max().unwrap());
+            drop(pin);
+        }
+        gate.open();
+        let set: BTreeSet<u64> = inputs.iter().copied().collect();
+        assert!(
+            wait_until(HANG / 2, || table_numbers(&sim).is_disjoint(&set)),
+            "{ctx}: inputs {inputs:?} still on disk after the call ended, with no pin live \
+             (tables now {:?})",
+            table_numbers(&sim)
+        );
+        if let Some(get) = get {
+            assert!(get.join().unwrap().is_some(), "{ctx}: the held get");
+        }
+        db.set_entry_cache_hook(None);
+        let got = db.scan(b"", None, usize::MAX).unwrap();
+        assert_pairs(&got, &pairs(&m), &format!("{ctx}: data"));
+        Arc::into_inner(db).expect("sole owner").close().unwrap();
+        reopen_holds(Arc::new(sim.clone()), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+#[test]
+fn deferred_inputs_go_when_a_get_ends() {
+    deferred_inputs_go_when_a_call_ends(Passing::Get, false);
+}
+
+#[test]
+fn deferred_inputs_go_when_their_flush_ends() {
+    deferred_inputs_go_when_a_call_ends(Passing::Flush, false);
+}
+
+#[test]
+fn a_new_pin_ends_the_wait_for_a_call() {
+    deferred_inputs_go_when_a_call_ends(Passing::Get, true);
+}
+
 /// In `Threads`, dropping the last holder of deferred inputs, with no
 /// background step, no flush or compaction and no `close`, has the worker
 /// purge them.

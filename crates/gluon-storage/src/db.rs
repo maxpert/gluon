@@ -1841,13 +1841,14 @@ struct Core {
     /// lives, a compaction does not wait for the readers of its inputs: it
     /// defers their deletion (see "Deleting tables" in `table_cache`).
     long_pins: AtomicU64,
-    /// A compaction waits in `TableCache::wait_unreferenced`: a new pin
-    /// then wakes the cache's waiters. Paired with `long_pins` (SeqCst):
-    /// either the waiting compaction sees the pin, or the pin sees the
-    /// flag and wakes it.
-    compaction_waits: AtomicBool,
-    /// `Threads`: a long-lived pin dropped while deletions were deferred;
-    /// the compaction worker purges.
+    /// Threads waiting in `Core::wait_released` (a compaction, the worker's
+    /// purge): a new pin then wakes the cache's waiters. Paired with
+    /// `long_pins` (SeqCst): either the waiting thread sees the pin, or the
+    /// pin sees the count and wakes it.
+    release_waits: AtomicU64,
+    /// `Threads`: deletions are deferred and a long-lived pin dropped, or none
+    /// was live once they were; the compaction worker purges
+    /// (`Core::purge_released`).
     purge_due: AtomicBool,
     /// Compactions refused at the range tombstone carry since open
     /// (`MemoryUsage::carry_refusals`).
@@ -4707,7 +4708,7 @@ impl Db {
             counters,
             stopping: AtomicBool::new(false),
             long_pins: AtomicU64::new(0),
-            compaction_waits: AtomicBool::new(false),
+            release_waits: AtomicU64::new(0),
             purge_due: AtomicBool::new(false),
             carry_refusals: AtomicU64::new(0),
             corrupt_refusals: AtomicU64::new(0),
@@ -5915,11 +5916,11 @@ fn compaction_loop(core: &Core) {
         if st.shutdown || core.is_poisoned() {
             return;
         }
-        // A long-lived pin dropped while deletions were deferred
-        // (`Core::unpin_long`). A failure poisons.
+        // Deferred deletions that no long-lived pin may hold up any more
+        // (`Core::request_purge`). A failure poisons.
         if core.purge_due.swap(false, Ordering::AcqRel) {
             drop(st);
-            if let Err(e) = core.guard(core.purge(false)) {
+            if let Err(e) = core.guard(core.purge_released()) {
                 core.record(e);
             }
             st = core.state();
@@ -8335,17 +8336,10 @@ impl Core {
         // inputs go. While a long-lived pin lives, they are deferred instead
         // (see "Deleting tables" in `table_cache`): at once if one is live
         // now, or as soon as one is taken while this waits.
-        let unreferenced = !self.long_pins_live() && {
-            self.compaction_waits.store(true, Ordering::SeqCst);
-            // The wait ends on poison and on shutdown too. The inputs then
-            // stay on disk; the next open deletes them, since the synced edit
-            // names them (rule (a)).
-            let r = self.tables.wait_unreferenced(&inputs, || {
-                self.is_poisoned() || self.stopping.load(Ordering::Acquire) || self.long_pins_live()
-            });
-            self.compaction_waits.store(false, Ordering::SeqCst);
-            r
-        };
+        // The wait ends on poison and on shutdown too. The inputs then stay on
+        // disk; the next open deletes them, since the synced edit names them
+        // (rule (a)).
+        let unreferenced = !self.long_pins_live() && self.wait_released(&inputs);
         if !unreferenced {
             // Test hook: a pin dropped here, between this step's loads of the
             // pin count.
@@ -8365,6 +8359,12 @@ impl Core {
             // safe; the purge deletes them once no handle lives, here at once
             // if none does.
             self.deferred.push(groups, input_bytes, inputs);
+            // That pin's drop may have found nothing deferred, and a call in
+            // progress may still hold an input, so that this purge takes
+            // nothing: the worker then waits for it.
+            if !self.long_pins_live() {
+                self.request_purge();
+            }
             return self.purge(false).map(|()| None);
         }
         // The inputs' cached pages go with them, their charges released. The
@@ -8476,7 +8476,7 @@ impl Core {
     /// lock unless one waits.
     fn pin_long(&self) {
         self.long_pins.fetch_add(1, Ordering::SeqCst);
-        if self.compaction_waits.load(Ordering::SeqCst) {
+        if self.release_waits.load(Ordering::SeqCst) > 0 {
             self.tables.wake_waiters();
         }
     }
@@ -8487,6 +8487,28 @@ impl Core {
     /// flush, compaction or `close`.
     fn unpin_long(&self) {
         self.long_pins.fetch_sub(1, Ordering::SeqCst);
+        self.request_purge();
+    }
+
+    /// Waits until no table of `inputs` is referenced, and returns true; or
+    /// until the store is poisoned or stopping, or a long-lived pin is live,
+    /// and returns false. Only calls in progress are waited for. The caller
+    /// holds none of the tables and no lock that such a call may take.
+    fn wait_released(&self, inputs: &[std::sync::Weak<TableHandle>]) -> bool {
+        self.release_waits.fetch_add(1, Ordering::SeqCst);
+        let r = self.tables.wait_unreferenced(inputs, || {
+            self.is_poisoned() || self.stopping.load(Ordering::Acquire) || self.long_pins_live()
+        });
+        self.release_waits.fetch_sub(1, Ordering::SeqCst);
+        r
+    }
+
+    /// `Threads`: has the compaction worker run [`Core::purge_released`], if
+    /// deletions are deferred. Called after a pin dropped, and after a deferral
+    /// that then finds no pin live: the pin count and the deferred list are
+    /// each written before the other is read (SeqCst), so one of the two calls
+    /// sees both. The state lock is not held.
+    fn request_purge(&self) {
         if self.opts.background == Background::Threads && !self.deferred.is_empty() {
             // Set and signalled under the state lock, which the worker
             // checks it under: no wakeup is lost.
@@ -8495,6 +8517,16 @@ impl Core {
             drop(st);
             self.work.notify_all();
         }
+    }
+
+    /// The compaction worker's purge, holding no compaction claim: with no
+    /// long-lived pin live, it first waits for the calls in progress that hold
+    /// a deferred input, as a compaction waits for those that hold its own. A
+    /// pin taken meanwhile ends the wait, and its drop asks for the purge
+    /// again.
+    fn purge_released(&self) -> Result<()> {
+        self.wait_released(&self.deferred.handles());
+        self.purge(false)
     }
 
     /// The purge (see "Deleting tables" in `table_cache`): deletes every
