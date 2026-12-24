@@ -263,6 +263,117 @@ fn a_crash_at_any_operation_leaves_all_levels_or_one() {
     assert!(merged > 0, "no cut fell after the edit");
 }
 
+/// The same for a call that goes level by level over four levels, L0 its own
+/// flush: the store is as one of the steps left it, no key changes, none that
+/// was deleted comes back, no table is lost and none is left behind.
+#[test]
+fn a_crash_at_any_operation_of_the_steps_leaves_what_a_step_left() {
+    let seeds = seeds("GLUON_COMPACT_ONCE_SEEDS", "GLUON_COMPACT_ONCE_SEED", 2);
+    let mut o = opts(Background::Inline);
+    o.sync_writes = true;
+    // Room for three sources: the flush, L1, L2 and L3 are four.
+    (o.l0_compaction_trigger, o.l0_stop_trigger, o.max_imms) = (1, 1, 1);
+    // The same store each time, as above.
+    let start = || {
+        let mut st = Store::build(&[1, 2, 3], 0);
+        let hook = HookFs::over(&st.sim);
+        let db = open(hook.clone(), &o, "before the call");
+        st.write(&db, 3, 2);
+        (st, hook, db)
+    };
+
+    // No cut: the tables of each level before the call and after each edit.
+    let (ops, states) = {
+        let (st, hook, db) = start();
+        let raw = st.raw();
+        let phases = Arc::new(Mutex::new(Phases::default()));
+        let states = Arc::new(Mutex::new(vec![numbers_by_level(&raw)]));
+        let note = |states: &mut Vec<Vec<Vec<u64>>>, now: Vec<Vec<u64>>| {
+            if states.last() != Some(&now) {
+                states.push(now);
+            }
+        };
+        let (p, s, r) = (Arc::clone(&phases), Arc::clone(&states), Arc::clone(&raw));
+        hook.set_hook(move |ev| {
+            p.lock().expect("phases").on(ev, None);
+            note(&mut s.lock().expect("states"), numbers_by_level(&r));
+            Ok(())
+        });
+        let before = st.sim.mutating_ops();
+        db.compact_all().expect("no cut");
+        let ops = st.sim.mutating_ops() - before;
+        hook.clear_hook();
+        let mut states = states.lock().expect("states").clone();
+        note(&mut states, numbers_by_level(&raw));
+        let phases = phases.lock().expect("phases");
+        assert_eq!(phases.edits, 4, "a flush and three steps");
+        for e in 0..phases.edits {
+            phases.check_rule_3(e, "no cut");
+        }
+        check_one_level(&db.shape(), &raw, &st.sim, 3, &st.h, st.h.last, "no cut");
+        (ops, states)
+    };
+    let holds = |s: &Vec<Vec<u64>>| -> Vec<usize> {
+        let levels = s.iter().enumerate();
+        levels
+            .filter(|(_, t)| !t.is_empty())
+            .map(|(l, _)| l)
+            .collect()
+    };
+    assert_eq!(
+        states.iter().map(holds).collect::<Vec<_>>(),
+        [
+            vec![1, 2, 3],
+            vec![0, 1, 2, 3],
+            vec![1, 2, 3],
+            vec![2, 3],
+            vec![3]
+        ],
+        "the levels that hold tables, before the call and after each edit"
+    );
+
+    let mut seen = vec![0; states.len()];
+    for cut in 0..=ops {
+        let (st, _hook, db) = start();
+        let m = st.h.latest();
+        let deleted: Vec<Vec<u8>> = (0..KEYS).map(key).filter(|k| !m.contains_key(k)).collect();
+        assert!(!deleted.is_empty(), "test bug: no deleted key");
+        st.sim.cut_power_after(cut);
+        let r = db.compact_all();
+        assert_eq!(
+            r.is_err(),
+            cut < ops,
+            "cut at operation {cut} of {ops}: {r:?}"
+        );
+        drop(db);
+        for kind in [CrashKind::PowerLoss, CrashKind::Process] {
+            for &seed in &seeds {
+                let ctx = format!("seed {seed}, {kind:?} at operation {cut} of {ops}");
+                let img = st.sim.crash(kind, &mut SimRng::new(seed << 16 | cut));
+                let fs: Arc<dyn Fs> = Arc::new(img.clone());
+                let levels = numbers_by_level(&fs);
+                let at = states.iter().position(|s| *s == levels);
+                let at = at.unwrap_or_else(|| panic!("{ctx}: {levels:?}, not of {states:?}"));
+                seen[at] += 1;
+                for n in all_numbers(&fs) {
+                    let kept = img.synced_len(&table_path(dir(), n)).is_some();
+                    assert!(kept, "{ctx}: table {n} is listed and its file is lost");
+                }
+
+                let db = open(Arc::clone(&fs), &o, &ctx);
+                assert_eq!(table_file_numbers(&img), all_numbers(&fs), "{ctx}: files");
+                assert_db_eq(&db, &m, &deleted, &ctx);
+                db.compact_all()
+                    .unwrap_or_else(|e| panic!("{ctx}: compact_all after it: {e}"));
+                check_one_level(&db.shape(), &fs, &img, 3, &st.h, st.h.last, &ctx);
+                assert_db_eq(&db, &m, &deleted, &ctx);
+            }
+        }
+    }
+    assert!(!seen.contains(&0), "a state no cut left: {seen:?}");
+    eprintln!("{ops} operations, images per state: {seen:?}");
+}
+
 /// L0's range delete covers whole tables of L1 and of L2: the merge reads none
 /// of them, and the keys are gone.
 #[test]

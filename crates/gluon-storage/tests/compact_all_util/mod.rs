@@ -6,14 +6,15 @@
 //!
 //! # What `compact_all` must leave
 //!
-//! It flushes every memtable, then for each level L from 0 to D − 1 runs
-//! one compaction of every table of L plus every table of L+1 into L+1,
-//! where D is the deepest non-empty level after the flush (L1 if only L0
-//! holds tables). Each step applies the ordinary drop rule at the oldest
+//! It flushes every memtable, then runs one compaction of every table into D,
+//! the deepest non-empty level after the flush (L1 if only L0 holds tables).
+//! Where one merge cannot do (`tests/compact_all_once.rs`), it goes level by
+//! level: for each L from 0 to D − 1, every table of L plus every table of L+1
+//! into L+1. Each compaction applies the ordinary drop rule at the oldest
 //! readable seq, with `bottom` = nothing below the output.
 //!
-//! The last step merges every version that was in the store, into D, with
-//! `bottom` true. So, with no write during the call, D ends up holding
+//! The only merge, or the last step, takes every version that is left into D,
+//! with `bottom` true. So, with no write during the call, D ends up holding
 //! exactly [`surviving`]`(history, oldest)`: per user key, every version
 //! above `oldest`, and the newest at or below it unless that is a
 //! tombstone. Earlier flushes and compactions dropped only versions this

@@ -1,4 +1,4 @@
-//! Power loss at every point of a multi-step `Db::compact_all`.
+//! Power loss at every point of a `Db::compact_all` over several levels.
 //!
 //! # The model
 //!
@@ -8,11 +8,11 @@
 //! is the last acknowledged durable point (a synced write, or a `flush()`
 //! or `compact_all()` that returned `Ok`), `hi` the last attempted write.
 //! When the cycle ends in a `Process` crash only, every acknowledged write
-//! survives: `k >= acked`. A compaction step changes no logical state, so a
+//! survives: `k >= acked`. A compaction changes no logical state, so a
 //! cut inside one may lose nothing and resurrect nothing.
 //!
-//! `compact_all` first flushes the memtable with an ordinary flush, whose edit is synced before any
-//! compaction step starts. So once a cut lands in a step, every write before the call is durable:
+//! `compact_all` first flushes the memtable with an ordinary flush, whose edit is synced before the
+//! merge starts. So once a cut lands in the merge, every write before the call is durable:
 //! the recovered store must be exactly the newest state.
 //!
 //! # A cycle
@@ -23,10 +23,10 @@
 //! 2. The fault. `compact()` settles the store; a few rounds of writes and
 //!    `flush()` add L0 tables; more writes fill the memtable. D (the
 //!    deepest non-empty level once the memtable is flushed) is computed
-//!    from the shape, so the call runs D steps: phase 0 is its flush,
-//!    phase s+1 the step L(s)→L(s+1). The plan is one of:
-//!    - a power cut by the `HookFs` hook at a point of step s, for s in
-//!      0..D: the k-th output append (mid-merge), the first output sync,
+//!    from the shape. Phase 0 is the call's flush, phase 1 the merge of
+//!    every table into D, by one edit. The plan is one of:
+//!    - a power cut by the `HookFs` hook at a point of the merge:
+//!      the k-th output append (mid-merge), the first output sync,
 //!      the directory sync before the edit, the edit's append (before the
 //!      edit), the edit's sync, the first input removal (after the edit),
 //!      a later input removal, or a directory sync after a removal: the
@@ -37,7 +37,7 @@
 //!    - none: the call completes.
 //! 3. A power loss, a process crash, or a process crash then a power loss
 //!    of its image; the manifest of the image is checked against the
-//!    point (before the edit: the step's inputs are all still listed and
+//!    point (before the edit: the merge's inputs are all still listed and
 //!    none of its outputs; after it: the outputs and none of the inputs);
 //!    then reopen and check the data. Half the time a `compact_all` then
 //!    runs on the recovered store, to completion.
@@ -45,15 +45,18 @@
 //! Aimed cuts also check the durability order from the hook's log (outputs synced, then the
 //! directory, before the edit; no input removed before the edit is synced). A cut at a directory
 //! sync after a removal checks which tables are gone: the inputs go oldest data first, in groups
-//! with a directory sync after each ([`step_groups`]), so at the first sync exactly the first group
-//! is gone, and at the last sync every group, in order: exactly the step's inputs, every table of L
-//! and every table of L+1.
+//! with a directory sync after each ([`merge_groups`]), so at the first sync exactly the first group
+//! is gone, and at the last sync every group, in order: exactly the merge's inputs, every table of
+//! every level.
 //!
 //! Modes rotate by seed: `Manual`, `Inline`, `Threads`. In `Threads` the store is closed and
-//! reopened before the faulted call with level targets no level reaches: the slot is claimed per
-//! step, so a triggered background compaction may run between two steps, and its edit would shift
-//! the phases the hook aims at. With 20 or more seeds, every point class must have fired at step 0
-//! and at step 1.
+//! reopened before the faulted call with level targets no level reaches, so that no triggered
+//! background compaction adds an edit and shifts the phases the hook aims at. With 20 or more
+//! seeds, every point class must have fired in a merge over three levels or more.
+//!
+//! A call that goes level by level, where one merge cannot do, is cut in `compact_all_once.rs` (too
+//! many inputs) and `rdel_split_crash.rs` (range deletes that do not fit); here only by
+//! [`tombstones_over_deeper_data_survive_a_cut_between_steps`].
 //!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
@@ -75,8 +78,8 @@
 //! to evict (its firing counter stays 0).
 //!
 //! Not honoured: `faults`, `rot`, `full`. The suite's oracle checks the
-//! manifest of each crash image against the cut point of a compaction
-//! step; a one-off fault of any op kind, a flipped bit or a full disk
+//! manifest of each crash image against the cut point of a
+//! compaction; a one-off fault of any op kind, a flipped bit or a full disk
 //! would need the oracles `crash.rs` and `table_cache_crash.rs` carry for
 //! the same engine paths.
 
@@ -203,8 +206,8 @@ fn universe() -> Vec<Vec<u8>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Plan {
-    /// A point of step `s` (phase `s + 1`).
-    Step(u64, Point),
+    /// A point of the merge (phase 1).
+    Merge(Point),
     /// A point of the flush (phase 0).
     Flush(Point),
     /// A cut after this many mutating operations from the call's start.
@@ -233,16 +236,15 @@ enum End {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Counters {
-    /// `fired[step][class]`, steps 0 and 1 (deeper steps count as 1).
+    /// `fired[several][class]`: `several` is 1 for a merge over three levels
+    /// or more (D >= 2), 0 for one of L0 and L1.
     fired: [[u64; 4]; 2],
     flush_cuts: u64,
     ops_cuts: u64,
     none: u64,
-    /// Fired cuts at the first directory sync of a step's deletions, and
+    /// Fired cuts at the first directory sync of the merge's deletions, and
     /// at the last.
     delete_syncs: [u64; 2],
-    /// Faults whose call had D >= 2 (two steps or more).
-    multi_step: u64,
     ends: [u64; 3],
     completed: u64,
     snapshot_reads: u64,
@@ -264,7 +266,6 @@ impl Counters {
         self.flush_cuts += o.flush_cuts;
         self.ops_cuts += o.ops_cuts;
         self.none += o.none;
-        self.multi_step += o.multi_step;
         self.completed += o.completed;
         self.snapshot_reads += o.snapshot_reads;
     }
@@ -273,12 +274,12 @@ impl Counters {
 /// What the image's manifest must show after an aimed cut.
 #[derive(Debug, Clone)]
 enum Expect {
-    /// The step did not commit: its inputs all listed, no output.
+    /// The merge did not commit: its inputs all listed, no output.
     NotApplied {
         inputs: BTreeSet<u64>,
         outputs: BTreeSet<u64>,
     },
-    /// The step committed: its outputs listed in `level`, no input, levels
+    /// The merge committed: its outputs listed in `level`, no input, levels
     /// above `level` empty.
     Applied {
         inputs: BTreeSet<u64>,
@@ -288,25 +289,19 @@ enum Expect {
     Either,
 }
 
-/// The inputs of step `s`, in the groups they must be deleted in: the oldest data first, so
-/// L(s+1)'s tables, then L(s)'s; the tables of L0, which may overlap, one by one, the oldest first.
+/// The inputs of the merge, in the groups they must be deleted in: the oldest data first, so the
+/// deepest level's tables, then each level's above it; the tables of L0, which may overlap, one by
+/// one, the oldest first.
 ///
-/// `before` is the levels when the call began. L(s) also holds what phase
-/// `s` created: the flush's table in L0, or the previous step's outputs (a
-/// step takes every table of its two levels, so none of `before`'s L(s) is
-/// left past step 0). L0 tables come from flushes only, one each, numbered
-/// in flush order: a lower number is an older table.
-fn step_groups(ph: &Phases, s: u64, before: &[Vec<u64>]) -> Vec<BTreeSet<u64>> {
-    let level = s as usize;
-    let at = |l: usize| before.get(l).cloned().unwrap_or_default();
-    let mut groups = vec![BTreeSet::from_iter(at(level + 1))];
-    let mut upper = BTreeSet::from_iter(ph.created_in(s));
-    if level == 0 {
-        upper.extend(at(0));
-        groups.extend(upper.into_iter().map(|n| BTreeSet::from([n])));
-    } else {
-        groups.push(upper);
-    }
+/// `before` is the levels when the call began; L0 also holds the table of the call's flush (phase
+/// 0). L0 tables come from flushes only, one each, numbered in flush order: a lower number is an
+/// older table.
+fn merge_groups(ph: &Phases, before: &[Vec<u64>]) -> Vec<BTreeSet<u64>> {
+    let deeper = before.iter().skip(1).rev();
+    let mut groups: Vec<BTreeSet<u64>> = deeper.map(|l| l.iter().copied().collect()).collect();
+    let mut l0 = BTreeSet::from_iter(ph.created_in(0));
+    l0.extend(before.first().into_iter().flatten());
+    groups.extend(l0.into_iter().map(|n| BTreeSet::from([n])));
     groups.retain(|g| !g.is_empty());
     groups
 }
@@ -481,9 +476,8 @@ impl Run {
 
     /// `Threads` only: a clean close, and a reopen with level targets no
     /// level reaches, so that no background compaction runs during the
-    /// faulted call. (The slot is claimed per step, so a triggered
-    /// compaction may legitimately run between two steps; it would add an
-    /// edit and shift the phases the hook aims at.) Snapshots do not
+    /// faulted call: it would add an edit and shift the phases the hook aims
+    /// at. Snapshots do not
     /// survive it. The next crash reopens with the seed's options.
     fn reopen_quiet(&mut self) {
         self.note("reopen with quiet targets");
@@ -649,18 +643,9 @@ impl Run {
         }
     }
 
-    fn pick_plan(&mut self, d: u64) -> Plan {
+    fn pick_plan(&mut self) -> Plan {
         match self.rng.below(20) {
-            0..=13 => {
-                // Steps past the first and second are rarer; weight 0 and 1.
-                let s = if d >= 2 && self.rng.chance(1, 2) {
-                    1 + self.rng.below(d - 1)
-                } else {
-                    0
-                };
-                let p = self.pick_point();
-                Plan::Step(s, p)
-            }
+            0..=13 => Plan::Merge(self.pick_point()),
             14 => {
                 let p = match self.rng.below(3) {
                     0 => Point::OutputAppend(self.rng.below(4)),
@@ -697,15 +682,12 @@ impl Run {
         self.snapshot_reads();
 
         let shape = self.db().shape();
-        let d = target_level(&shape, true).expect("the memtable holds writes") as u64;
-        if d >= 2 {
-            self.c.multi_step += 1;
-        }
+        let d = target_level(&shape, true).expect("the memtable holds writes");
         let before = numbers_by_level(&self.raw());
-        let plan = self.pick_plan(d);
+        let plan = self.pick_plan();
         // Every other cut at a directory sync of the deletions waits for the last one. Not drawn
         // from `rng`, so the choice does not change what a seed replays.
-        let last_sync = matches!(plan, Plan::Step(_, Point::RemoveDirSync))
+        let last_sync = matches!(plan, Plan::Merge(Point::RemoveDirSync))
             && (self.seed + u64::from(self.cycle)) % 2 == 1;
         self.note(format!(
             "compact_all with {plan:?}{} (D {d}, {:?})",
@@ -714,7 +696,7 @@ impl Run {
         ));
 
         let aim = match plan {
-            Plan::Step(s, p) => Some((s + 1, p)),
+            Plan::Merge(p) => Some((1, p)),
             Plan::Flush(p) => Some((0, p)),
             Plan::Ops(_) | Plan::None => None,
         };
@@ -730,10 +712,7 @@ impl Run {
                 let mut ph = phases.lock().unwrap_or_else(|e| e.into_inner());
                 let mut hit = ph.on(ev, aim);
                 if let (true, true, Some((e, _))) = (hit, last_sync, aim) {
-                    let inputs: usize = step_groups(&ph, e - 1, &before)
-                        .iter()
-                        .map(|g| g.len())
-                        .sum();
+                    let inputs: usize = merge_groups(&ph, &before).iter().map(|g| g.len()).sum();
                     hit = ph.removed_in(e + 1).len() >= inputs;
                 }
                 drop(ph);
@@ -760,8 +739,8 @@ impl Run {
         if let Some((e, p)) = aim {
             if fired {
                 match plan {
-                    Plan::Step(s, _) => {
-                        self.c.fired[s.min(1) as usize][class(p)] += 1;
+                    Plan::Merge(_) => {
+                        self.c.fired[usize::from(d >= 2)][class(p)] += 1;
                         if p == Point::RemoveDirSync {
                             self.c.delete_syncs[usize::from(last_sync)] += 1;
                         }
@@ -787,8 +766,8 @@ impl Run {
                     show_log(&ph.log)
                 );
             }
-            if let Plan::Step(s, _) = plan {
-                expect = self.check_step_log(&ph, s, (e, p), last_sync, fired, &before);
+            if let Plan::Merge(_) = plan {
+                expect = self.check_merge_log(&ph, d, (e, p), last_sync, fired, &before);
             }
         } else if let Plan::Ops(_) = plan {
             if self.sim.is_powered_off() {
@@ -816,8 +795,8 @@ impl Run {
                     "{}: compact_all failed with power on: {e}",
                     self.ctx()
                 );
-                if matches!(plan, Plan::Step(..)) && fired {
-                    // The flush (phase 0) committed before any step ran.
+                if matches!(plan, Plan::Merge(_)) && fired {
+                    // The flush (phase 0) committed before the merge ran.
                     self.lo = self.hi();
                 }
             }
@@ -825,27 +804,23 @@ impl Run {
         self.crash_and_check(expect);
     }
 
-    /// The hook's log of a step cut: the durability order, and the inputs of the step. Returns what
-    /// the crash image's manifest must show.
-    fn check_step_log(
+    /// The hook's log of a cut in the merge into L`d`: the durability order, and the inputs. Returns
+    /// what the crash image's manifest must show.
+    fn check_merge_log(
         &self,
         ph: &Phases,
-        s: u64,
+        d: usize,
         (e, p): (u64, Point),
         last_sync: bool,
         fired: bool,
         before: &[Vec<u64>],
     ) -> Expect {
-        let ctx = format!("{}: step {s} cut at {p:?}", self.ctx());
+        let ctx = format!("{}: merge into L{d} cut at {p:?}", self.ctx());
         if !fired {
             return Expect::Either;
         }
         ph.check_rule_3(e, &ctx);
-        // The step's inputs: every table of L(s) and of L(s+1) when it
-        // began. L0 holds the flush's table (phase 0) too; a level above
-        // the first step's output holds the previous step's outputs.
-        let level = s as usize;
-        let groups = step_groups(ph, s, before);
+        let groups = merge_groups(ph, before);
         let inputs: BTreeSet<u64> = groups.iter().flatten().copied().collect();
         let outputs: BTreeSet<u64> = ph.created_in(e).into_iter().collect();
         if p == Point::RemoveDirSync {
@@ -858,8 +833,7 @@ impl Run {
                 removed_groups(ph, e + 1),
                 want,
                 "{ctx}: at the {sync} directory sync of the deletions, other tables are gone than \
-                 the step's inputs (every table of L{level} and L{}) in delete order {groups:?}",
-                level + 1
+                 the merge's inputs (every table of every level) in delete order {groups:?}"
             );
         }
         if p.before_edit() {
@@ -868,7 +842,7 @@ impl Run {
             Expect::Applied {
                 inputs,
                 outputs,
-                level: level + 1,
+                level: d,
             }
         } else {
             Expect::Either
@@ -904,13 +878,13 @@ impl Run {
             Expect::NotApplied { inputs, outputs } => {
                 assert!(
                     inputs.is_subset(&listed),
-                    "{}: cut before the step's edit, yet inputs {:?} are not in the manifest",
+                    "{}: cut before the merge's edit, yet inputs {:?} are not in the manifest",
                     self.ctx(),
                     inputs.difference(&listed).collect::<Vec<_>>()
                 );
                 assert!(
                     outputs.is_disjoint(&listed),
-                    "{}: cut before the step's edit, yet outputs are in the manifest",
+                    "{}: cut before the merge's edit, yet outputs are in the manifest",
                     self.ctx()
                 );
             }
@@ -921,7 +895,7 @@ impl Run {
             } => {
                 assert!(
                     inputs.is_disjoint(&listed),
-                    "{}: cut after the step's synced edit, yet inputs {:?} are in the manifest",
+                    "{}: cut after the merge's synced edit, yet inputs {:?} are in the manifest",
                     self.ctx(),
                     inputs.intersection(&listed).collect::<Vec<_>>()
                 );
@@ -932,13 +906,13 @@ impl Run {
                     .unwrap_or_default();
                 assert!(
                     outputs.is_subset(&at),
-                    "{}: cut after the step's synced edit, yet its outputs are not all in L{level}",
+                    "{}: cut after the merge's synced edit, yet its outputs are not all in L{level}",
                     self.ctx()
                 );
                 for (l, tables) in m.levels.iter().enumerate().take(*level) {
                     assert!(
                         tables.is_empty(),
-                        "{}: after step into L{level} committed, L{l} still holds {} tables",
+                        "{}: after the merge into L{level} committed, L{l} still holds {} tables",
                         self.ctx(),
                         tables.len()
                     );
@@ -979,7 +953,7 @@ fn pairs_of(m: &Model) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 #[test]
-fn power_loss_at_every_point_of_a_multi_step_compact_all() {
+fn power_loss_at_every_point_of_compact_all() {
     let seeds = seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", 100);
     let mut total = Counters::default();
     codec_knob::begin();
@@ -999,16 +973,13 @@ fn power_loss_at_every_point_of_a_multi_step_compact_all() {
         audit_util::knob_firings()
     );
     if seeds.len() >= SEEDS_FOR_COUNTERS {
-        for (s, row) in total.fired.iter().enumerate() {
-            for (c, n) in row.iter().enumerate() {
-                assert!(
-                    *n > 0,
-                    "no cut fired at step {s}, class {:?}: {total:?}",
-                    CLASSES[c]
-                );
-            }
+        for (c, n) in total.fired[1].iter().enumerate() {
+            assert!(
+                *n > 0,
+                "no cut fired in a merge over three levels, class {:?}: {total:?}",
+                CLASSES[c]
+            );
         }
-        assert!(total.multi_step > 0, "no fault had two steps: {total:?}");
         assert!(total.flush_cuts > 0, "no cut in the flush phase: {total:?}");
         assert!(total.ops_cuts > 0, "no op-count cut landed: {total:?}");
         assert!(
@@ -1021,14 +992,16 @@ fn power_loss_at_every_point_of_a_multi_step_compact_all() {
         assert!(total.snapshot_reads > 0, "no snapshot was read: {total:?}");
     }
     assert!(total.completed > 0, "no compact_all completed: {total:?}");
-    codec_knob::end("power_loss_at_every_point_of_a_multi_step_compact_all");
+    codec_knob::end("power_loss_at_every_point_of_compact_all");
 }
 
 // ---------------------------------------------------------------------------
 // A deterministic case: `bottom` per step
 
-/// Every key is deleted over a store in L1 and L2; `compact_all` is cut
-/// right before step 1's edit. Step 0 (L0→L1) had L2 below its output, so
+/// Every key is deleted over a store in L1, L2 and L3, and `compact_all` goes
+/// level by level: its flush and three levels are a source more than the
+/// compaction's reserve holds. It is cut right before step 1's edit. Step 0
+/// (L0→L1) had L2 below its output, so
 /// `bottom` was false and it must have kept every tombstone: the recovered
 /// store reads no key, and L1 holds a tombstone for each.
 #[test]
@@ -1045,10 +1018,10 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
                 o.table_bytes = 1024;
                 o.l0_compaction_trigger = 10_000;
                 o.l0_stop_trigger = 10_000;
-                // 16 outputs: with `table_bytes` 1 KiB an output is a 16 KiB file (a table has at
-                // least four pages).
-                o.level_base_bytes = 256 << 10;
-                o.level_multiplier = 16;
+                // 4 outputs, and 12 in L2: with `table_bytes` 1 KiB an output is a 16 KiB file (a
+                // table has at least four pages).
+                o.level_base_bytes = 64 << 10;
+                o.level_multiplier = 3;
                 o.block_cache_bytes = 0;
                 o.background = mode;
                 o.max_imms = 8;
@@ -1067,15 +1040,16 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
             db.flush().unwrap();
             db.compact().unwrap();
             let s = db.shape();
-            assert_eq!(non_empty(&s), [1, 2], "{ctx}: fixture: {s:?}");
+            assert_eq!(non_empty(&s), [1, 2, 3], "{ctx}: fixture: {s:?}");
             db.close().unwrap();
             // From here on no level reaches its target: no background
             // compaction runs between the steps or after the reopen, so
             // the phases are the call's own and the reopened store is
-            // left as the crash left it.
+            // left as the crash left it. L0 is empty until the call's flush.
             let opts = {
                 let mut o = opts;
                 o.level_base_bytes = 1 << 40;
+                (o.l0_compaction_trigger, o.l0_stop_trigger, o.max_imms) = (1, 1, 1);
                 o
             };
             let db = Db::open(fs, dir(), opts.clone()).unwrap();

@@ -16,10 +16,10 @@
 //! After each, level D holds exactly the model's surviving versions
 //! (`compact_all_util::surviving`), sorted and non-overlapping; every other
 //! level is empty; every table that existed at the start is gone (each was
-//! an input of some step); no stray table file is left; reads match the
+//! an input); no stray table file is left; reads match the
 //! model, again after a reopen.
 //!
-//! Also here: a failed step poisons the store, and the store reopens with every write.
+//! Also here: a failed merge or step poisons the store, and the store reopens with every write.
 //!
 //! Every case runs in `Inline`, `Manual` and `Threads` unless noted. Stores
 //! that end in a level small enough for its target, so that a `Threads`
@@ -234,8 +234,8 @@ fn full_compaction(
         .collect();
     assert!(
         left.is_empty(),
-        "{ctx}: tables {left:?} of the start survive compact_all; every table of L and L+1 is a \
-         step's input: {after:?}"
+        "{ctx}: tables {left:?} of the start survive compact_all; every table is an input: \
+         {after:?}"
     );
     assert!(
         after.tables[d] > 1,
@@ -522,26 +522,46 @@ fn a_live_snapshot_keeps_what_it_reads_in_the_bottom_level() {
 // ---------------------------------------------------------------------------
 // A failed step poisons the store
 
-/// Fails the `point` of phase `edit` of a `compact_all` (phase 0 is its
-/// flush, phase 1 the L0→L1 step, phase 2 the L1→L2 step) with an I/O
-/// error, power on.
-fn failed_step(mode: Background, edit: u64, point: Point) {
-    let ctx = format!("{mode:?}, {point:?} of phase {edit} fails");
+/// How a `compact_all` runs. Phase 0 is its flush in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// Phase 1 merges L0, L1 and L2.
+    AtOnce,
+    /// Phase 1 is the L0→L1 step, phase 2 L1→L2, phase 3 L2→L3: the merge
+    /// has a source more than the compaction's reserve holds.
+    LevelByLevel,
+}
+
+/// Fails the `point` of phase `edit` of a `compact_all` with an I/O error,
+/// power on.
+fn failed_step(mode: Background, how: How, edit: u64, point: Point) {
+    let ctx = format!("{mode:?}, {how:?}, {point:?} of phase {edit} fails");
+    let (base, mult, build, levels): (_, _, fn(&mut Store), &[usize]) = match how {
+        How::AtOnce => (BASE, 16, three_levels, &[0, 1, 2]),
+        How::LevelByLevel => (DEEP_BASE, 3, four_levels, &[0, 1, 2, 3]),
+    };
     let sim = SimFs::new();
     let hook = HookFs::over(&sim);
     let mut st = Store::over(
         sim,
         Some(Arc::clone(&hook)),
-        options(mode, BASE, 16),
+        options(mode, base, mult),
         7,
         &ctx,
     );
-    three_levels(&mut st);
-    assert_levels(&st.shape(), &[0, 1, 2], &ctx);
+    build(&mut st);
+    assert_levels(&st.shape(), levels, &ctx);
     // No level reaches its target from here on, so no background
     // compaction adds an edit between the steps (the slot is claimed per
     // step) and shifts the phase the hook aims at.
     st.opts.level_base_bytes = 1 << 30;
+    if how == How::LevelByLevel {
+        // Five sources, L0's table, the flush's and a level each, and room for
+        // 2 + 1 + 1. L0 is below its trigger until the call flushes.
+        assert_eq!(st.shape().tables[0], 1, "{ctx}: fixture");
+        (st.opts.l0_compaction_trigger, st.opts.l0_stop_trigger) = (2, 2);
+        st.opts.max_imms = 1;
+    }
     st.reopen();
 
     let phases = Arc::new(Mutex::new(Phases::default()));
@@ -594,7 +614,7 @@ fn failed_step(mode: Background, edit: u64, point: Point) {
     // which is over its target: the files are checked once the full
     // compaction below has waited for it.)
     st.compact_all();
-    assert_levels(&st.shape(), &[2], &ctx);
+    assert_levels(&st.shape(), &levels[levels.len() - 1..], &ctx);
     st.check_reads("after a full compaction on the reopened store");
     let raw = st.raw();
     assert_eq!(
@@ -607,9 +627,12 @@ fn failed_step(mode: Background, edit: u64, point: Point) {
 #[test]
 fn a_failed_step_poisons_the_store() {
     for mode in MODES {
-        failed_step(mode, 1, Point::OutputAppend(0));
-        failed_step(mode, 2, Point::EditAppend);
-        failed_step(mode, 2, Point::FirstRemove);
+        failed_step(mode, How::AtOnce, 1, Point::OutputAppend(0));
+        failed_step(mode, How::AtOnce, 1, Point::EditAppend);
+        failed_step(mode, How::AtOnce, 1, Point::FirstRemove);
+        // A step after one that committed.
+        failed_step(mode, How::LevelByLevel, 2, Point::EditAppend);
+        failed_step(mode, How::LevelByLevel, 2, Point::FirstRemove);
     }
 }
 
