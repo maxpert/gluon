@@ -6771,8 +6771,12 @@ impl Core {
             // this flush returns, its `Drop` releasing the memtables share.
             // Retiring it anyway would show its bytes as reader-held until
             // then, after the flush has been reported done.
+            // A long-lived reader registers its pin before it loads the
+            // version, and the install came before this load of the pin count
+            // (all SeqCst): with none live, no iterator holds the memtable,
+            // only calls in progress.
             if Arc::strong_count(&job.mem) > 1 {
-                job.mem.retire(Some(&self.tables));
+                job.mem.retire(Some(&self.tables), self.long_pins_live());
             }
             st.flushed += 1;
             let r = job.log_number;

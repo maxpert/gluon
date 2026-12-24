@@ -55,7 +55,11 @@
 //   (`Memtable::retire`), and is charged as reader-held (`ReaderCharge`)
 //   until its last holder drops it. So writers never wait on a memtable
 //   that a reader holds. These bytes are also counted apart
-//   (`Ledger::reader_memtables`);
+//   (`Ledger::reader_memtables`). The cache evicts for them only while a
+//   long-lived pin (a `DbIter`) lives. Else only calls in progress hold the
+//   memtable: its bytes count as pending (freed when the last call lets go),
+//   because the tables evicted for them would be loaded again at once, by the
+//   very reads that run meanwhile;
 // - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
 //   buffers, a `MetaCharge` updated when their capacity changes.
 //
@@ -930,6 +934,21 @@ impl ReaderCharge {
             ledger: Arc::clone(ledger),
             bytes: 0,
         }
+    }
+
+    /// Charges `bytes`, once, for a memtable that only calls in progress
+    /// hold: live until the drop, but counted as pending, so no table is
+    /// evicted for them ([`TableCache::make_room`]). Live first, then pending:
+    /// a growth that sees the pending bytes and not the live ones fails its
+    /// compare-and-swap on the live count (`Ledger::add_within`).
+    pub(crate) fn set_passing(&mut self, bytes: u64) {
+        debug_assert_eq!(self.bytes, 0);
+        self.meta.set_raw(bytes);
+        self.meta.mark_pending();
+        self.ledger
+            .reader_memtables
+            .fetch_add(bytes, Ordering::AcqRel);
+        self.bytes = bytes;
     }
 
     /// Makes the charge `bytes`: the metadata share first when it grows,

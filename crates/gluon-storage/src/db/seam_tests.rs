@@ -6,7 +6,9 @@ use std::rc::Rc;
 
 use super::seam::{Point, at_seam};
 use super::*;
+use crate::budget::{Charge, Kind};
 use crate::fs::SimFs;
+use crate::table_cache::TableCacheStats;
 
 const K: &[u8] = b"key";
 const V1: &[u8] = b"v1";
@@ -123,6 +125,77 @@ fn a_snapshot_keeps_its_versions_from_a_flush_during_its_registration() {
     }
     assert_eq!(db.get_at(&snap, K).unwrap().as_deref(), Some(V1));
     assert_eq!(db.get(K).unwrap().as_deref(), Some(V2));
+}
+
+/// The metadata share has room for the tables and little more, and a flush
+/// retires a memtable larger than that room. What the flush did to the table
+/// cache while `hold` held the memtable, and what is live after.
+fn retire_past_the_share(
+    hold: impl FnOnce(&Arc<Db>, Box<dyn FnOnce()>),
+) -> (TableCacheStats, TableCacheStats) {
+    const ROOM: u64 = 256 << 10;
+    let opts = Options {
+        memtable_bytes: 4 << 20,
+        background: Background::Manual,
+        ..Options::legacy_runs()
+    };
+    let db = Arc::new(Db::open(Arc::new(SimFs::new()), Path::new("/db"), opts).unwrap());
+    // Another holder of the share, so that the tables are not pinned.
+    let limit = db.core.ledger.limits.metadata;
+    let live = db.core.ledger.live().2;
+    let other = Charge::new(&db.core.ledger, Kind::Metadata, limit - ROOM - live);
+    db.put(K, V1).unwrap();
+    db.compact_all().unwrap();
+    for i in 0..1_000u32 {
+        db.put(&i.to_be_bytes(), &[7; 1_000]).unwrap();
+    }
+    let mem = db.core.ledger.live().0;
+    assert!(mem > 2 * ROOM, "a memtable of {mem} B");
+    let before = db.table_cache_stats();
+    assert_eq!((before.full, before.pinned), (1, 0), "{before:?}");
+
+    let out = Rc::new(Cell::new(None));
+    let (d, set) = (Arc::clone(&db), Rc::clone(&out));
+    hold(
+        &db,
+        Box::new(move || {
+            d.flush().unwrap();
+            assert!(d.memory_usage().over, "the memtable is still held");
+            set.set(Some(d.table_cache_stats()));
+        }),
+    );
+    let during = out.take().expect("the flush ran");
+    let l = &db.core.ledger;
+    assert!(!db.memory_usage().over, "released: {:?}", l.live());
+    assert_eq!(l.reader_memtables(), 0);
+    drop(other);
+    (before, during)
+}
+
+/// A get in progress lets go of the memtable at once. Evicting for it would
+/// make the reads that run meanwhile load every table again.
+#[test]
+fn a_flush_under_a_get_evicts_no_table() {
+    let (before, during) = retire_past_the_share(|db, flush| {
+        let (got, ()) = with_step(Point::PinLoads, flush, || db.get(K).unwrap());
+        assert_eq!(got.as_deref(), Some(V1));
+    });
+    assert_eq!(
+        (during.demotions, during.evicted),
+        (before.demotions, before.evicted),
+        "{during:?}"
+    );
+}
+
+/// An iterator may hold it for long: the tables make room.
+#[test]
+fn a_flush_under_an_iterator_makes_room() {
+    let (before, during) = retire_past_the_share(|db, flush| {
+        let it = db.iter(IterOptions::default()).unwrap();
+        flush();
+        drop(it);
+    });
+    assert!(during.demotions > before.demotions, "{during:?}");
 }
 
 /// A key, the answer a read at the batch's last seq must give, and the seq

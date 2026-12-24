@@ -402,13 +402,15 @@ impl Memtable {
 
     /// The flush that wrote this memtable has installed the version that drops
     /// it, and still holds it. Moves its charge from the memtables share to
-    /// the reader-held charge (the metadata share, making room in the table
-    /// cache `room`), then wakes writers waiting for memtable room: a writer
-    /// never waits on a memtable that only readers hold. The drop releases the
+    /// the reader-held charge (the metadata share), then wakes writers waiting
+    /// for memtable room: a writer never waits on a memtable that only readers
+    /// hold. If a long-lived reader may hold it (`long_lived`), the table cache
+    /// `room` makes room for the charge; if only calls in progress can, it
+    /// evicts nothing ([`ReaderCharge::set_passing`]). The drop releases the
     /// reader-held charge instead. Once; later calls, and a memtable charged
     /// to no ledger, do nothing. The memtable takes no inserts after its seal,
     /// so its charge no longer changes.
-    pub(crate) fn retire(&self, room: Option<&Arc<TableCache>>) {
+    pub(crate) fn retire(&self, room: Option<&Arc<TableCache>>, long_lived: bool) {
         let Some(l) = &self.ledger else {
             return;
         };
@@ -417,7 +419,11 @@ impl Memtable {
         }
         let bytes = self.approximate_bytes() as u64;
         let mut charge = ReaderCharge::new(l, room);
-        charge.set(bytes);
+        if long_lived {
+            charge.set(bytes);
+        } else {
+            charge.set_passing(bytes);
+        }
         let keep = planted(Canary::RetireKeepsMemtableCharge);
         let retired = Retired {
             _charge: charge,
