@@ -308,11 +308,18 @@ fn store_of_parts(n: u64) -> (Arc<Db>, Snapshot) {
     };
     let db = Arc::new(Db::open(Arc::new(SimFs::new()), Path::new("/db"), opts).unwrap());
     let snap = db.snapshot();
+    // In batches of 4 memtables. L0's tables merge only all together, and
+    // the deletes of 9 of these memtables are more than one compaction
+    // holds: were the compaction worker that far behind, `compact` would
+    // return `OverBudget`.
     for i in 0..n {
         delete_long(&db, i);
+        if i % 200 == 199 {
+            db.flush().unwrap();
+            db.compact().unwrap();
+        }
     }
-    db.flush().unwrap();
-    db.compact().unwrap();
+    assert_eq!(n % 200, 0, "a last batch is not compacted");
     delete_long(&db, 0);
     db.flush().unwrap();
     (db, snap)
