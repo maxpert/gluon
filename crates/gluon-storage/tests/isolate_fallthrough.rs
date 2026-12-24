@@ -82,8 +82,11 @@ fn bad_l1_table_leaves_its_level_compacting() {
         t.meta.smallest.as_slice() <= k.as_slice() && k.as_slice() <= t.meta.largest.as_slice()
     };
 
-    // L1's target below its data: L1 → L2 is due.
-    let db = open_with(&fs, opts(256 << 10)).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
+    // L1's target below its data: L1 → L2 is due. Another table size, so that
+    // the tables are rewritten, and so read, not moved.
+    let mut o = opts(256 << 10);
+    o.table_bytes = 120 << 10;
+    let db = open_with(&fs, o).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
     let l1_before = db.shape().tables.get(1).copied().unwrap_or(0);
     for call in 0..4 {
         db.compact()

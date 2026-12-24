@@ -691,7 +691,7 @@ fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
     // page.
     for (store, what, page, at, v, flags) in [
         ("default", "footer version", 'f', 0x08, 4, false),
-        ("default", "footer flags", 'f', 0x0C, 4, true),
+        ("default", "footer flags", 'f', 0x0C, 16, true),
         ("default", "footer codec_mask", 'f', 0xF1, 4, true),
         ("default", "footer codec", 'f', 0xFF5, 2, false),
         ("runs", "index page layout", 'i', 0x00, 3, false),

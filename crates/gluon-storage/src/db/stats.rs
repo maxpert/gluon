@@ -147,6 +147,10 @@ pub struct BackgroundStats {
     /// Compactions by output level (index = level, so index 0 stays all
     /// zeros), up to the deepest level one wrote to.
     pub compactions: Vec<WorkStats>,
+    /// Tables that compactions moved one level down without rewriting them,
+    /// because a rewrite would have changed nothing. Each such compaction is
+    /// also counted in `compactions`, with no bytes read or written.
+    pub tables_moved: u64,
     /// Bytes of the records written to the log, their headers included.
     pub log_bytes: u64,
     /// Tables that a compaction found written by a newer version of Gluon.
@@ -254,6 +258,7 @@ struct Rare {
     flushes: WorkStats,
     /// By output level.
     compactions: [WorkStats; MAX_LEVELS],
+    tables_moved: u64,
     newer_tables: u64,
 }
 
@@ -328,6 +333,12 @@ impl Counters {
         }
     }
 
+    /// A compaction that began at `started` moved `tables` into `level`.
+    pub(super) fn moved(&self, level: usize, tables: u64, started: u64) {
+        self.compacted(level, 0, 0, started);
+        lock(&self.rare).tables_moved += tables;
+    }
+
     /// A compaction found one more table that a newer build wrote.
     pub(super) fn found_newer(&self) {
         lock(&self.rare).newer_tables += 1;
@@ -369,6 +380,7 @@ impl Counters {
             BackgroundStats {
                 flushes: r.flushes,
                 compactions: r.compactions[..deepest.map_or(0, |d| d + 1)].to_vec(),
+                tables_moved: r.tables_moved,
                 log_bytes: self.log_bytes.load(Ordering::Relaxed),
                 newer_tables: r.newer_tables,
             },

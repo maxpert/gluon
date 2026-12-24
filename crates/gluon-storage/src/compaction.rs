@@ -31,6 +31,12 @@
 //! refused ([`pick_triggered`] passes over it to the next candidate; the
 //! engine refuses the others).
 //!
+//! # Moving
+//!
+//! A pick that overlaps nothing in the output level, and that a rewrite would
+//! not change, is not merged: the engine moves its tables one level down with
+//! a manifest edit ([`moves`]).
+//!
 //! # Dropping
 //!
 //! The merge sees each user key's versions newest first. With `oldest` the
@@ -101,13 +107,16 @@ pub(crate) use pack::{Encode, TargetSize};
 
 use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};
+use crate::coding;
 use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::{Error, Result};
 use crate::fs::Fs;
 use crate::iter::{Fault, MergingIter, ReadSet, Val};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
-use crate::page::{BuildError, Canary, LargeSource, PAYLOAD_END, planted};
+use crate::page::{
+    BuildError, BuilderConfig, Canary, LargeSource, PAYLOAD_END, ValueLayout, planted,
+};
 use crate::range_del::{self, FragError, FragList};
 use crate::table::table_path;
 use crate::table_cache::TableCache;
@@ -150,6 +159,108 @@ impl Pick {
     pub(crate) fn in_place(&self) -> bool {
         self.upper.is_empty()
     }
+}
+
+/// The hash of everything but the entries that shapes the bytes of an output
+/// ([`FooterForm::id`](crate::table2::FooterForm)): two outputs of equal ids
+/// and entries are cut and written alike. Never 0. A new writer option, or a
+/// writer that packs better, must change it.
+pub(crate) fn form_id(
+    opts: &Table2Options,
+    lean: bool,
+    table_bytes: u64,
+    encode: Option<&Encode>,
+) -> u64 {
+    // Every field is named, so that a new one does not compile until it is
+    // decided here.
+    let Table2Options {
+        groups,
+        filter_millibits_per_key,
+    } = *opts;
+    let BuilderConfig {
+        inline_max,
+        old_inline_max,
+        tie_min_fill,
+        small_value_max,
+        run_cap_pages,
+        lean_pages,
+        value_layout,
+    } = groups;
+    let max_back = match value_layout {
+        ValueLayout::Runs => 0,
+        ValueLayout::Interleaved { max_back } => u64::from(max_back),
+    };
+    // The encode workers change no byte.
+    let (dictionaries, min_value_bytes, target) = match encode {
+        None => (0, 0, 0),
+        Some(Encode {
+            dictionaries,
+            min_value_bytes,
+            target: TargetSize::Raw(t) | TargetSize::Stored(t),
+            pool: _,
+        }) => (1 + u64::from(*dictionaries), *min_value_bytes as u64, *t),
+    };
+    let fields = [
+        FORM_VERSION,
+        inline_max as u64,
+        old_inline_max as u64,
+        u64::from(tie_min_fill),
+        small_value_max as u64,
+        run_cap_pages as u64,
+        u64::from(lean_pages),
+        max_back,
+        u64::from(filter_millibits_per_key),
+        u64::from(lean),
+        table_bytes,
+        dictionaries,
+        min_value_bytes,
+        target,
+    ];
+    let mut b = Vec::with_capacity(fields.len() * 8);
+    for f in fields {
+        b.extend_from_slice(&f.to_le_bytes());
+    }
+    coding::xxh3(&b, coding::SEED_FILE).max(1)
+}
+
+/// The writer's own version in [`form_id`]: raised when the same options and
+/// entries give other bytes.
+const FORM_VERSION: u64 = 1;
+
+/// Whether the upper inputs of `pick` go to the output level as they are, with
+/// a manifest edit and no rewrite. All of this holds, else the job merges:
+///
+/// - They come from L1 or deeper, so none overlaps another. (L0's tables
+///   overlap in general, and are pinned in memory while their handle lives.)
+/// - There is no lower input: they overlap nothing in the output level.
+///   `Db::compact_all` picks every table of that level, so it moves only into
+///   an empty one.
+/// - A rewrite would write the same entries in the same form. None has a range
+///   tombstone, and each was written by a compaction with this job's options
+///   ([`Job::form_id`]). With nothing below the output, each is settled
+///   ([`FooterForm::settled`](crate::table2::FooterForm)): one version per
+///   key, no tombstone, seq 0 where the option asks for it. Else it holds one
+///   version per key, which [`DropRule`] keeps whatever the snapshots.
+///
+/// It reads each footer, so it may load a table. A table that does not load is
+/// left to the merge, which reports it.
+pub(crate) fn moves(job: &Job<'_>, pick: &Pick) -> bool {
+    if pick.level == 0 || pick.in_place() || !pick.lower.is_empty() || !pick.cuts.is_empty() {
+        return false;
+    }
+    let id = job.form_id();
+    pick.upper.iter().all(|t| {
+        t.meta.rd.is_none()
+            && t.table().is_ok_and(|t| {
+                let f = t.table().footer();
+                f.form.id == id
+                    && if job.bottom {
+                        f.form.settled
+                    } else {
+                        f.distinct_keys == f.entries
+                    }
+            })
+    })
 }
 
 /// Bytes level `level` (≥ 1) may hold before it is compacted:
@@ -763,6 +874,18 @@ pub(crate) struct Job<'a> {
     pub encode: Option<Encode>,
 }
 
+impl Job<'_> {
+    /// [`form_id`] of this job's outputs.
+    fn form_id(&self) -> u64 {
+        form_id(
+            &self.table_opts,
+            self.lean,
+            self.table_bytes,
+            self.encode.as_ref(),
+        )
+    }
+}
+
 /// What one [`run`]'s GC dropped, for the store's counters (`RangeDelStats`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GcDropped {
@@ -1244,7 +1367,7 @@ impl Writer<'_, '_> {
 
     fn create(&mut self) -> Result<Output> {
         let n = alloc_shared(self.next_file)?;
-        let out = Output::create_build(
+        let mut out = Output::create_build(
             self.job.fs,
             self.job.dir,
             n,
@@ -1254,6 +1377,8 @@ impl Writer<'_, '_> {
             self.job.encode.as_ref(),
         )?;
         self.created.push(n);
+        let bottom = self.job.bottom.then_some(self.job.oldest);
+        out.builder.set_form(self.job.form_id(), bottom);
         Ok(out)
     }
 

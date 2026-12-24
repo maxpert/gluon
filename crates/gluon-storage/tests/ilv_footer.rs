@@ -13,7 +13,7 @@
 //!   whose tiling counts both sections; `group_pages` = 65 × `key_pages`;
 //!   `run_value_bytes` filling every value page.
 //! - **P1:** bits 2, 3 and 31, on an ILV and on a runs footer; the error text
-//!   says "above bit 1".
+//!   says "above bit 3".
 //! - **P2:** the bit with `ilv_map_pages` 0 (tiled either way); the bit
 //!   with `key_pages + 1`; the field without the bit (tiled either way); an
 //!   entry-free footer with the bit, the field, or both.
@@ -212,10 +212,10 @@ fn p4_bounds_at_their_limits_parse_on_an_ilv_footer() {
 
 // ───────────────────────────── P1 ─────────────────────────────
 
-/// A flag above bit 1 is a newer build's.
+/// A flag above bit 3 is a newer build's.
 #[test]
-fn p1_no_flag_bit_above_bit_1() {
-    for bit in [2u32, 3, 8, 31] {
+fn p1_no_flag_bit_above_bit_3() {
+    for bit in [4u32, 5, 8, 31] {
         for runs in [false, true] {
             let mut f = F::golden();
             if runs {

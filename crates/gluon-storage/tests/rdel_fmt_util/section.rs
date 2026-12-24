@@ -302,6 +302,7 @@ pub fn rd_table_raw(
             rd,
             ilv_map_pages: 0,
             codec: Default::default(),
+            form: Default::default(),
         };
         let mut pages = section_pages(stream, 0, &id);
         let fp = pages.len() as u32;

@@ -895,7 +895,7 @@ struct Replay {
     /// Set by the snapshot record's `Identity`.
     identity: Option<Identity>,
     /// Every table a replayed `RemoveTable` named, with the level and metadata
-    /// it had.
+    /// it had, unless a later `AddTable` put it back.
     removed: BTreeMap<u64, (u8, TableMeta)>,
 }
 
@@ -915,6 +915,9 @@ impl Replay {
                 Tag::NextFile(v) => self.next_file = v,
                 Tag::LastSeq(v) => self.last_seq = v,
                 Tag::AddTable(level, m) => {
+                    // An edit that moves a table removes it and adds it: its
+                    // file is live.
+                    self.removed.remove(&m.number);
                     self.tables.insert(m.number, (level, m));
                 }
                 Tag::RemoveTable(_, n) => {

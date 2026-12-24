@@ -322,7 +322,7 @@ The last page, type 6. Read it first, with the identity and page count from the 
 |---|---|---|---|
 | 0x00 | 8 | magic | `GLUONTB2` |
 | 0x08 | 4 | version | 3 |
-| 0x0C | 4 | flags | Bit 0 `HAS_RANGE_DELS`, bit 1 `ILV_TABLE` (interleaved). Others 0 |
+| 0x0C | 4 | flags | Bit 0 `HAS_RANGE_DELS`, bit 1 `ILV_TABLE` (interleaved), bit 2 `FORM`, bit 3 `SETTLED`. Others 0 |
 | 0x10 | 8 | `object_id` | These four equal the manifest's |
 | 0x18 | 8 | `nonce` | |
 | 0x20 | 16 | `store_uuid` | |
@@ -374,8 +374,12 @@ The last page, type 6. Read it first, with the identity and page count from the 
 | 0x100 | 1,024 | smallest | The first entry's key, then zeros |
 | 0x500 | 1,024 | largest | The last entry's key, then zeros. Not below smallest |
 | 0x900 | 16 × `dict_count` | dictionary directory | [5.11](#511-dictionaries) |
+| 0x980 | 8 | `form` | Not 0 exactly when `FORM` is set |
 | … | to 0xFE8 | reserved | 0 |
 
+- `FORM`: a compaction wrote the table, and `form` is a hash of the options that shaped its bytes. A reader compares it only with a hash of its own; any other value, like no `FORM`, means that it does not know how the table was written. It decides whether a compaction may move the table to the next level instead of rewriting it, and nothing a read returns.
+- `SETTLED`: the table was written with no table below it, and with no reader at a sequence number below its newest. Only with `FORM`, `distinct_keys` equal to `entries`, `tombstones` 0 and no `HAS_RANGE_DELS`.
+- With `entries` 0, neither is set.
 - `run_value_bytes + large_value_bytes ≤ raw_value_bytes`.
 - If `codec_mask` is 0, `dict_first`, `dict_pages`, `dict_count` and `packed_raw_bytes` are 0.
 
@@ -793,6 +797,7 @@ For example, suppose release 1.5 keeps key statistics in a file of its own, unde
 | Range tombstones | Footer flag bit 0 and 0xC4 to 0xE8 |
 | `vend` column or not | Key page flag bit 8 |
 | How far back a value starts | Each interleaved key page's `base` |
+| The options a compaction wrote it with, as a hash | Footer flag bits 2 and 3 and 0x980 |
 | Identity | Footer 0x10 to 0x34, and the manifest |
 
 **Only the writer decides.** They change which valid bytes are written. A reader must not assume them.

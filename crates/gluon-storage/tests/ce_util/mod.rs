@@ -285,11 +285,24 @@ pub fn candidate_bytes(pairs: &[(Vec<u8>, Vec<u8>)], min: usize) -> u64 {
 }
 
 /// XXH3-64 of every table file of the store, by name.
+///
+/// Without [`without_form`]'s fields, which name the codec's options.
 pub fn digests(fs: &SimFs) -> BTreeMap<String, u64> {
     tables(fs)
         .iter()
-        .map(|t| (t.name.clone(), xxhash_rust::xxh3::xxh3_64(&t.bytes)))
+        .map(|t| (t.name.clone(), xxhash_rust::xxh3::xxh3_64(&without_form(t))))
         .collect()
+}
+
+/// The table's bytes as a writer that does not say how it wrote them gives
+/// them: footer flag bits 2 (`FORM`) and 3 (`SETTLED`) and `form` cleared.
+pub fn without_form(t: &TableInfo) -> Vec<u8> {
+    let mut b = t.bytes.clone();
+    let f = b.len() - PAGE_SIZE;
+    b[f + 0x0C] &= !12;
+    b[f + 0x980..f + 0x988].fill(0);
+    verify_util::reseal(&mut b[f..], t.identity().seed());
+    b
 }
 
 /// `codec_mask` bit 4 alone: some key page holds a packed value.

@@ -210,6 +210,8 @@ mod checkpoint;
 mod db_iter;
 #[path = "db/stats.rs"]
 mod db_stats;
+#[cfg(test)]
+mod move_tests;
 mod open_fs;
 mod seam;
 #[cfg(test)]
@@ -1471,6 +1473,14 @@ impl BgState {
     /// [`Writer::wal`]).
     fn manifest_mut(&mut self) -> Result<&mut ManifestWriter> {
         self.manifest.as_mut().ok_or(Error::ReadOnly)
+    }
+
+    /// The last table compacted out of `level` had the bounds `last`.
+    fn set_compact_pointer(&mut self, level: usize, last: Bounds) {
+        if self.compact_pointers.len() <= level {
+            self.compact_pointers.resize(level + 1, None);
+        }
+        self.compact_pointers[level] = Some(last);
     }
 
     /// The first input of `pick` no compaction may read: one isolated as
@@ -4833,7 +4843,9 @@ impl Db {
     ///
     /// For each level L from 0 to D − 1 it runs one ordinary compaction of
     /// every table of L and every table of L+1 into L+1, skipping an empty
-    /// L (so data may pass through levels: L0 into L1, then L1 into L2).
+    /// L (so data may pass through levels: L0 into L1, then L1 into L2). A
+    /// step into an empty level that would write its tables again as they are
+    /// moves them there instead: nothing but the manifest is written.
     /// Tombstones are dropped only by the last step that has nothing
     /// below its output, and versions a live snapshot can read are kept.
     /// On a store already in one level that is within its target, with an
@@ -4844,9 +4856,10 @@ impl Db {
     /// `codec`): if a table of the one level has another layout, or packed
     /// values with the codec off, or none with it on, the whole level is
     /// moved one level down, which rewrites it. A table whose values
-    /// compression does not help stays raw and looks like one written with
-    /// the codec off. So with the codec on, the first call after an open
-    /// rewrites a store that holds such a table, but only while its level is
+    /// compression does not help stays raw. A compaction records the options
+    /// it wrote a table with, so the call leaves such a table alone, unless
+    /// other options wrote it. Then the first call after an open rewrites the
+    /// store that holds it with the codec on, but only while its level is
     /// no deeper than its size needs (the target of the level above does not
     /// hold it): one level down, where later calls and opens leave it. A
     /// store already deeper than its size needs is therefore not compressed
@@ -5864,6 +5877,29 @@ impl Core {
             return t;
         }
         self.table_opts
+    }
+
+    /// How the store's compactions encode their outputs now; `bottom`: with
+    /// nothing below the output (`bottommost_codec`), else `codec`.
+    fn encode(&self, bottom: bool) -> Option<compaction::Encode> {
+        job_encode(
+            &self.opts,
+            self.write_mode,
+            self.encode_pool.as_ref(),
+            self.opts.compression.codec_for(bottom),
+            // A compaction cuts on stored bytes.
+            compaction::TargetSize::Stored(self.opts.table_bytes),
+        )
+    }
+
+    /// The form id of what a compaction writes now ([`compaction::form_id`]).
+    fn form_id(&self, bottom: bool) -> u64 {
+        compaction::form_id(
+            &self.table_opts(),
+            self.opts.lean_pages,
+            self.opts.table_bytes,
+            self.encode(bottom).as_ref(),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -7214,17 +7250,20 @@ impl Core {
     /// with it on, each loaded if it is not. A table that fails to load
     /// returns its error: it is not skipped.
     ///
-    /// A table with no packed value while the codec is on may be one that
+    /// A table whose footer says that these options wrote it does not differ.
+    /// Another one with no packed value while the codec is on may be one that
     /// compression did not help. It counts only if the level is not `deeper`
     /// than its size needs ([`Core::fits_above`]): else a store that holds
     /// such tables would go one level down in every open.
     fn layout_differs(&self, tables: &[Arc<TableHandle>], deeper: bool) -> Result<bool> {
         let ilv = self.opts.value_layout != crate::page::ValueLayout::Runs;
         let packed = self.opts.compression.codec_for(true) != crate::compress::Codec::None;
+        let form = self.form_id(true);
         for h in tables {
             let t = h.table()?;
             let f = t.table().footer();
-            if f.entries == 0 {
+            // Written with these options: a rewrite would give it again.
+            if f.entries == 0 || f.form.id == form {
                 continue;
             }
             let codec = match (f.codec.codec_mask != 0, packed) {
@@ -7798,7 +7837,8 @@ impl Core {
         live.keys().next().map_or(visible, |&s| s.min(visible))
     }
 
-    /// One compaction.
+    /// One compaction. One that would write its upper inputs again as they are
+    /// moves them instead ([`compaction::moves`], [`Core::move_tables`]). Else:
     ///
     /// 1. Merge and write the outputs under their `build-` names, each
     ///    synced, then rename them all, sync the directory and open them. No
@@ -7859,17 +7899,12 @@ impl Core {
                 DERIVED_RANGE_DEL_MAX,
             ),
             deeper: &deeper,
-            // `bottommost_codec` for a compaction with nothing below its
-            // output, else `codec`.
-            encode: job_encode(
-                &self.opts,
-                self.write_mode,
-                self.encode_pool.as_ref(),
-                self.opts.compression.codec_for(bottom),
-                // A compaction cuts on stored bytes.
-                compaction::TargetSize::Stored(self.opts.table_bytes),
-            ),
+            encode: self.encode(bottom),
         };
+
+        if compaction::moves(&cjob, &pick) {
+            return self.move_tables(&pick, (level_u8, out_level_u8), started);
+        }
 
         // Outputs synced, then named, then their directory entries.
         let (outputs, gc) = match compaction::run(&cjob, &pick, &self.next_file)? {
@@ -7999,10 +8034,7 @@ impl Core {
                 started,
             );
             if let Some(last) = pointer {
-                if st.compact_pointers.len() <= pick_level {
-                    st.compact_pointers.resize(pick_level + 1, None);
-                }
-                st.compact_pointers[pick_level] = Some(last);
+                st.set_compact_pointer(pick_level, last);
             }
             self.caused(self.roll_manifest_if_due(&mut st))?;
         }
@@ -8055,6 +8087,61 @@ impl Core {
         // displaced them, and at a share of 100 they can fill the cache, so
         // that every run page is bypassed.
         self.delete_tables(&groups)?;
+        // Deletions deferred by long-lived pins now gone.
+        self.purge(false).map(|()| None)
+    }
+
+    /// Moves the upper inputs of `pick` from the first of `levels` to the
+    /// second: one manifest edit, synced, that removes and adds each table,
+    /// then the install. A crash leaves them all in one level or all in the
+    /// other. No file is written, renamed or deleted.
+    ///
+    /// The new version holds the same handles, so the open files, the loaded
+    /// metadata, the cached pages and their charges stay as they are, and a
+    /// later compaction that deletes a table waits for the readers of every
+    /// version that holds it.
+    fn move_tables(
+        &self,
+        pick: &compaction::Pick,
+        levels: (u8, u8),
+        started: u64,
+    ) -> Result<Option<Stopped>> {
+        let (from, to) = (usize::from(levels.0), usize::from(levels.1));
+        let mut edit = VersionEdit::new();
+        for t in &pick.upper {
+            edit.remove_table(levels.0, t.meta.number);
+            edit.add_table(levels.1, t.meta.clone());
+        }
+        let moving: BTreeSet<u64> = pick.upper.iter().map(|t| t.meta.number).collect();
+        let moved = |cur: &SuperVersion| {
+            let mut version = (*cur.version).clone();
+            while version.levels.len() <= to {
+                version.levels.push(Vec::new());
+            }
+            version.levels[from].retain(|t| !moving.contains(&t.meta.number));
+            let lower = &mut version.levels[to];
+            lower.extend(pick.upper.iter().cloned());
+            lower.sort_by(|a, b| a.meta.smallest.cmp(&b.meta.smallest));
+            SuperVersion::new(
+                Arc::clone(&cur.mem),
+                cur.imms.clone(),
+                Arc::new(version.indexed()),
+            )
+        };
+        {
+            let mut st = self.state();
+            edit.next_file(self.next_file.load(Ordering::Relaxed));
+            let manifest = st.manifest_mut()?;
+            self.caused(manifest.append(&edit))?;
+            self.install(&mut st, moved);
+            self.counters.moved(to, moving.len() as u64, started);
+            if let Some(last) = pick.upper.last() {
+                let last = TableBounds::of(&last.meta).to_bounds();
+                st.set_compact_pointer(from, last);
+            }
+            self.caused(self.roll_manifest_if_due(&mut st))?;
+        }
+        self.progress.notify_all();
         // Deletions deferred by long-lived pins now gone.
         self.purge(false).map(|()| None)
     }

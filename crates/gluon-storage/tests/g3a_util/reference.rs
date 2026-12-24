@@ -392,6 +392,7 @@ pub fn ref_table(model: &Model, o: &Table2Options, id: ObjectIdentity, planes: u
         rd: None,
         ilv_map_pages: 0,
         codec: Default::default(),
+        form: Default::default(),
     };
     let fp = pages.len() as u32;
     pages.push(encode_footer(&footer, fp, &id));

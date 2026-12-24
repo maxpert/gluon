@@ -399,10 +399,10 @@ fn cases(fs: &SimFs) -> Vec<Case> {
         ("version 2", 0x08, 2, Found::Version(2, 3)),
         ("version 4", 0x08, 4, Found::Version(4, 3)),
         (
-            "flag bit 2",
+            "flag bit 4",
             0x0C,
-            t.page(t.footer_page())[0x0C] | 4,
-            Found::Bit(4),
+            t.page(t.footer_page())[0x0C] | 16,
+            Found::Bit(16),
         ),
         ("codec 2", 0xFF5, 2, Found::Is(2)),
         ("codec_mask bit 1", 0xF1, 2, Found::Bit(2)),

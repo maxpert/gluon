@@ -791,6 +791,8 @@ pub fn recompaction_keeps_the_zero_bound() {
     // Again, with no newer write: L1 is moved below.
     s.close();
     s.opts.level_base_bytes = 16 << 10;
+    // Another table size: the tables are rewritten, not moved.
+    s.opts.table_bytes = 12 << 10;
     s.open_again();
     s.compact_all();
     let ts = s.bottom();

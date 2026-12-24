@@ -386,6 +386,22 @@ pub struct Footer {
     /// (`FooterCodec::default()`) on a table written with codec 0 everywhere,
     /// whose footer is then byte-identical to one written with no codec (F10).
     pub codec: FooterCodec,
+    /// How the table was written; all zero when the writer did not say.
+    pub form: FooterForm,
+}
+
+/// How a compaction wrote its output, so that a later one knows whether a
+/// rewrite would change anything (`compaction::moves`). Flag bit 2 `FORM` with
+/// the `u64` at `0x980`, and flag bit 3 `SETTLED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FooterForm {
+    /// The hash of the options that shape a table's bytes
+    /// (`compaction::form_id`). Non-zero exactly when `FORM` is set.
+    pub id: u64,
+    /// Written with nothing below it, when no reader could read at a sequence
+    /// below its newest: one version per key, no tombstone of either kind,
+    /// and seq 0 everywhere with `lean_pages`. Only with `id`.
+    pub settled: bool,
 }
 
 /// The footer's codec fields. `0xE8` `dict_first`, `0xEC` `dict_pages`, `0xF0`
@@ -1338,12 +1354,20 @@ const F_PACKED_RAW: usize = 0xF8;
 const F_DICT_DIR: usize = 0x900;
 /// Bytes of one directory entry: `u64 dict_id`, `u32 first`, `u32 len`.
 const DICT_ENTRY_LEN: usize = 16;
+/// `FooterForm::id`, right after the directory's 8 places.
+const F_FORM: usize = F_DICT_DIR + DICT_ENTRY_LEN * MAX_DICTS;
 /// The most pages of the dictionary region (8 × 16).
 const MAX_DICT_PAGES: u32 = 128;
 /// Footer flag bit 0, `HAS_RANGE_DELS`.
 const FLAG_HAS_RANGE_DELS: u32 = 1;
 /// Footer flag bit 1, `ILV_TABLE`.
 const FLAG_ILV_TABLE: u32 = 2;
+/// Footer flag bit 2, `FORM`.
+const FLAG_FORM: u32 = 4;
+/// Footer flag bit 3, `SETTLED`.
+const FLAG_SETTLED: u32 = 8;
+/// Every footer flag this build knows.
+const FLAGS_KNOWN: u32 = FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE | FLAG_FORM | FLAG_SETTLED;
 /// Stream bytes per range-tombstone section page.
 const RD_USED_MAX: usize = PAYLOAD_END - RD_STREAM;
 /// A section page's `used`, its reserved word, its stream.
@@ -1368,8 +1392,11 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
         &mut b,
         F_FLAGS,
         (u32::from(f.rd.is_some()) * FLAG_HAS_RANGE_DELS)
-            | (u32::from(f.ilv_map_pages > 0) * FLAG_ILV_TABLE),
+            | (u32::from(f.ilv_map_pages > 0) * FLAG_ILV_TABLE)
+            | (u32::from(f.form.id != 0) * FLAG_FORM)
+            | (u32::from(f.form.settled) * FLAG_SETTLED),
     );
+    put64(&mut b, F_FORM, f.form.id);
     put64(&mut b, F_OBJECT_ID, f.object_id);
     put64(&mut b, F_NONCE, f.nonce);
     b[F_UUID..F_UUID + 16].copy_from_slice(&f.store_uuid);
@@ -1491,7 +1518,7 @@ fn unknown_footer(b: &PageBuf, pages: u32, id: &ObjectIdentity, k: &Kernels) -> 
         return None;
     }
     let flags = le32(b, F_FLAGS);
-    let known = FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE;
+    let known = FLAGS_KNOWN;
     let (what, found, supported) = if le32(b, F_VERSION) != TABLE_VERSION {
         ("table version", le32(b, F_VERSION), TABLE_VERSION)
     } else if flags & !known != 0 {
@@ -1581,10 +1608,19 @@ fn parse_footer_known(
     if le32(b, F_VERSION) != TABLE_VERSION {
         return bad(Rule::P4, "version is not 3");
     }
-    // Flag bit 0 (`HAS_RANGE_DELS`); bit 1 (`ILV_TABLE`).
     let flags = le32(b, F_FLAGS);
-    if flags & !(FLAG_HAS_RANGE_DELS | FLAG_ILV_TABLE) != 0 {
-        return bad(Rule::P1, "a flag bit above bit 1 is set");
+    if flags & !FLAGS_KNOWN != 0 {
+        return bad(Rule::P1, "a flag bit above bit 3 is set");
+    }
+    let form = FooterForm {
+        id: le64(b, F_FORM),
+        settled: flags & FLAG_SETTLED != 0,
+    };
+    if (flags & FLAG_FORM != 0) != (form.id != 0) || (form.settled && form.id == 0) {
+        return bad(
+            Rule::P2,
+            "FORM without its value, or the value or SETTLED without FORM",
+        );
     }
     let has_rd = flags & FLAG_HAS_RANGE_DELS != 0;
     // P2: `ilv_map_pages` is non-zero exactly with `ILV_TABLE`, so a parsed
@@ -1642,7 +1678,7 @@ fn parse_footer_known(
         return bad(Rule::P5, "a reserved byte is not 0");
     }
     // F13: the bytes after the directory's last entry are zero.
-    if !zero(k, &b[dir_end..PAYLOAD_END]) {
+    if !zero(k, &b[dir_end..F_FORM]) || !zero(k, &b[F_FORM + 8..PAYLOAD_END]) {
         return bad(
             Rule::F13,
             "a non-zero byte after the dictionary directory (F13)",
@@ -1695,8 +1731,15 @@ fn parse_footer_known(
         }),
         ilv_map_pages,
         codec,
+        form,
     };
     let u = u64::from;
+    if form.settled && (f.tombstones != 0 || f.distinct_keys != f.entries || has_rd) {
+        return bad(
+            Rule::P2,
+            "SETTLED with a tombstone or a second version of a key",
+        );
+    }
 
     // The section's fields (rules 1, 3 and 8's bounds), before anything is
     // sized by them.
@@ -1992,6 +2035,9 @@ fn check_entry_free(
     ];
     if codec.iter().any(|&v| v != 0) {
         return Err((Rule::F17, "entries is 0 with a non-zero codec field (F17)"));
+    }
+    if f.form != FooterForm::default() {
+        return Err((Rule::P2, "entries is 0 with FORM"));
     }
     if f.large_first != 0
         || f.filter_first != 0
@@ -2313,6 +2359,8 @@ pub struct Table2Builder<S: PageSink> {
     /// The sum of `raw_len` over the packed values added; non-zero exactly
     /// when one was (`raw_len ≥ 2`, F6).
     packed_raw_bytes: u64,
+    /// [`Table2Builder::set_form`].
+    form: (u64, Option<Seq>),
 }
 
 impl<S: PageSink> Table2Builder<S> {
@@ -2349,6 +2397,7 @@ impl<S: PageSink> Table2Builder<S> {
             range_dels: None,
             dict: None,
             packed_raw_bytes: 0,
+            form: (0, None),
         })
     }
 
@@ -2361,6 +2410,13 @@ impl<S: PageSink> Table2Builder<S> {
         self.keep_hashes = false;
         self.recharge();
         self
+    }
+
+    /// The table is written with the options `id` stands for
+    /// ([`FooterForm::id`]). `bottom`: with nothing below it, every version at
+    /// or below this sequence cleaned (`Job::bottom`, `Job::oldest`).
+    pub(crate) fn set_form(&mut self, id: u64, bottom: Option<Seq>) {
+        self.form = (id, bottom);
     }
 
     /// The table's range tombstones, before `finish`. The list must be
@@ -2869,6 +2925,15 @@ impl<S: PageSink> Table2Builder<S> {
         let pages = fits(index_end + 1)?;
 
         let st = &self.stats;
+        let (form_id, bottom) = self.form;
+        let form = FooterForm {
+            id: form_id,
+            settled: form_id != 0
+                && rd.is_none()
+                && st.tombstones == 0
+                && st.distinct_keys == st.entries
+                && bottom.is_some_and(|oldest| st.max_seq <= oldest),
+        };
         let footer = Footer {
             object_id: id.object_id,
             nonce: id.nonce,
@@ -2917,6 +2982,7 @@ impl<S: PageSink> Table2Builder<S> {
                 packed_raw_bytes: self.packed_raw_bytes,
                 dicts,
             },
+            form,
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;
@@ -3008,6 +3074,7 @@ impl<S: PageSink> Table2Builder<S> {
             ilv_map_pages: 0,
             // F17: an entry-free footer has every codec field 0.
             codec: FooterCodec::default(),
+            form: FooterForm::default(),
         };
         let page = encode_footer(&footer, pages - 1, seed, k);
         sink.append(&page)?;

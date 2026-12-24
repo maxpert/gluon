@@ -304,6 +304,8 @@ fn threads_a_writer_stalled_on_l0_does_not_deadlock_compact_all() {
         Db::open(Arc::clone(&fs), dir(), {
             let mut o = opts;
             o.level_base_bytes = 1;
+            // Another table size: L1 is rewritten, not moved.
+            o.table_bytes *= 2;
             o
         })
         .expect("reopen"),

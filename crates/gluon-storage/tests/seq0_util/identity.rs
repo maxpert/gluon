@@ -73,8 +73,8 @@ pub fn run_script(lean: bool) -> (Store, Vec<(u64, u64)>) {
 }
 
 /// `(number, XXH3-64 seed 0 of the file)` of every live table, by number, the
-/// footer's version put back to 2, which it was when [`MAIN_DIGESTS`] were
-/// recorded.
+/// footer's version put back to 2 and its `FORM` fields to 0, which they were
+/// when [`MAIN_DIGESTS`] were recorded.
 pub fn digests(s: &Store) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = s
         .tables()
@@ -83,6 +83,8 @@ pub fn digests(s: &Store) -> Vec<(u64, u64)> {
             let mut b = file_bytes(&s.fs, &table_path(t.meta.number));
             let f = b.len() - PAGE_SIZE;
             b[f + 0x08] = 2;
+            b[f + 0x0C] &= !12;
+            b[f + 0x980..f + 0x988].fill(0);
             let sum = xxhash_rust::xxh3::xxh3_64_with_seed(
                 &b[f..f + 0xFF8],
                 super::identity(&t.meta).seed(),

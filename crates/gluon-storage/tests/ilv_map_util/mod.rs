@@ -821,6 +821,7 @@ pub fn assemble(spec: &TableSpec) -> Built {
         rd,
         ilv_map_pages: map_pages,
         codec: Default::default(),
+        form: Default::default(),
     };
     let footer_raw = footer_payload(&footer);
     let fno = pages.len() as u32;
@@ -1160,7 +1161,8 @@ pub fn ilv_twin(runs: &[PageBuf], keys: &BTreeSet<Vec<u8>>) -> Vec<PageBuf> {
     let key_pages = le32(f, F_KEY_PAGES);
     let ppp = le32(f, F_FILTER_PPP);
     let filter_first = le32(f, F_FILTER_FIRST);
-    assert_eq!(le32(f, F_FLAGS), 0, "fixture: flags");
+    // Bits 2 and 3 say how a compaction wrote it: the twin does not.
+    assert_eq!(le32(f, F_FLAGS) & !12, 0, "fixture: flags");
     assert_eq!(le32(f, F_GROUP_PAGES), key_pages, "fixture: run pages");
     assert_eq!(le32(f, 0x40), 0, "fixture: large pages");
     assert_eq!(f[F_FILTER_PLANES], 1, "fixture: planes");
@@ -1186,6 +1188,7 @@ pub fn ilv_twin(runs: &[PageBuf], keys: &BTreeSet<Vec<u8>>) -> Vec<PageBuf> {
     put32(fb, F_FILTER_BLOCKS, nb);
     put32(fb, F_FLAGS, FLAG_ILV_TABLE);
     put32(fb, F_ILV_MAP_PAGES, 1);
+    fb[0x980..0x988].fill(0);
     reseal(fb, &id);
     out
 }

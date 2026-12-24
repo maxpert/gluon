@@ -210,12 +210,13 @@ fn the_reference_matches_the_engine_with_compression_off() {
         "fixture: every entry in the output"
     );
     let r = reference(&ents, t.identity(), None);
+    let bytes = without_form(&t);
     assert!(
-        r == t.bytes,
+        r == bytes,
         "the raw reference ({} B) differs from the engine's codec-0 compaction output ({} B): \
          the reference's builder settings are not the engine's",
         r.len(),
-        t.bytes.len()
+        bytes.len()
     );
 }
 
@@ -293,12 +294,13 @@ fn the_compaction_output_is_the_golden_reference() {
         "the output's dictionary is train(the prefix's candidates)"
     );
     let r = reference(&ents, t.identity(), Some(&dict));
-    let first_diff = r.iter().zip(&t.bytes).position(|(a, b)| a != b);
+    let bytes = without_form(&t);
+    let first_diff = r.iter().zip(&bytes).position(|(a, b)| a != b);
     assert!(
-        r == t.bytes,
+        r == bytes,
         "the compaction output ({} B) differs from the golden reference ({} B); first \
          difference at byte {first_diff:?} (page {:?})",
-        t.bytes.len(),
+        bytes.len(),
         r.len(),
         first_diff.map(|d| d / 4096)
     );

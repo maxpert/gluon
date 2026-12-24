@@ -225,6 +225,7 @@ fn assemble(key_pages: &[Vec<Row>], dict: Option<&[u8]>) -> Built {
         rd: None,
         ilv_map_pages: 0,
         codec: codec.clone(),
+        form: Default::default(),
     };
     let mut footer_raw = gref::encode_footer_raw(&footer);
     put_codec(&mut footer_raw, &codec);
