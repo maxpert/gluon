@@ -212,7 +212,7 @@ db.delete(b"some-unused-key")?;
 db.compact_all()?;
 ```
 
-The write matters because `compact_all` may otherwise leave a fully compacted store as it is. On its own it notices a changed layout (`Runs` or `Interleaved`) or codec, but not a change to a setting such as `inline_value_max`. Even for a layout or codec change, it can skip a store whose data already sits in a deeper level than its size needs. With a new write in the store, `compact_all` merges all levels into one, which rewrites every table.
+The write matters because `compact_all` may otherwise leave a fully compacted store as it is. On its own it notices a changed layout (`Runs` or `Interleaved`) or codec, but not a change to a setting such as `inline_value_max`. Even after compression was turned on, it can skip a store whose data already sits in a deeper level than its size needs. With a new write in the store, `compact_all` merges all levels into one, which rewrites every table.
 
 A full compaction takes time, and needs enough free disk space for the new tables beside the old ones.
 
