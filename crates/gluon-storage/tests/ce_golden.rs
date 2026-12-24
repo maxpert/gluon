@@ -49,7 +49,7 @@ use gluon_storage::table2::{MemSink, Table2Builder, Table2Options};
 use ce_util::*;
 
 /// simdlz's revision the digest was recorded at.
-const REVISION: &str = "5408990231e0814234fcf19f7989d15c294afbe6";
+const REVISION: &str = "ba360da857dc9ae1a03a6296a8e1c766369d01df";
 /// XXH3-64 of the reference table under [`FIXED`].
 const GOLDEN: u64 = 0xb3f5_3483_0b71_1059;
 /// The identity the golden digest is taken under.

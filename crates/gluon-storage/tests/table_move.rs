@@ -11,7 +11,7 @@
 //! - an input holds an old version, a point tombstone or a range tombstone that
 //!   no reader needs any more;
 //! - an input was written while a table lay below it, so not in the form of the
-//!   bottom level (sequence 0, the bottommost codec);
+//!   bottom level (the bottommost codec, and for `compact_all` sequence 0);
 //! - the store was opened again with another codec or value layout.
 //!
 //! The rest checks what a moved table may break: open readers, a power loss, a
@@ -432,7 +432,7 @@ fn layouts(db: &Db, fs: &Arc<dyn Fs>, level: usize, ctx: &str) -> BTreeMap<Strin
 
 /// L1's tables were written while L2 held one, so with their sequences and with
 /// `codec`. Their keys are not L2's, yet as part of the bottom level they need
-/// sequence 0 and `bottommost_codec`. Catches a move that checks overlap and
+/// `bottommost_codec`, and sequence 0 after `compact_all`. Catches a move that checks overlap and
 /// dirt only.
 #[test]
 fn tables_written_above_others_take_the_bottom_form() {
@@ -460,7 +460,9 @@ fn tables_written_above_others_take_the_bottom_form() {
             if lean {
                 let (l2, _) = level_entries(&fs, 2);
                 let kept = l2.iter().filter(|v| v.seq != 0).count();
-                assert_eq!(kept, 0, "{ctx}: L2's entries with a sequence");
+                // A triggered step moves them, with their sequences.
+                let moved = call == Call::Compact;
+                assert_eq!(kept > 0, moved, "{ctx}: L2's entries with a sequence");
             } else {
                 for (f, (packed, _)) in layouts(&db, &fs, 2, &ctx) {
                     assert!(packed, "{ctx}: {f} is in L2 without the bottommost codec");
@@ -717,6 +719,162 @@ fn a_crash_at_any_operation_of_a_move_loses_no_table() {
             }
         }
     }
+}
+
+// ───────────────────────────── several tables, one edit ─────────────────────────────
+
+/// One step takes every table that L1 holds over its target, in one edit: a
+/// power loss anywhere in it leaves them all in L1 or all in L2. Catches one
+/// edit per table, and a step that empties the level.
+#[test]
+fn a_step_moves_all_that_is_over_the_target_in_one_edit() {
+    let seeds = seeds("GLUON_TABLE_MOVE_SEEDS", "GLUON_TABLE_MOVE_SEED", 6);
+    let (raw, fs) = sim();
+    let (db, m, l1) = before_the_moves(&fs, dir());
+    let start = raw.mutating_ops();
+    assert!(db.run_background_once().expect("step"));
+    let ops = raw.mutating_ops() - start;
+    let after = check_tables(&fs, dir(), "one step");
+    let s = db.shape();
+    assert!(after[2].len() > 1, "one step moved {:?}", after[2]);
+    assert!(s.bytes[1] <= BASE, "L1 is still over its target: {s:?}");
+    assert!(!after[1].is_empty(), "the step emptied L1: {s:?}");
+    assert!(!db.run_background_once().expect("idle"), "a second step");
+    assert_db_eq(&db, &m, &[], "one step");
+    drop(db);
+
+    let (mut stayed, mut moved) = (0, 0);
+    for cut in 0..=ops {
+        let (raw, fs) = sim();
+        let (db, m, _) = before_the_moves(&fs, dir());
+        raw.cut_power_after(cut);
+        let _ = db.run_background_once();
+        drop(db);
+        for &seed in &seeds {
+            let ctx = format!("seed {seed}, power loss at operation {cut} of {ops}");
+            let img = raw.crash(CrashKind::PowerLoss, &mut SimRng::new(seed << 16 | cut));
+            let fs: Arc<dyn Fs> = Arc::new(img);
+            let levels = manifest(&fs, dir()).levels;
+            let numbers = |l: usize| -> Vec<u64> {
+                let l = levels.get(l).into_iter().flatten();
+                l.map(|t| t.number).collect()
+            };
+            if numbers(1) == l1 {
+                assert_eq!(numbers(2), Vec::<u64>::new(), "{ctx}");
+                stayed += 1;
+            } else {
+                assert_eq!(
+                    (numbers(1), numbers(2)),
+                    (after[1].clone(), after[2].clone()),
+                    "{ctx}"
+                );
+                moved += 1;
+            }
+            let db = open(fs.clone(), dir(), &stepping(), &ctx);
+            assert_db_eq(&db, &m, &[], &ctx);
+            drain(&db, 100, &ctx);
+            assert_eq!(check_tables(&fs, dir(), &ctx), after, "{ctx}: finished");
+            assert_db_eq(&db, &m, &[], &ctx);
+        }
+    }
+    assert!(stayed > 0 && moved > 0, "{stayed} stayed, {moved} moved");
+}
+
+// ───────────────────────────── moved into the bottom level ─────────────────────────────
+
+/// Tables that a compaction wrote into L1 while L2 held one, over none of its
+/// keys: a triggered step moves them into the bottom level as they are, with
+/// their sequences. `compact_all` then gives the level its own form, though no
+/// other level holds a table, and a second call writes nothing.
+#[test]
+fn a_triggered_move_into_the_bottom_is_settled_by_compact_all() {
+    for lean in [true, false] {
+        let ctx = format!("lean pages {lean}");
+        let mut o = plain(Background::Inline);
+        // L1 keeps nothing, L2 everything.
+        o.level_base_bytes = 2 << 10;
+        o.lean_pages = lean;
+        let (raw, fs) = sim();
+        let db = open(fs.clone(), dir(), &o, &ctx);
+        let mut h = History::default();
+        put(&db, &mut h, 'z', 0..100, 0);
+        db.compact_all().expect("compact_all");
+        assert_eq!(non_empty(&db.shape()), vec![2], "{ctx}: fixture");
+        let old = numbers_by_level(&fs)[2].clone();
+        put(&db, &mut h, 'a', 0..100, 0);
+        db.flush().expect("flush");
+        let before = db.stats().background;
+        db.compact().expect("compact");
+        let after = db.stats().background;
+        assert_eq!(non_empty(&db.shape()), vec![2], "{ctx}");
+        assert_eq!(
+            after.compactions[2].bytes_written, before.compactions[2].bytes_written,
+            "{ctx}: the step into L2 wrote tables"
+        );
+        let moved = numbers_by_level(&fs)[2].clone();
+        assert!(old.iter().all(|n| moved.contains(n)), "{ctx}: {moved:?}");
+        let kept = |fs: &Arc<dyn Fs>| {
+            level_entries(fs, 2)
+                .0
+                .iter()
+                .filter(|v| v.seq > 100)
+                .count()
+        };
+        assert_eq!(kept(&fs), 100, "{ctx}: entries with their sequence");
+        check_tables(&fs, dir(), &ctx);
+        check_reads(&db, &h, &ctx);
+
+        // A reopen still tells them apart.
+        db.close().expect("close");
+        let db = open(fs.clone(), dir(), &o, &ctx);
+        db.compact_all().expect("compact_all");
+        assert_eq!(non_empty(&db.shape()), vec![2], "{ctx}: settled");
+        let settled = numbers_by_level(&fs)[2].clone();
+        for n in moved {
+            assert_eq!(settled.contains(&n), old.contains(&n), "{ctx}: table {n}");
+        }
+        if lean {
+            assert_eq!(kept(&fs), 0, "{ctx}: entries with a sequence");
+        }
+        check_tables(&fs, dir(), &ctx);
+        check_reads(&db, &h, &ctx);
+
+        let ops = raw.mutating_ops();
+        db.compact_all().expect("second compact_all");
+        assert_eq!(raw.mutating_ops(), ops, "{ctx}: the second call wrote");
+        assert_eq!(numbers_by_level(&fs)[2], settled, "{ctx}: second call");
+    }
+}
+
+/// A snapshot older than what a move brought keeps the tables from the bottom
+/// form: `compact_all` leaves them alone, call after call, and settles them
+/// once the snapshot is gone. Catches a call that rewrites them every time.
+#[test]
+fn compact_all_leaves_what_a_snapshot_keeps_from_settling() {
+    let mut o = plain(Background::Inline);
+    o.level_base_bytes = 2 << 10;
+    o.lean_pages = true;
+    let (raw, fs) = sim();
+    let db = open(fs.clone(), dir(), &o, "snapshot");
+    let mut h = History::default();
+    put(&db, &mut h, 'z', 0..100, 0);
+    db.compact_all().expect("compact_all");
+    put(&db, &mut h, 'a', 0..50, 0);
+    let snap = db.snapshot();
+    put(&db, &mut h, 'a', 50..100, 0);
+    db.flush().expect("flush");
+    db.compact().expect("compact");
+    assert_eq!(non_empty(&db.shape()), vec![2], "fixture");
+    db.compact_all().expect("compact_all");
+    let ops = raw.mutating_ops();
+    db.compact_all().expect("compact_all");
+    assert_eq!(raw.mutating_ops(), ops, "a second call wrote");
+    let kept = |fs: &Arc<dyn Fs>| level_entries(fs, 2).0.iter().filter(|v| v.seq != 0).count();
+    assert!(kept(&fs) >= 50);
+    drop(snap);
+    db.compact_all().expect("compact_all");
+    assert_eq!(kept(&fs), 0, "settled");
+    check_reads(&db, &h, "snapshot gone");
 }
 
 // ───────────────────────────── checkpoint, verify, fsck ─────────────────────────────
