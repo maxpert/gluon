@@ -14,10 +14,11 @@ mod mem2_util;
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use bg_util::{Ev, HookFs, Pairs, assert_db_eq, is_table, seeds};
+use bg_util::{Ev, HookFs, Pairs, assert_db_eq, seeds};
 use gluon_storage::budget::reserve_terms;
 use gluon_storage::compress::CompressionOptions;
 use gluon_storage::db::Background;
@@ -200,9 +201,9 @@ fn an_error_in_one_part_ends_them_all() {
 }
 
 /// The default store at the smallest budget, on real files: a merge of L0 of
-/// over 100 MiB in tables of 32 MiB. The most the heap grows, less the
-/// metadata of the tables, is within the compaction's reserve and what the
-/// parts may borrow (half of the metadata share above 16 MiB).
+/// over 100 MiB in tables of 32 MiB. The most the heap grows is
+/// within the compaction's reserve and what the merge charged to the metadata
+/// share: its outputs, and what the parts borrowed.
 #[test]
 fn the_parts_fit_the_budget() {
     let _one = serial();
@@ -241,12 +242,26 @@ fn the_parts_fit_the_budget() {
                 db.put(k.as_bytes(), &v).unwrap();
             }
             db.flush().unwrap();
+            db.close().unwrap();
+            // Opened again: `base` must not count the load's last memtable,
+            // which the merge would free while it runs.
+            let db = Arc::new(Db::open(fs.clone(), &scratch.db(), o.clone()).unwrap());
             let names = Arc::new(Mutex::new(BTreeSet::new()));
             let seen = Arc::clone(&names);
+            // The most charged to the metadata share while the merge runs: the
+            // tables, and what the parts borrow.
+            let charged = Arc::new(AtomicU64::new(0));
+            let (store, most_charged) = (Arc::clone(&db), Arc::clone(&charged));
             fs.set_hook(move |ev| {
-                if matches!(ev, Ev::Create(p) if is_table(p)) {
+                if let Ev::Create(p) = ev
+                    && is_build(p)
+                {
                     let id = format!("{:?}", thread::current().id());
                     seen.lock().unwrap().insert(id);
+                }
+                if matches!(ev, Ev::Append { .. }) {
+                    let live = store.memory_usage().metadata.live;
+                    most_charged.fetch_max(live, Ordering::Relaxed);
                 }
                 Ok(())
             });
@@ -257,28 +272,27 @@ fn the_parts_fit_the_budget() {
             let peak = (heap::peak() - base) as u64;
             fs.clear_hook();
             let u = db.memory_usage();
-            // The inputs' metadata was there before; the outputs' stays.
-            let working = peak.saturating_sub(u.metadata.live.max(meta) - meta);
             let term = reserve_terms(&o).1;
-            let loan = u.metadata.limit.saturating_sub(16 * MIB) / 2;
+            let charged = charged.load(Ordering::Relaxed).saturating_sub(meta);
             let parts = names.lock().unwrap().len();
             println!(
                 "{name}, {threads} threads: {parts} parts, heap {:.1} MiB, reserve {:.1} MiB, \
-                 loan at most {:.1} MiB",
-                mib(working),
+                 metadata and loan {:.1} MiB",
+                mib(peak),
                 mib(term),
-                mib(loan)
+                mib(charged)
             );
             assert_eq!(u.background.live, 0);
             assert!(!u.over);
-            let room = term + if threads > 1 { loan } else { 0 };
+            assert!(u.metadata.live <= meta + MIB, "the loan was given back");
             assert!(
-                working <= room,
-                "{name}, {threads} threads: {working} B on the heap, {room} B of room"
+                peak <= term + charged,
+                "{name}, {threads} threads: {peak} B on the heap, {term} B of reserve, \
+                 {charged} B charged to the metadata share"
             );
             assert!(parts <= usize::from(threads));
             most = parts;
-            db.close().unwrap();
+            Arc::into_inner(db).unwrap().close().unwrap();
         }
         assert!(most > 1, "{name}: the merge was not split");
     }

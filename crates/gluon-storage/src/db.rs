@@ -343,7 +343,8 @@ pub struct Options {
     ///
     /// Each part needs buffers of its own. When the background reserve and
     /// part of the spare metadata share cannot hold them, there are fewer
-    /// parts: raise `memory_budget` for more. A compaction of tables with
+    /// parts: raise `memory_budget` for more. With compression on, the default
+    /// budget has room for one part only. A compaction of tables with
     /// range deletes is not split. The setting changes no entry; it can move
     /// the boundaries between tables.
     pub compaction_threads: u8,

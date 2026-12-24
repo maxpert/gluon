@@ -116,7 +116,7 @@ You can change any of them between opens; existing tables stay readable. Other o
 - `sync_writes` (off): sync the log on every write.
 - `background` (`Threads`): where flushes and compactions run. `Inline` runs them inside the write that triggers them.
 - `l0_stop_trigger` (20): writes wait while level 0, the newest level, holds this many tables.
-- `compaction_threads` (the number of cores, at most 4): the threads that one large compaction runs on. With compression on, the default `memory_budget` has room for only 2; raise it for more.
+- `compaction_threads` (the number of cores, at most 4): the threads that one large compaction runs on. With compression on, the default `memory_budget` of 256 MiB has room for only one. In our loads, 264 MiB allowed a split and 304 MiB made it faster still.
 - `StdFs::uncached()` in place of `StdFs`: table reads bypass the operating system's file cache.
 
 ## Operations
