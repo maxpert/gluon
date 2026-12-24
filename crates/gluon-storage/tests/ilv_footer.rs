@@ -12,11 +12,14 @@
 //!   `key_pages` (P2's upper bound); an ILV footer with `HAS_RANGE_DELS`
 //!   whose tiling counts both sections; `group_pages` = 65 × `key_pages`;
 //!   `run_value_bytes` filling every value page.
-//! - **P1:** bits 2, 3 and 31, on an ILV and on a runs footer; the error text
+//! - **P1:** bits 4, 5, 8 and 31, on an ILV and on a runs footer; the error text
 //!   says "above bit 3".
 //! - **P2:** the bit with `ilv_map_pages` 0 (tiled either way); the bit
 //!   with `key_pages + 1`; the field without the bit (tiled either way); an
-//!   entry-free footer with the bit, the field, or both.
+//!   entry-free footer with the bit, the field, or both. `FORM` without its
+//!   value at `0x980`, the value without `FORM`, `SETTLED` without `FORM`;
+//!   `SETTLED` with a point or range tombstone, or with a second version of a
+//!   key; an entry-free footer with `FORM`.
 //! - **P3:** `index_first` one page past the tiled position, `key_pages` pages
 //!   past it, one page before it; `ilv_map_pages` 2 tiled for 1; the
 //!   range-tombstone section or the map missing from the sum; `index_root`; the
@@ -333,6 +336,90 @@ fn p2_an_entry_free_footer_never_has_the_bit_or_the_field() {
         &g,
         "P2: entry-free with the bit, the field and a map page tiled in",
     );
+}
+
+/// Flag bits 2 and 3, and the value that goes with `FORM`.
+const FLAG_FORM: u32 = 4;
+const FLAG_SETTLED: u32 = 8;
+const F_FORM: usize = 0x980;
+const F_DISTINCT: usize = 0x78;
+const F_TOMBSTONES: usize = 0x80;
+
+/// `f` with `bits` added to its flags and `id` at `0x980`.
+fn with_form(f: &F, bits: u32, id: u64) -> F {
+    let mut g = f.clone();
+    let flags = g.get(F_FLAGS) | bits;
+    g.flags(flags).set64(F_FORM, id);
+    g
+}
+
+/// The golden footer with no tombstone: one version per key, so it may be
+/// `SETTLED`.
+fn clean() -> F {
+    let mut f = F::golden();
+    f.set64(F_TOMBSTONES, 0);
+    let got = accept(&with_form(&f, FLAG_FORM | FLAG_SETTLED, 7), "control");
+    assert_eq!(
+        got.distinct_keys, got.entries,
+        "fixture: one version per key"
+    );
+    assert!(got.form.settled && got.form.id == 7, "{:?}", got.form);
+    f
+}
+
+#[test]
+fn p2_form_goes_with_its_value_and_settled_with_form() {
+    let f = clean();
+    let got = accept(&with_form(&f, FLAG_FORM, u64::MAX), "control: FORM");
+    assert!(!got.form.settled && got.form.id == u64::MAX);
+    reject(&with_form(&f, FLAG_FORM, 0), "P2: FORM with 0 at 0x980");
+    for id in [1, 1 << 63] {
+        reject(&with_form(&f, 0, id), "P2: a value at 0x980 without FORM");
+        reject(
+            &with_form(&f, FLAG_SETTLED, id),
+            "P2: SETTLED and a value without FORM",
+        );
+    }
+    reject(&with_form(&f, FLAG_SETTLED, 0), "P2: SETTLED without FORM");
+}
+
+#[test]
+fn p2_a_settled_table_has_no_tombstone() {
+    let mut f = clean();
+    f.set64(F_TOMBSTONES, 1);
+    accept(&with_form(&f, FLAG_FORM, 7), "control: FORM, a tombstone");
+    reject(
+        &with_form(&f, FLAG_FORM | FLAG_SETTLED, 7),
+        "P2: SETTLED with a tombstone",
+    );
+    let mut f = clean();
+    put_rd(&mut f);
+    f.shift_index(2);
+    let bits = FLAG_HAS_RANGE_DELS | FLAG_FORM;
+    accept(&with_form(&f, bits, 7), "control: FORM, range tombstones");
+    reject(
+        &with_form(&f, bits | FLAG_SETTLED, 7),
+        "P2: SETTLED with range tombstones",
+    );
+}
+
+#[test]
+fn p2_a_settled_table_has_one_version_per_key() {
+    let mut f = clean();
+    let entries = le64(&f.raw, F_ENTRIES);
+    f.set64(F_DISTINCT, entries - 1);
+    accept(&with_form(&f, FLAG_FORM, 7), "control: FORM, two versions");
+    reject(
+        &with_form(&f, FLAG_FORM | FLAG_SETTLED, 7),
+        "P2: SETTLED with a second version of a key",
+    );
+}
+
+#[test]
+fn p2_an_entry_free_footer_never_has_form() {
+    let f = entry_free();
+    accept(&f, "control: the entry-free footer");
+    reject(&with_form(&f, FLAG_FORM, 7), "P2: entry-free with FORM");
 }
 
 // ───────────────────────────── P3 ─────────────────────────────

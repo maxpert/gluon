@@ -223,16 +223,16 @@ fn compact_all_moves_the_merged_level_down() {
     }
 }
 
-/// `compact` merges into L1, then the size trigger takes one table after the
-/// other out of L1 until it is within its target.
+/// `compact` merges into L1, then the size trigger takes tables out of L1 until
+/// it is within its target: one step moves several tables in one edit.
 #[test]
 fn a_level_over_its_target_moves_tables_down() {
     for (o, ctx) in [
         (plain(Background::Inline), "plain"),
         (defaults(Background::Inline), "defaults"),
     ] {
-        let (edits, levels) = saves_the_rewrite(o, ctx, |db| db.compact().expect(ctx));
-        assert_eq!(edits, levels[2].len() as u64, "{ctx}: one edit per table");
+        let (edits, _) = saves_the_rewrite(o, ctx, |db| db.compact().expect(ctx));
+        assert_eq!(edits, 1, "{ctx}: one edit for the step");
     }
 }
 

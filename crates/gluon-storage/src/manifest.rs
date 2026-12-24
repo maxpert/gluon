@@ -1820,6 +1820,29 @@ mod tests {
         assert!(w.awaiting.is_empty());
     }
 
+    /// An edit that removes a table from one level and adds it to the next
+    /// moves it: the table is live, and open must not delete its file. A table
+    /// the same edit only removes is dead.
+    #[test]
+    fn a_moved_table_is_not_dead() {
+        let start = VersionState {
+            levels: vec![Vec::new(), vec![meta(2, 4)], vec![meta(3, 4)]],
+            log_number: 5,
+            next_file: 6,
+            last_seq: 7,
+            identity: Identity::default(),
+        };
+        let (fs, dir, mut w) = setup(&start);
+        let mut e = VersionEdit::new();
+        e.remove_table(1, 2)
+            .remove_table(2, 3)
+            .add_table(2, meta(2, 4));
+        w.append(&e).unwrap();
+        let (state, dead) = recover_with_dead(&fs, &dir).unwrap();
+        assert_eq!(state.levels, [vec![], vec![], vec![meta(2, 4)]]);
+        assert_eq!(dead, BTreeMap::from([(3, (2, meta(3, 4)))]));
+    }
+
     /// Levels that are not the writer's version, or a number that is not
     /// below `next_file`, write nothing and poison the writer.
     #[test]
