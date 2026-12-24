@@ -24,6 +24,9 @@
 //! - **Corruption:** a scan that reaches a packed value that fails its
 //!   decode is `Err(Corruption)`, never a panic; a scan that starts past
 //!   it reads the model.
+//! - **`Db::scan` over a mix** of raw, packed and large values and tombstones, under newer
+//!   versions, now and at a snapshot, reads the models and decodes only what it returns. On a
+//!   damaged packed value it gives the iterator's error, and only when it gets there.
 //!
 //! Seeds: `GLUON_CC_SEEDS` (default 2), `GLUON_CC_SEED=n` replays one.
 //! Every failure names its spec and seed.
@@ -554,6 +557,129 @@ fn a_bad_packed_value_fails_the_scan_that_reaches_it() {
                 .collect();
             let w = format!("{what}: a scan from past it");
             same(&w, &ok(&w, || db.scan(&past, None, usize::MAX)), &tail);
+            db.close().expect("close");
+        }
+    }
+}
+
+// ───────────────────────────── Db::scan ─────────────────────────────
+
+/// `Db::scan` over raw, packed (with and without a dictionary) and large values and tombstones,
+/// with a newer table and a memtable over them: the newest view, and the view of a snapshot taken
+/// before, whole, bounded and limited. A scan decodes the packed values it returns, each once, and
+/// no hidden one.
+#[test]
+fn db_scan_reads_mixed_values_and_a_snapshot() {
+    for spec in all_specs() {
+        let fx = packed_store(&spec);
+        let what = fx.what();
+        assert!(
+            fx.model[&key(LARGE_AT)].as_ref().unwrap().len() > 65_536
+                && (spec.shape == Shape::L1 || !fx.tomb_keys().is_empty()),
+            "{what}: fixture: a large value, and tombstones in L0"
+        );
+        let db = fx.open_ok();
+        let snap = db.snapshot();
+        let old = fx.model.clone();
+        let mut new = old.clone();
+        let mut r = SimRng::new(0xCD_5CA8);
+        for i in 0..KEYS {
+            let v = match i % 7 {
+                0 => None,
+                1 => Some(text(&mut r, 30)),
+                2 => Some(text(&mut r, 3_000)),
+                3 if i % 5 == 0 => Some(noise(&mut r, LARGE_LEN + i as usize)),
+                _ => continue,
+            };
+            match &v {
+                Some(v) => db.put(&key(i), v).expect("put"),
+                None => db.delete(&key(i)).expect("delete"),
+            };
+            new.insert(key(i), v);
+            // The first half in a table, the rest in the memtable.
+            if i == KEYS / 2 {
+                db.flush().expect("flush");
+            }
+        }
+        for (view, model) in [("now", &new), ("snapshot", &old)] {
+            let all = live(model);
+            let n = all.len();
+            let at_big = all.iter().position(|p| p.1.len() > 65_536).unwrap();
+            for (from, to, limit) in [
+                (0, n, usize::MAX),
+                (0, n, n / 2),
+                (at_big, n, 1),
+                (n / 3, 2 * n / 3, usize::MAX),
+                (n / 3, 2 * n / 3, 5),
+            ] {
+                let w = format!("{what}, {view}: entries {from}..{to}, limit {limit}");
+                let end = all.get(to).map(|p| &p.0[..]);
+                let want: Pairs = all[from..to].iter().take(limit).cloned().collect();
+                let packed = want
+                    .iter()
+                    .filter(|(k, _)| is_packed_key(&fx, k) && model[k] == fx.model[k])
+                    .count() as u64;
+                let d0 = decodes(&db);
+                let got = ok(&w, || match view {
+                    "now" => db.scan(&all[from].0, end, limit),
+                    _ => db.scan_at(&snap, &all[from].0, end, limit),
+                });
+                same(&w, &got, &want);
+                assert_eq!(decodes(&db) - d0, packed, "{w}: decodes");
+            }
+        }
+        drop(snap);
+        db.close().expect("close");
+    }
+}
+
+/// A damaged packed value, with a dictionary and without: a `Db::scan` that stops before it reads
+/// the model; one that reaches it is the error the iterator gives, naming the slot, with no pairs.
+#[test]
+fn db_scan_gives_the_iterators_error_for_a_damaged_packed_value() {
+    for (layout, dict) in [
+        (ValueLayout::Runs, true),
+        (ValueLayout::Runs, false),
+        (ilv4(), true),
+        (ilv4(), false),
+    ] {
+        let base = Spec::new(Shape::L1, layout, dict);
+        let i = packed_store(&base).packed().len() / 2;
+        for p in [Plant::LenPlusOne, Plant::NoOps] {
+            let fx = packed_store(&base.clone().plant(i, p));
+            let bad = fx.nth_packed(i).key.clone();
+            let what = format!("{}: {}", fx.what(), show(&bad));
+            let db = fx.open_ok();
+            let before: Pairs = live(&fx.model)
+                .into_iter()
+                .take_while(|(k, _)| *k < bad)
+                .collect();
+            let n = before.len();
+            assert!(n > 0, "{what}: fixture: pairs before it");
+            same(&what, &ok(&what, || db.scan(b"", None, n)), &before);
+            same(
+                &what,
+                &ok(&what, || db.scan(b"", Some(&bad), usize::MAX)),
+                &before,
+            );
+            let Err(Error::Corruption(want)) = scan_all(&db) else {
+                panic!("{what}: the iterator reads past it");
+            };
+            assert!(
+                want.contains(&format!("dictionary slot {}", u8::from(dict))),
+                "{what}: {want}"
+            );
+            for limit in [n + 1, usize::MAX] {
+                match no_panic(|| db.scan(b"", None, limit)) {
+                    Ok(Err(Error::Corruption(got))) => {
+                        assert_eq!(got, want, "{what}: limit {limit}");
+                    }
+                    other => panic!(
+                        "{what}: limit {limit}: {:?}",
+                        other.map(|r| r.map(|v| v.len()))
+                    ),
+                }
+            }
             db.close().expect("close");
         }
     }

@@ -26,6 +26,8 @@
 //!   value, and the stored bytes if it keeps them) is charged; and its charge is at most the stored
 //!   twin's plus 80 KiB (about 128 KiB per source: the decoded value and the stored bytes, where
 //!   the twin holds the stored bytes alone).
+//! - **`Db::scan`** decodes a packed value into the vector it returns: no zero fill, and at most the
+//!   decoder's working room of spare capacity (none for a raw or dictionary-packed one, under a page for a large one).
 //!
 //! Every failure names its fixture and the logged allocation sizes.
 //!
@@ -58,7 +60,36 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
     static NET: Cell<isize> = const { Cell::new(0) };
+    static PAINT: Cell<Paint> = const { Cell::new(Paint::Off) };
+    static STILL_PAINTED: Cell<usize> = const { Cell::new(0) };
     static SIZES: [Cell<usize>; LOG] = const { [const { Cell::new(0) }; LOG] };
+}
+
+/// What the allocator does with this thread's blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paint {
+    Off,
+    /// New blocks of `alloc` are filled with [`COLOUR`].
+    Fill,
+    /// Freed blocks, all made under `Fill`, are looked at: does the end of the
+    /// block still hold the colour?
+    Look,
+}
+
+const COLOUR: u8 = 0xA5;
+/// The bytes looked at.
+const END: usize = 8;
+
+fn paint() -> Paint {
+    PAINT.try_with(Cell::get).unwrap_or(Paint::Off)
+}
+
+/// `f` with the allocator in state `p`.
+fn painting<R>(p: Paint, f: impl FnOnce() -> R) -> R {
+    PAINT.with(|c| c.set(p));
+    let r = f();
+    PAINT.with(|c| c.set(Paint::Off));
+    r
 }
 
 fn armed() -> bool {
@@ -91,7 +122,12 @@ unsafe impl GlobalAlloc for Counting {
         count(layout.size());
         net(layout.size() as isize);
         // SAFETY: forwarded unchanged; the caller upholds `alloc`'s contract.
-        unsafe { System.alloc(layout) }
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() && paint() == Paint::Fill {
+            // SAFETY: `p` is a new block of `layout.size()` bytes.
+            unsafe { p.write_bytes(COLOUR, layout.size()) };
+        }
+        p
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -111,6 +147,18 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         net(-(layout.size() as isize));
+        if layout.size() >= END && paint() == Paint::Look {
+            // SAFETY: the block's last `END` bytes, still allocated, and
+            // written when it was made (`Paint::Look`'s rule).
+            let end = unsafe {
+                ptr.add(layout.size() - END)
+                    .cast::<[u8; END]>()
+                    .read_volatile()
+            };
+            if end == [COLOUR; END] {
+                let _ = STILL_PAINTED.try_with(|c| c.set(c.get() + 1));
+            }
+        }
         // SAFETY: forwarded unchanged; `ptr` came from `System`.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -197,6 +245,58 @@ fn specs() -> Vec<Spec> {
 
 fn metadata(db: &Db) -> u64 {
     db.memory_usage().metadata.live
+}
+
+// ───────────────────────────── scan ─────────────────────────────
+
+/// The vectors `Db::scan` returns. Raw and dictionary-packed values have no spare capacity; a
+/// large one, read in whole pages, keeps the rest of its last page.
+/// A value packed without a dictionary is decoded in place, so it keeps the decoder's working room
+/// (`decoded_room`), under 256 B. The end of that room still holds what the allocator left there
+/// in some of them: a zero fill, or a copy of the value into a vector of its own, leaves none.
+#[test]
+fn db_scan_returns_vectors_with_little_spare_and_no_zero_fill() {
+    for spec in specs() {
+        let fx = packed_store(&spec);
+        let what = fx.what();
+        let db = fx.open_ok();
+        db.scan(b"", None, usize::MAX).expect("warm");
+        let got = painting(Paint::Fill, || db.scan(b"", None, usize::MAX)).expect("scan");
+        assert!(got == live(&fx.model), "{what}: the pairs");
+        let packed = fx.packed_keys();
+        let (mut in_place, mut most) = (Vec::new(), 0);
+        for (k, v) in got {
+            let spare = v.capacity() - v.len();
+            if !spec.dict && packed.contains(&k) {
+                let room = gluon_storage::compress::decoded_room(v.len()) - v.len();
+                assert_eq!(spare, room, "{what}: {}: {} B", show(&k), v.len());
+                assert!(room < 256, "{what}: {room} B of working room");
+                in_place.push(v);
+            } else if v.len() > 65_536 {
+                assert_eq!(
+                    spare,
+                    v.len().next_multiple_of(4096) - v.len(),
+                    "{what}: large"
+                );
+                continue;
+            } else {
+                assert_eq!(spare, 0, "{what}: {}: {} B", show(&k), v.len());
+            }
+            most = most.max(spare);
+        }
+        println!(
+            "cd_alloc report: {what}: at most {most} B of spare capacity in a value up to 64 KiB"
+        );
+        if !spec.dict {
+            let n = in_place.len();
+            STILL_PAINTED.with(|c| c.set(0));
+            painting(Paint::Look, || drop(in_place));
+            let still = STILL_PAINTED.with(Cell::get);
+            println!("cd_alloc report: {what}: {still} of {n} values with an untouched end");
+            assert!(still > 0, "{what}: {n} values decoded into filled vectors");
+        }
+        db.close().expect("close");
+    }
 }
 
 // ───────────────────────────── get ─────────────────────────────
