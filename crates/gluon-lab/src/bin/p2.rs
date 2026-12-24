@@ -848,7 +848,7 @@ fn summarize(files: &[String]) -> Result<(), String> {
         let m = med(runs);
         let base = groups
             .get(&(w.clone(), b.clone(), "m0".to_string()))
-            .map(&med);
+            .map(med);
         let cells: Vec<String> = m
             .iter()
             .enumerate()

@@ -796,7 +796,7 @@ impl std::fmt::Debug for ValueDecoder {
     }
 }
 
-/// What [`ValueDecoder::fixed`] holds, from its creation: a `DictDecompressor`
+/// What `ValueDecoder::fixed` holds, from its creation: a `DictDecompressor`
 /// after `reserve(CONTEXT_RESERVE)` with room for a 65,535 B dictionary
 /// (the `simdlz_smoke` figure). No rebind grows it.
 pub const DECODER_CONTEXT_BYTES: usize = 131_391;
@@ -963,14 +963,14 @@ pub const ENCODER_CONTEXT_BYTES: u64 = 480 << 10;
 
 /// The encode-ahead window of one encode thread: the raw bytes (keys and
 /// values) a job may have queued for the workers per thread, in batches of
-/// [`ENCODE_BATCH_BYTES`].
+/// `ENCODE_BATCH_BYTES`.
 pub const ENCODE_WINDOW_BYTES: usize = 256 << 10;
 
 /// What one encode thread's window can hold at once: [`ENCODE_WINDOW_BYTES`] of
 /// batches, each with room for its entries, their results (each at most its
 /// value plus the encoder's room) and its list of entries. The term is three
 /// windows and two entries of a 64 KiB value and a 1 KiB key, more than the
-/// batches take (checked at compile time beside [`EncodeBatch`]).
+/// batches take (checked at compile time beside `EncodeBatch`).
 pub const ENCODE_WINDOW_TERM: u64 = 3 * ENCODE_WINDOW_BYTES as u64 + 2 * (72 << 10);
 
 /// One job's own encode output buffer (a 64 KiB value's stored bytes and the

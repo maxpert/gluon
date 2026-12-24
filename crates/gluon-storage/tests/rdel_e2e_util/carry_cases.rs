@@ -480,7 +480,7 @@ pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bo
         }
         tombs.extend(model_tombs(&m, last));
     }
-    let oldest = snap.as_ref().map_or_else(|| m.last, |s| s.seq());
+    let oldest = snap.as_ref().map_or(m.last, |s| s.seq());
     // The sections are checked first; the reads come after.
     db.compact_all()
         .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
