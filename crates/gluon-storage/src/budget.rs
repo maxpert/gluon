@@ -36,6 +36,11 @@
 // | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
 // | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; reader-held bytes | not yet: `over` reports an overrun |
 //
+// A compaction that runs in parts (`compaction::parts`) may hold more than its
+// term of the background share. It charges the difference to the metadata share
+// before it starts ([`parts_need`], [`parts_loan`]), so the budget holds, but
+// the background share's live bytes may then pass its limit.
+//
 // # The ledger
 //
 // `Ledger` holds the limits and the live counters. Each structure
@@ -344,6 +349,65 @@ fn compaction_base(o: &Options) -> u64 {
         .saturating_add(heads.saturating_mul(head_cost(block)))
         .saturating_add(keys.saturating_mul(HASH_BYTES))
         .saturating_add(ilv_held(o))
+}
+
+/// What one part of a split compaction holds besides its write buffer, its
+/// merge heads and its output's hashes: the builder's per-entry columns, the
+/// hash chunk being filled and the merge's current entry. (`JOB_FIXED` without
+/// a flush's cursor.)
+const PART_FIXED: u64 = 192 << 10;
+
+/// The most that `parts` parts of one compaction hold at once, each with one
+/// output of at most `keys` distinct keys open and `heads` merge heads that
+/// read `read_pages` pages at a time.
+///
+/// `encode`: with a codec, whether the outputs have dictionaries, and the
+/// encode threads. The parts share those, one window of batches, and one
+/// trainer, which copies its samples (`compress::TRAINER_BYTES`) while its
+/// part's window is empty. A part keeps no key hash of note while it fills its
+/// prefix buffer, so it needs room for the larger of the two.
+pub(crate) fn parts_need(
+    o: &Options,
+    encode: Option<(bool, usize)>,
+    parts: u64,
+    heads: u64,
+    read_pages: u64,
+    keys: u64,
+) -> u64 {
+    use crate::compress as c;
+    let head = head_cost(o.block_bytes as u64)
+        .saturating_add(read_pages.saturating_mul(crate::page::PAGE_SIZE as u64));
+    let mut part = WRITE_BUFFER
+        .saturating_add(PART_FIXED)
+        .saturating_add(block_cost(o.block_bytes as u64))
+        .saturating_add(ilv_held(o))
+        .saturating_add(heads.saturating_mul(head));
+    let mut grows = keys.saturating_mul(HASH_BYTES);
+    let mut shared = 0;
+    if let Some((dictionaries, threads)) = encode {
+        let threads = threads as u64;
+        let window = threads.saturating_mul(c::ENCODE_WINDOW_TERM);
+        part = part.saturating_add(c::ENCODER_CONTEXT_BYTES + c::ENCODE_SCRATCH_BYTES);
+        shared = threads.saturating_mul(c::ENCODER_CONTEXT_BYTES);
+        if dictionaries {
+            part = part.saturating_add(c::ENC_DICT_BYTES);
+            grows = grows.max(c::PREFIX_BUFFER_BYTES);
+            let training = c::TRAINER_BYTES + c::PREFIX_BYTES as u64;
+            let others = window - window / parts.max(1);
+            shared = shared.saturating_add(window.max(training.saturating_add(others)));
+        } else {
+            shared = shared.saturating_add(window);
+        }
+    }
+    parts
+        .saturating_mul(part.saturating_add(grows))
+        .saturating_add(shared)
+}
+
+/// The most a split compaction borrows from a metadata share of `metadata`
+/// bytes for its parts: half of what the share has above its minimum.
+pub(crate) fn parts_loan(metadata: u64) -> u64 {
+    metadata.saturating_sub(MIN_METADATA_BYTES) / 2
 }
 
 /// The most distinct keys a compaction output holds: `table_bytes / 48 + 1`,

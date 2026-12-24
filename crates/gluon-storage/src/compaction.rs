@@ -76,6 +76,12 @@
 //! debug assertion. Footer and manifest `max_seq` stay the largest original
 //! seq ([`Table2Builder::add_original`]).
 //!
+//! # Parts
+//!
+//! A merge of 32 MiB or more is split by key range into up to
+//! `Options::compaction_threads` merges ([`parts`]), which run at the same time
+//! and share the job's inputs. One manifest edit installs the outputs of all.
+//!
 //! # Outputs
 //!
 //! An output is cut once its estimated size reaches `table_bytes`, or once
@@ -104,11 +110,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod pack;
+mod parts;
 
 pub(crate) use pack::{Encode, TargetSize};
+#[cfg(test)]
+pub(crate) use parts::LAST_PARTS;
+pub(crate) use parts::Split;
 
 use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};
@@ -967,6 +977,8 @@ pub(crate) struct Job<'a> {
     /// How the outputs encode their values (`None`: codec 0, the output
     /// level's codec under `compression.codec` and `bottommost_codec`).
     pub encode: Option<Encode>,
+    /// Into how many parts the merge may be split, and what they may hold.
+    pub split: Split<'a>,
 }
 
 impl Job<'_> {
@@ -1032,11 +1044,24 @@ pub(crate) struct CorruptInput {
 enum Fail {
     Input(CorruptInput),
     Other(Error),
+    /// A part of a split merge ended because another part failed.
+    Stopped,
 }
 
 impl From<Error> for Fail {
     fn from(e: Error) -> Fail {
         Fail::Other(e)
+    }
+}
+
+impl Fail {
+    fn into_error(self) -> Error {
+        match self {
+            Fail::Input(c) => c.error,
+            Fail::Other(e) => e,
+            // Never the only failure of a job.
+            Fail::Stopped => Error::InvalidArgument("compaction: a part was stopped".into()),
+        }
     }
 }
 
@@ -1130,24 +1155,26 @@ impl Refused {
 /// A `Corruption` raised while reading one input table that the job can name
 /// ([`input_error`]) ends the job with [`Ran::Corrupt`] instead, once every
 /// output it created is removed. A failure to remove one is returned as `Err`.
+///
+/// A large merge is split by key range into parts ([`parts`]), each of which
+/// writes its own outputs.
 pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<Ran> {
-    let mut w = Writer {
-        job,
-        pick,
-        next_file,
-        created: Vec::new(),
-        outputs: Vec::new(),
-        out: None,
-        sections: None,
-        planned: 0,
+    let plan = match parts::plan(job, pick) {
+        Ok(p) => p,
+        Err(Fail::Input(c)) => return Ok(Ran::Corrupt(c)),
+        Err(e) => return Err(e.into_error()),
     };
+    if let Some(plan) = plan {
+        return parts::run(job, pick, next_file, &plan);
+    }
+    let mut w = Writer::new(job, pick, next_file, Part::default());
     match merge(job, pick, &mut w) {
         Ok(ran) => Ok(ran),
-        Err(Fail::Other(e)) => Err(e),
         Err(Fail::Input(c)) => {
             w.discard()?;
             Ok(Ran::Corrupt(c))
         }
+        Err(e) => Err(e.into_error()),
     }
 }
 
@@ -1233,7 +1260,8 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     for tables in below.iter().filter(|l| !l.is_empty()) {
         set.level(tables);
     }
-    let mut it = MergingIter::new_attributed(set.sources(std::iter::empty()))
+    let part = w.part;
+    let mut it = MergingIter::new_attributed(set.sources(std::iter::empty()), part.from)
         .map_err(|(e, f)| input_error(pick, e, fault_table(pick, f)))?;
 
     // The output list, for Z4's debug assertion.
@@ -1270,12 +1298,20 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     let mut z4 = z4_list
         .as_deref()
         .map(|l| range_del::GcCursor::new(l, job.oldest, false));
-    let key_limit = budget::output_key_limit(job.table_bytes);
+    let key_limit = budget::output_key_limit(job.table_bytes).min(part.most_keys);
     let cuts = !pick.cuts.is_empty();
     while let Some(wi) = it.current() {
         let s = it.source(wi);
         let (key, seq, kind) = (s.key(), s.seq(), s.kind());
         if !started || cur_key.as_slice() != key {
+            // The next part's first key: this one has every version of the
+            // keys before it.
+            if part.to.is_some_and(|end| key >= end) {
+                break;
+            }
+            if part.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err(Fail::Stopped);
+            }
             // A user-key boundary: the only place an output with entries
             // may be cut. The section cap first (it may cut before `key`),
             // then the size rule, which counts the pending section bytes.
@@ -1391,7 +1427,36 @@ fn keep_large(
     Ok(())
 }
 
-/// The outputs of one [`run`] as they are written.
+/// The keys one merge writes, and what it shares with the other parts of its
+/// job. The default is a whole job.
+#[derive(Clone, Copy)]
+struct Part<'j> {
+    /// The first user key it takes; `None`: from the first.
+    from: Option<&'j [u8]>,
+    /// The first user key it leaves to the next part; `None`: to the last.
+    to: Option<&'j [u8]>,
+    /// The most distinct keys of one output, if fewer than
+    /// `budget::output_key_limit`.
+    most_keys: u64,
+    /// Set once a part failed: the others end.
+    stop: Option<&'j AtomicBool>,
+    /// What the parts' encoders share.
+    encoders: Option<&'j Arc<pack::Shared>>,
+}
+
+impl Default for Part<'_> {
+    fn default() -> Self {
+        Part {
+            from: None,
+            to: None,
+            most_keys: u64::MAX,
+            stop: None,
+            encoders: None,
+        }
+    }
+}
+
+/// The outputs of one [`run`], or of one part of it, as they are written.
 struct Writer<'j, 'a> {
     job: &'j Job<'a>,
     /// Names the input a finishing output failed to read.
@@ -1408,9 +1473,29 @@ struct Writer<'j, 'a> {
     sections: Option<Sections>,
     /// How many of `pick.cuts` were made.
     planned: usize,
+    part: Part<'j>,
 }
 
-impl Writer<'_, '_> {
+impl<'j, 'a> Writer<'j, 'a> {
+    fn new(
+        job: &'j Job<'a>,
+        pick: &'j Pick,
+        next_file: &'j AtomicU64,
+        part: Part<'j>,
+    ) -> Writer<'j, 'a> {
+        Writer {
+            job,
+            pick,
+            next_file,
+            created: Vec::new(),
+            outputs: Vec::new(),
+            out: None,
+            sections: None,
+            planned: 0,
+            part,
+        }
+    }
+
     /// The open output, created if there is none.
     #[inline(always)]
     fn open(&mut self) -> Result<&mut (Output, u64)> {
@@ -1433,14 +1518,7 @@ impl Writer<'_, '_> {
         self.outputs.clear();
         // Closes the file (its builder and charge go with it).
         drop(self.out.take());
-        if numbers.is_empty() || planted(Canary::KeepsFailedOutputs) {
-            return Ok(());
-        }
-        for n in numbers {
-            self.job.fs.remove(&build_path(self.job.dir, n))?;
-        }
-        self.job.fs.sync_dir(self.job.dir)?;
-        Ok(())
+        remove_outputs(self.job, &numbers)
     }
 
     fn create(&mut self) -> Result<Output> {
@@ -1455,6 +1533,9 @@ impl Writer<'_, '_> {
             self.job.encode.as_ref(),
         )?;
         self.created.push(n);
+        if let (Some(p), Some(s)) = (out.packer.as_mut(), self.part.encoders) {
+            p.share(Arc::clone(s));
+        }
         let bottom = self.job.bottom.then_some(self.job.oldest);
         out.builder.set_form(self.job.form_id(), bottom);
         Ok(out)
@@ -1545,6 +1626,19 @@ impl Writer<'_, '_> {
             }
         }
     }
+}
+
+/// Removes the outputs `numbers`, each closed and under its `build-` name,
+/// then syncs the directory ([`Writer::discard`]).
+fn remove_outputs(job: &Job<'_>, numbers: &[u64]) -> Result<()> {
+    if numbers.is_empty() || planted(Canary::KeepsFailedOutputs) {
+        return Ok(());
+    }
+    for &n in numbers {
+        job.fs.remove(&build_path(job.dir, n))?;
+    }
+    job.fs.sync_dir(job.dir)?;
+    Ok(())
 }
 
 /// One step of [`Writer::section_cap`].

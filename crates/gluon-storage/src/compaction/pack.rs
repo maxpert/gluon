@@ -69,8 +69,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::budget::{self, Charge, Ledger};
 use crate::compress::{
@@ -488,6 +487,25 @@ impl Drop for Window {
     }
 }
 
+/// What the packers of a split merge's parts share, so that together they hold
+/// little more than one does.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    /// Held while a dictionary is trained: one trainer at a time.
+    train: Mutex<()>,
+    /// The parts, which share one window's batches.
+    parts: usize,
+}
+
+impl Shared {
+    pub(crate) fn new(parts: usize) -> Arc<Shared> {
+        Arc::new(Shared {
+            train: Mutex::new(()),
+            parts: parts.max(1),
+        })
+    }
+}
+
 /// The packed writer of one output (module docs).
 pub(crate) struct Packer {
     cfg: Encode,
@@ -500,6 +518,7 @@ pub(crate) struct Packer {
     /// Before `charge`: dropped first, so its memory is gone when the charge
     /// is.
     window: Option<Window>,
+    shared: Option<Arc<Shared>>,
     /// The cut's size of the entries committed to the builder: `Σ key +
     /// stored + 16`.
     committed: u64,
@@ -540,11 +559,21 @@ impl Packer {
             enc: None,
             gate: Gate::default(),
             window,
+            shared: None,
             committed: 0,
             feeding: 0,
             failed: false,
             charge: Charge::new(ledger, budget::Kind::Background, 0),
         }
+    }
+
+    /// This packer writes for one part of a split merge. Before the first
+    /// entry. Changes no byte of the table.
+    pub(crate) fn share(&mut self, shared: Arc<Shared>) {
+        if let Some(w) = self.window.as_mut() {
+            w.cap = (w.cap / shared.parts).max(1);
+        }
+        self.shared = Some(shared);
     }
 
     /// The bytes the packer holds, by capacity where it has one.
@@ -811,7 +840,13 @@ impl Packer {
         // (`KeepScore::keep`), so neither trains.
         let dict = if sample_bytes >= compress::MIN_TRAIN_BYTES as u64 && !held.is_empty() {
             // A training error keeps no dictionary: the table is slot 0.
-            match compress::train(&samples, min) {
+            let trained = {
+                let one = self.shared.as_ref().map(|s| s.train.lock());
+                let trained = compress::train(&samples, min);
+                drop(one);
+                trained
+            };
+            match trained {
                 Ok(Some(d)) => {
                     if self.enc.is_none() {
                         self.enc = Some(ValueEncoder::new()?);

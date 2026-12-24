@@ -1,0 +1,296 @@
+//! `Options::compaction_threads`: one compaction split by key range over
+//! several threads (`Background::Threads` on a file system that is not
+//! simulated). `src/db/split_tests.rs` has the cases that run part by part.
+//!
+//! - The parts run at the same time, on threads that are gone when the call
+//!   returns, and give the reads of one merge.
+//! - An error in one part ends the others and poisons the store.
+//! - Memory: at the smallest budget, the working memory of a split merge, on
+//!   the heap, stays within what the budget has for it. One thread keeps to
+//!   the compaction's reserve.
+
+mod bg_util;
+mod mem2_util;
+
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+use bg_util::{Ev, HookFs, Pairs, assert_db_eq, is_table, seeds};
+use gluon_storage::budget::reserve_terms;
+use gluon_storage::compress::CompressionOptions;
+use gluon_storage::db::Background;
+use gluon_storage::fs::{SimFs, SimRng, StdFs};
+use gluon_storage::{Db, Error, Options};
+use mem2_util::{MIB, Scratch, build_files, heap, is_build, mib};
+
+#[global_allocator]
+static ALLOC: heap::Counting = heap::Counting;
+
+/// The heap is the process's: one test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Model = bg_util::Model;
+
+fn opts(threads: u8) -> Options {
+    let mut o = Options::default();
+    o.background = Background::Threads;
+    o.memtable_bytes = 4 << 20;
+    o.table_bytes = 64 << 10;
+    o.compaction_threads = threads;
+    o.compaction_split_bytes = 1;
+    o.l0_compaction_trigger = 100;
+    o.l0_stop_trigger = 100;
+    o.reserve_bytes = Some(0);
+    o
+}
+
+fn open(fs: &Arc<HookFs>, o: Options) -> Db {
+    bg_util::open(fs.clone(), o).expect("open")
+}
+
+fn key(i: u64) -> Vec<u8> {
+    format!("key{i:07}").into_bytes()
+}
+
+/// `n` bytes, the first `raw` of them random.
+fn value(rng: &mut SimRng, n: usize, raw: usize) -> Vec<u8> {
+    let mut v = vec![b'v'; n];
+    v[..raw].fill_with(|| rng.below(256) as u8);
+    v
+}
+
+/// Three overlapping L0 tables.
+fn fill(db: &Db, seed: u64) -> Model {
+    let mut rng = SimRng::new(seed);
+    let mut m = Model::new();
+    for _ in 0..3 {
+        for _ in 0..1_500 {
+            let k = key(rng.below(2_000));
+            if rng.chance(1, 8) {
+                db.delete(&k).unwrap();
+                m.remove(&k);
+            } else {
+                let n = 100 + rng.below(400) as usize;
+                let v = value(&mut rng, n, n / 2);
+                db.put(&k, &v).unwrap();
+                m.insert(k, v);
+            }
+        }
+        db.flush().unwrap();
+    }
+    m
+}
+
+fn all(db: &Db) -> Pairs {
+    db.scan(b"", None, usize::MAX).unwrap()
+}
+
+/// The parts' first outputs are created only once four threads stand at one:
+/// they run at the same time.
+#[test]
+fn the_parts_run_at_the_same_time() {
+    let _one = serial();
+    let fs = HookFs::over(&SimFs::new());
+    let db = open(&fs, opts(4));
+    let m = fill(&db, 1);
+    let threads = Arc::new(Mutex::new(BTreeSet::new()));
+    let (all_here, seen) = (Arc::new(Barrier::new(4)), Arc::clone(&threads));
+    fs.set_hook(move |ev| {
+        if let Ev::Create(p) = ev
+            && is_build(p)
+        {
+            let name = format!("{:?}", thread::current().id());
+            if seen.lock().unwrap().insert(name) {
+                all_here.wait();
+            }
+        }
+        Ok(())
+    });
+    db.compact_all().unwrap();
+    fs.clear_hook();
+    assert_eq!(threads.lock().unwrap().len(), 4);
+    assert_db_eq(&db, &m, &[], "after");
+    assert!(db.verify().unwrap().is_clean());
+    db.close().unwrap();
+}
+
+/// The same reads whatever the threads' timing, also with the writes that go
+/// on meanwhile, and after a reopen.
+#[test]
+fn split_compactions_keep_every_read() {
+    let _one = serial();
+    for seed in seeds("GLUON_PARTS_SEEDS", "GLUON_PARTS_SEED", 8) {
+        let fs = HookFs::over(&SimFs::new());
+        let mut o = opts([2, 3, 4, 16][seed as usize % 4]);
+        o.l0_compaction_trigger = 2;
+        if seed % 2 == 0 {
+            o.compression = CompressionOptions::off();
+        }
+        let db = open(&fs, o.clone());
+        let mut m = fill(&db, seed);
+        let snap = db.snapshot();
+        let old = bg_util::pairs(&m);
+        thread::scope(|s| {
+            let c = s.spawn(|| db.compact_all());
+            let mut rng = SimRng::new(seed ^ 99);
+            for i in 0..400 {
+                let (k, v) = (key(rng.below(2_500)), value(&mut rng, 200, 100));
+                db.put(&k, &v).unwrap();
+                m.insert(k, v);
+                if i % 50 == 0 {
+                    assert_eq!(db.scan_at(&snap, b"", None, usize::MAX).unwrap(), old);
+                }
+            }
+            c.join().unwrap().unwrap();
+        });
+        assert_eq!(db.scan_at(&snap, b"", None, usize::MAX).unwrap(), old);
+        drop(snap);
+        db.compact_all().unwrap();
+        assert_db_eq(&db, &m, &[], "settled");
+        db.close().unwrap();
+        let db = open(&fs, o);
+        assert_db_eq(&db, &m, &[], "reopened");
+        assert!(db.verify().unwrap().is_clean());
+        db.close().unwrap();
+    }
+}
+
+/// One part's write fails while the others run: they end, the store is
+/// poisoned, and the next open has the inputs and none of the outputs.
+#[test]
+fn an_error_in_one_part_ends_them_all() {
+    let _one = serial();
+    let fs = HookFs::over(&SimFs::new());
+    let db = open(&fs, opts(4));
+    let m = fill(&db, 5);
+    let before = db.shape().tables.clone();
+    // The fourth output created: one of the parts' first.
+    let created = Mutex::new(0);
+    fs.set_hook(move |ev| {
+        if let Ev::Create(p) = ev
+            && is_build(p)
+        {
+            let mut n = created.lock().unwrap();
+            *n += 1;
+            if *n == 4 {
+                return Err(io::Error::other("planted"));
+            }
+        }
+        Ok(())
+    });
+    let e = db.compact_all().unwrap_err();
+    assert!(e.to_string().contains("planted"), "{e}");
+    fs.clear_hook();
+    assert!(matches!(db.put(b"k", b"v"), Err(Error::Poisoned)));
+    assert_eq!(all(&db), bg_util::pairs(&m));
+    drop(db);
+    let db = open(&fs, opts(4));
+    assert_eq!(db.shape().tables, before);
+    assert!(build_files(&*fs, bg_util::DIR.as_ref()).is_empty());
+    assert_db_eq(&db, &m, &[], "reopened");
+    db.compact_all().unwrap();
+    assert_db_eq(&db, &m, &[], "compacted");
+    db.close().unwrap();
+}
+
+/// The default store at the smallest budget, on real files: a merge of L0 of
+/// over 100 MiB in tables of 32 MiB. The most the heap grows, less the
+/// metadata of the tables, is within the compaction's reserve and what the
+/// parts may borrow (half of the metadata share above 16 MiB).
+#[test]
+fn the_parts_fit_the_budget() {
+    let _one = serial();
+    let mib_scale = if cfg!(debug_assertions) { 4 } else { 1 };
+    for (name, codec, value_len) in [
+        ("raw", false, 300usize),
+        ("packed", true, 300),
+        ("tiny", false, 16),
+    ] {
+        let mut most = 0;
+        for threads in [1u8, 4] {
+            let scratch = Scratch::new(&format!("parts-{name}-{threads}"));
+            let fs = HookFs::new(Arc::new(StdFs));
+            let mut o = Options::default();
+            if !codec {
+                o.compression = CompressionOptions::off();
+            }
+            o.memtable_bytes = 32 << 20;
+            o.table_bytes = (32 << 20) / mib_scale;
+            if codec {
+                // Stored, the data is about half as large.
+                o.table_bytes /= 2;
+            }
+            o.compaction_split_bytes = (32 << 20) / mib_scale;
+            o.l0_compaction_trigger = 100;
+            o.l0_stop_trigger = 100;
+            o.compaction_threads = threads;
+            o.reserve_bytes = Some(0);
+            let db = Db::open(fs.clone(), &scratch.db(), o.clone()).unwrap();
+            let mut rng = SimRng::new(3);
+            let keys = 128 * MIB / mib_scale / (value_len as u64 + 32);
+            for i in 0..keys {
+                // Every key once, in an order that spreads each table.
+                let k = format!("{:016}", i * 7_919 % keys);
+                let v = value(&mut rng, value_len, value_len / if codec { 2 } else { 3 });
+                db.put(k.as_bytes(), &v).unwrap();
+            }
+            db.flush().unwrap();
+            let names = Arc::new(Mutex::new(BTreeSet::new()));
+            let seen = Arc::clone(&names);
+            fs.set_hook(move |ev| {
+                if matches!(ev, Ev::Create(p) if is_table(p)) {
+                    let id = format!("{:?}", thread::current().id());
+                    seen.lock().unwrap().insert(id);
+                }
+                Ok(())
+            });
+            let base = heap::live();
+            let meta = db.memory_usage().metadata.live;
+            heap::reset_peak();
+            db.compact_all().unwrap();
+            let peak = (heap::peak() - base) as u64;
+            fs.clear_hook();
+            let u = db.memory_usage();
+            // The inputs' metadata was there before; the outputs' stays.
+            let working = peak.saturating_sub(u.metadata.live.max(meta) - meta);
+            let term = reserve_terms(&o).1;
+            let loan = u.metadata.limit.saturating_sub(16 * MIB) / 2;
+            let parts = names.lock().unwrap().len();
+            println!(
+                "{name}, {threads} threads: {parts} parts, heap {:.1} MiB, reserve {:.1} MiB, \
+                 loan at most {:.1} MiB",
+                mib(working),
+                mib(term),
+                mib(loan)
+            );
+            assert_eq!(u.background.live, 0);
+            assert!(!u.over);
+            let room = term + if threads > 1 { loan } else { 0 };
+            assert!(
+                working <= room,
+                "{name}, {threads} threads: {working} B on the heap, {room} B of room"
+            );
+            assert!(parts <= usize::from(threads));
+            most = parts;
+            db.close().unwrap();
+        }
+        assert!(most > 1, "{name}: the merge was not split");
+    }
+}
+
+#[test]
+fn the_option_is_checked() {
+    let _one = serial();
+    let fs = HookFs::over(&SimFs::new());
+    match bg_util::open(fs.clone(), opts(17)) {
+        Err(Error::InvalidArgument(m)) => assert!(m.contains("compaction_threads 17"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    open(&fs, opts(16)).close().unwrap();
+}

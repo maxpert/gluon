@@ -7085,6 +7085,37 @@ impl Table2 {
         Ok(shell)
     }
 
+    /// The separators of the root index page, ascending. Each is the last user
+    /// key of one part of the table, and the parts are of about equal size. The
+    /// same in both forms, with no I/O. Empty on an entry-free table.
+    pub(crate) fn root_keys(&self) -> Result<Vec<Vec<u8>>> {
+        if self.footer.entries == 0 {
+            return Ok(Vec::new());
+        }
+        let missing = || corrupt("the index root is not resident");
+        let (page, meta) = match self.shell() {
+            Some(sh) => {
+                let root = sh.root.as_ref().ok_or_else(missing)?;
+                (root.bytes(), root.meta.ok_or_else(missing)?)
+            }
+            None => {
+                let at = self.footer.index_root.checked_sub(self.footer.filter_first);
+                let page = at
+                    .and_then(|at| self.meta_pages().get(at as usize))
+                    .ok_or_else(missing)?;
+                let meta = verify_root(&self.footer, self.seed, self.kernels, page)?;
+                (page, meta)
+            }
+        };
+        let v = KeyPageView::attach(page, self.kernels, meta);
+        let key = |i| {
+            let mut k = Vec::new();
+            v.key_into(i, &mut k);
+            k
+        };
+        Ok((0..v.len()).map(key).collect())
+    }
+
     /// [`Table2::point`] on a shell: the filter page the hash probes, the
     /// descent from the root, then the key pages as the Full walk visits them,
     /// with each `CONT_NEXT` successor found sideways.

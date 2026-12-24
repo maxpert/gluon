@@ -111,7 +111,9 @@
 // compaction a write triggers before the write; `Threads` runs them on two
 // threads the `Db` owns, one for flushes and one for compactions, joined
 // by [`Db::close`] or `Drop`; `Manual` runs none until
-// [`Db::run_background_once`]. One flush and one compaction run at a time
+// [`Db::run_background_once`]. A large compaction splits its merge over
+// `Options::compaction_threads` threads, which it starts and joins inside the
+// step (`compaction::parts`). One flush and one compaction run at a time
 // at most; flushes go oldest sealed memtable first.
 //
 // The ordering arguments are on `Core::pin`, `Core::install`,
@@ -216,6 +218,8 @@ mod open_fs;
 mod seam;
 #[cfg(test)]
 mod seam_tests;
+#[cfg(test)]
+mod split_tests;
 
 pub use crate::compress::{Codec, CompressionOptions, WriteMode};
 pub use db_iter::DbIter;
@@ -331,6 +335,22 @@ pub struct Options {
     /// memtables await their flush waits (RocksDB's
     /// `max_write_buffer_number`). Default 2; at least 1.
     pub max_imms: usize,
+    /// The most threads that one compaction runs on (RocksDB's
+    /// `max_subcompactions`). A compaction that reads 32 MiB or more is split by
+    /// key range into up to this many parts, which run at the same time under
+    /// [`Background::Threads`]. `0..=16`; 0, the default, is the number of
+    /// cores, at most 4. 1 never splits.
+    ///
+    /// Each part needs buffers of its own. When the background reserve and
+    /// part of the spare metadata share cannot hold them, there are fewer
+    /// parts: raise `memory_budget` for more. A compaction of tables with
+    /// range deletes is not split. The setting changes no entry; it can move
+    /// the boundaries between tables.
+    pub compaction_threads: u8,
+    /// A test knob: the input bytes from which a compaction is split. Default
+    /// 32 MiB.
+    #[doc(hidden)]
+    pub compaction_split_bytes: u64,
     /// Writes wait while L0 holds this many tables (RocksDB's
     /// `level0_stop_writes_trigger`). Default 20; at least 1. The effective
     /// value is `max(l0_stop_trigger, l0_compaction_trigger)`.
@@ -781,6 +801,8 @@ impl Options {
             block_cache_bytes: 8 << 20,
             background: Background::Inline,
             max_imms: 2,
+            compaction_threads: 0,
+            compaction_split_bytes: 32 << 20,
             l0_stop_trigger: 12,
             memory_budget: budget::MIN_MEMORY_BUDGET,
             max_open_files: None,
@@ -809,6 +831,12 @@ impl Options {
         }
     }
 }
+
+/// The most `compaction_threads`.
+const MAX_COMPACTION_THREADS: u8 = 16;
+
+/// The most threads `compaction_threads` 0 stands for.
+const AUTO_COMPACTION_THREADS: usize = 4;
 
 /// The smallest explicit `memtable_range_del_bytes` and
 /// `table_range_del_bytes`, 4 KiB.
@@ -985,6 +1013,12 @@ impl Options {
         if self.max_imms == 0 {
             return bad("max_imms must be at least 1".into());
         }
+        if self.compaction_threads > MAX_COMPACTION_THREADS {
+            return bad(format!(
+                "compaction_threads {} outside 0..={MAX_COMPACTION_THREADS}",
+                self.compaction_threads
+            ));
+        }
         if self.l0_stop_trigger == 0 {
             return bad("l0_stop_trigger must be at least 1".into());
         }
@@ -1085,6 +1119,19 @@ impl Options {
         }
         self.builder_config().validate()?;
         Limits::of(self)
+    }
+
+    /// The effective `compaction_threads`. With `threads` false the parts run
+    /// one after the other and must not depend on the machine: 0 is then
+    /// [`AUTO_COMPACTION_THREADS`].
+    fn compaction_parts(&self, threads: bool) -> usize {
+        match usize::from(self.compaction_threads) {
+            0 if threads => {
+                thread::available_parallelism().map_or(1, |n| n.get().min(AUTO_COMPACTION_THREADS))
+            }
+            0 => AUTO_COMPACTION_THREADS,
+            n => n,
+        }
     }
 
     /// The effective `memtable_range_del_bytes`: the option, or when 0 the
@@ -7975,6 +8022,9 @@ impl Core {
             .ok_or_else(|| Error::corruption(format!("compaction into L{out_level}")))?;
         let level_u8 = u8::try_from(pick.level)
             .map_err(|_| Error::corruption(format!("compaction from L{}", pick.level)))?;
+        // The parts of a split merge run at the same time; on a simulated file
+        // system one after the other, so that a run can be replayed.
+        let parallel = self.opts.background == Background::Threads && !self.fs.simulated();
         let cjob = Job {
             fs: &self.fs,
             dir: &self.dir,
@@ -7996,6 +8046,11 @@ impl Core {
             ),
             deeper: &deeper,
             encode: self.encode(bottom),
+            split: compaction::Split {
+                opts: &self.opts,
+                most: self.opts.compaction_parts(parallel),
+                threads: parallel,
+            },
         };
 
         if compaction::moves(&cjob, &pick, settle) {

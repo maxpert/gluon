@@ -1292,7 +1292,7 @@ impl<'a> KeyPageView<'a> {
 
     /// Entry `i`'s user key into `key` (cleared first), keeping its
     /// allocation. `i < len()`.
-    fn key_into(&self, i: usize, key: &mut Vec<u8>) {
+    pub(crate) fn key_into(&self, i: usize, key: &mut Vec<u8>) {
         let valid = self.valid(i);
         let hb = head_key_bytes(self.stored_head(i));
         key.clear();

@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **Storage**
 
-- Flushes and compactions on background threads.
+- Flushes and compactions on background threads. A large compaction runs on several (`Options::compaction_threads`).
 - One memory budget for the engine's in-memory structures (`Options::memory_budget`).
 - A block cache, an optional entry cache, and optional direct I/O for tables (`StdFs::uncached`).
 - Value compression with a dictionary per table, on by default. See [COMPRESSION.md](COMPRESSION.md).

@@ -1423,14 +1423,15 @@ impl<'a> MergingIter<'a> {
         Self::selection(sources, start, kernels, tree).map_err(|(e, _)| e)
     }
 
-    /// As [`MergingIter::new`] from the first entry, for a compaction: an
+    /// As [`MergingIter::new`], for a compaction: an
     /// error names the source whose first step raised it ([`Fault`]), so the
     /// job can tell which input table it read.
     pub(crate) fn new_attributed(
         sources: Vec<Source<'a>>,
+        start: Option<&[u8]>,
     ) -> std::result::Result<Self, (Error, Fault)> {
         let tree = sources.len() > LINEAR_MAX_SOURCES;
-        Self::selection(sources, None, gluon_simd::kernels(), tree)
+        Self::selection(sources, start, gluon_simd::kernels(), tree)
     }
 
     /// [`MergingIter::with_selection`], an error with its [`Fault`].
