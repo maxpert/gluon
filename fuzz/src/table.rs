@@ -13,7 +13,7 @@ use gluon_storage::key::Kind;
 use gluon_storage::page::{BuilderConfig, PAGE_SIZE, PageBuf, ValueLayout};
 use gluon_storage::range_del::FragListBuilder;
 use gluon_storage::table2::{
-    DictEntry, FOOTER_MAGIC, Footer, FooterCodec, FooterRd, MemSink, PAGE_TYPE_FOOTER,
+    DictEntry, FOOTER_MAGIC, Footer, FooterCodec, FooterForm, FooterRd, MemSink, PAGE_TYPE_FOOTER,
     TABLE_VERSION, Table2Builder, Table2Options,
 };
 
@@ -269,7 +269,10 @@ pub fn footer_page(f: &Footer, page_no: u32) -> PageBuf {
     let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
     put(0x00, &FOOTER_MAGIC);
     put(0x08, &TABLE_VERSION.to_le_bytes());
-    let flags = u32::from(f.rd.is_some()) | u32::from(f.ilv_map_pages > 0) << 1;
+    let flags = u32::from(f.rd.is_some())
+        | u32::from(f.ilv_map_pages > 0) << 1
+        | u32::from(f.form.id != 0) << 2
+        | u32::from(f.form.settled) << 3;
     put(0x0C, &flags.to_le_bytes());
     put(0x20, &f.store_uuid);
     put(
@@ -309,6 +312,7 @@ pub fn footer_page(f: &Footer, page_no: u32) -> PageBuf {
         (0xB0, f.run_value_bytes),
         (0xB8, f.large_value_bytes),
         (0xF8, f.codec.packed_raw_bytes),
+        (0x980, f.form.id),
     ] {
         put(at, &v.to_le_bytes());
     }
@@ -400,6 +404,10 @@ pub fn raw_footer(b: &PageBuf) -> Footer {
                     len: u32_at(0x90C + 16 * i),
                 })
                 .collect(),
+        },
+        form: FooterForm {
+            id: u64_at(0x980),
+            settled: b[0x0C] & 8 != 0,
         },
     }
 }
@@ -522,5 +530,39 @@ impl<F: ReadableFile + 'static> Fs for OneFile<F> {
     }
     fn lock(&self, _: &Path) -> io::Result<Box<dyn FileLock>> {
         read_only()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use gluon_storage::table2::parse_footer;
+
+    use super::*;
+
+    /// Every valid combination of the four footer flags: the engine reads back
+    /// the fields `footer_page` wrote, and so does `raw_footer`.
+    #[test]
+    fn footer_pages_round_trip_with_every_valid_flag_combination() {
+        let mut seen = BTreeSet::new();
+        for t in TABLES.iter() {
+            let pages = t.pages.len() as u32;
+            let mut f = t.footer.clone();
+            for (id, settled) in [(0, false), (0x0123_4567_89AB_CDEF, false), (u64::MAX, true)] {
+                f.form = FooterForm { id, settled };
+                let clean = f.tombstones == 0 && f.distinct_keys == f.entries && f.rd.is_none();
+                if (id != 0 && f.entries == 0) || (settled && !clean) {
+                    continue;
+                }
+                let page = footer_page(&f, pages - 1);
+                assert_eq!(parse_footer(&page, pages, &ID).unwrap(), f);
+                assert_eq!(raw_footer(&page), f);
+                seen.insert(page[0x0C]);
+            }
+        }
+        // `SETTLED` (8) only with `FORM` (4) and without `HAS_RANGE_DELS` (1).
+        let valid = (0..16).filter(|b| b & 8 == 0 || b & 5 == 4);
+        assert_eq!(seen, valid.collect());
     }
 }
