@@ -277,6 +277,8 @@ pub enum SimOp {
     Append,
     /// [`WritableFile::flush`] with bytes to hand over.
     Flush,
+    /// [`WritableFile::preallocate`].
+    Preallocate,
     /// [`WritableFile::sync`].
     Sync,
     /// [`Fs::sync_file`].

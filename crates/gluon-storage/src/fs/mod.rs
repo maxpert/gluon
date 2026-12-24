@@ -76,7 +76,26 @@ pub trait WritableFile: Send + Debug {
     /// Hands every appended byte to the OS and makes it durable
     /// (`fdatasync`, or `F_FULLFSYNC` on macOS).
     fn sync(&mut self) -> io::Result<()>;
-    /// Bytes appended so far, including any still in the process.
+    /// Makes this file, to which nothing was appended yet, `len` bytes that
+    /// read as zeros and whose disk space is taken, without writing them.
+    /// The space is durable once [`WritableFile::sync`] returns. A later
+    /// append goes after those bytes. A file that already has bytes is an
+    /// `InvalidInput` error.
+    ///
+    /// `Unsupported` leaves the file empty: the caller appends zeros instead.
+    /// Not enough space is `StorageFull`. After that or any other error the
+    /// file may hold part of the space, so the caller removes it.
+    ///
+    /// The default is `Unsupported`, so a wrapper that does not forward this
+    /// call still reserves the space, but by writing it.
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("preallocating {len} B is not supported"),
+        ))
+    }
+    /// Bytes appended (or preallocated) so far, including any still in the
+    /// process.
     fn len(&self) -> u64;
     /// Whether nothing has been appended.
     fn is_empty(&self) -> bool {
