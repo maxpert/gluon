@@ -5324,7 +5324,8 @@ impl Db {
     ///   iterators hold: their buffers, and flushed memtables. The table
     ///   cache keeps it within its share by evicting loaded tables; `over`
     ///   is set only while the tables it cannot evict (L0's, and those a
-    ///   read or compaction holds) pass the share.
+    ///   read or compaction holds) pass the share, or while calls in progress
+    ///   hold flushed memtables ([`MemoryUsage::over`]).
     pub fn memory_usage(&self) -> MemoryUsage {
         let l = &self.core.ledger;
         let (memtables, background, metadata) = l.live();
@@ -8519,12 +8520,13 @@ impl Core {
         }
     }
 
-    /// The compaction worker's purge, holding no compaction claim: with no
-    /// long-lived pin live, it first waits for the calls in progress that hold
+    /// The compaction worker's purge, holding no compaction claim: what no call
+    /// holds goes at once. For the rest, with no long-lived pin live, it waits for the calls in progress that hold
     /// a deferred input, as a compaction waits for those that hold its own. A
     /// pin taken meanwhile ends the wait, and its drop asks for the purge
     /// again.
     fn purge_released(&self) -> Result<()> {
+        self.purge(false)?;
         self.wait_released(&self.deferred.handles());
         self.purge(false)
     }
