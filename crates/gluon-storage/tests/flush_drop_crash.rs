@@ -44,6 +44,13 @@
 //! Modes rotate by seed: `Manual`, `Inline`, `Threads` (where the flush
 //! runs on the worker and `flush()` returns its error).
 //!
+//! In `Threads`, `flush()` returns once its edit is installed, and the worker
+//! then deletes the WAL segments the flush made unneeded. The faulty flush
+//! starts after the previous flush's deletions, and is looked at after its
+//! own (`Run::settle`): a cut by count strikes the same operation in every
+//! run of a seed. A cut in those deletions comes after a flush that returned
+//! `Ok`, so that flush's table is checked and its writes must survive.
+//!
 //! With 20 or more seeds every fault kind must occur, and the completed
 //! flushes must have dropped versions in total.
 //!
@@ -84,8 +91,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use bg_util::{Ev, HookFs, is_log, is_manifest, is_table};
+use bg_util::{Ev, HookFs, is_log, is_manifest, is_table, log_files, wait_until};
 use flush_drop_util::*;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
@@ -245,6 +253,9 @@ struct Run {
     /// The versions written this session, for exact table checks.
     h: History,
     flushed_upto: Seq,
+    /// The WAL segment the last completed flush's seal began: that flush
+    /// deletes every older one.
+    wal_floor: PathBuf,
     known: BTreeSet<u64>,
     cycle: u32,
     trail: Vec<String>,
@@ -275,6 +286,7 @@ impl Run {
             snaps: Vec::new(),
             h: History::default(),
             flushed_upto: 0,
+            wal_floor: PathBuf::new(),
             known: BTreeSet::new(),
             cycle: 0,
             trail: Vec::new(),
@@ -398,8 +410,7 @@ impl Run {
         self.seqs.push(s);
         // Flush what was replayed (and the probe): the session's own
         // flushes are then checked exactly.
-        self.db()
-            .flush()
+        self.flush()
             .unwrap_or_else(|e| panic!("{}: flush after reopen: {e}", self.ctx()));
         self.lo = self.states.len() - 1;
         self.acked = self.lo;
@@ -504,20 +515,53 @@ impl Run {
         }
     }
 
+    fn flush(&mut self) -> gluon_storage::Result<()> {
+        self.db().flush()?;
+        // Only this thread writes, so the newest segment is the seal's.
+        self.wal_floor = log_files(&self.sim.fork())
+            .into_iter()
+            .max()
+            .expect("a WAL segment");
+        Ok(())
+    }
+
+    /// Waits until the worker has made the last completed flush's WAL
+    /// deletions, or a power cut stopped it. Then no thread but this one
+    /// uses the file system.
+    fn settle(&self) {
+        let done = || {
+            // In this order: a deletion is pending from the moment its
+            // segment is gone until the directory's sync.
+            let gone = log_files(&self.sim.fork())
+                .iter()
+                .all(|p| *p >= self.wal_floor);
+            let pending = self.sim.pending_dir_ops();
+            self.sim.is_powered_off()
+                || (gone && !pending.iter().any(|op| op.starts_with("remove /db/wal/")))
+        };
+        assert!(
+            wait_until(Duration::from_secs(60), done),
+            "{}: the flush's WAL deletions never ended",
+            self.ctx()
+        );
+    }
+
     /// A flush that must complete; its table is checked exactly.
     fn flush_checked(&mut self) {
         self.note("flush");
         let oldest = self.oldest();
-        self.db()
-            .flush()
+        self.flush()
             .unwrap_or_else(|e| panic!("{}: flush: {e}", self.ctx()));
         self.lo = self.states.len() - 1;
         self.check_new_tables(oldest);
         self.snapshot_reads();
     }
 
+    /// Checks the tables of the flush that returned `Ok`, in a copy of the
+    /// files: they can be read after a power cut too.
     fn check_new_tables(&mut self, oldest: Seq) {
-        let mut new: Vec<_> = l0_metas(&self.raw, dir())
+        let now: Arc<dyn Fs> = Arc::new(self.sim.fork());
+        let mut new: Vec<_> = l0_metas(&now, dir())
             .into_iter()
             .filter(|m| !self.known.contains(&m.number))
             .collect();
@@ -526,7 +570,7 @@ impl Run {
             self.known.insert(m.number);
             let ctx = format!("{}, table {}", self.ctx(), m.number);
             let versions = self.h.versions_in(self.flushed_upto, m.max_seq);
-            let entries = table_entries(&self.raw, dir(), m.number);
+            let entries = table_entries(&now, dir(), m.number);
             // Recorded, not raised: the crash checks still run to the end,
             // and the test fails on the first violation after all seeds.
             let dropped = match table_against_rule(&entries, &versions, oldest) {
@@ -607,6 +651,7 @@ impl Run {
         self.c.plans[plan.index()] += 1;
         self.note(format!("flush with {plan:?}"));
         let oldest = self.oldest();
+        self.settle();
         let log: Log = Arc::default();
         let fired = Arc::new(AtomicBool::new(false));
         let appends = Arc::new(AtomicU64::new(0));
@@ -657,7 +702,8 @@ impl Run {
             self.sim.cut_power_after(k);
         }
         let ops_before = self.sim.mutating_ops();
-        let r = self.db().flush();
+        let r = self.flush();
+        self.settle();
         self.fs.clear_hook();
         let log = log.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let aimed = !matches!(plan, Plan::Ops(_) | Plan::None);
@@ -666,7 +712,7 @@ impl Run {
                 // A flush with fewer table appends than `k` never reaches
                 // its cut: only allowed for `TableAppend`.
                 assert!(
-                    matches!(plan, Plan::TableAppend(_)) || matches!(plan, Plan::WalRemove),
+                    matches!(plan, Plan::TableAppend(_)),
                     "{}: the flush never reached its cut ({plan:?}): {r:?}; log {log:?}",
                     self.ctx()
                 );
@@ -697,8 +743,8 @@ impl Run {
         match r {
             Ok(()) => {
                 self.lo = self.states.len() - 1;
+                self.check_new_tables(oldest);
                 if !self.sim.is_powered_off() {
-                    self.check_new_tables(oldest);
                     self.snapshot_reads();
                     // A few more writes, maybe cut by `Ops`.
                     for _ in 0..self.rng.below(6) {
@@ -734,10 +780,6 @@ impl Run {
         };
         let table = log[created].1.clone();
         let Some(edit) = pos(&|(k, p)| *k == "append" && is_manifest(p)) else {
-            if plan == Plan::WalRemove {
-                // No WAL segment to remove means no cut: nothing to check.
-                return;
-            }
             panic!("{}: {plan:?}: no manifest append: {log:?}", self.ctx());
         };
         let synced = pos(&|(k, p)| *k == "sync" && *p == table)
@@ -756,12 +798,9 @@ impl Run {
              {log:?}",
             self.ctx()
         );
-        // The flush's own WAL deletions come after its table's creation. In
-        // `Threads`, `flush()` returns before the worker deletes the
-        // previous flush's segments, so the log can start with those
-        // (legal: their edit was synced before that `flush()` returned);
-        // the flush claim keeps them before this flush's table. The hook's
-        // `armed` uses the same boundary. See `tests/flush_wal_tail.rs`.
+        // The flush's own WAL deletions come after its table's creation; the
+        // hook's `armed` uses the same boundary. See `tests/flush_wal_tail.rs`
+        // for a flush that starts before the previous one's deletions.
         let removed = log[created..]
             .iter()
             .position(|(k, p)| *k == "remove" && is_log(p))
