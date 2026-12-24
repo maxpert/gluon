@@ -188,17 +188,28 @@ impl Store {
 }
 
 /// Runs `compact_all` on a store whose memtable is empty and checks it
-/// ends in level `want` alone, below the deepest non-empty level before
-/// the call, and stays there. `want` is the level the merged data needs:
-/// its bytes fit `want`'s target and not the target of the level above.
-fn compact_all_into(st: &mut Store, want: usize) {
+/// ends in level `want` alone, below the deepest non-empty level of `built`,
+/// and stays there. `want` is the level the merged data needs: its bytes fit
+/// `want`'s target and not the target of the level above.
+///
+/// `built` is the shape the fixture was built with, before a worker with
+/// something to do could run. In `Threads` that worker may have moved tables as
+/// deep as `want` before this looks (a move is one manifest edit); in the other
+/// modes the shape before the call must still be `built`.
+fn compact_all_into(st: &mut Store, built: &LsmShape, want: usize) {
     let ctx = st.ctx.clone();
     let before = st.shape();
     assert_eq!(before.imms, 0, "{ctx}: fixture: {before:?}");
-    let deepest = target_level(&before, false).expect("fixture: no table");
+    if st.opts.background != Background::Threads {
+        assert_eq!(
+            &before, built,
+            "{ctx}: fixture: tables moved before the call"
+        );
+    }
+    let deepest = target_level(built, false).expect("fixture: no table");
     assert!(
         want > deepest,
-        "{ctx}: fixture: L{want} is not below L{deepest}: {before:?}"
+        "{ctx}: fixture: L{want} is not below L{deepest}: {built:?}"
     );
     let (base, mult) = (st.opts.level_base_bytes, st.opts.level_multiplier);
     st.check_reads("before compact_all");
@@ -266,8 +277,9 @@ fn only_l0_over_l1_ends_where_it_fits() {
         st.flush();
         st.round(2, 3, 0);
         st.flush();
-        assert_eq!(non_empty(&st.shape()), vec![0], "{ctx}: fixture");
-        compact_all_into(&mut st, 3);
+        let s = st.shape();
+        assert_eq!(non_empty(&s), vec![0], "{ctx}: fixture");
+        compact_all_into(&mut st, &s, 3);
     }
 }
 
@@ -291,7 +303,7 @@ fn l0_and_l1_over_its_target_end_where_it_fits() {
         // In `Threads` the worker starts on L1 at once; `compact_all`
         // waits for it and still ends in L3.
         st.reopen_with(options(mode, BASE, MULT));
-        compact_all_into(&mut st, 3);
+        compact_all_into(&mut st, &s, 3);
     }
 }
 
@@ -311,7 +323,7 @@ fn one_level_over_its_target_moves_down() {
         assert_eq!(non_empty(&s), vec![1], "{ctx}: fixture: {s:?}");
         assert!(s.bytes[1] > BASE, "{ctx}: fixture: L1 fits: {s:?}");
         st.reopen_with(options(mode, BASE, MULT));
-        compact_all_into(&mut st, 3);
+        compact_all_into(&mut st, &s, 3);
     }
 }
 
