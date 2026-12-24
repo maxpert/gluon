@@ -4,14 +4,16 @@
 //! bg_util; mod seq0_util;`). Every wait is on a channel or a gate: no sleep,
 //! no timeout.
 //!
-//! - The two snapshot races park the compaction of a `compact_all` at its
-//!   first output table create (a `HookFs` hook): after the job's `oldest` was
-//!   taken (at pick time), before any entry is merged.
+//! - The two snapshot races park a `compact_all` at the create of an output
+//!   table (a `HookFs` hook): after the job's `oldest` was taken (as the job
+//!   starts), before any entry is merged. A later create belongs to a later
+//!   job, which takes its own `oldest`: every merge here writes one table.
 //! - The stalled reader parks at `entry_cache::Point::GetSeqLoaded` (a cached
 //!   `get` loaded `S` and is about to probe).
 
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -51,40 +53,47 @@ fn hooked_store(ctx: &str, n: u64) -> (Store, Arc<HookFs>) {
     (s, hook)
 }
 
-/// Runs `compact_all` on a thread, parked at its first output create;
-/// runs `mid` while it is parked; then lets it finish.
-fn compact_all_parked(s: &Store, hook: &Arc<HookFs>, mid: impl FnOnce()) {
-    let gate = Gate::new();
+/// Runs `compact_all` on a thread that parks at every create of an output
+/// table; runs the next of `mids` while it is parked, then lets it go on.
+/// It must create exactly as many tables as there are `mids`.
+fn compact_all_parked<const N: usize>(s: &Store, hook: &Arc<HookFs>, mids: [&mut dyn FnMut(); N]) {
+    let gates: [Arc<Gate>; N] = std::array::from_fn(|_| Gate::new());
     let (tx, rx) = mpsc::channel::<Msg<gluon_storage::Result<()>>>();
     {
-        let (gate, tx) = (Arc::clone(&gate), tx.clone());
-        let parked = std::sync::atomic::AtomicBool::new(false);
+        let (gates, tx) = (gates.clone(), tx.clone());
+        let created = AtomicUsize::new(0);
         hook.set_hook(move |ev| {
             if let Ev::Create(p) = ev
                 && is_table(p)
-                && !parked.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 let _ = tx.send(Msg::Parked);
-                gate.pass();
+                if let Some(g) = gates.get(created.fetch_add(1, Ordering::SeqCst)) {
+                    g.pass();
+                }
             }
             Ok(())
         });
     }
     let db = s.db();
     thread::scope(|sc| {
-        let _open = OpenOnDrop(Arc::clone(&gate));
+        let _open = gates.clone().map(OpenOnDrop);
         sc.spawn(move || {
             let _ = tx.send(Msg::Done(db.compact_all()));
         });
-        match rx.recv().expect("the compaction thread reports") {
-            Msg::Parked => {}
-            Msg::Done(r) => panic!("{}: compact_all created no table ({r:?})", s.ctx),
+        for (i, (mid, gate)) in mids.into_iter().zip(&gates).enumerate() {
+            match rx.recv().expect("the compaction thread reports") {
+                Msg::Parked => {}
+                Msg::Done(r) => panic!(
+                    "{}: compact_all created {i} tables, want {N} ({r:?})",
+                    s.ctx
+                ),
+            }
+            mid();
+            gate.open();
         }
-        mid();
-        gate.open();
         match rx.recv().expect("the compaction thread reports") {
             Msg::Done(r) => r.unwrap_or_else(|e| panic!("{}: compact_all: {e}", s.ctx)),
-            Msg::Parked => unreachable!(),
+            Msg::Parked => panic!("{}: compact_all created more than {N} tables", s.ctx),
         }
     });
     hook.clear_hook();
@@ -101,9 +110,13 @@ pub fn snapshot_taken_mid_merge() {
     let (mut s, hook) = hooked_store(ctx, 120);
     let oldest = s.m.last;
     let mut snap = None;
-    compact_all_parked(&s, &hook, || {
-        snap = Some(s.db().snapshot());
-    });
+    compact_all_parked(
+        &s,
+        &hook,
+        [&mut || {
+            snap = Some(s.db().snapshot());
+        }],
+    );
     let snap = snap.expect("the snapshot");
     assert!(
         snap.seq() >= oldest,
@@ -128,9 +141,13 @@ pub fn snapshot_taken_mid_merge() {
     drop(snap);
 }
 
-/// A snapshot released mid-merge changes nothing: the compaction
-/// keeps the `oldest` it took at its start (the snapshot's seq), so the
-/// versions above it keep their seqs.
+/// A snapshot released mid-merge does not change that merge: it keeps the
+/// `oldest` it took at its start (the snapshot's seq), so the bottom it
+/// commits holds the versions above that seq, and the one the snapshot read.
+///
+/// `compact_all` then finds that table short of the bottom form with no
+/// snapshot left that needs it so, and rewrites it in place. That is a second
+/// job, with an `oldest` of its own taken after the release: the last seq.
 pub fn snapshot_released_mid_merge() {
     let ctx = "snapshot released mid-merge";
     let (mut s, hook) = hooked_store(ctx, 120);
@@ -142,19 +159,31 @@ pub fn snapshot_released_mid_merge() {
     }
     s.del(&key(3));
     s.flush();
-    let mut snap = Some(snap);
-    compact_all_parked(&s, &hook, || {
-        drop(snap.take());
-    });
     let want = expected_bottom(&s.m, at, true);
     assert!(
         want.iter().any(|e| e.1 > at),
         "test bug: no version above the snapshot"
     );
+    let mut snap = Some(snap);
+    compact_all_parked(
+        &s,
+        &hook,
+        [&mut || drop(snap.take()), &mut || {
+            // The merge is committed; the rewrite has written nothing yet.
+            let ts = s.tables();
+            assert_eq!(ts.len(), 1, "{ctx}: the merge's one table");
+            assert_bottom(
+                &all_entries(&ts),
+                &want,
+                &format!("{ctx}: the bottom at the oldest taken at the start ({at})"),
+            );
+        }],
+    );
+    let last = s.m.last;
     assert_bottom(
         &all_entries(&s.bottom()),
-        &want,
-        &format!("{ctx}: the bottom at the oldest taken at the start ({at})"),
+        &expected_bottom(&s.m, last, true),
+        &format!("{ctx}: the bottom rewritten at the oldest after the release ({last})"),
     );
     s.check_reads(&[], &[], "after the merge");
 }
