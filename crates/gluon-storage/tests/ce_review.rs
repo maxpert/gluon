@@ -24,7 +24,7 @@ mod verify_util;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use gluon_storage::budget::{background_reserve, decoder_pool_bytes};
+use gluon_storage::budget::background_reserve;
 use gluon_storage::compress::WriteMode;
 use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::{Fs, SimRng};
@@ -46,7 +46,6 @@ fn need(o: &Options, background: u64) -> u64 {
     (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
         + o.block_cache_bytes
         + background
-        + decoder_pool_bytes(o)
         + gluon_storage::budget::MIN_METADATA_BYTES
 }
 

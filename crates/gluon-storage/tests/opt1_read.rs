@@ -30,10 +30,6 @@
 //! - **The dictionary handle in `LoadedTable`:** once a table's dictionaries
 //!   are loaded, packed gets make no lookup of the cache's global dictionary
 //!   map (`table_cache::dict_map_lookups`).
-//! - **The decoder pool's fast path:** with N contexts, N − 1 checked out by
-//!   other threads (held behind a gate), a checkout for a different `(table,
-//!   slot)` succeeds without waiting (`waits` stays 0); the next one, with
-//!   all N out, waits, and is woken when one comes back.
 //!
 //! Every failure names its fixture.
 //!
@@ -46,10 +42,8 @@ mod verify_util;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 
-use gluon_storage::compress::{Codec, DecoderPool, TableDict, TableEncDict};
+use gluon_storage::compress::Codec;
 use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::{SimFs, SimRng};
 use gluon_storage::{Db, IterOptions, Options, WriteBatch};
@@ -482,99 +476,4 @@ fn packed_gets_with_loaded_dictionaries_skip_the_global_dict_map() {
         db.close().expect("close");
     }
     fails.finish();
-}
-
-// ───────────────────────────── the decoder pool ─────────────────────────────
-
-fn pool_dict() -> TableDict {
-    let src = text(&mut SimRng::new(0x0F71_0003), 20_000);
-    let enc = TableEncDict::from_bytes(&src).expect("dictionary");
-    TableDict::new(enc.as_bytes()).expect("decoder dictionary")
-}
-
-/// With N contexts and N − 1 held by other threads, a checkout for another
-/// `(table, slot)` takes the free one without waiting; with all N out, the
-/// next waits and is woken when one comes back. No sleeps: gates (channels)
-/// and the pool's `waits` counter.
-#[test]
-fn pool_checkout_with_a_free_context_never_waits() {
-    for n in [2usize, 4, 8] {
-        let what = format!("{n} contexts");
-        let pool = Arc::new(DecoderPool::new(n).expect("pool"));
-        let dict = pool_dict();
-        // N − 1 holders, each its own (table, slot), each released by its
-        // own gate.
-        let mut gates = Vec::new();
-        let mut holders = Vec::new();
-        let (held_tx, held_rx) = mpsc::channel::<()>();
-        for t in 0..n - 1 {
-            let (tx, rx) = mpsc::channel::<()>();
-            gates.push(tx);
-            let (pool, dict, held_tx) = (Arc::clone(&pool), dict.clone(), held_tx.clone());
-            holders.push(std::thread::spawn(move || {
-                let d = pool.checkout(1_000 + t as u64, 1, &dict);
-                held_tx.send(()).expect("held");
-                rx.recv().expect("release gate");
-                drop(d);
-            }));
-        }
-        for _ in 0..n - 1 {
-            held_rx.recv().expect("a holder checked out");
-        }
-        assert_eq!(pool.stats().waits, 0, "{what}: the holders did not wait");
-        // The free context, for a (table, slot) no holder has.
-        let mine = pool.checkout(9_999, 1, &dict);
-        assert_eq!(
-            pool.stats().waits,
-            0,
-            "{what}: a checkout with one context free waited"
-        );
-        // All N out: the next checkout waits until one comes back.
-        let done = Arc::new(AtomicBool::new(false));
-        let waiter = {
-            let (pool, dict, done) = (Arc::clone(&pool), dict.clone(), Arc::clone(&done));
-            std::thread::spawn(move || {
-                let d = pool.checkout(7_777, 1, &dict);
-                done.store(true, Ordering::SeqCst);
-                drop(d);
-            })
-        };
-        let mut spins = 0u64;
-        while pool.stats().waits == 0 {
-            assert!(
-                !done.load(Ordering::SeqCst),
-                "{what}: the N+1th checkout did not wait"
-            );
-            std::thread::yield_now();
-            spins += 1;
-            assert!(spins < 1_000_000_000, "{what}: the waiter never waited");
-        }
-        assert!(
-            !done.load(Ordering::SeqCst),
-            "{what}: the waiter ran while every context was out"
-        );
-        // One holder gives its context back: the waiter is woken.
-        gates[0].send(()).expect("release one");
-        waiter.join().expect("waiter");
-        assert!(done.load(Ordering::SeqCst), "{what}: the waiter ran");
-        assert_eq!(pool.stats().waits, 1, "{what}: one wait");
-        drop(mine);
-        for g in &gates[1..] {
-            g.send(()).expect("release");
-        }
-        for h in holders {
-            h.join().expect("holder");
-        }
-        // Every context back: a checkout of each holder's key and a new
-        // one never waits.
-        let all: Vec<_> = (0..n)
-            .map(|t| pool.checkout(1_000 + t as u64, 1, &dict))
-            .collect();
-        assert_eq!(
-            pool.stats().waits,
-            1,
-            "{what}: N checkouts of N free contexts"
-        );
-        drop(all);
-    }
 }

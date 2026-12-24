@@ -408,8 +408,8 @@ fn forward_only() -> Error {
 /// lie (the read-ahead buffer or a cached page, already charged), as it has
 /// not moved since the step (only this source's step moves it, and that
 /// replaces the entry; [`TableIt::lent`]); the decode itself runs on the first
-/// [`Current::value`] for the entry, through the table's dictionary and a pool
-/// context checked out for that decode alone. A hidden version, one passed in
+/// [`Current::value`] for the entry, with the table's dictionary read where the
+/// table keeps it. A hidden version, one passed in
 /// place, or one whose value is never read is never decoded. A key-only scan
 /// copies nothing.
 ///
@@ -430,8 +430,8 @@ struct Current {
     dict: u16,
     /// The packed value's decode.
     lazy: Lazy,
-    /// The table being read, when it has a codec (its dictionaries and the
-    /// store's decoder pool decode its packed values); `None` for a codec-0
+    /// The table being read, when it has a codec (its dictionaries
+    /// decode its packed values); `None` for a codec-0
     /// table, whose packed entry (there is none in a table that parses) is
     /// `Corruption` when its value is read.
     codec: Option<Arc<LoadedTable>>,

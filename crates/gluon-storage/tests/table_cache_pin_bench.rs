@@ -61,15 +61,13 @@ fn options(budget: u64) -> Options {
     o
 }
 
-/// The budget that leaves the metadata share at its floor with `CACHE`, after
-/// the decoder pool (taken from the metadata share).
+/// The budget that leaves the metadata share at its floor with `CACHE`.
 fn floor_budget(dir: &Path) -> u64 {
     let probe = options(1 << 40);
-    let pool = gluon_storage::budget::decoder_pool_bytes(&probe);
     let db = Db::open(Arc::new(StdFs), dir, probe).unwrap();
     let u = db.memory_usage();
     db.close().unwrap();
-    u.memtables.limit + u.background.limit + CACHE + pool + METADATA_FLOOR
+    u.memtables.limit + u.background.limit + CACHE + METADATA_FLOOR
 }
 
 /// Warms the block cache with one pass over `probes`.

@@ -539,11 +539,6 @@ pub(crate) struct TableCache {
     /// For `Db::stats`: the store's read counters since the open, per reader
     /// thread; its tables' cold gets and scans count into them.
     read_stats: Arc<crate::table2::ReadCounters>,
-    /// The store's decoder pool, set once at open
-    /// ([`TableCache::set_decoder_pool`]); a cache made outside a store
-    /// (tests, tools) has none and decodes with a context of its own per
-    /// value.
-    decoder_pool: OnceLock<Arc<crate::compress::DecoderPool>>,
     /// The readers' codec scratch not in use, each charged to the metadata
     /// share while the store keeps it. A packed read takes one and gives it
     /// back. In [`SCRATCH_SHARDS`] shards, one per reader thread (see
@@ -595,7 +590,6 @@ impl TableCache {
             waiters: AtomicU64::new(0),
             loads: Mutex::new(std::collections::BTreeMap::new()),
             read_stats: Arc::new(crate::table2::ReadCounters::default()),
-            decoder_pool: OnceLock::new(),
             scratch: (0..SCRATCH_SHARDS)
                 .map(|_| ScratchShard::default())
                 .collect(),
@@ -603,13 +597,6 @@ impl TableCache {
             rings: Mutex::new(Rings::default()),
             cv: Condvar::new(),
         })
-    }
-
-    /// The store's decoder pool, which every packed value read through this
-    /// cache's tables decodes with. Set once, at open, before any read; a
-    /// second call is ignored.
-    pub(crate) fn set_decoder_pool(&self, pool: Arc<crate::compress::DecoderPool>) {
-        let _ = self.decoder_pool.set(pool);
     }
 
     /// A reader's codec scratch, one the store keeps if one is free, else a
@@ -2063,8 +2050,8 @@ impl CodecScratch {
 }
 
 /// A point read's decode hook ([`crate::table2::Unpack`]): a packed value is
-/// decoded straight from its frame or cached page into the result, through the
-/// store's pool (a dictionary slot) or the reader's slot-0 decoder; a value
+/// decoded straight from its frame or cached page into the result, with the
+/// table's dictionary or by the reader's slot-0 decoder; a value
 /// that crosses pages is gathered into the reader's scratch first. The scratch
 /// is taken on first use and given back as the hook drops.
 struct PointUnpack<'t> {
@@ -2473,17 +2460,12 @@ impl LoadedTable {
     /// read: read and checked (F14) outside any lock, charged with room made,
     /// then kept unless another reader won the race. A slot that fails F14
     /// keeps its failure: later reads are `Corruption` with no read. An I/O
-    /// error keeps nothing (the next read tries again). Slot 0 is no
-    /// dictionary.
-    #[cold]
+    /// error keeps nothing (the next read tries again).
     fn slot_dict<'e>(
         &self,
         entry: &'e TableDicts,
         slot: u16,
-    ) -> Result<std::borrow::Cow<'e, crate::compress::TableDict>> {
-        if slot == 0 {
-            return Ok(std::borrow::Cow::Owned(crate::compress::TableDict::none()));
-        }
+    ) -> Result<&'e crate::compress::TableDict> {
         let id = self.table.footer().object_id;
         let Some(cell) = usize::from(slot)
             .checked_sub(1)
@@ -2510,7 +2492,7 @@ impl LoadedTable {
             let _ = cell.set(got);
         }
         match cell.get() {
-            Some(SlotDict::Loaded { dict, .. }) => Ok(std::borrow::Cow::Borrowed(dict)),
+            Some(SlotDict::Loaded { dict, .. }) => Ok(dict),
             Some(SlotDict::Bad(m)) => Err(Error::Corruption(m.clone())),
             None => Err(Error::corruption("a dictionary slot left unset")),
         }
@@ -2518,42 +2500,31 @@ impl LoadedTable {
 
     /// Decodes `stored`, a packed value of dictionary slot `slot` read from
     /// this table's pages, into `out` (replaced: exactly the value on success,
-    /// empty on an error): the slot's dictionary (loaded on its first packed
-    /// read), then a context of the store's pool checked out for this one
-    /// decode, keyed by `(table, slot)` (never held across a read: the
-    /// dictionary is loaded before the checkout). `Corruption` when the value
-    /// fails F6, F7 or F9 or its slot's dictionary failed F14.
+    /// empty on an error). The slot's dictionary, loaded on its first packed
+    /// read, is read where this table keeps it: `self` is borrowed for the
+    /// decode, and a table lets go of its dictionaries only as it drops.
+    /// `Corruption` when the value fails F6, F7 or F9 or its slot's dictionary
+    /// failed F14.
     #[cold]
     #[inline(never)]
     pub(crate) fn unpack(&self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
         out.clear();
         if slot == 0 {
-            // No dictionary, no pool context: the reader's slot-0 decoder,
-            // borrowed for this decode.
+            // No dictionary: the reader's slot-0 decoder, borrowed for this
+            // decode.
             let mut sc = self.take_scratch();
             let r = self.unpack_zero(Some(stored), out, &mut sc);
             self.give_scratch(sc);
             return r;
         }
+        self.count_decode();
         let id = self.table.footer().object_id;
         let r = match self.dict_entry() {
             Some(entry) => {
-                let dict = self.slot_dict(entry, slot)?;
-                match self.cache().and_then(|c| c.decoder_pool.get()) {
-                    Some(pool) => pool.checkout(id, slot, &dict).unpack_into(stored, out),
-                    None => crate::compress::ValueDecoder::new(&dict)
-                        .and_then(|mut d| d.unpack_into(stored, out)),
-                }
+                crate::compress::unpack_append(stored, self.slot_dict(entry, slot)?, out)
             }
             // A table opened outside a store: its dictionary read per value.
-            None => {
-                let dict = match slot {
-                    0 => crate::compress::TableDict::none(),
-                    s => self.table.load_dict(s)?,
-                };
-                crate::compress::ValueDecoder::new(&dict)
-                    .and_then(|mut d| d.unpack_into(stored, out))
-            }
+            None => crate::compress::unpack_append(stored, &self.table.load_dict(slot)?, out),
         };
         r.map_err(|e| match e {
             Error::Corruption(m) => Error::Corruption(format!(
@@ -2563,10 +2534,18 @@ impl LoadedTable {
         })
     }
 
+    /// Counts one decode of a packed value ([`crate::Db::value_decodes`]).
+    #[inline]
+    fn count_decode(&self) {
+        if let Some(s) = self.read_stats() {
+            s.add(crate::table2::ReadCounter::Decodes, 1);
+        }
+    }
+
     /// A slot-0 packed value `stored` (`None`: the bytes gathered in `sc`)
     /// appended to `out` (empty) by the reader's slot-0 decoder in `sc`
-    /// (`decompress_block_append`: no zero-fill, no copy), counted in the
-    /// pool's decodes. `Corruption` when it fails F6, F7 or F9.
+    /// (`decompress_block_append`: no zero-fill, no copy). `Corruption` when it
+    /// fails F6, F7 or F9.
     #[cold]
     #[inline(never)]
     fn unpack_zero(
@@ -2576,9 +2555,7 @@ impl LoadedTable {
         sc: &mut CodecScratch,
     ) -> Result<()> {
         out.clear();
-        if let Some(pool) = self.cache().and_then(|c| c.decoder_pool.get()) {
-            pool.count_zero_decode();
-        }
+        self.count_decode();
         let r = sc
             .zero()
             .and_then(|(z, gathered)| z.unpack_append(stored.unwrap_or(gathered), out));

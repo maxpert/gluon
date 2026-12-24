@@ -69,7 +69,6 @@ All settings are fields of `Options`; those that start with `compression.` are f
 | `compression.bottommost_codec` | `None` (same as `codec`) | `None`, `Some(codec)` | Yes |
 | `compression.min_value_bytes` | 128 | `64..=65_536` | Yes |
 | `compression.threads` | 4 | `1..=16` | No |
-| `compression.decoder_contexts` | 8 | `1..=64` | No |
 
 The defaults were chosen on JSON records on one Apple M3 Pro with a RAM disk. Measure on your own data and hardware before you change a layout setting.
 
@@ -84,10 +83,6 @@ Only values longer than this are compressed. Lower it if your values are short a
 ### `compression.threads`
 
 The number of threads that compress values, shared by flushes and compactions. They are used only with `Background::Threads`, the default. More threads load data faster and use more memory. At the default `memory_budget`, 4 is the most that leaves room for dictionaries, so raise the budget first.
-
-### `compression.decoder_contexts`
-
-The number of decoders in the store. A read borrows one for each compressed value, and waits if none is free. Set it to at least the number of threads that read at the same time. A decoder that last served another table must first copy in that table's dictionary, which takes an estimated 1.0 to 1.3 µs, so more contexts also help when reads are spread over many tables. `Db::decoder_pool_stats` counts the waits and the copies (`rebinds`).
 
 ### `value_layout` and `max_back`
 
@@ -119,11 +114,11 @@ These suggestions follow from what each setting does. They are not benchmark res
 
 | Workload | Suggestion |
 |---|---|
-| Mostly point reads | Keep the defaults, with `compression.decoder_contexts` at least the number of reader threads. If most reads hit the cache, compare with compression off |
+| Mostly point reads | Keep the defaults. If most reads hit the cache, compare with compression off |
 | Mostly scans | Keep `Interleaved`. A scan decompresses every value it returns, so compare with compression off if CPU is the limit |
 | Small values | Values up to `compression.min_value_bytes` are never compressed. If all of yours are, turn compression off to free its memory |
 | Large values | Values above 65,536 bytes are not compressed. Compress them yourself if that is worth it |
-| Little memory | Lower `compression.decoder_contexts` and `compression.threads`, or turn compression off |
+| Little memory | Lower `compression.threads`, or turn compression off |
 
 ## Size and speed
 
@@ -178,12 +173,11 @@ Compression memory is part of `Options::memory_budget`:
 
 | Use | Size |
 |---|---|
-| Decoders, also with compression off | 131,391 bytes each, about 1.00 MiB for 8 |
 | Flushes and compactions, compression off | about 14.9 MiB |
 | Flushes and compactions, compression on, 4 threads | about 38.1 MiB |
 | Each open table with a dictionary | at most 64 KiB, once a compressed value in it has been read |
 
-**Raise the budget when you raise a share of it.** At the defaults, the 256 MiB budget has only about 0.9 MiB to spare. When you raise `block_cache_bytes`, `memtable_bytes`, `compression.threads` or `compression.decoder_contexts`, raise `memory_budget` too. If the shares no longer fit:
+**Raise the budget when you raise a share of it.** At the defaults, the 256 MiB budget has only about 1.9 MiB to spare. When you raise `block_cache_bytes`, `memtable_bytes` or `compression.threads`, raise `memory_budget` too. If the shares no longer fit:
 
 1. The store opens **without dictionaries**. Values are still compressed, but less well.
 2. If that does not fit either, the open fails with an error that names the budget needed.
@@ -192,9 +186,8 @@ These are the limits at the default budget when you change one setting and leave
 
 | Setting | Default | Most that keeps dictionaries | Most that opens |
 |---|---:|---:|---:|
-| `block_cache_bytes` | 8,388,608 | 9,309,500 | 20,811,096 |
+| `block_cache_bytes` | 8,388,608 | 10,360,628 | 21,862,224 |
 | `compression.threads` | 4 | 4 | 8 |
-| `compression.decoder_contexts` | 8 | 15 | 64 |
 
 `Db::compression_mode` tells you what you got: `Dictionaries`, `NoDictionary` or `Off`. If you need a larger block cache and cannot raise the budget, lower `compression.threads`. Each thread less frees about 2.7 MiB, down to 2 threads. With dictionaries, 1 thread reserves as much as 2, because training a dictionary needs that room.
 
@@ -232,7 +225,7 @@ If compression is on and a table holds no value that compresses, `compact_all` c
 
 ## Turning compression off
 
-Set `compression.codec` to `Codec::None` and leave `compression.bottommost_codec` as `None`. New tables then hold uncompressed values. The decoders stay in memory, because older tables may still need them.
+Set `compression.codec` to `Codec::None` and leave `compression.bottommost_codec` as `None`. New tables then hold uncompressed values, and older ones stay readable.
 
 This example writes a compressed store, turns compression off and converts the store. It uses `SimFs`, an in-memory file system.
 

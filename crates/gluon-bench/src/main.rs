@@ -98,7 +98,6 @@ ENGINE (sizes take K/M/G suffixes):
                             as --codec)
   --min-value-bytes N       Gluon: compression.min_value_bytes, 64..=65536 (default 128)
   --compression-threads N   Gluon: compression.threads, 1..=16 (default 4)
-  --decoder-contexts N      Gluon: compression.decoder_contexts, 1..=64 (default 8)
                             Every knob above is recorded in the meta line's settings.
   --memory-budget SIZE      Gluon's memory budget (default: its shares plus the minimums:
                             memtable-bytes x (max-imms + 1) + block cache + background
@@ -408,8 +407,6 @@ struct EngineSel {
     min_value_bytes: Option<u32>,
     /// `--compression-threads`: Gluon's `compression.threads`.
     compression_threads: Option<u8>,
-    /// `--decoder-contexts`: Gluon's `compression.decoder_contexts`.
-    decoder_contexts: Option<u8>,
 }
 
 /// A `--flag` value that must fit a `u8` (the option's range is checked at
@@ -456,15 +453,13 @@ fn flag_layout(a: &mut Args) -> Result<Option<ValueLayout>, Failure> {
 /// Gluon's memory budget when `--memory-budget` is not given: the shares the
 /// options configure plus the minimums, so that any configuration opens:
 /// memtables `memtable_bytes × (max_imms + 1)`, the block cache, the
-/// background reserve, the decoder pool (`budget::decoder_pool_bytes`, taken
-/// from the metadata share) and the 16 MiB metadata floor; at least the 256
-/// MiB minimum budget.
+/// background reserve and the 16 MiB metadata floor; at least the 256 MiB
+/// minimum budget.
 fn default_budget(o: &Options) -> u64 {
     let memtables = (o.memtable_bytes as u64).saturating_mul((o.max_imms as u64).saturating_add(1));
     memtables
         .saturating_add(o.block_cache_bytes)
         .saturating_add(budget::background_reserve(o))
-        .saturating_add(budget::decoder_pool_bytes(o))
         .saturating_add(budget::MIN_METADATA_BYTES)
         .max(budget::MIN_MEMORY_BUDGET)
 }
@@ -574,7 +569,6 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             })
             .transpose()?,
         compression_threads: flag_u8(a, "compression-threads", "compression.threads (1..=16)")?,
-        decoder_contexts: flag_u8(a, "decoder-contexts", "decoder_contexts (1..=64)")?,
         settle: match a.take("settle").as_deref() {
             None | Some("none") => Settle::None,
             Some("levels") => Settle::Levels,
@@ -622,12 +616,11 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             || sel.codec.is_some()
             || sel.bottommost_codec.is_some()
             || sel.min_value_bytes.is_some()
-            || sel.compression_threads.is_some()
-            || sel.decoder_contexts.is_some())
+            || sel.compression_threads.is_some())
     {
         return Err(
             "--value-layout, --ilv-max-back, --ilv-get-pages, --codec, --bottommost-codec, \
-             --min-value-bytes, --compression-threads and --decoder-contexts are Gluon's"
+             --min-value-bytes and --compression-threads are Gluon's"
                 .to_string(),
         );
     }
@@ -771,7 +764,7 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     }
     opts.block_cache_bytes = sel.block_cache;
     // The layout and compression knobs, before the default budget (the
-    // background reserve and the decoder pool depend on them).
+    // background reserve depends on them).
     if let Some(l) = sel.value_layout {
         opts.value_layout = l;
     }
@@ -789,9 +782,6 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     }
     if let Some(n) = sel.compression_threads {
         opts.compression.threads = n;
-    }
-    if let Some(n) = sel.decoder_contexts {
-        opts.compression.decoder_contexts = n;
     }
     opts.memory_budget = sel.memory_budget.unwrap_or_else(|| default_budget(&opts));
     if let Some(s) = sel.key_page_share {
@@ -946,10 +936,6 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
             o.compression.min_value_bytes.to_string(),
         ),
         ("compression.threads", o.compression.threads.to_string()),
-        (
-            "compression.decoder_contexts",
-            o.compression.decoder_contexts.to_string(),
-        ),
         (
             "fs",
             if sel.uncached {

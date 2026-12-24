@@ -2,7 +2,7 @@
 //! minimum budget.
 //!
 //! - **`CompressionOptions::off()`:** both codecs `None`, the other fields the documented values
-//!   (`min_value_bytes` 128, `threads` 2, `decoder_contexts` `DEFAULT_DECODER_CONTEXTS`).
+//!   (`min_value_bytes` 128, `threads` 2).
 //!   `options_defaults.rs` has the defaults.
 //! - **Validation at open:** `min_value_bytes` outside `64..=65,536` and
 //!   `threads` outside `1..=16` are `InvalidArgument` naming the field and
@@ -32,12 +32,8 @@ mod cd_util;
 mod ce_util;
 mod verify_util;
 
-use gluon_storage::budget::{
-    background_reserve, decoder_pool_bytes, reserve_terms, reserve_terms_no_dictionary,
-};
-use gluon_storage::compress::{
-    Codec, CompressionOptions, DEFAULT_DECODER_CONTEXTS, ValueEncoder, WriteMode,
-};
+use gluon_storage::budget::{background_reserve, reserve_terms, reserve_terms_no_dictionary};
+use gluon_storage::compress::{Codec, CompressionOptions, ValueEncoder, WriteMode};
 use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{SimFs, SimRng};
 use gluon_storage::{Db, Error, Options};
@@ -64,10 +60,6 @@ fn off_has_no_codec_and_the_documented_numbers() {
     assert_eq!(c.bottommost_codec, None, "bottommost_codec (None = codec)");
     assert_eq!(c.min_value_bytes, 128, "min_value_bytes");
     assert_eq!(c.threads, 2, "threads");
-    assert_eq!(
-        c.decoder_contexts, DEFAULT_DECODER_CONTEXTS,
-        "decoder_contexts"
-    );
     assert_eq!(Options::legacy_runs().compression, c, "legacy_runs()");
 }
 
@@ -167,7 +159,6 @@ fn need(o: &Options, background: u64) -> u64 {
     (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
         + o.block_cache_bytes
         + background
-        + decoder_pool_bytes(o)
         + gluon_storage::budget::MIN_METADATA_BYTES
 }
 

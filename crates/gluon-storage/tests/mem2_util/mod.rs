@@ -209,11 +209,7 @@ impl Drop for Scratch {
 
 /// The live bytes of the five shares together.
 pub fn charged(u: &MemoryUsage) -> u64 {
-    u.memtables.live
-        + u.block_cache.live
-        + u.background.live
-        + u.decoder_pool.live
-        + u.metadata.live
+    u.memtables.live + u.block_cache.live + u.background.live + u.metadata.live
 }
 
 /// The largest values seen over the samples.

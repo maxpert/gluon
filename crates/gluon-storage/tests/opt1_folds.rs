@@ -29,9 +29,7 @@
 mod audit_util;
 mod verify_util;
 
-use gluon_storage::budget::{
-    MIN_METADATA_BYTES, background_reserve, decoder_pool_bytes, reserve_terms_no_dictionary,
-};
+use gluon_storage::budget::{MIN_METADATA_BYTES, background_reserve, reserve_terms_no_dictionary};
 use gluon_storage::compress::{
     self, Codec, HELD_OUT_BYTES, PREFIX_BUFFER_BYTES, PREFIX_BYTES, PREFIX_ENTRY_OVERHEAD,
     ValueEncoder, WriteMode,
@@ -74,7 +72,6 @@ fn need(o: &Options, background: u64) -> u64 {
     (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
         + o.block_cache_bytes
         + background
-        + decoder_pool_bytes(o)
         + MIN_METADATA_BYTES
 }
 

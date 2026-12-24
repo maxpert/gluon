@@ -236,15 +236,14 @@ fn m1_opts(mode: Background, budget: u64, cache: u64) -> Options {
 }
 
 /// The options of the store under test: the smallest budget (256 MiB), the
-/// metadata share at its 16 MiB floor, the decoder pool (taken from the
-/// metadata share) and the block cache the rest (as `table_cache_metadata.rs`).
+/// metadata share at its 16 MiB floor and the block cache the rest (as
+/// `table_cache_metadata.rs`).
 fn m1_small_share() -> Options {
     let probe = m1_opts(Background::Inline, 1 << 50, 0);
-    let pool = gluon_storage::budget::decoder_pool_bytes(&probe);
     let db = Db::open(Arc::new(SimFs::new()), Path::new("/probe"), probe).expect("probe open");
     let u = db.memory_usage();
     db.close().expect("probe close");
-    let fixed = u.memtables.limit + u.background.limit + pool + METADATA_FLOOR;
+    let fixed = u.memtables.limit + u.background.limit + METADATA_FLOOR;
     assert!(
         fixed < M1_BUDGET,
         "fixture: shares {fixed} B leave no cache"

@@ -340,11 +340,8 @@ fn small() -> Options {
     o.memtable_bytes = 64 << 10;
     o.max_imms = 1;
     o.memory_budget = MIN_MEMORY_BUDGET;
-    o.block_cache_bytes = MIN_MEMORY_BUDGET
-        - (128 << 10)
-        - background_reserve(&o)
-        - gluon_storage::budget::decoder_pool_bytes(&o)
-        - MIN_METADATA_BYTES;
+    o.block_cache_bytes =
+        MIN_MEMORY_BUDGET - (128 << 10) - background_reserve(&o) - MIN_METADATA_BYTES;
     o
 }
 

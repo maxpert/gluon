@@ -215,7 +215,7 @@ mod seam;
 #[cfg(test)]
 mod seam_tests;
 
-pub use crate::compress::{Codec, CompressionOptions, PoolStats, WriteMode};
+pub use crate::compress::{Codec, CompressionOptions, WriteMode};
 pub use db_iter::DbIter;
 pub use db_stats::{BackgroundStats, OpStats, RetentionStats, StallCount, StallStats, WorkStats};
 use db_stats::{Counters, StallCause, WriteCount};
@@ -502,10 +502,7 @@ pub struct Options {
     /// range is `InvalidArgument` at open. Changes no byte on disk.
     pub interleave_get_pages: u8,
     /// Value compression: the fields of [`CompressionOptions`]. Default:
-    /// [`Codec::Simdlz`] at every level. The decoder pool (`decoder_contexts`) is
-    /// created and charged at every open, whatever the codec, as a fixed
-    /// term taken from the metadata share's remainder
-    /// ([`MemoryUsage::decoder_pool`]).
+    /// [`Codec::Simdlz`] at every level.
     pub compression: CompressionOptions,
     /// Count the reads ([`OpStats::gets`], [`OpStats::gets_found`] and
     /// [`OpStats::iterators`], which are `None` without it). Off by default:
@@ -1049,15 +1046,6 @@ impl Options {
         }
         // The writer fields, whatever the codec.
         self.compression.check_writer()?;
-        // The decoder pool's size N.
-        if !(1..=crate::compress::MAX_DECODER_CONTEXTS).contains(&self.compression.decoder_contexts)
-        {
-            return bad(format!(
-                "compression.decoder_contexts {} outside 1..={}",
-                self.compression.decoder_contexts,
-                crate::compress::MAX_DECODER_CONTEXTS
-            ));
-        }
         if !(1..=64).contains(&self.interleave_get_pages) {
             return bad(format!(
                 "interleave_get_pages {} outside 1..=64",
@@ -1790,9 +1778,6 @@ struct Core {
     entry: Option<EntryCache>,
     /// The memory budget's shares and live counters.
     ledger: Arc<Ledger>,
-    /// The fixed pool of `compression.decoder_contexts` decoder contexts;
-    /// `Db::verify` decodes every packed value through it.
-    decoder_pool: Arc<crate::compress::DecoderPool>,
     /// How the table writers compress, fixed at open from the options (the
     /// minimum-budget fallback).
     write_mode: crate::compress::WriteMode,
@@ -4549,14 +4534,6 @@ impl Db {
         // The tables read the gate's live `g`; the controller's charge
         // (`recover` took it) lives as long as the store.
         gate.attach_gap(tables.read_gap_cell());
-        // The decoder pool, N contexts made at every open whatever the writer
-        // options, charged as a fixed term (`budget::decoder_pool_bytes`)
-        // taken from the metadata share.
-        let decoder_pool = Arc::new(crate::compress::DecoderPool::new(usize::from(
-            opts.compression.decoder_contexts,
-        ))?);
-        // Every packed read decodes through it.
-        tables.set_decoder_pool(Arc::clone(&decoder_pool));
         // The write mode, and the encode workers, started with the flush and
         // compaction workers when some table writer may encode.
         let write_mode = budget::write_mode(&opts);
@@ -4627,7 +4604,6 @@ impl Db {
             tables,
             entry,
             ledger,
-            decoder_pool,
             write_mode,
             encode_pool,
             ilv_at_open,
@@ -5049,7 +5025,6 @@ impl Db {
             fs: &core.fs,
             dir: &core.dir,
             ledger: &core.ledger,
-            pool: &core.decoder_pool,
             min_value_bytes: core.opts.compression.min_value_bytes as usize,
             levels,
             wal_segments,
@@ -5224,11 +5199,6 @@ impl Db {
                         .map_or(0, EntryCache::allocated_bytes),
             ),
             background: share(l.limits.background, background),
-            // The pool's fixed term, whole from the open (limit and live).
-            decoder_pool: {
-                let pool = self.core.decoder_pool.memory_bytes();
-                share(pool, pool)
-            },
             metadata: share(l.limits.metadata, metadata),
             over: metadata > l.limits.metadata,
             metadata_wanted: self
@@ -5710,10 +5680,11 @@ impl Db {
             .and_then(|a| a.staging())
     }
 
-    /// The store's decoder pool counters: checkouts, rebinds, waits and
-    /// decodes ([`PoolStats`]) since the store opened.
-    pub fn decoder_pool_stats(&self) -> PoolStats {
-        self.core.decoder_pool.stats()
+    /// Test hook: the packed values decoded for gets, scans, iterators and
+    /// compactions since the store opened.
+    #[doc(hidden)]
+    pub fn value_decodes(&self) -> u64 {
+        self.core.tables.read_stats().totals()[crate::table2::ReadCounter::Decodes as usize]
     }
 
     /// How the store's tables are compressed, fixed at open from the options
@@ -8829,7 +8800,6 @@ mod tests {
             (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
                 + o.block_cache_bytes
                 + bg
-                + budget::decoder_pool_bytes(o)
                 + budget::MIN_METADATA_BYTES
         };
         o.memory_budget = need(&o, budget::background_reserve(&o)) - 1;

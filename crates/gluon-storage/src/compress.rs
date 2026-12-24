@@ -7,9 +7,10 @@
 //!   raw - raw / 8` and the verify decode gives the value back, and otherwise
 //!   truncates the buffer back and answers [`Packed::Raw`]. It returns the
 //!   stored length and never places the value: the builder does.
-//! - [`ValueDecoder::unpack_into`] and [`ValueDecoder::unpack_ref`]: F6 on
-//!   the varint ([`parse_raw_len`]), then one block decode of exactly
-//!   `raw_len` bytes (F7 and F9 are simdlz's checks).
+//! - [`unpack_append`], for a table's dictionary, and [`ZeroDecoder`], for none:
+//!   F6 on the varint ([`parse_raw_len`]), then one block decode of exactly
+//!   `raw_len` bytes into the result (F7 and F9 are simdlz's checks).
+//!   [`ValueDecoder`] is repair's.
 //! - [`train`] (wraps `simdlz::train_encoder_dictionary`) and the keep
 //!   rule's scoring, [`score_dictionary`] and [`KeepScore::keep`].
 //! - [`isa_for`]: the `GLUON_SIMD` level → `simdlz::Isa` mapping; the trainer
@@ -88,12 +89,16 @@ impl Codec {
 /// `SimdLevel::Avx512` maps to `Isa::Avx2`, the highest simdlz level at or
 /// below it (simdlz has no AVX-512 level; an AVX-512 CPU runs AVX2).
 pub fn isa_for(level: SimdLevel) -> Result<simdlz::Isa> {
-    Ok(match level {
+    Ok(isa_of(level))
+}
+
+fn isa_of(level: SimdLevel) -> simdlz::Isa {
+    match level {
         SimdLevel::Scalar => simdlz::Isa::Scalar,
         SimdLevel::Neon => simdlz::Isa::Neon,
         SimdLevel::Sse42 => simdlz::Isa::Sse42,
         SimdLevel::Avx2 | SimdLevel::Avx512 => simdlz::Isa::Avx2,
-    })
+    }
 }
 
 /// The ISA of `level` for a constructor: `InvalidArgument` when this CPU
@@ -544,8 +549,9 @@ impl std::fmt::Debug for ValueEncoder {
     }
 }
 
-/// A decoder context bound to one dictionary (the pool holds N of them): a
-/// `simdlz::DictDecompressor` after `reserve(CONTEXT_RESERVE)`.
+/// A decoder that holds a copy of one dictionary: a `simdlz::DictDecompressor`
+/// after `reserve(CONTEXT_RESERVE)`. For repair, which decodes a whole table
+/// under one; the engine's reads take [`unpack_append`].
 pub struct ValueDecoder {
     d: simdlz::DictDecompressor,
     /// The bound dictionary is empty (slot 0): `unpack_into` then decodes
@@ -573,40 +579,18 @@ impl ValueDecoder {
         })
     }
 
-    /// A pool (or repair) context at `level`: bound to a 65,535-byte
-    /// (zero) dictionary after `reserve(CONTEXT_RESERVE)`, so its buffer
+    /// A context at `level`, bound to a 65,535-byte (zero) dictionary after `reserve(CONTEXT_RESERVE)`, so its buffer
     /// holds the largest dictionary and the largest block from the start
     /// and no rebind or decode grows it ([`DECODER_CONTEXT_BYTES`]).
     pub(crate) fn fixed(level: SimdLevel) -> Result<ValueDecoder> {
         let isa = context_isa(level)?;
         let room = simdlz::Dict::new(&[0u8; MAX_DICT_LEN])
-            .map_err(|e| ctx_err("decoder pool dictionary", e))?;
+            .map_err(|e| ctx_err("decompressor dictionary", e))?;
         let mut d = simdlz::DictDecompressor::with_isa(&room, isa)
-            .map_err(|e| ctx_err("decoder pool", e))?;
+            .map_err(|e| ctx_err("decompressor", e))?;
         d.reserve(CONTEXT_RESERVE)
-            .map_err(|e| ctx_err("decoder pool", e))?;
+            .map_err(|e| ctx_err("decompressor", e))?;
         Ok(ValueDecoder { d, no_dict: false })
-    }
-
-    /// [`ValueDecoder::unpack_ref`] with the rule a failure
-    /// breaks: F6 on the varint; F9 for simdlz's `BadHeader` (under 3
-    /// bytes) and `Unsupported` (an op count of 0), where the block's start is
-    /// not one it reads; F7 for any other decoder error.
-    pub(crate) fn unpack_ruled(
-        &mut self,
-        stored: &[u8],
-    ) -> std::result::Result<&[u8], DecodeFault> {
-        let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
-            lenient_raw_len(stored)
-        } else {
-            parse_raw_len(stored).map_err(|_| DecodeFault::F6)?
-        };
-        self.d
-            .decompress_block_ref(&stored[at.min(stored.len())..], raw_len)
-            .map_err(|e| match e {
-                simdlz::Error::BadHeader | simdlz::Error::Unsupported => DecodeFault::F9,
-                _ => DecodeFault::F7,
-            })
     }
 
     /// The context's instruction set.
@@ -622,9 +606,6 @@ impl ValueDecoder {
 
     /// Binds the context to another dictionary (one copy of it).
     pub fn rebind(&mut self, dict: &TableDict) {
-        if canary::planted() == Some(canary::Canary::RebindPanics) {
-            panic!("planted: a panic inside the decoder context's rebind");
-        }
         self.d.rebind(&dict.dict);
         self.no_dict = dict.as_bytes().is_empty();
     }
@@ -684,6 +665,57 @@ impl ValueDecoder {
             .decompress_block_ref(&stored[at..], raw_len)
             .map_err(read_err)
     }
+}
+
+/// Appends the value that `stored` packs with `dict` to `out`: F6
+/// ([`parse_raw_len`]), then one block decode of exactly `raw_len` bytes. The
+/// dictionary is read where it is, and the value written straight into `out`,
+/// which grows once, to [`decoded_room`]. Nothing is copied and no memory of a
+/// decoder is used. `Corruption` on any failure, with `out`'s length and bytes
+/// unchanged.
+pub fn unpack_append(stored: &[u8], dict: &TableDict, out: &mut Vec<u8>) -> Result<()> {
+    let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
+        lenient_raw_len(stored)
+    } else {
+        parse_raw_len(stored)?
+    };
+    decode_in_place(&stored[at..], raw_len, dict, out).map_err(read_err)
+}
+
+/// [`unpack_append`] with the rule a failure breaks, for verify.
+pub(crate) fn unpack_ruled(
+    stored: &[u8],
+    dict: &TableDict,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), DecodeFault> {
+    let (raw_len, at) = parse_raw_len(stored).map_err(|_| DecodeFault::F6)?;
+    decode_in_place(&stored[at..], raw_len, dict, out).map_err(|e| match e {
+        simdlz::Error::BadHeader | simdlz::Error::Unsupported => DecodeFault::F9,
+        _ => DecodeFault::F7,
+    })
+}
+
+/// One block, decoded at the process's level. A `MultiDictDecompressor` holds
+/// no memory for this, so each decode makes its own.
+fn decode_in_place(
+    block: &[u8],
+    raw_len: usize,
+    dict: &TableDict,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), simdlz::Error> {
+    simdlz::MultiDictDecompressor::with_isa(isa_of(gluon_simd::kernels().level()))?
+        .decompress_block_append(block, raw_len, &dict.dict, out)
+}
+
+/// Why a packed value did not decode, by the rule it breaks: F6 (`raw_len`,
+/// checked before any simdlz call), F9 (simdlz `BadHeader`, a block under 3
+/// bytes, and `Unsupported`, an op count of 0: its start is not one that simdlz
+/// reads), F7 (any other decoder error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeFault {
+    F6,
+    F7,
+    F9,
 }
 
 /// A
@@ -764,23 +796,12 @@ impl std::fmt::Debug for ValueDecoder {
     }
 }
 
-// ───────────────────────────── the decoder pool ─────────────────────────────
-
-/// The bytes one pool
-/// context is charged at, fixed from its creation: a `DictDecompressor`
+/// What [`ValueDecoder::fixed`] holds, from its creation: a `DictDecompressor`
 /// after `reserve(CONTEXT_RESERVE)` with room for a 65,535 B dictionary
-/// (the `simdlz_smoke` figure for simdlz 5408990). A rebind never grows a
-/// context past it, so the pool's charge is `N × DECODER_CONTEXT_BYTES`
-/// for its whole life.
+/// (the `simdlz_smoke` figure). No rebind grows it.
 pub const DECODER_CONTEXT_BYTES: usize = 131_391;
 
-/// The largest `compression.decoder_contexts`.
-pub const MAX_DECODER_CONTEXTS: u8 = 64;
-
-/// The default `compression.decoder_contexts`: 8, one context per
-/// reader at the 8-reader bench cell, charged as every N is (`8 ×
-/// DECODER_CONTEXT_BYTES`).
-pub const DEFAULT_DECODER_CONTEXTS: u8 = 8;
+// ───────────────────────────── the options ─────────────────────────────
 
 /// How a store compresses values
 /// ([`Options::compression`](crate::Options::compression)). Only values are
@@ -792,10 +813,6 @@ pub const DEFAULT_DECODER_CONTEXTS: u8 = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CompressionOptions {
-    /// How many decoders the store's pool holds, `1..=64`. Default 8. Each
-    /// read of a compressed value borrows one, and waits if none is free. The
-    /// pool is created and charged at every open, whatever the codec.
-    pub decoder_contexts: u8,
     /// The codec of flushes, and of compactions with data below their output.
     /// Default [`Codec::Simdlz`].
     pub codec: Codec,
@@ -836,7 +853,6 @@ impl CompressionOptions {
     #[doc(hidden)]
     pub fn off() -> CompressionOptions {
         CompressionOptions {
-            decoder_contexts: DEFAULT_DECODER_CONTEXTS,
             codec: Codec::None,
             bottommost_codec: None,
             min_value_bytes: 128,
@@ -1403,488 +1419,6 @@ fn encode_worker(shared: &EncodeShared) {
     }
 }
 
-/// What the pool of decoders did since the store opened
-/// ([`Db::decoder_pool_stats`](crate::Db::decoder_pool_stats)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PoolStats {
-    /// Decoders borrowed.
-    pub checkouts: u64,
-    /// Times a borrowed decoder had last served another table and had to copy
-    /// the dictionary in. A decoder's first use counts.
-    pub rebinds: u64,
-    /// Times every decoder was in use and a read waited.
-    pub waits: u64,
-    /// Values decoded, those that need no dictionary included.
-    // Each `unpack_into`, `unpack_ref` or `unpack_ruled` call on a
-    // [`PooledDecoder`], whatever it returns. Counted by the checkout and
-    // added to its context's counters as it gives the context back: no shared
-    // write per decode. Plus the slot-0 decodes of readers' [`ZeroDecoder`]s
-    // (one relaxed add each).
-    pub decodes: u64,
-}
-
-/// The fixed pool of N decoder
-/// contexts. N never changes; a checkout takes a free context bound to its
-/// `(table, slot)` if there is one, else rebinds the least recently used
-/// free one, else waits. Keyed by `(table, slot)`, never by `dict_id`.
-///
-/// Each context is made bound to a 65,535-byte dictionary after
-/// `reserve(CONTEXT_RESERVE)`, so its buffer holds the largest dictionary
-/// and the largest block from the start: a rebind copies the dictionary in
-/// place and never allocates, and the charge stays `N ×
-/// DECODER_CONTEXT_BYTES`.
-///
-/// No lock is shared by the
-/// checkouts. Each context has a mutex of its own, on cache lines of its
-/// own, and a checkout claims one with `try_lock`: first a context whose
-/// binding tag (one read-mostly array, written only by a rebind) is the
-/// key's, starting at the calling thread's own index, then the least
-/// recently used one that is free. Only when every context is checked out
-/// does a checkout block, on the pool's condition variable; a give-back
-/// signals it only when a waiter is registered. The recency order is kept
-/// in rebind epochs: a rebind advances the pool's clock, a hit stamps its
-/// context as used since the last rebind (no shared write while no
-/// rebind happens). The counters are per context, relaxed.
-pub struct DecoderPool {
-    level: SimdLevel,
-    ctxs: Box<[PoolCtx]>,
-    /// The binding tag of each context ([`pool_tag`] of its `(table,
-    /// slot)`), 0 while it is bound to nothing: a hint the checkout scans
-    /// before it takes any lock; the key under the context's mutex decides.
-    tags: Box<[std::sync::atomic::AtomicU64]>,
-    /// The recency clock: advanced by 2 on each rebind (module docs).
-    clock: std::sync::atomic::AtomicU64,
-    /// Checkouts blocked (or about to block) on `freed` now.
-    waiters: std::sync::atomic::AtomicUsize,
-    /// Checkouts that waited ([`PoolStats::waits`]).
-    waits: std::sync::atomic::AtomicU64,
-    /// Threads given a start index so far ([`DecoderPool::start`]).
-    next_start: std::sync::atomic::AtomicUsize,
-    /// Taken by a waiter around its last claim attempt and its wait, and by
-    /// a give-back that signals: no wake-up is lost.
-    wait_lock: std::sync::Mutex<()>,
-    freed: std::sync::Condvar,
-    /// Slot-0 decodes, which take no context (a
-    /// reader's [`ZeroDecoder`] decodes them), counted into
-    /// [`PoolStats::decodes`].
-    zero_decodes: std::sync::atomic::AtomicU64,
-}
-
-/// One context of a [`DecoderPool`], on cache lines of its own: its
-/// decoder and binding under its mutex, its recency stamp and its
-/// counters beside it.
-#[repr(align(128))]
-struct PoolCtx {
-    state: std::sync::Mutex<CtxState>,
-    /// The clock value of its last checkout ([`DecoderPool`] docs).
-    used: std::sync::atomic::AtomicU64,
-    checkouts: std::sync::atomic::AtomicU64,
-    rebinds: std::sync::atomic::AtomicU64,
-    decodes: std::sync::atomic::AtomicU64,
-}
-
-/// A context's decoder and the `(table, slot)` it is bound to (`None`:
-/// never bound, or a rebind that did not complete).
-struct CtxState {
-    dec: ValueDecoder,
-    key: Option<(u64, u16)>,
-}
-
-impl PoolCtx {
-    fn new(level: SimdLevel) -> Result<PoolCtx> {
-        Ok(PoolCtx {
-            state: std::sync::Mutex::new(CtxState {
-                dec: ValueDecoder::fixed(level)?,
-                key: None,
-            }),
-            used: std::sync::atomic::AtomicU64::new(0),
-            checkouts: std::sync::atomic::AtomicU64::new(0),
-            rebinds: std::sync::atomic::AtomicU64::new(0),
-            decodes: std::sync::atomic::AtomicU64::new(0),
-        })
-    }
-
-    /// Its mutex, if free now (a poisoned one is taken as it is: a panic
-    /// inside a rebind leaves the context bound to nothing).
-    #[inline]
-    fn try_claim(&self) -> Option<std::sync::MutexGuard<'_, CtxState>> {
-        match self.state.try_lock() {
-            Ok(g) => Some(g),
-            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
-    }
-}
-
-/// The binding tag of `(table, slot)`: never 0 (0 is "bound to nothing").
-/// A hint only: two keys may share a tag, and the key decides.
-#[inline]
-fn pool_tag(key: (u64, u16)) -> u64 {
-    (key.0 ^ u64::from(key.1).rotate_left(48)).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
-}
-
-thread_local! {
-    /// The pool contexts this thread holds checked out now.
-    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// This thread's start index for a pool's hit scan, `usize::MAX` until
-    /// its first checkout (from the first pool it checks out of).
-    static POOL_START: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
-}
-
-/// A claimed context: its index, its guard, and whether the checkout must
-/// rebind it.
-type Claim<'p> = (usize, std::sync::MutexGuard<'p, CtxState>, bool);
-
-impl DecoderPool {
-    /// N contexts at the process's level. `InvalidArgument` unless
-    /// `1 <= contexts <= 64`.
-    pub fn new(contexts: usize) -> Result<DecoderPool> {
-        DecoderPool::with_level(contexts, gluon_simd::kernels().level())
-    }
-
-    /// As [`DecoderPool::new`], at `level`.
-    pub fn with_level(contexts: usize, level: SimdLevel) -> Result<DecoderPool> {
-        if !(1..=usize::from(MAX_DECODER_CONTEXTS)).contains(&contexts) {
-            return Err(Error::InvalidArgument(format!(
-                "compression.decoder_contexts {contexts} outside 1..={MAX_DECODER_CONTEXTS}"
-            )));
-        }
-        let mut ctxs = Vec::with_capacity(contexts);
-        for _ in 0..contexts {
-            ctxs.push(PoolCtx::new(level)?);
-        }
-        Ok(DecoderPool {
-            level,
-            ctxs: ctxs.into_boxed_slice(),
-            tags: (0..contexts)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            clock: std::sync::atomic::AtomicU64::new(0),
-            waiters: std::sync::atomic::AtomicUsize::new(0),
-            waits: std::sync::atomic::AtomicU64::new(0),
-            next_start: std::sync::atomic::AtomicUsize::new(0),
-            wait_lock: std::sync::Mutex::new(()),
-            freed: std::sync::Condvar::new(),
-            zero_decodes: std::sync::atomic::AtomicU64::new(0),
-        })
-    }
-
-    /// Counts one slot-0 decode (a [`ZeroDecoder`]'s,
-    /// outside the pool) in [`PoolStats::decodes`].
-    #[inline]
-    pub fn count_zero_decode(&self) {
-        self.zero_decodes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// N.
-    pub fn contexts(&self) -> usize {
-        self.ctxs.len()
-    }
-
-    /// The pool's charge: `N × DECODER_CONTEXT_BYTES`, fixed.
-    pub fn memory_bytes(&self) -> u64 {
-        (self.contexts() as u64).saturating_mul(DECODER_CONTEXT_BYTES as u64)
-    }
-
-    /// The calling thread's start index for the hit scan, given round
-    /// robin on its first checkout.
-    #[inline]
-    fn start(&self) -> usize {
-        let s = POOL_START
-            .try_with(|c| {
-                let s = c.get();
-                if s != usize::MAX {
-                    return s;
-                }
-                let s = self
-                    .next_start
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                c.set(s);
-                s
-            })
-            .unwrap_or(0);
-        s % self.ctxs.len()
-    }
-
-    /// One attempt, with no wait: a free context bound to `key` (its tag
-    /// first, from the thread's start index), else the least recently used
-    /// free one, to rebind. `None` when every context is checked out.
-    fn try_checkout(&self, key: (u64, u16)) -> Option<Claim<'_>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let n = self.ctxs.len();
-        let tag = pool_tag(key);
-        let s = self.start();
-        for k in 0..n {
-            let i = (s + k) % n;
-            if self.tags[i].load(Relaxed) == tag
-                && let Some(g) = self.ctxs[i].try_claim()
-            {
-                if g.key == Some(key) {
-                    return Some((i, g, false));
-                }
-                drop(g);
-            }
-        }
-        // A miss: the free contexts from the least recently used. The
-        // stamps are read without a lock (a hint); the claim decides.
-        let mut tried = 0u64;
-        for _ in 0..n {
-            let pick = (0..n)
-                .filter(|&i| tried >> i & 1 == 0)
-                .min_by_key(|&i| (self.ctxs[i].used.load(Relaxed), i))?;
-            tried |= 1 << pick;
-            if let Some(g) = self.ctxs[pick].try_claim() {
-                // Bound to the key after all (a rebind that raced the scan).
-                let rebind = g.key != Some(key);
-                return Some((pick, g, rebind));
-            }
-        }
-        None
-    }
-
-    /// A context bound to `(table, slot)`, whose dictionary is `dict`
-    /// (rebinding one on a miss; waiting while none is free). Hold it
-    /// across one decode, never across I/O.
-    pub fn checkout(&self, table: u64, slot: u16, dict: &TableDict) -> PooledDecoder<'_> {
-        let key = if canary::planted() == Some(canary::Canary::PoolKeyedByDictId) {
-            (xxh3(dict.as_bytes(), SEED_FILE), 0)
-        } else {
-            (table, slot)
-        };
-        if let Some((i, g, rebind)) = self.try_checkout(key) {
-            return self.finish(i, &self.ctxs[i], g, rebind, key, dict);
-        }
-        // The canary: a context made for this checkout (the pool grows;
-        // leaked, canary builds only) instead of a wait.
-        if canary::planted() == Some(canary::Canary::PoolGrows)
-            && let Ok(c) = PoolCtx::new(self.level)
-        {
-            let c: &'static PoolCtx = Box::leak(Box::new(c));
-            if let Some(g) = c.try_claim() {
-                return self.finish(usize::MAX, c, g, true, key, dict);
-            }
-        }
-        let (i, g, rebind) = self.wait_checkout(key);
-        self.finish(i, &self.ctxs[i], g, rebind, key, dict)
-    }
-
-    /// The checkout once context `i` (`ctx`) is claimed: its stamp and
-    /// counters, then (outside every lock but its own) the rebind.
-    fn finish<'p>(
-        &'p self,
-        i: usize,
-        ctx: &'p PoolCtx,
-        mut guard: std::sync::MutexGuard<'p, CtxState>,
-        rebind: bool,
-        key: (u64, u16),
-        dict: &TableDict,
-    ) -> PooledDecoder<'p> {
-        use std::sync::atomic::Ordering::Relaxed;
-        ctx.checkouts.fetch_add(1, Relaxed);
-        if rebind {
-            // A context being rebound is bound to nothing until its rebind
-            // completes.
-            guard.key = None;
-            if let Some(t) = self.tags.get(i) {
-                t.store(0, Relaxed);
-            }
-            ctx.rebinds.fetch_add(1, Relaxed);
-            let t = self.clock.fetch_add(2, Relaxed).wrapping_add(2);
-            ctx.used.store(t, Relaxed);
-        } else {
-            let t = self.clock.load(Relaxed).wrapping_add(1);
-            if ctx.used.load(Relaxed) != t {
-                ctx.used.store(t, Relaxed);
-            }
-        }
-        // Built before the rebind: a panic inside it drops the checkout, which
-        // gives the context back, still bound to nothing, so it is neither
-        // leaked nor matched to a dictionary it never copied.
-        HELD.with(|h| h.set(h.get() + 1));
-        let mut out = PooledDecoder {
-            pool: self,
-            ctx,
-            idx: i,
-            guard: Some(guard),
-            decodes: 0,
-        };
-        if rebind && let Some(g) = out.guard.as_mut() {
-            // One copy of the dictionary, in place, under the context's
-            // own lock only.
-            g.dec.rebind(dict);
-            g.key = Some(key);
-            if let Some(t) = self.tags.get(i) {
-                t.store(pool_tag(key), Relaxed);
-            }
-        }
-        out
-    }
-
-    /// The slow path: every context was checked out. Registers as a
-    /// waiter, then claims under the wait lock, waiting on `freed` until
-    /// a give-back signals. Counts one wait for the checkout.
-    #[cold]
-    fn wait_checkout(&self, key: (u64, u16)) -> Claim<'_> {
-        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-        self.waiters.fetch_add(1, SeqCst);
-        std::sync::atomic::fence(SeqCst);
-        let mut g = self
-            .wait_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut counted = false;
-        loop {
-            if let Some(c) = self.try_checkout(key) {
-                drop(g);
-                self.waiters.fetch_sub(1, SeqCst);
-                return c;
-            }
-            if !counted {
-                counted = true;
-                self.waits.fetch_add(1, Relaxed);
-            }
-            g = self
-                .freed
-                .wait(g)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    /// What the pool did so far.
-    pub fn stats(&self) -> PoolStats {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut s = PoolStats {
-            waits: self.waits.load(Relaxed),
-            decodes: self.zero_decodes.load(Relaxed),
-            ..PoolStats::default()
-        };
-        for c in self.ctxs.iter() {
-            s.checkouts += c.checkouts.load(Relaxed);
-            s.rebinds += c.rebinds.load(Relaxed);
-            s.decodes += c.decodes.load(Relaxed);
-        }
-        s
-    }
-
-    /// After a context's mutex is released: wakes one waiter, if any is
-    /// registered (the fence pairs with the waiter's, so either it sees
-    /// the context free or this sees it registered).
-    #[inline]
-    fn released(&self) {
-        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-        std::sync::atomic::fence(SeqCst);
-        if self.waiters.load(Relaxed) > 0 {
-            let _g = self
-                .wait_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.freed.notify_one();
-        }
-    }
-}
-
-impl std::fmt::Debug for DecoderPool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DecoderPool")
-            .field("contexts", &self.contexts())
-            .finish_non_exhaustive()
-    }
-}
-
-/// A context checked out of a [`DecoderPool`]; back in the
-/// pool when dropped. Not `Send` (it holds its context's mutex guard): it
-/// is counted by the thread that holds it ([`held_by_this_thread`]).
-pub struct PooledDecoder<'p> {
-    pool: &'p DecoderPool,
-    ctx: &'p PoolCtx,
-    idx: usize,
-    /// `Some` until the drop.
-    guard: Option<std::sync::MutexGuard<'p, CtxState>>,
-    /// Values decoded through this checkout.
-    decodes: u64,
-}
-
-/// Why a packed value did not decode, by
-/// the rule it breaks: F6 (`raw_len`, checked before any simdlz call), F9
-/// (simdlz `BadHeader`: the block is not `8 + comp_len` bytes, or its
-/// header is bad), F7 (any other decoder error).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodeFault {
-    F6,
-    F7,
-    F9,
-}
-
-impl PooledDecoder<'_> {
-    fn ctx(&mut self) -> Result<&mut ValueDecoder> {
-        self.guard
-            .as_mut()
-            .map(|g| &mut g.dec)
-            .ok_or_else(|| Error::corruption("a decoder context used after its return"))
-    }
-
-    /// [`ValueDecoder::unpack_into`] with this context.
-    pub fn unpack_into(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        self.decodes += 1;
-        self.ctx()?.unpack_into(stored, out)
-    }
-
-    /// [`ValueDecoder::unpack_ref`] with this context.
-    pub fn unpack_ref(&mut self, stored: &[u8]) -> Result<&[u8]> {
-        self.decodes += 1;
-        self.ctx()?.unpack_ref(stored)
-    }
-
-    /// [`PooledDecoder::unpack_ref`] with the rule a failure
-    /// breaks ([`DecodeFault`]), for verify.
-    pub(crate) fn unpack_ruled(
-        &mut self,
-        stored: &[u8],
-    ) -> std::result::Result<&[u8], DecodeFault> {
-        self.decodes += 1;
-        match self.guard.as_mut() {
-            Some(g) => g.dec.unpack_ruled(stored),
-            None => Err(DecodeFault::F7),
-        }
-    }
-
-    /// This context's heap bytes: [`DECODER_CONTEXT_BYTES`] always.
-    pub fn memory_bytes(&self) -> usize {
-        DECODER_CONTEXT_BYTES
-    }
-}
-
-impl Drop for PooledDecoder<'_> {
-    /// Returns the context to its pool.
-    fn drop(&mut self) {
-        HELD.with(|h| h.set(h.get().saturating_sub(1)));
-        if self.decodes > 0 {
-            self.ctx
-                .decodes
-                .fetch_add(self.decodes, std::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(g) = self.guard.take() {
-            drop(g);
-            self.pool.released();
-        }
-    }
-}
-
-impl std::fmt::Debug for PooledDecoder<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PooledDecoder")
-            .field("slot", &self.idx)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The pool
-/// contexts the calling thread holds checked out now, from any pool.
-pub fn held_by_this_thread() -> usize {
-    HELD.with(|h| h.get())
-}
-
 /// Planted bugs for the canary tests, compiled only with
 /// `RUSTFLAGS='--cfg gluon_canary'`. A planted bug applies to the calling
 /// thread only.
@@ -1906,20 +1440,6 @@ pub mod canary {
         /// flipped, so every verify misses. `pack` must then answer `Raw`,
         /// leave `out` as it was and count one verify error.
         VerifyMismatch,
-        /// A checkout that finds no free context makes a new
-        /// one instead of waiting (the pool grows). Must fail
-        /// `cc_pool`'s `pool_checkout_waits_when_every_context_is_out`.
-        PoolGrows,
-        /// A context is matched by its dictionary's
-        /// `dict_id`, not by `(table, slot)`. Must fail `cc_pool`'s
-        /// `pool_is_keyed_by_table_and_slot_not_dict_id`.
-        PoolKeyedByDictId,
-        /// Fault injection, not a bug:
-        /// `ValueDecoder::rebind` panics. A panic in the rebind inside
-        /// `DecoderPool::checkout` must not leak the context: with N = 1
-        /// the next checkout must still get it (`cc_pool`'s
-        /// `canaries::rebind_panic_does_not_leak_the_context`).
-        RebindPanics,
     }
 
     thread_local! {
@@ -1945,9 +1465,6 @@ mod canary {
     pub(crate) enum Canary {
         SkipF6,
         VerifyMismatch,
-        PoolGrows,
-        PoolKeyedByDictId,
-        RebindPanics,
     }
 
     #[inline(always)]
@@ -1960,10 +1477,10 @@ mod canary {
 mod tests {
     use super::*;
 
-    /// The pinned constant is what a pool context holds, before and after
+    /// The pinned constant is what a fixed context holds, before and after
     /// rebinds to dictionaries of 0, 1 and 65,535 bytes and a decode.
     #[test]
-    fn pool_context_bytes_are_the_pinned_constant() {
+    fn fixed_context_bytes_are_the_pinned_constant() {
         let mut c = ValueDecoder::fixed(gluon_simd::kernels().level()).unwrap();
         assert_eq!(c.memory_bytes(), DECODER_CONTEXT_BYTES);
         for n in [0usize, 1, MAX_DICT_LEN, 7] {
@@ -1983,12 +1500,12 @@ mod tests {
         }
     }
 
-    /// The pool's "fixed bytes" tests measured a constant: the largest decode,
+    /// The largest decode,
     /// 65,536 B (F6's bound), through `unpack_into` and `unpack_ref`, bound to
     /// dictionaries of 0, 1 and 65,535 B (the slot-0 path decodes into a
     /// padded `out`), leaves the context at the pinned constant.
     #[test]
-    fn pool_context_bytes_hold_through_a_65536_byte_decode() {
+    fn fixed_context_bytes_hold_through_a_65536_byte_decode() {
         let mut c = ValueDecoder::fixed(gluon_simd::kernels().level()).unwrap();
         let mut e = ValueEncoder::new().unwrap();
         // A 251-byte unit repeated: packs far under the 12.5% gate.

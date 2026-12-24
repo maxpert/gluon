@@ -20,7 +20,7 @@
 //! Elsewhere: `TableDicts::mark_pending` per slot (unit test in
 //! `src/table_cache.rs`), the iterator charge without a dictionary and
 //! `multi_get`'s cross-page scratch (`cd_alloc.rs`), no context across a
-//! read for scans and compactions (`cc_pool.rs`).
+//! read for scans and compactions (`dict_in_place.rs`).
 //!
 //! Run: `cargo test -p gluon-storage --release --test ce_folded`.
 

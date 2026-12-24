@@ -18,8 +18,8 @@ use gluon_fuzz::{SimRng, tally, text, write_seeds};
 use gluon_simd::SimdLevel;
 use gluon_storage::Error;
 use gluon_storage::compress::{
-    DecoderPool, MAX_DICT_LEN, Packed, TableDict, TableEncDict, ValueDecoder, ValueEncoder,
-    ZeroDecoder, decoded_room, isa_for, parse_raw_len,
+    MAX_DICT_LEN, Packed, TableDict, TableEncDict, ValueDecoder, ValueEncoder, ZeroDecoder,
+    decoded_room, isa_for, parse_raw_len, unpack_append,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -100,8 +100,6 @@ static DICTS: LazyLock<Vec<Dict>> = LazyLock::new(|| {
 
 struct Level {
     isa: simdlz::Isa,
-    /// Two contexts for three dictionaries: checkouts rebind.
-    pool: DecoderPool,
     /// One context per dictionary.
     own: Vec<ValueDecoder>,
 }
@@ -112,7 +110,6 @@ thread_local! {
             .into_iter()
             .map(|l| Level {
                 isa: isa_for(l).unwrap(),
-                pool: DecoderPool::with_level(2, l).unwrap(),
                 own: DICTS.iter().map(|d| ValueDecoder::with_level(&d.table, l).unwrap()).collect(),
             })
             .collect(),
@@ -250,10 +247,13 @@ fuzz_target!(
                 let r = l.own[slot].unpack_into(&stored, &mut out);
                 assert!(r.is_ok() || out.is_empty(), "bytes left after an error");
                 check("ValueDecoder::unpack_into", r.map(|()| out));
-                let mut ctx = l.pool.checkout(7, slot as u16, &dict.table);
-                check("pool unpack_ref", ctx.unpack_ref(&stored).map(<[u8]>::to_vec));
+                let mut out = b"kept".to_vec();
+                let r = unpack_append(&stored, &dict.table, &mut out);
+                assert_eq!(&out[..4], b"kept");
+                assert!(r.is_ok() || out.len() == 4, "bytes left after an error");
+                check("unpack_append", r.map(|()| out.split_off(4)));
                 // An unreserved context: its buffer ends just past this block, so
-                // AddressSanitizer sees a write that a pool context's room would hide.
+                // AddressSanitizer sees a write that a reserved one's room would hide.
                 if let Ok((raw, at)) = parsed {
                     let mut d = simdlz::DictDecompressor::with_isa(&dict.raw, isa).unwrap();
                     let r = d.decompress_block_ref(&stored[at..], raw).map(<[u8]>::to_vec);

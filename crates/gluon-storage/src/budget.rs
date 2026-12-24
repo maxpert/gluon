@@ -9,7 +9,6 @@
 //! | memtables | `memtable_bytes × (max_imms + 1)` | the active memtable and those waiting for their flush |
 //! | block cache | `block_cache_bytes` | the block cache, and the entry cache if it is on |
 //! | background | [`background_reserve`] | the buffers of flushes and compactions |
-//! | decoder pool | [`decoder_pool_bytes`] | the decoders for compressed values, all created at open |
 //! | metadata | the rest, at least [`MIN_METADATA_BYTES`] | table filters and indexes, and what iterators hold |
 //!
 //! A write waits while the memtables' share is full. The metadata share is kept
@@ -35,7 +34,6 @@
 // | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (an estimate), from its first insert until its flush installs (the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
 // | block cache | `block_cache_bytes` | the cache's own charge | the cache |
 // | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
-// | decoder pool | `compression.decoder_contexts × compress::DECODER_CONTEXT_BYTES` ([`decoder_pool_bytes`]), taken from the metadata share's remainder (m5) | the same, from the open: the pool is created whole at every open, codec or not | the pool never grows |
 // | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; reader-held bytes | not yet: `over` reports an overrun |
 //
 // # The ledger
@@ -103,13 +101,6 @@ pub struct MemoryUsage {
     pub block_cache: Share,
     /// The reserve for flush and compaction working buffers.
     pub background: Share,
-    /// The decoder pool, a fixed amount per `compression.decoder_contexts`
-    /// ([`decoder_pool_bytes`]), charged at
-    /// every open (also with no codec): its limit and live bytes are both
-    /// that amount. **It is taken from the metadata share**: metadata is the
-    /// budget less memtables, block cache, background and this term, at
-    /// least 16 MiB.
-    pub decoder_pool: Share,
     /// Table metadata (filters, indexes, fences, block handles): the rest
     /// of the budget, at least 16 MiB.
     pub metadata: Share,
@@ -218,9 +209,8 @@ fn flush_base(o: &Options) -> u64 {
 /// With dictionaries, `threads` counts as at least [`MIN_TERM_THREADS`].
 ///
 /// The flush and the compaction terms each hold it once (each job has one
-/// output open). A compaction decodes its packed inputs through the
-/// store's decoder pool, which is charged at every open, so it adds nothing
-/// here.
+/// output open). A compaction decodes its packed inputs with the
+/// dictionaries that their tables hold, so it adds nothing here.
 ///
 /// [`CompressionOptions::is_on`]: crate::compress::CompressionOptions::is_on
 fn encode_term(o: &Options, dict: bool) -> u64 {
@@ -465,14 +455,6 @@ pub(crate) fn write_mode(o: &Options) -> crate::compress::WriteMode {
     }
 }
 
-/// The decoder pool's size: `compression.decoder_contexts` × 131,391
-/// bytes. A function of the options alone; taken
-/// from the metadata share's remainder ([`MemoryUsage::decoder_pool`]).
-pub fn decoder_pool_bytes(o: &Options) -> u64 {
-    u64::from(o.compression.decoder_contexts)
-        .saturating_mul(crate::compress::DECODER_CONTEXT_BYTES as u64)
-}
-
 /// `memtable_bytes × (max_imms + 1)`, or `None` if it overflows `u64`.
 pub(crate) fn memtables_share(o: &Options) -> Option<u64> {
     (o.memtable_bytes as u64).checked_mul((o.max_imms as u64).checked_add(1)?)
@@ -513,7 +495,6 @@ impl Limits {
                 .map(|m| {
                     m.saturating_add(o.block_cache_bytes)
                         .saturating_add(lean)
-                        .saturating_add(decoder_pool_bytes(o))
                         .saturating_add(MIN_METADATA_BYTES)
                 })
                 .unwrap_or(u64::MAX);
@@ -540,9 +521,6 @@ impl Limits {
             )));
         }
         let block_cache = o.block_cache_bytes;
-        // The decoder pool's fixed term is taken from what would be the
-        // metadata share.
-        let pool = decoder_pool_bytes(o);
         let refuse = |memtables: Option<u64>| {
             let mem = match memtables {
                 Some(m) => format!("{m} B"),
@@ -551,13 +529,8 @@ impl Limits {
             Err(Error::InvalidArgument(format!(
                 "the memory shares do not fit memory_budget {budget} B: memtables {mem} \
                  (memtable_bytes {} × (max_imms {} + 1)) + block cache {block_cache} B + \
-                 background {background} B + decoder pool {pool} B \
-                 (compression.decoder_contexts {} × {} B) + metadata at least \
-                 {MIN_METADATA_BYTES} B",
-                o.memtable_bytes,
-                o.max_imms,
-                o.compression.decoder_contexts,
-                crate::compress::DECODER_CONTEXT_BYTES
+                 background {background} B + metadata at least {MIN_METADATA_BYTES} B",
+                o.memtable_bytes, o.max_imms
             )))
         };
         let Some(memtables) = memtables_share(o) else {
@@ -565,8 +538,7 @@ impl Limits {
         };
         let fixed = memtables
             .checked_add(block_cache)
-            .and_then(|s| s.checked_add(background))
-            .and_then(|s| s.checked_add(pool));
+            .and_then(|s| s.checked_add(background));
         let metadata = match fixed.and_then(|f| budget.checked_sub(f)) {
             Some(m) if m >= MIN_METADATA_BYTES => m,
             _ => return refuse(Some(memtables)),

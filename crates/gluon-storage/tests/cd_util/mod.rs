@@ -5,10 +5,8 @@
 //! # The interface under test
 //!
 //! ```text
-//! gluon_storage::Db::decoder_pool_stats() -> compress::PoolStats
-//! gluon_storage::compress::PoolStats { .., decodes: u64 }   the decode counter
+//! gluon_storage::Db::value_decodes() -> u64                 the decode counter
 //! gluon_storage::IterOptions { .., keys_only: bool }, IterOptions::keys_only()
-//! gluon_storage::compress::canary::Canary::RebindPanics       (cfg gluon_canary)
 //! ```
 //!
 //! # The oracles
@@ -20,7 +18,7 @@
 //!   packed table's page for page ([`check_same_layout`] asserts it); a packed get or scan must
 //!   read and cache exactly what the twin does (the cache holds stored pages, never decoded ones),
 //!   plus the dictionary region once.
-//! - **The decode counter**: `Db::decoder_pool_stats().decodes`.
+//! - **The decode counter**: `Db::value_decodes()`.
 //! - **Reads**: [`ReadLog`], every read of a table file.
 
 #![allow(dead_code, unused_imports)]
@@ -232,7 +230,7 @@ pub fn dict_reads(t: &TableInfo, ios: &[Io]) -> usize {
 
 /// The decode counter.
 pub fn decodes(db: &Db) -> u64 {
-    db.decoder_pool_stats().decodes
+    db.value_decodes()
 }
 
 // ───────────────────────────── twins ─────────────────────────────

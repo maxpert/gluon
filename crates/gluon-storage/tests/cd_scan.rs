@@ -13,10 +13,7 @@
 //! - **A key-only scan** (`IterOptions::keys_only`) decodes nothing; its pages per scan are
 //!   reported (key pages carry inline values too).
 //! - **A merging scan over tables with different dictionaries** (slot 1
-//!   under two dictionaries, and slot 0) reads the model; with as many
-//!   pool contexts as sources it rebinds at most once per source (one
-//!   bound context per source); with one context it still reads the
-//!   model; rebinds are reported.
+//!   under two dictionaries, and slot 0) reads the model.
 //! - **The iterator's value buffer is reader-held:** positioned on the
 //!   65,536 B packed value, the iterator charges the metadata share at
 //!   least its 65,536 decoded bytes, and no less than the stored twin's
@@ -402,8 +399,7 @@ fn merging_fixture_holds_three_dictionaries() {
 /// A merging scan over several tables with different dictionaries: three L0 tables holding
 /// interleaved keys (key i in table i mod 3), under two different dictionaries (slot 1 each) and
 /// none (slot 0). Forward and reverse scans read the model and the raw twin; each packed value
-/// decodes once; with the default pool (4 contexts, at least one per source) a scan rebinds at most
-/// once per source; with one context it still reads the model (rebinds are printed, not bounded).
+/// decodes once.
 #[test]
 fn merging_scan_over_tables_with_different_dictionaries() {
     for layout in [ValueLayout::Runs, ilv4()] {
@@ -412,60 +408,31 @@ fn merging_scan_over_tables_with_different_dictionaries() {
         let m = several_tables(layout, &tables, Twin::Packed, &what);
         let raw = several_tables(layout, &tables, Twin::Raw, &format!("{what} (raw twin)"));
         let want = live(&m.model);
-        let sources = m.tables.len() as u64;
-        for n in [4u8, 1] {
-            let mut o = m.opts.clone();
-            o.compression.decoder_contexts = n;
-            let db = m.open(o);
-            let rdb = raw.open(raw.opts.clone());
-            let what = format!("{what}, {n} decoder contexts");
-            let s0 = db.decoder_pool_stats();
-            let fwd = ok(&format!("{what}: forward"), || scan_all(&db));
-            let s1 = db.decoder_pool_stats();
-            same(&format!("{what}: forward against the model"), &fwd, &want);
-            same(
-                &format!("{what}: forward against the raw twin"),
-                &fwd,
-                &ok("raw twin", || scan_all(&rdb)),
-            );
-            assert_eq!(
-                s1.decodes - s0.decodes,
-                m.packed() as u64,
-                "{what}: one decode per packed value"
-            );
-            println!(
-                "cd_scan report: {what}: forward scan of {} entries ({} packed): {} rebinds, {} checkouts",
-                fwd.len(),
-                m.packed(),
-                s1.rebinds - s0.rebinds,
-                s1.checkouts - s0.checkouts
-            );
-            if usize::from(n) >= m.tables.len() {
-                assert!(
-                    s1.rebinds - s0.rebinds <= sources,
-                    "{what}: a merging scan binds one context per source: {} rebinds over {sources} sources",
-                    s1.rebinds - s0.rebinds
-                );
-            }
-            let mut back = want.clone();
-            back.reverse();
-            let s2 = db.decoder_pool_stats();
-            same(
-                &format!("{what}: reverse"),
-                &ok(&format!("{what}: reverse"), || rev_all(&db)),
-                &back,
-            );
-            let s3 = db.decoder_pool_stats();
-            if usize::from(n) >= m.tables.len() {
-                assert!(
-                    s3.rebinds - s2.rebinds <= sources,
-                    "{what}: reverse: {} rebinds over {sources} sources",
-                    s3.rebinds - s2.rebinds
-                );
-            }
-            db.close().expect("close");
-            rdb.close().expect("close");
-        }
+        let db = m.open(m.opts.clone());
+        let rdb = raw.open(raw.opts.clone());
+        let before = decodes(&db);
+        let fwd = ok(&format!("{what}: forward"), || scan_all(&db));
+        let after = decodes(&db);
+        same(&format!("{what}: forward against the model"), &fwd, &want);
+        same(
+            &format!("{what}: forward against the raw twin"),
+            &fwd,
+            &ok("raw twin", || scan_all(&rdb)),
+        );
+        assert_eq!(
+            after - before,
+            m.packed() as u64,
+            "{what}: one decode per packed value"
+        );
+        let mut back = want.clone();
+        back.reverse();
+        same(
+            &format!("{what}: reverse"),
+            &ok(&format!("{what}: reverse"), || rev_all(&db)),
+            &back,
+        );
+        db.close().expect("close");
+        rdb.close().expect("close");
     }
 }
 

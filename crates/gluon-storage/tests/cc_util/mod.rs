@@ -1,5 +1,5 @@
 //! Shared support for the tests of tables with packed values: `tests/cc_verify.rs`,
-//! `tests/cc_repair.rs`, `tests/cc_pool.rs`, `tests/cc_canary.rs`, and `tests/cd_util` and its
+//! `tests/cc_repair.rs`, `tests/cc_dict_charge.rs`, `tests/cc_canary.rs`, and `tests/cd_util` and its
 //! tests.
 //!
 //! # The interface under test
@@ -12,15 +12,7 @@
 //! gluon-fsck: `packed_values=N` on a table line, ` slot=N` in a rule's
 //!   brackets; JSON `packed_values` per table report and `slot` per problem.
 //! gluon_storage::compress
-//!   DECODER_CONTEXT_BYTES, MAX_DECODER_CONTEXTS, DEFAULT_DECODER_CONTEXTS
-//!   CompressionOptions { decoder_contexts }        Options::compression
-//!   DecoderPool::{new, with_level, contexts, memory_bytes, checkout, stats}
-//!   PooledDecoder::{unpack_into, unpack_ref, memory_bytes}
-//!   PoolStats { checkouts, rebinds, waits }
-//!   held_by_this_thread()
-//! gluon_storage::budget
-//!   decoder_pool_bytes(&Options)                  N × DECODER_CONTEXT_BYTES
-//!   MemoryUsage { .., decoder_pool: Share }       taken from the metadata share
+//!   DECODER_CONTEXT_BYTES
 //! ```
 //!
 //! # The packed store ([`packed_store`])

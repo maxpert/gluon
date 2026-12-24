@@ -537,9 +537,6 @@ pub(crate) struct Inputs<'a> {
     pub fs: &'a Arc<dyn Fs>,
     pub dir: &'a Path,
     pub ledger: &'a Arc<Ledger>,
-    /// The store's decoder pool, through which every packed value is decoded
-    /// (charged by its fixed term).
-    pub pool: &'a crate::compress::DecoderPool,
     /// The open options' `compression.min_value_bytes`, the floor
     /// [`TableReport::raw_fallback_values`] is counted against.
     pub min_value_bytes: usize,
@@ -605,8 +602,6 @@ struct TableSink<'c> {
     out: &'c mut Collector,
     file: &'c str,
     charge: &'c mut Charge,
-    /// The decoder pool.
-    pool: &'c crate::compress::DecoderPool,
     /// [`Inputs::min_value_bytes`].
     min_value_bytes: usize,
     /// The bytes of `charge_meta` and `charge_codec`, beside the scratch.
@@ -647,10 +642,6 @@ impl VerifySink for TableSink<'_> {
     fn charge_codec(&mut self, bytes: u64) {
         self.codec = bytes;
         self.recharge();
-    }
-
-    fn pool(&self) -> &crate::compress::DecoderPool {
-        self.pool
     }
 
     fn min_value_bytes(&self) -> usize {
@@ -900,7 +891,6 @@ fn check_table(
             out: &mut *out,
             file: name,
             charge,
-            pool: inp.pool,
             min_value_bytes: inp.min_value_bytes,
             meta: 0,
             codec: 0,

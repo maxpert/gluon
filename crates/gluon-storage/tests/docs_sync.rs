@@ -22,7 +22,7 @@
 //! | Option | Kind |
 //! |---|---|
 //! | `value_layout` | layout |
-//! | `interleave_get_pages`, `inline_value_max`, `old_version_inline_max`, `key_page_share`, `compression.min_value_bytes`, `compression.threads`, `compression.decoder_contexts` | integer |
+//! | `interleave_get_pages`, `inline_value_max`, `old_version_inline_max`, `key_page_share`, `compression.min_value_bytes`, `compression.threads` | integer |
 //! | `lean_pages` | bool |
 //! | `compression.codec` | codec |
 //! | `compression.bottommost_codec` | optional codec |
@@ -64,7 +64,7 @@
 //! `inline_value_max`, `old_version_inline_max`, `lean_pages`,
 //! `interleave_get_pages`, `key_page_share`, `compression.codec`,
 //! `compression.bottommost_codec`, `compression.min_value_bytes`,
-//! `compression.threads`, `compression.decoder_contexts` (the dotted names
+//! `compression.threads` (the dotted names
 //! in full). The Settings section also links `COMPRESSION.md`, as
 //! `[..](COMPRESSION.md)` (an anchor after it is fine).
 //!
@@ -101,7 +101,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gluon_storage::budget::{MIN_METADATA_BYTES, background_reserve, decoder_pool_bytes};
+use gluon_storage::budget::{MIN_METADATA_BYTES, background_reserve};
 use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Error, Options};
@@ -118,7 +118,7 @@ enum Kind {
 }
 
 /// The options of the defaults tables, with their kind.
-const OPTIONS: [(&str, Kind); 11] = [
+const OPTIONS: [(&str, Kind); 10] = [
     ("value_layout", Kind::Layout),
     ("interleave_get_pages", Kind::Int),
     ("inline_value_max", Kind::Int),
@@ -129,11 +129,10 @@ const OPTIONS: [(&str, Kind); 11] = [
     ("compression.bottommost_codec", Kind::OptCodec),
     ("compression.min_value_bytes", Kind::Int),
     ("compression.threads", Kind::Int),
-    ("compression.decoder_contexts", Kind::Int),
 ];
 
 /// Every name each document must mention (section 2).
-const MENTIONS: [&str; 12] = [
+const MENTIONS: [&str; 11] = [
     "value_layout",
     "max_back",
     "inline_value_max",
@@ -145,7 +144,6 @@ const MENTIONS: [&str; 12] = [
     "compression.bottommost_codec",
     "compression.min_value_bytes",
     "compression.threads",
-    "compression.decoder_contexts",
 ];
 
 fn kind_of(name: &str) -> Kind {
@@ -172,7 +170,6 @@ fn expected_default(name: &str) -> String {
         "compression.bottommost_codec" => format!("{:?}", c.bottommost_codec),
         "compression.min_value_bytes" => c.min_value_bytes.to_string(),
         "compression.threads" => c.threads.to_string(),
-        "compression.decoder_contexts" => c.decoder_contexts.to_string(),
         _ => panic!("{name} is not a documented option"),
     }
 }
@@ -577,7 +574,6 @@ fn open(o: &Options) -> gluon_storage::Result<Db> {
     let need = (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
         + o.block_cache_bytes
         + background_reserve(&o)
-        + decoder_pool_bytes(&o)
         + MIN_METADATA_BYTES;
     o.memory_budget = o.memory_budget.max(need);
     let fs = SimFs::new();
@@ -600,7 +596,6 @@ fn set_int(o: &mut Options, name: &str, v: i128) -> Option<()> {
         "key_page_share" => o.key_page_share = u8_of(v)?,
         "compression.min_value_bytes" => o.compression.min_value_bytes = u32_of(v)?,
         "compression.threads" => o.compression.threads = u8_of(v)?,
-        "compression.decoder_contexts" => o.compression.decoder_contexts = u8_of(v)?,
         // `value_layout`'s integer is `max_back`.
         "value_layout" => {
             o.value_layout = ValueLayout::Interleaved {
@@ -1012,7 +1007,6 @@ fn good_table() -> String {
             ("key_page_share", _) => (expected_default(name), "0..=100".into()),
             ("compression.min_value_bytes", _) => (expected_default(name), "64..=65,536".into()),
             ("compression.threads", _) => (expected_default(name), "1..=16".into()),
-            ("compression.decoder_contexts", _) => (expected_default(name), "1..=64".into()),
             (_, Kind::Bool) => (expected_default(name), "bool".into()),
             (_, Kind::Codec) => (
                 format!("`{}`", expected_default(name)),
@@ -1116,7 +1110,6 @@ fn selftest_wrong_ranges_are_found_by_the_open_time_validation() {
         ("compression.threads", "2..=16"),
         ("value_layout", "`Runs`, or `max_back` 1..=17"),
         ("value_layout", "`Runs`, or `max_back` 2..=16"),
-        ("compression.decoder_contexts", "1..=65"),
         ("old_version_inline_max", "0..=2,048"),
         ("old_version_inline_max", "1..=inline_value_max"),
     ] {

@@ -69,8 +69,7 @@ const ROW: &str = "hitpath row:";
 const KEY_SIZE: usize = 16;
 const VALUE_SIZE: usize = 100;
 const CACHE: u64 = 256 << 20;
-/// The budget `gluon-bench` derives for this cache without the decoder pool;
-/// [`options`] adds the pool (taken from the metadata share).
+/// The budget `gluon-bench` derives for this cache.
 const BUDGET: u64 = 501_094_576;
 
 fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -186,7 +185,7 @@ fn sequence(dist: Dist, zipf: &Zipf, keys: u64, t: usize, ops: usize) -> Vec<u32
 fn options(adaptive: bool) -> Options {
     let mut o = Options::legacy_runs();
     o.block_cache_bytes = CACHE;
-    o.memory_budget = BUDGET + gluon_storage::budget::decoder_pool_bytes(&o);
+    o.memory_budget = BUDGET;
     o.background = Background::Threads;
     o.adaptive_io = adaptive;
     o

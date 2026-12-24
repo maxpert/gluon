@@ -20,7 +20,7 @@
 //!   most 16, the shard count), no two readers share a shard's lock.
 //!
 //! And the charge: after the readers, the metadata share holds at most 8
-//! readers' scratch (2 × 64 KiB each, as `cc_pool`'s bound) above its
+//! readers' scratch (2 × 64 KiB each, as `cc_dict_charge`'s bound) above its
 //! level before them; the scratch stays charged while the store keeps it,
 //! and `Db::empty_table_cache` lets go of every free scratch, of every
 //! shard (the share falls by at least the main thread's own, and a second

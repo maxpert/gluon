@@ -5,7 +5,6 @@
 //!
 //! ```text
 //! gluon_storage::compress::CompressionOptions {
-//!     decoder_contexts,
 //!     codec: Codec,                           default Codec::Simdlz
 //!     bottommost_codec: Option<Codec>,        default None (= codec)
 //!     min_value_bytes: u32,                   default 128; 64..=65_536

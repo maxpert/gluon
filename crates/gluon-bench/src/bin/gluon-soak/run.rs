@@ -1344,7 +1344,6 @@ fn shares(s: &Shared, db: &Db) -> Option<String> {
         ),
         ("block cache", u.block_cache.live, u.block_cache.limit),
         ("background", u.background.live, u.background.limit),
-        ("decoder pool", u.decoder_pool.live, u.decoder_pool.limit),
         (
             "metadata",
             u.metadata.live + 3 * extra("over-metadata"),

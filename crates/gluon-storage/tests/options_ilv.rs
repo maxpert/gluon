@@ -4,10 +4,6 @@
 //!
 //! - **Defaults:** in `options_defaults.rs`; the stores here start from
 //!   `Options::legacy_runs()`.
-//! - **The decoder pool's default:** `compression.decoder_contexts`
-//!   defaults to 8 (`DEFAULT_DECODER_CONTEXTS`), and the budget's
-//!   decoder-pool term follows it (`8 × DECODER_CONTEXT_BYTES`, limit and
-//!   live at open).
 //! - **Validation at open:** each bound of each field opens; each
 //!   out-of-range value is `InvalidArgument` naming the field and the
 //!   range (`lo..=hi`, with or without thousands separators; for
@@ -47,10 +43,8 @@ mod verify_util;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use gluon_storage::budget::{MIN_METADATA_BYTES, background_reserve, decoder_pool_bytes};
-use gluon_storage::compress::{
-    Codec, CompressionOptions, DECODER_CONTEXT_BYTES, DEFAULT_DECODER_CONTEXTS,
-};
+use gluon_storage::budget::{MIN_METADATA_BYTES, background_reserve};
+use gluon_storage::compress::Codec;
 use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::{SimFs, SimRng};
 use gluon_storage::{Db, Error, IterOptions, Options, WriteBatch};
@@ -145,7 +139,6 @@ fn fit_budget(o: &mut Options) {
     let need = (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
         + o.block_cache_bytes
         + background_reserve(o)
-        + decoder_pool_bytes(o)
         + MIN_METADATA_BYTES;
     o.memory_budget = o.memory_budget.max(need);
 }
@@ -258,33 +251,6 @@ fn scan(db: &Db, reverse: bool) -> gluon_storage::Result<Vec<(Vec<u8>, Vec<u8>)>
     Ok(out)
 }
 
-// ───────────────────────────── defaults ─────────────────────────────
-
-/// The decoder pool's default is 8 contexts, and the budget's pool term
-/// follows it.
-#[test]
-fn decoder_contexts_default_to_8_and_the_pool_term_follows() {
-    assert_eq!(DEFAULT_DECODER_CONTEXTS, 8, "DEFAULT_DECODER_CONTEXTS");
-    assert_eq!(
-        CompressionOptions::default().decoder_contexts,
-        8,
-        "CompressionOptions::default().decoder_contexts"
-    );
-    let o = Options::default();
-    assert_eq!(o.compression.decoder_contexts, 8, "Options::default()");
-    let term = 8 * DECODER_CONTEXT_BYTES as u64;
-    assert_eq!(decoder_pool_bytes(&o), term, "budget::decoder_pool_bytes");
-    let fs = SimFs::new();
-    let db = open_ok(&fs, &base(), "defaults");
-    let u = db.memory_usage();
-    assert_eq!(
-        (u.decoder_pool.limit, u.decoder_pool.live),
-        (term, term),
-        "memory_usage().decoder_pool at the default: 8 × {DECODER_CONTEXT_BYTES} B"
-    );
-    db.close().expect("close");
-}
-
 // ───────────────────────────── validation ─────────────────────────────
 
 type Set = fn(&mut Options);
@@ -374,12 +340,6 @@ fn bad_cases() -> Vec<(&'static str, Vec<String>, Set)> {
         }),
         ("compression.threads", r(1, 16), |o| {
             o.compression.threads = 255
-        }),
-        ("compression.decoder_contexts", r(1, 64), |o| {
-            o.compression.decoder_contexts = 0
-        }),
-        ("compression.decoder_contexts", r(1, 64), |o| {
-            o.compression.decoder_contexts = 65
         }),
     ]
 }
@@ -484,10 +444,6 @@ fn every_bound_of_every_field_opens() {
             o.compression.codec = Codec::Simdlz;
             o.compression.threads = 16;
         }),
-        ("decoder_contexts 1", |o| o.compression.decoder_contexts = 1),
-        ("decoder_contexts 64", |o| {
-            o.compression.decoder_contexts = 64
-        }),
     ];
     for (name, set) in ok {
         let mut o = base();
@@ -534,8 +490,7 @@ fn settings() -> Vec<(&'static str, Options)> {
     o.compression.bottommost_codec = Some(Codec::None);
     o.key_page_share = 0;
     o.interleave_get_pages = 1;
-    o.compression.decoder_contexts = 1;
-    v.push(("ilv4 C1024 simdlz/bottom-none gp1 dc1", o));
+    v.push(("ilv4 C1024 simdlz/bottom-none gp1", o));
 
     let mut o = base();
     o.value_layout = ValueLayout::Interleaved { max_back: 16 };
@@ -546,8 +501,7 @@ fn settings() -> Vec<(&'static str, Options)> {
     o.compression.bottommost_codec = Some(Codec::Simdlz);
     o.interleave_get_pages = 64;
     o.compression.threads = 16;
-    o.compression.decoder_contexts = 64;
-    v.push(("ilv16 C2048 O2048 lean bottom-simdlz gp64 t16 dc64", o));
+    v.push(("ilv16 C2048 O2048 lean bottom-simdlz gp64 t16", o));
 
     let mut o = base();
     o.value_layout = ValueLayout::Runs;
@@ -688,9 +642,8 @@ fn random_opts(r: &mut SimRng) -> (Options, String) {
     o.compression.threads = 1 + r.below(16) as u8;
     o.key_page_share = r.below(101) as u8;
     o.interleave_get_pages = 1 + r.below(64) as u8;
-    o.compression.decoder_contexts = 1 + r.below(64) as u8;
     let d = format!(
-        "{:?} C{} O{} lean {} codec {:?} bottom {:?} min {} threads {} kps {} gp {} dc {}",
+        "{:?} C{} O{} lean {} codec {:?} bottom {:?} min {} threads {} kps {} gp {}",
         o.value_layout,
         o.inline_value_max,
         o.old_version_inline_max,
@@ -700,8 +653,7 @@ fn random_opts(r: &mut SimRng) -> (Options, String) {
         o.compression.min_value_bytes,
         o.compression.threads,
         o.key_page_share,
-        o.interleave_get_pages,
-        o.compression.decoder_contexts
+        o.interleave_get_pages
     );
     (o, d)
 }

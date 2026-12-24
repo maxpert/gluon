@@ -18,7 +18,6 @@
 //! | `--bottommost-codec none\|simdlz` | `compression.bottommost_codec` | `none`, `simdlz` |
 //! | `--min-value-bytes N` | `compression.min_value_bytes` | `N` |
 //! | `--compression-threads N` | `compression.threads` | `N` |
-//! | `--decoder-contexts N` | `compression.decoder_contexts` | `N` |
 //!
 //! Without a flag, each entry is present and records what the store ran
 //! with (`Options::default()`'s value). `RunRecord` does not grow (its tests
@@ -137,7 +136,6 @@ const KNOB_SETTINGS: &[&str] = &[
     "compression.bottommost_codec",
     "compression.min_value_bytes",
     "compression.threads",
-    "compression.decoder_contexts",
 ];
 
 /// A small data set: a few tables, values above every cutoff used here.
@@ -220,10 +218,6 @@ fn every_knob_is_recorded_at_its_default() {
             o.compression.min_value_bytes.to_string(),
         ),
         ("compression.threads", o.compression.threads.to_string()),
-        (
-            "compression.decoder_contexts",
-            o.compression.decoder_contexts.to_string(),
-        ),
     ];
     if let ValueLayout::Interleaved { max_back } = o.value_layout {
         want.push(("ilv_max_back", max_back.to_string()));
@@ -266,8 +260,6 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
         "256",
         "--compression-threads",
         "3",
-        "--decoder-contexts",
-        "6",
     ];
     let run_knobs: &[&str] = &[
         "--value-layout",
@@ -292,8 +284,6 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
         "65536",
         "--compression-threads",
         "16",
-        "--decoder-contexts",
-        "64",
     ];
     ok(&[&["load", "--dir", &d, "--out", &out][..], SMALL, load_knobs].concat());
     ok(&[
@@ -355,7 +345,6 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
         s("compression.bottommost_codec", "none"),
         s("compression.min_value_bytes", "256"),
         s("compression.threads", "3"),
-        s("compression.decoder_contexts", "6"),
     ];
     let want_run = [
         s("value_layout", "interleaved"),
@@ -369,7 +358,6 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
         s("compression.bottommost_codec", "simdlz"),
         s("compression.min_value_bytes", "65536"),
         s("compression.threads", "16"),
-        s("compression.decoder_contexts", "64"),
     ];
     let want_runs = [s("value_layout", "runs")];
     let want_ilv_default = [s("value_layout", "interleaved"), s("ilv_max_back", "4")];
@@ -568,18 +556,6 @@ fn out_of_range_knob_flags_are_refused() {
         (
             &["--compression-threads", "17"],
             &["--compression-threads", "compression.threads"],
-        ),
-        (
-            &["--decoder-contexts", "0"],
-            &["--decoder-contexts", "decoder_contexts"],
-        ),
-        (
-            &["--decoder-contexts", "65"],
-            &["--decoder-contexts", "decoder_contexts"],
-        ),
-        (
-            &["--decoder-contexts", "321"],
-            &["--decoder-contexts", "decoder_contexts"],
         ),
     ];
     let mut fails = Vec::new();

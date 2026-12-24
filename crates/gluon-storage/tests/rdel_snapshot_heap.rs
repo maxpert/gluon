@@ -63,11 +63,7 @@ fn a_merge_too_large_is_refused_before_its_lists_are_loaded() {
     drop(snap);
 
     let u = db.memory_usage();
-    let limits = u.memtables.limit
-        + u.block_cache.limit
-        + u.background.limit
-        + u.decoder_pool.limit
-        + u.metadata.limit;
+    let limits = u.memtables.limit + u.block_cache.limit + u.background.limit + u.metadata.limit;
     assert!(limits <= o.memory_budget, "{ctx}: {u:?}");
     let lists = N * 2_000;
     assert!(

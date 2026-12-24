@@ -27,7 +27,7 @@
 //!   twin's plus 80 KiB (about 128 KiB per source: the decoded value and the stored bytes, where
 //!   the twin holds the stored bytes alone).
 //! - **`Db::scan`** decodes a packed value into the vector it returns: no zero fill, and at most the
-//!   decoder's working room of spare capacity (none for a raw or dictionary-packed one, under a page for a large one).
+//!   decoder's working room of spare capacity (none for a raw one, under a page for a large one).
 //!
 //! Every failure names its fixture and the logged allocation sizes.
 //!
@@ -249,9 +249,9 @@ fn metadata(db: &Db) -> u64 {
 
 // ───────────────────────────── scan ─────────────────────────────
 
-/// The vectors `Db::scan` returns. Raw and dictionary-packed values have no spare capacity; a
-/// large one, read in whole pages, keeps the rest of its last page.
-/// A value packed without a dictionary is decoded in place, so it keeps the decoder's working room
+/// The vectors `Db::scan` returns. Raw values have no spare capacity; a large one, read in whole
+/// pages, keeps the rest of its last page.
+/// A packed value, with a dictionary or without, is decoded in place, so it keeps the decoder's working room
 /// (`decoded_room`), under 256 B. The end of that room still holds what the allocator left there
 /// in some of them: a zero fill, or a copy of the value into a vector of its own, leaves none.
 #[test]
@@ -267,7 +267,7 @@ fn db_scan_returns_vectors_with_little_spare_and_no_zero_fill() {
         let (mut in_place, mut most) = (Vec::new(), 0);
         for (k, v) in got {
             let spare = v.capacity() - v.len();
-            if !spec.dict && packed.contains(&k) {
+            if packed.contains(&k) {
                 let room = gluon_storage::compress::decoded_room(v.len()) - v.len();
                 assert_eq!(spare, room, "{what}: {}: {} B", show(&k), v.len());
                 assert!(room < 256, "{what}: {room} B of working room");
@@ -287,14 +287,12 @@ fn db_scan_returns_vectors_with_little_spare_and_no_zero_fill() {
         println!(
             "cd_alloc report: {what}: at most {most} B of spare capacity in a value up to 64 KiB"
         );
-        if !spec.dict {
-            let n = in_place.len();
-            STILL_PAINTED.with(|c| c.set(0));
-            painting(Paint::Look, || drop(in_place));
-            let still = STILL_PAINTED.with(Cell::get);
-            println!("cd_alloc report: {what}: {still} of {n} values with an untouched end");
-            assert!(still > 0, "{what}: {n} values decoded into filled vectors");
-        }
+        let n = in_place.len();
+        STILL_PAINTED.with(|c| c.set(0));
+        painting(Paint::Look, || drop(in_place));
+        let still = STILL_PAINTED.with(Cell::get);
+        println!("cd_alloc report: {what}: {still} of {n} values with an untouched end");
+        assert!(still > 0, "{what}: {n} values decoded into filled vectors");
         db.close().expect("close");
     }
 }

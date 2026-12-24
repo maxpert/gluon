@@ -3871,10 +3871,12 @@ pub(crate) enum ReadCounter {
     GetMissed,
     /// Iterators opened, and scans.
     Iterators,
+    /// Packed values decoded for a get, a scan, an iterator or a compaction.
+    Decodes,
 }
 
 /// The number of [`ReadCounter`]s.
-pub(crate) const READ_COUNTERS: usize = 13;
+pub(crate) const READ_COUNTERS: usize = 14;
 
 /// Shards of a [`ReadCounters`]: each reader thread writes one of its own
 /// (round robin), so no line is shared by readers up to this many.
@@ -11061,12 +11063,10 @@ pub(crate) trait VerifySink {
         detail: String,
         rule: crate::verify::RuleFault,
     );
-    /// From now on, the table's codec checks hold `bytes` (its dictionaries
-    /// and the stored bytes of one packed value) beside the scratch and
+    /// From now on, the table's codec checks hold `bytes` (its dictionaries,
+    /// and one packed value, stored and decoded) beside the scratch and
     /// `charge_meta`'s bytes.
     fn charge_codec(&mut self, bytes: u64);
-    /// The decoder pool every packed value decodes through.
-    fn pool(&self) -> &crate::compress::DecoderPool;
     /// The open options' `min_value_bytes`, the floor
     /// [`EntryCounts::raw_fallback_values`] is counted against.
     fn min_value_bytes(&self) -> usize;
@@ -11675,17 +11675,11 @@ fn verify_inner(
 
 /// What `Db::verify` checks of a table whose `codec_mask` is not 0, beside the
 /// codec-0 checks: every directory slot's dictionary (F14, once per slot),
-/// every packed value (kinds 2 and 5) decoded through the store's decoder pool
-/// (F6, F7, F9), `codec_mask` exactness (F1: some key page has codec 4) and
+/// every packed value (kinds 2 and 5) decoded (F6, F7, F9), `codec_mask` exactness (F1: some key page has codec 4) and
 /// `packed_raw_bytes` exactness (F16: the sum of the `raw_len`s).
 ///
-/// A context is checked out only once a value's stored bytes are in
-/// memory, held for one decode and returned before the next read. A
-/// codec-0 table builds none of this (no pool checkout, one branch per
-/// key page).
+/// A codec-0 table builds none of this (one branch per key page).
 struct CodecCheck {
-    /// The table's number: with the slot, the pool's key.
-    table: u64,
     /// `dicts[s]` is slot `s`'s dictionary (slot 0: none); `None` when it
     /// failed F14 (its values are not decoded: F14 named the slot).
     dicts: Vec<Option<crate::compress::TableDict>>,
@@ -11694,8 +11688,10 @@ struct CodecCheck {
     /// One packed value's stored bytes, gathered from its pages (at most
     /// 65,535 bytes, F5).
     stored: Vec<u8>,
-    /// The bytes charged for `stored`.
-    stored_charged: usize,
+    /// The same value decoded.
+    decoded: Vec<u8>,
+    /// The bytes charged for `stored` and `decoded`.
+    charged: usize,
     /// The sum of every packed value's `raw_len` (F16), while every one
     /// parsed (`sum_known`).
     raw_sum: u64,
@@ -11766,11 +11762,11 @@ impl CodecCheck {
         }
         sink.charge_codec(dict_bytes);
         Ok(Some(CodecCheck {
-            table: f.object_id,
             dicts,
             dict_bytes,
             stored: Vec::new(),
-            stored_charged: 0,
+            decoded: Vec::new(),
+            charged: 0,
             raw_sum: 0,
             sum_known: true,
             codec_pages: 0,
@@ -11828,10 +11824,12 @@ impl CodecCheck {
                     let Some(Some(dict)) = self.dicts.get(usize::from(slot)) else {
                         continue;
                     };
-                    let r = {
-                        let mut d = sink.pool().checkout(self.table, slot, dict);
-                        d.unpack_ruled(&self.stored).map(|_| ())
-                    };
+                    self.decoded.clear();
+                    // F6 bounds `raw`. The exact room: never a doubling.
+                    self.decoded
+                        .reserve_exact(crate::compress::decoded_room(raw));
+                    let r = crate::compress::unpack_ruled(&self.stored, dict, &mut self.decoded);
+                    self.charge(sink);
                     match r {
                         Ok(()) => {
                             self.packed_values += 1;
@@ -11933,11 +11931,17 @@ impl CodecCheck {
             }
             ValueLoc::None | ValueLoc::Large(_) => return Ok(None),
         };
-        if self.stored.capacity() > self.stored_charged {
-            self.stored_charged = self.stored.capacity();
-            sink.charge_codec(self.dict_bytes.saturating_add(self.stored_charged as u64));
-        }
+        self.charge(sink);
         Ok(Some(from_key_page))
+    }
+
+    /// Charges the two buffers, if they grew.
+    fn charge(&mut self, sink: &mut dyn VerifySink) {
+        let bytes = self.stored.capacity() + self.decoded.capacity();
+        if bytes > self.charged {
+            self.charged = bytes;
+            sink.charge_codec(self.dict_bytes.saturating_add(bytes as u64));
+        }
     }
 
     /// Whether every page entry `i`'s stored bytes lie in has the hash its

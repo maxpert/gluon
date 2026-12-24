@@ -226,7 +226,6 @@ pub fn options() -> Options {
     o.reserve_bytes = Some(0);
     o.max_open_files = Some(64);
     o.compression = CompressionOptions::off();
-    o.compression.decoder_contexts = 1;
     o
 }
 

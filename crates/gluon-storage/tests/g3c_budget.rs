@@ -18,10 +18,8 @@
 //! - **Ledger invariants**, at every sample and every quiet point: each
 //!   share's live bytes within its limit (metadata may pass only with
 //!   `over` set), the block cache's live bytes equal `cache_usage()`, and
-//!   the limits of the five shares (memtables, block cache, background,
-//!   decoder pool, metadata) sum to the budget. The decoder pool is a share of
-//!   its own, taken from the metadata share's remainder at every open, codec or
-//!   not.
+//!   the limits of the four shares (memtables, block cache, background,
+//!   metadata) sum to the budget.
 //!
 
 mod g3c_util;
@@ -61,11 +59,7 @@ fn opts() -> Options {
 
 fn check_ledger(u: &MemoryUsage, db: &Db, quiet: bool, ctx: &str) {
     assert_eq!(
-        u.memtables.limit
-            + u.block_cache.limit
-            + u.background.limit
-            + u.decoder_pool.limit
-            + u.metadata.limit,
+        u.memtables.limit + u.block_cache.limit + u.background.limit + u.metadata.limit,
         u.budget,
         "{ctx}: the shares' limits do not sum to the budget: {u:?}"
     );
@@ -80,10 +74,6 @@ fn check_ledger(u: &MemoryUsage, db: &Db, quiet: bool, ctx: &str) {
     assert!(
         u.background.live <= u.background.limit,
         "{ctx}: background over: {u:?}"
-    );
-    assert!(
-        u.decoder_pool.live <= u.decoder_pool.limit,
-        "{ctx}: decoder pool over: {u:?}"
     );
     assert!(
         u.metadata.live <= u.metadata.limit || u.over,

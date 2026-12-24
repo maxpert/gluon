@@ -5,8 +5,7 @@
 //! nothing else heavy running.
 //!
 //! Stores (on `SimFs`, cached whole and warmed before timing, each opened
-//! under its fixture's options with a 64 MiB block cache and the default
-//! `compression.decoder_contexts`):
+//! under its fixture's options with a 64 MiB block cache):
 //!
 //! - **packed:** `tests/cc_util`'s packed store with a dictionary
 //!   (`Spec::new(Shape::L1, layout, true)`), runs and ILV (`max_back` 4);
@@ -94,7 +93,6 @@ fn fit_budget(o: &mut Options) {
     let need = memtables
         + o.block_cache_bytes
         + budget::background_reserve(o)
-        + budget::decoder_pool_bytes(o)
         + budget::MIN_METADATA_BYTES;
     o.memory_budget = o.memory_budget.max(need);
 }

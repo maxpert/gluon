@@ -11,7 +11,7 @@
 //! than what it returns).
 //!
 //! - **Decodes equal the packed values returned** (the decode counter,
-//!   `Db::decoder_pool_stats().decodes`): forward and reverse full scans,
+//!   `Db::value_decodes()`): forward and reverse full scans,
 //!   `Db::scan`, at the latest seq and at the snapshot; `seek` followed by
 //!   `value()` decodes exactly one value, and `value()` twice still one.
 //! - **Nothing returned, nothing decoded:** `IterOptions::keys_only`, an

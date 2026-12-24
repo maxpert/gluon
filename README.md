@@ -109,7 +109,6 @@ Set options on `Options` before opening the store. The defaults are a reasonable
 | `compression.bottommost_codec` | `None` (same as `codec`) | `None`, `Some(codec)` |
 | `compression.min_value_bytes` | 128 | `64..=65_536` |
 | `compression.threads` | 4 | `1..=16` |
-| `compression.decoder_contexts` | 8 | `1..=64` |
 
 You can change any of them between opens; existing tables stay readable. Other options you may want to set:
 

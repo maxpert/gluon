@@ -9,8 +9,7 @@
 //! - **The budget:** the defaults open at the default `memory_budget` (the
 //!   minimum, 256 MiB) in `WriteMode::Dictionaries`. The sizes and limits
 //!   `COMPRESSION.md` gives for that budget are read from it and are exact: the largest block
-//!   cache, `compression.threads` and `compression.decoder_contexts` that
-//!   keep dictionaries, and the largest that open. Past those the open is
+//!   cache and `compression.threads` that keep dictionaries, and the largest that open. Past those the open is
 //!   refused, naming `memory_budget`. A 32 MiB cache still opens.
 //! - **End to end:** a store opened at `Options::default()` writes
 //!   interleaved, packed tables with `C` = 1,024, and lean ones at the
@@ -32,10 +31,8 @@ mod verify_util;
 
 use std::collections::BTreeMap;
 
-use gluon_storage::budget::{MIN_MEMORY_BUDGET, background_reserve, decoder_pool_bytes};
-use gluon_storage::compress::{
-    Codec, CompressionOptions, DECODER_CONTEXT_BYTES, WriteMode, encode_worker_threads,
-};
+use gluon_storage::budget::{MIN_MEMORY_BUDGET, background_reserve};
+use gluon_storage::compress::{Codec, CompressionOptions, WriteMode, encode_worker_threads};
 use gluon_storage::db::{Background, ValueLayout};
 use gluon_storage::fs::{SimFs, SimRng, StdFs};
 use gluon_storage::repair::{RepairOptions, repair};
@@ -72,7 +69,6 @@ fn defaults_equal_the_options_table() {
     assert_eq!(c.bottommost_codec, None, "compression.bottommost_codec");
     assert_eq!(c.min_value_bytes, 128, "compression.min_value_bytes");
     assert_eq!(c.threads, 4, "compression.threads");
-    assert_eq!(c.decoder_contexts, 8, "compression.decoder_contexts");
     assert_eq!(CompressionOptions::default(), c, "the two defaults agree");
 }
 
@@ -171,15 +167,6 @@ fn memory_row(name: &str) -> Vec<&'static str> {
 fn the_documented_sizes_are_the_budgets() {
     let mib = |b: u64| b as f64 / f64::from(1 << 20);
     let o = Options::default();
-    let pool = decoder_pool_bytes(&o);
-    let each = grouped(DECODER_CONTEXT_BYTES as u64);
-    assert_eq!(
-        memory_row("Decoders, also with compression off"),
-        [format!(
-            "{each} bytes each, about {:.2} MiB for 8",
-            mib(pool)
-        )]
-    );
     assert_eq!(
         memory_row("Flushes and compactions, compression on, 4 threads"),
         [format!("about {:.1} MiB", mib(background_reserve(&o)))]
@@ -192,16 +179,12 @@ fn the_documented_sizes_are_the_budgets() {
 fn the_documented_limits_at_the_default_budget_are_exact() {
     type Set = fn(&mut Options, u64);
     let (dict, plain) = (Some(WriteMode::Dictionaries), Some(WriteMode::NoDictionary));
-    let settings: [(&str, u64, Set); 3] = [
+    let settings: [(&str, u64, Set); 2] = [
         ("block_cache_bytes", u64::MAX, |o, v| {
             o.block_cache_bytes = v
         }),
         ("compression.threads", 16, |o, v| {
             o.compression.threads = v as u8
-        }),
-        // 64 is the most `compression.decoder_contexts` accepts.
-        ("compression.decoder_contexts", 64, |o, v| {
-            o.compression.decoder_contexts = v as u8
         }),
     ];
     for (name, most, set) in settings {
