@@ -20,7 +20,7 @@ use std::thread;
 
 use bg_util::{Ev, HookFs, Pairs, assert_db_eq, seeds};
 use gluon_storage::budget::reserve_terms;
-use gluon_storage::compress::CompressionOptions;
+use gluon_storage::compress::{Codec, CompressionOptions};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{SimFs, SimRng, StdFs};
 use gluon_storage::{Db, Error, Options};
@@ -296,6 +296,53 @@ fn the_parts_fit_the_budget() {
         }
         assert!(most > 1, "{name}: the merge was not split");
     }
+}
+
+/// Raw tables merged into packed ones: the outputs hold far more keys than
+/// tables of the inputs' size do, and the parts still write full tables.
+#[test]
+fn raw_inputs_give_full_packed_tables() {
+    let _one = serial();
+    let mut counts = Vec::new();
+    for threads in [1u8, 4] {
+        let scratch = Scratch::new(&format!("parts-raw-in-{threads}"));
+        let fs = HookFs::new(Arc::new(StdFs));
+        let mut o = opts(threads);
+        o.table_bytes = 2 << 20;
+        // Flushes write raw values, the bottom level packed ones.
+        o.compression.bottommost_codec = Some(o.compression.codec);
+        o.compression.codec = Codec::None;
+        let db = Db::open(fs.clone(), &scratch.db(), o).unwrap();
+        let mut rng = SimRng::new(9);
+        let mut m = Model::new();
+        for i in 0..100_000u64 {
+            let (k, v) = (key(i * 7_919 % 100_000), value(&mut rng, 300, 30));
+            db.put(&k, &v).unwrap();
+            m.insert(k, v);
+        }
+        let names = Arc::new(Mutex::new(BTreeSet::new()));
+        let seen = Arc::clone(&names);
+        db.flush().unwrap();
+        fs.set_hook(move |ev| {
+            if let Ev::Create(p) = ev
+                && is_build(p)
+            {
+                let id = format!("{:?}", thread::current().id());
+                seen.lock().unwrap().insert(id);
+            }
+            Ok(())
+        });
+        db.compact_all().unwrap();
+        fs.clear_hook();
+        let parts = names.lock().unwrap().len();
+        assert_eq!(parts > 1, threads > 1, "{parts} parts");
+        assert_db_eq(&db, &m, &[], "after");
+        counts.push((db.shape().tables.iter().sum::<usize>(), parts));
+        db.close().unwrap();
+    }
+    let ((one, _), (split, parts)) = (counts[0], counts[1]);
+    println!("{one} tables in one part, {split} in {parts}");
+    assert!(split < one + parts, "{one} tables, then {split} in {parts} parts");
 }
 
 #[test]

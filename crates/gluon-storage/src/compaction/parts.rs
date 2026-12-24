@@ -83,7 +83,18 @@ pub(super) fn plan(job: &Job<'_>, pick: &Pick) -> std::result::Result<Option<Pla
         0 => tables.len() as u64,
         _ => u64::from(!tables.is_empty()),
     });
-    let (parts, most_keys, loan) = fit(job, most, heads.sum(), inputs());
+    let heads = heads.sum();
+    // The keys of a full output, from the densest input.
+    let limit = budget::output_key_limit(job.table_bytes);
+    let mut keys = if job.split.threads {
+        dense_keys(job, inputs()).min(limit)
+    } else {
+        limit
+    };
+    if keys < limit && most > 1 && job.encode.is_some() && any_raw(pick)? {
+        keys = limit;
+    }
+    let (parts, most_keys, loan) = fit(job, most, heads, keys);
     if parts < 2 {
         return Ok(None);
     }
@@ -95,20 +106,9 @@ pub(super) fn plan(job: &Job<'_>, pick: &Pick) -> std::result::Result<Option<Pla
     }))
 }
 
-/// The most parts, at most `most`, whose buffers fit, with the most distinct
-/// keys an output of theirs may hold and the loan they need.
-fn fit<'t>(
-    job: &Job<'_>,
-    most: u64,
-    heads: u64,
-    inputs: impl Iterator<Item = &'t Arc<TableHandle>>,
-) -> (u64, u64, Option<CarryCharge>) {
-    let limit = budget::output_key_limit(job.table_bytes);
-    if !job.split.threads {
-        // One part at a time: what the reserve is for.
-        return (most, limit, None);
-    }
-    // The keys of a full output, from the densest input.
+/// The keys of a full output that is as dense as the densest input, and an
+/// eighth more.
+fn dense_keys<'t>(job: &Job<'_>, inputs: impl Iterator<Item = &'t Arc<TableHandle>>) -> u64 {
     let keys = inputs
         .map(|t| {
             let of = |n: u64| u128::from(n);
@@ -117,7 +117,31 @@ fn fit<'t>(
         .max()
         .unwrap_or(0);
     let keys = u64::try_from(keys + keys / 8).unwrap_or(u64::MAX);
-    let keys = keys.max(crate::filter::HASH_CHUNK as u64).min(limit);
+    keys.max(crate::filter::HASH_CHUNK as u64)
+}
+
+/// Whether some input has no packed value. Outputs that are encoded may then
+/// hold many more keys than the inputs' sizes tell. Reads the footers (loaded:
+/// the merge reads them anyway).
+fn any_raw(pick: &Pick) -> std::result::Result<bool, Fail> {
+    for (_, t) in pick.inputs() {
+        let loaded = t.table();
+        let loaded = loaded.map_err(|e| input_error(pick, e, Some(t.meta.number)))?;
+        if loaded.table().footer().codec.codec_mask == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The most parts, at most `most`, whose buffers fit, with the most distinct
+/// keys an output of theirs may hold, at least `keys`, and the loan they need.
+fn fit(job: &Job<'_>, most: u64, heads: u64, keys: u64) -> (u64, u64, Option<CarryCharge>) {
+    let limit = budget::output_key_limit(job.table_bytes);
+    if !job.split.threads {
+        // One part at a time: what the reserve is for.
+        return (most, limit, None);
+    }
     let encode = job.encode.as_ref();
     let need = |parts: u64, keys: u64| {
         budget::parts_need(
