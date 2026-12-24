@@ -367,3 +367,44 @@ fn small_merges_are_not_split() {
     assert_eq!(LAST_PARTS.get(), 0);
     assert_eq!(db.scan(b"", None, usize::MAX).unwrap(), pairs(&m));
 }
+
+/// A table rewritten in its own level stays one table, also when it is a bit
+/// larger than `table_bytes`, as a full one is. So does what one and a half
+/// tables hold.
+#[test]
+fn a_merge_is_not_cut_below_a_table_a_part() {
+    let mut o = opts(4);
+    o.compression = crate::compress::CompressionOptions::off();
+    let fs = SimFs::new();
+    let db = open(&fs, o.clone());
+    db.put(&key(0), b"old").unwrap();
+    // Keeps every seq above it, so the bottom level is not in its last form.
+    let snap = db.snapshot();
+    for i in 0..1_000u64 {
+        db.put(&key(i), &[i as u8; 100]).unwrap();
+    }
+    db.compact_all().unwrap();
+    let before = db.shape();
+    drop(snap);
+    LAST_PARTS.set(0);
+    db.compact_all().unwrap();
+    let after = db.shape();
+    assert_eq!(LAST_PARTS.get(), 0, "a rewrite in place was split");
+    assert!(checked(&db, 1).iter().all(|v| v.1 == 0), "not rewritten");
+    assert_eq!(after.tables, before.tables);
+    assert!(before.tables[1] > 10, "fixture: {before:?}");
+
+    let fs = SimFs::new();
+    o.table_bytes = 64 << 10;
+    let db = open(&fs, o);
+    for round in 0..2 {
+        for i in 0..350u64 {
+            db.put(&key(2 * i + round), &[i as u8; 100]).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    let bytes = db.shape().bytes[0];
+    assert!(bytes > 64 << 10 && bytes < 128 << 10, "fixture: {bytes}");
+    db.compact().unwrap();
+    assert_eq!(LAST_PARTS.get(), 0, "parts smaller than a table");
+}

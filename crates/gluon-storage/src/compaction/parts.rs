@@ -13,10 +13,11 @@
 //!   the boundaries between tables, and leaves at most one small table more
 //!   for each part.
 //! - **One part** remains for a merge below `Options::compaction_split_bytes`
-//!   (32 MiB), for a pick with cuts of its own (`split_in_place`), and for one
-//!   whose inputs have range tombstones: the carry is one list, charged and
-//!   refused as a whole before the first output, and a tombstone may span
-//!   every part.
+//!   (32 MiB) or of less than two tables, for a table rewritten in its own
+//!   level (a full one is a bit larger than `table_bytes`, and would become two
+//!   halves), and for a pick whose inputs have range tombstones: the carry is
+//!   one list, charged and refused as a whole before the first output, and a
+//!   tombstone may span every part.
 //! - **Memory.** The parts together must fit the compaction's term of the
 //!   background reserve plus a limited loan from the metadata share
 //!   (`budget::parts_need`, `budget::parts_loan`); if they do not, there are
@@ -70,13 +71,13 @@ pub(super) fn plan(job: &Job<'_>, pick: &Pick) -> std::result::Result<Option<Pla
     let bytes = inputs().fold(0u64, |n, t| n.saturating_add(t.meta.size));
     if job.split.most < 2
         || bytes < job.split.opts.compaction_split_bytes
-        || !pick.cuts.is_empty()
+        || pick.in_place()
         || inputs().any(|t| t.meta.rd.is_some())
     {
         return Ok(None);
     }
     // No part smaller than a table: more would only cut tables short.
-    let whole_tables = bytes.div_ceil(job.table_bytes.max(1));
+    let whole_tables = bytes / job.table_bytes.max(1);
     let most = (job.split.most as u64).min(whole_tables);
     // One source per L0 table and one per deeper level.
     let heads = pick.levels().map(|(level, tables)| match level {
