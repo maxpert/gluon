@@ -218,8 +218,11 @@ const CASES: [Case; 7] = [
     ),
 ];
 
-/// XXH3-64 over each table's level, name and bytes, in order. The footer
-/// version counts as 2, the one the digests were first recorded with.
+/// XXH3-64 over each table's level, name and bytes, in order. The footer's
+/// version counts as 2 and its `FORM` fields (flag bits 2 and 3, and the `u64`
+/// at `0x980`) as 0, which they were when the digests were first recorded.
+/// Those fields are checked here instead: a compaction writes them, a flush
+/// does not.
 fn digest(ts: &[TableInfo]) -> u64 {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     for t in ts {
@@ -227,7 +230,17 @@ fn digest(ts: &[TableInfo]) -> u64 {
         h.update(t.name.as_bytes());
         let mut b = t.bytes.clone();
         let at = b.len() - 4096;
+        let form = &t.footer.form;
+        assert_eq!(form.id != 0, t.level > 0, "{}: FORM", t.name);
+        assert_eq!(
+            form.settled,
+            t.level > 0 && t.footer.tombstones == 0,
+            "{}: SETTLED",
+            t.name
+        );
         b[at + 0x08] = 2;
+        b[at + 0x0C] &= !0b1100;
+        b[at + 0x980..at + 0x988].fill(0);
         verify_util::reseal(&mut b[at..], t.identity().seed());
         h.update(&b);
     }

@@ -28,15 +28,17 @@ use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::page::ObjectIdentity;
 use gluon_storage::table2::Table2Options;
 
-/// The workload with the cache off, at 10,000 millibits of filter per key, with the store key taken
+/// The workload with the cache off, at 11,000 millibits of filter per key, with the store key taken
 /// out of the log's headers ([`without_store_keys`]).
-const GOLDEN_OFF: u64 = 0xbbc2_5ca8_bbb4_4afc;
-/// The same with the default filter density, 11,000 millibits per key: only the tables' filter
-/// pages (and what records their page counts) differ.
-const GOLDEN_OFF_11_BITS: u64 = 0xc5a2_efc4_a8f4_6294;
+///
+/// Recorded again when compactions began to move tables and `compact_all` to merge every level at
+/// once: both write fewer files, so the later files have lower numbers, and the manifest has one
+/// edit less. The entries and pages of the four tables stayed the same, but for what follows from
+/// the number (object id, nonce and checksums) and the footer's `FORM` and `SETTLED` fields.
+const GOLDEN_OFF_11_BITS: u64 = 0x51de_ab32_3ae1_b2e5;
 /// The files as the engine writes them, with the store key in each log segment's header (0x30), at
 /// 11,000 millibits per key.
-const GOLDEN_OFF_11_BITS_KEYED: u64 = 0xda73_c522_af1f_3b4b;
+const GOLDEN_OFF_11_BITS_KEYED: u64 = 0x6794_3a13_d772_e5bc;
 
 /// `files` with the store key in every log segment's header set to 0 and the header's checksum made
 /// right again. The key also seeds the records' checksums, so this holds only for segments without
@@ -102,7 +104,6 @@ fn with_first_versions(mut files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8
 /// density this file knows has its pinned bytes, and any other is a failure.
 fn golden_off() -> u64 {
     match Table2Options::default().filter_millibits_per_key {
-        10_000 => GOLDEN_OFF,
         11_000 => GOLDEN_OFF_11_BITS,
         mb => panic!("no golden for the default filter density {mb}"),
     }
