@@ -1,4 +1,4 @@
-//! The vendored simdlz `5408990`: its public API, its memory constants and its
+//! The vendored simdlz `ba360da`: its public API, its memory constants and its
 //! package.
 //!
 //! - one 4 KiB block with a 64 KiB (65,535 B) dictionary round-trips with
@@ -8,7 +8,7 @@
 //!   `DictDecompressor` (with a 65,535 B dictionary and with none) and
 //!   `EncoderDict` (which has no `reserve`: pinned at 65,535 B), plus
 //!   `Decompressor`;
-//! - `vendor/simdlz/REVISION` is `5408990` and the package came from that
+//! - `vendor/simdlz/REVISION` is `ba360da` and the package came from that
 //!   commit (`.cargo_vcs_info.json`);
 //! - no C build: the lock file closure of `simdlz` is `simdlz` and
 //!   `xxhash-rust` only, the vendored manifest has `build = false` and no
@@ -31,8 +31,8 @@ use simdlz::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
-const REVISION_SHORT: &str = "5408990";
-const REVISION_FULL: &str = "5408990231e0814234fcf19f7989d15c294afbe6";
+const REVISION_SHORT: &str = "ba360da";
+const REVISION_FULL: &str = "ba360da857dc9ae1a03a6296a8e1c766369d01df";
 
 /// Every level simdlz names; the ones this CPU runs are tested.
 const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
@@ -91,7 +91,7 @@ const GOLDEN_BLOCK_XXH3: u64 = 0x5cd0_96dc_3518_b9f5;
 /// Golden: XXH3-64 of the trained dictionary of `train_samples()`.
 const GOLDEN_TRAINED_XXH3: u64 = 0x01b2_a24d_8650_a533;
 /// Golden: the vendored tree (every file but `REVISION`; see `tree_hash`).
-const GOLDEN_VENDOR_TREE_XXH3: u64 = 0xaa5d_2322_08b8_75ec;
+const GOLDEN_VENDOR_TREE_XXH3: u64 = 0x52d3_2de0_b007_f261;
 
 #[test]
 fn block_4k_dict_64k_roundtrips_identically_on_every_isa() {
@@ -217,7 +217,7 @@ const RESERVE: usize = 65_536;
 /// and `memory_bytes()` is then what the engine charges for it; a
 /// `Compressor` grows once more, at its first block with a dictionary (the
 /// dictionary's copy, a block behind it, and its tables). Measured on simdlz
-/// `5408990`.
+/// `ba360da`.
 const COMPRESSOR_BYTES: usize = 173_704;
 const COMPRESSOR_DICT_64K_BYTES: usize = 341_639;
 const DICT_DECOMPRESSOR_64K_BYTES: usize = 131_391;
@@ -361,7 +361,7 @@ fn trainer_is_deterministic_and_pinned() {
 }
 
 #[test]
-fn revision_file_names_5408990() {
+fn revision_file_names_ba360da() {
     let rev =
         std::fs::read_to_string(vendor_dir().join("REVISION")).expect("vendor/simdlz/REVISION");
     let lines: Vec<&str> = rev
