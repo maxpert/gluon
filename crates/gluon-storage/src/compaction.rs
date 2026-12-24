@@ -12,7 +12,9 @@
 //! - L0 → L1 when L0 holds `l0_compaction_trigger` tables (or on
 //!   `Db::compact` whenever L0 is non-empty). Every L0 table is an input:
 //!   L0 tables overlap, and an older one left behind could hold a version
-//!   that a newer one being pushed down shadows.
+//!   that a newer one being pushed down shadows. Where that merge is refused
+//!   for its range tombstones, `Db::compact` and `Db::compact_all` take the
+//!   oldest tables only ([`pick_l0_oldest`]): the ones left are newer.
 //! - Ln → Ln+1 (n ≥ 1) when level n's bytes exceed
 //!   `level_base_bytes × level_multiplier^(n-1)`. One table of level n is
 //!   picked round-robin by key (a per-level pointer), plus every table of
@@ -373,7 +375,18 @@ fn key_range(tables: &[Arc<TableHandle>]) -> Option<Bounds> {
 
 /// Every L0 table, and the L1 tables they overlap; `None` if L0 is empty.
 pub(crate) fn pick_l0(v: &Version) -> Option<Pick> {
-    let upper = v.levels.first()?.clone();
+    pick_l0_oldest(v, usize::MAX)
+}
+
+/// The `n` oldest L0 tables (all, if it holds fewer), and the L1 tables they
+/// overlap; `None` if there are none.
+///
+/// The tables left in L0 are newer than every input, as those are that a flush
+/// adds while a merge of all of L0 runs. So this needs no rule of its own: the
+/// version it leaves is one that merge could have left too.
+pub(crate) fn pick_l0_oldest(v: &Version, n: usize) -> Option<Pick> {
+    let l0 = v.levels.first()?;
+    let upper = l0[l0.len().saturating_sub(n)..].to_vec();
     let range = key_range(&upper)?;
     let lower = v
         .levels
@@ -504,7 +517,8 @@ pub(crate) fn split_in_place(pick: &Pick, most: u64) -> Option<Pick> {
 /// - Its lower inputs that hold fragments: `pick` then meets fewer.
 /// - For a pick of a whole level below L0 (`split`), its upper inputs
 ///   instead, those with fragments first: moved one at a time they do the
-///   pick's work. L0's tables overlap, so they only move together.
+///   pick's work. L0's tables overlap, so none of them moves
+///   ([`pick_l0_oldest`] merges some of them).
 ///
 /// None when they are in the deepest level.
 pub(crate) fn relief_picks<'a>(

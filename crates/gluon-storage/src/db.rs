@@ -213,6 +213,8 @@ mod db_iter;
 #[path = "db/stats.rs"]
 mod db_stats;
 #[cfg(test)]
+mod l0_part_tests;
+#[cfg(test)]
 mod move_tests;
 mod open_fs;
 mod seam;
@@ -1222,6 +1224,11 @@ impl Version {
     fn is_bottom(&self, level: usize) -> bool {
         self.levels.iter().skip(level + 1).all(Vec::is_empty)
     }
+
+    /// The number of the newest table of L0.
+    fn newest_l0(&self) -> Option<u64> {
+        self.levels.first()?.first().map(|t| t.meta.number)
+    }
 }
 
 /// What a read pins: the memtable, the sealed memtables (newest first) and
@@ -1460,9 +1467,10 @@ struct BgState {
 struct Refusal {
     /// The level of its upper inputs.
     level: usize,
-    /// Its one upper table, or `None` for a pick of the whole level (L0's
-    /// always, and `Want::Level`). For a table rewritten in place, that
-    /// table, and `level` is the one above it.
+    /// Its one upper table, or `None` for a pick of the whole level (all of
+    /// L0, and `Want::Level`). For a table rewritten in place, that table, and
+    /// `level` is the one above it. For a part of L0 ([`Core::l0_part`]), its
+    /// newest table: the older ones are all in it too.
     table: Option<u64>,
     /// The file numbers of its inputs, upper then lower.
     inputs: Vec<u64>,
@@ -1513,6 +1521,12 @@ impl Refusal {
         !now.eq(self.inputs.iter().copied())
     }
 
+    /// Whether `pick` has every input refused, and others.
+    fn grown(&self, pick: &Pick) -> bool {
+        let now: BTreeSet<u64> = pick.inputs().map(|(_, t)| t.meta.number).collect();
+        now.len() > self.inputs.len() && self.inputs.iter().all(|n| now.contains(n))
+    }
+
     /// What the carry of `pick`, the refused pick as it is now, needs, by its
     /// share of the fragments refused. An estimate: the retry is admitted by
     /// its real charge.
@@ -1552,7 +1566,7 @@ struct CompactionJob {
     /// ([`Refusal::table`]).
     table: Option<u64>,
     /// This is the compaction that was wanted, not a table moved down to make
-    /// room for it ([`Core::next_step`]).
+    /// room for it ([`Core::next_step`]) or a part of it ([`Core::l0_part`]).
     asked: bool,
     /// No level below the output holds data (see `compaction::Job`). Only
     /// compactions change the levels below L0, and one runs at a time, so
@@ -4837,14 +4851,16 @@ impl Db {
     /// compaction cannot take in the range deletes of its inputs at once,
     /// the engine first moves tables further down, one at a time, and writes
     /// wait for that as for any compaction. What must fit the memory of one
-    /// compaction is the range deletes of L0, or of one deeper table. With
-    /// the default options and short bounds, deletes that do not overlap fit
+    /// compaction is the range deletes of L0, or of one deeper table
+    /// ([`Db::compact`] and [`Db::compact_all`] can do with less: those of one
+    /// L0 table). With the default options and short bounds, deletes that do not overlap fit
     /// (500,000 measured with a [`Snapshot`] held). With a small
     /// `memory_budget`, very long bounds, or many
     /// deletes that overlap while a snapshot is held, they may not: in
     /// `Threads` and `Manual` modes every write then returns `OverBudget`
     /// once L0 is at `l0_stop_trigger`, nothing is lost, and reads go on.
-    /// Drop old snapshots, or open the store with a larger budget.
+    /// Call [`Db::compact`], drop old snapshots, or open the store with a
+    /// larger budget.
     pub fn delete_range(&self, start: &[u8], end: Option<&[u8]>) -> Result<Seq> {
         let mut b = WriteBatch::new();
         b.delete_range(start, end);
@@ -4891,6 +4907,18 @@ impl Db {
 
     /// Runs compaction now: L0 into L1 if L0 holds a table, then whatever
     /// the triggers ask for, until none does. Synchronous in every mode.
+    ///
+    /// L0's tables are merged all at once. If their range deletes do not fit
+    /// the memory of one compaction, and moving tables of L1 down does not
+    /// help, the call merges the oldest tables of L0 first, as many as fit,
+    /// then the next ones. Tables that writers flush meanwhile may stay in L0.
+    ///
+    /// `OverBudget`: the oldest table left in L0 does not fit even alone, with
+    /// the tables of L1 that it overlaps. It takes a large
+    /// `memtable_range_del_bytes`, very long bounds, a small `memory_budget`,
+    /// or many deletes that overlap while a [`Snapshot`] is held. The parts
+    /// merged before stay merged, nothing is lost, and the store is not
+    /// poisoned. [`Db::compact_all`] says how to get out.
     pub fn compact(&self) -> Result<()> {
         self.core.writable()?;
         self.core.compact()
@@ -4972,14 +5000,17 @@ impl Db {
     /// error.
     ///
     /// A step whose range deletes do not fit the memory of one
-    /// compaction is done in parts, a table at a time, which may leave the
+    /// compaction is done in parts (L0's a few tables at a time, the oldest
+    /// first; a deeper level's a table at a time), which may leave the
     /// data one level deeper than its size asks for; calling it again does
     /// not add to that. If a call already ran while a [`Snapshot`] was held,
     /// the store may be in one level, which the next call leaves as it is:
     /// to remove what the snapshot kept, drop it, write a key and call again.
     ///
-    /// `OverBudget`: two tables, or L0's, hold range deletes that no
-    /// compaction has the memory to merge. It takes deletes of the same keys
+    /// `OverBudget`: two tables of two levels, or one table of L0 and those of
+    /// L1 that it overlaps, hold range deletes that no compaction has the
+    /// memory to merge. How many tables L0 holds does not matter. It takes a
+    /// large `memtable_range_del_bytes`, deletes of the same keys
     /// repeated many times over many other range deletes while a snapshot is
     /// held, a small `memory_budget`, or very long bounds. The call then ends
     /// with the data in more than one level. Nothing is lost, the store is not
@@ -6658,6 +6689,7 @@ impl Core {
         let version = Arc::clone(&self.current().version);
         let l0 = compaction::pick_l0(&version).filter(|p| st.first_unreadable(p).is_none())?;
         let Some((pick, table)) = self.next_step(st, &version, l0, None, true) else {
+            // Nor in parts: only `Db::compact` and `compact_all` do that.
             let l0 = st.refused.iter().find(|r| r.same(0, None));
             return Some(self.l0_refused(l0.is_some_and(|r| r.transient)));
         };
@@ -7077,14 +7109,18 @@ impl Core {
     ///
     /// A step refused at the range tombstone carry is done in parts
     /// ([`Core::next_step`]), the loop staying at L: L0's step after moving
-    /// L1's tables down, a deeper one a table of L at a time, until what is
-    /// left fits or L is empty. The floor is L − 1 meanwhile, so that no other
-    /// compaction adds to L. Parts leave alone the tables of L+1 that they do
-    /// not overlap, so before the call ends the tables of D that it did not
-    /// write are rewritten in place, one at a time ([`Core::unwritten`]).
+    /// L1's tables down, then the oldest tables of L0 first
+    /// ([`Core::l0_part`]), a deeper one a table of L at a time, until what is
+    /// left fits or L is empty. L0's step ends too once no table is left that
+    /// L0 held when the steps began, or writers could keep it going. The floor
+    /// is L − 1 meanwhile, so that no other compaction adds to L. Parts leave
+    /// alone the tables of L+1 that they do not overlap, so before the call ends
+    /// the tables of D that it did not write are rewritten in place, one at a
+    /// time ([`Core::unwritten`]).
     ///
-    /// **A part that does not fit beside a single table of L+1 stays where
-    /// it is**, and the call returns its refusal once the other parts of L
+    /// **A part of L ≥ 1 that does not fit beside a single table of L+1, or
+    /// L0's oldest table that does not fit beside those of L1, stays where it
+    /// is**, and the call returns its refusal once the other parts of L
     /// are done. Were the lower table moved out of its way, the two would
     /// meet again one level down, and so on to the deepest level. Hence:
     /// - *Per call*, the deepest level rises to what the size asks for (step
@@ -7097,8 +7133,10 @@ impl Core {
     /// - *Across calls*, parts take D from L1 to L2 and never further.
     /// - *It ends*: the steps of a level move tables of L (of L1 for L0's)
     ///   down, to which nothing is added, or cut them between tables of the
-    ///   next level; what is refused is not tried again while nothing
-    ///   changed ([`Core::next_step`]); and L only rises, to D at most.
+    ///   next level; only a part of L0 adds to L1, and each takes one table
+    ///   or more of the finitely many L0 held when the steps began; what is
+    ///   refused is not tried again while nothing changed
+    ///   ([`Core::next_step`]); and L only rises, to D at most.
     ///
     /// D is decided from the merged bytes in step 5, not from the bytes of
     /// the inputs before the call: those count every shadowed version and
@@ -7151,6 +7189,8 @@ impl Core {
         let mut settled = false;
         // The larger of the first D and the level the size asked for.
         let mut asks = 0;
+        // L0's newest table when the steps began.
+        let mut newest = None;
         loop {
             seam::seam(seam::Point::CompactAllStep);
             let mut st = self.state();
@@ -7178,6 +7218,7 @@ impl Core {
                         return Ok(());
                     };
                     first_new = self.next_file.load(Ordering::Relaxed);
+                    newest = version.newest_l0();
                     asks = last.max(1);
                     *deepest.insert(asks)
                 }
@@ -7243,6 +7284,8 @@ impl Core {
                     drop(st);
                     match self.run_compaction(job)? {
                         None if asked => {}
+                        // L0 in parts: what is left was flushed meanwhile.
+                        None if level == 0 && !self.l0_holds(newest) => {}
                         // A part is done: the same level again.
                         None => continue,
                         Some(e @ Error::OverBudget(_)) => {
@@ -7266,7 +7309,7 @@ impl Core {
                         && v.levels.get(level).is_some_and(|l| !l.is_empty())
                     {
                         // Nothing can move: the refusal stands.
-                        return Err(e);
+                        return Err(if level == 0 { self.l0_stands(e) } else { e });
                     }
                 }
             }
@@ -7418,11 +7461,14 @@ impl Core {
         let mut st = self.state();
         let mut l0 = l0_first;
         let mut first = l0_first;
-        // The refusal of L0's pick, while tables are moved out of its way.
+        // The last refusal of L0's pick or a part of it, while tables are moved
+        // out of its way or L0 is merged in parts.
         let mut why = None;
+        // L0's newest table when the steps began.
+        let mut newest = None;
         let mut steps = 0;
         // The steps of `Db::compact`'s L0 pick are not counted: they end by
-        // themselves (see `Core::next_step`).
+        // themselves (see `Core::next_step` and `Core::l0_part`).
         while l0 || steps < MAX_COMPACTIONS_PER_CALL {
             while st.compacting || st.manual_floor.is_some() {
                 self.check()?;
@@ -7433,19 +7479,23 @@ impl Core {
             // step just waited for too.
             if std::mem::take(&mut first) {
                 st.refused.clear();
+                newest = self.current().version.newest_l0();
             }
             steps += usize::from(!l0);
             let want = if l0 { Want::L0 } else { Want::Triggered };
             match self.begin_compaction(&mut st, want) {
                 Some(Ok(job)) => {
                     let asked = job.asked;
+                    let of_l0 = job.pick.level == 0 && !job.pick.in_place();
                     drop(st);
                     match self.run_compaction(job)? {
-                        None => l0 &= !asked,
+                        // After a part, L0 is done too if what is left was
+                        // flushed meanwhile: writers cannot keep this going.
+                        None => l0 &= !asked && self.l0_holds(newest),
                         // Refused at the carry; the next step makes room, if
                         // one can.
                         Some(e @ Error::OverBudget(_)) => {
-                            if asked {
+                            if of_l0 {
                                 why = Some(e);
                             }
                         }
@@ -7467,7 +7517,7 @@ impl Core {
                     if let Some(e) = why.take()
                         && self.l0_tables() > 0
                     {
-                        return Err(e);
+                        return Err(self.l0_stands(e));
                     }
                 }
                 // Nothing to do, or a refusal nothing can lift now.
@@ -7561,7 +7611,16 @@ impl Core {
             (pick, table)
         } else {
             let sink = !matches!(want, Want::Level(_));
-            self.next_step(st, &version, pick, table, sink)?
+            let parts = matches!(want, Want::L0 | Want::Level(0));
+            let grown = parts && st.refused.iter().any(|r| r.same(0, None) && r.grown(&pick));
+            match self.next_step(st, &version, pick, table, sink) {
+                // All of L0 again, only because of newer tables: they hardly
+                // make it smaller, and writers could go on adding some.
+                Some((_, None)) if grown => self.l0_part(st, &version)?,
+                Some(step) => step,
+                None if parts => self.l0_part(st, &version)?,
+                None => return None,
+            }
         };
         let asked = (pick.level, table) == wanted;
         // One below the level its upper inputs come from; a table rewritten
@@ -7713,7 +7772,8 @@ impl Core {
     ///   is tried at most once.
     ///
     /// So L0's compaction runs in the end with no fragment in L1 to take,
-    /// or the refusal stands and is reported.
+    /// or the refusal stands: it is reported, or an explicit call goes on
+    /// with a part of L0 ([`Core::l0_part`]).
     ///
     /// **With `sink` a store does not sink by itself** as it would in a
     /// `compact_all`. That call merges whole levels, so it would take a
@@ -7782,6 +7842,64 @@ impl Core {
         }
         let released = r.oldest.min(r.newest) < self.compaction_oldest().min(r.newest);
         (released || r.changed(&pick)).then_some((pick, table))
+    }
+
+    /// The compaction to run where the merge of all of L0 is refused, nothing
+    /// below can make room ([`Core::next_step`]), and L0 has at most grown
+    /// since: the oldest tables of L0 with the tables of L1 they overlap, as
+    /// many as fit, by estimate from the last refusal (half of those refused
+    /// where it says none do). `None`: not even the oldest one fits. State lock
+    /// held.
+    ///
+    /// - *Order*: see [`compaction::pick_l0_oldest`].
+    /// - *It ends*: each round takes fewer tables, or runs a compaction; one
+    ///   that is refused is recorded and not run again while nothing changes;
+    ///   one that installs takes a table or more out of L0 and drops the
+    ///   refusals, so the merge of what is left is tried first again.
+    /// - The tables of L1 it meets are among those the whole merge meets, which
+    ///   `next_step` found cannot move, so they are not tried again (no `sink`).
+    ///
+    /// Only for `Db::compact` and `compact_all`: a triggered compaction that is
+    /// refused stays so, and a write behind it is told ([`Core::l0_stuck`]).
+    fn l0_part(&self, st: &BgState, version: &Version) -> Option<(Pick, Option<u64>)> {
+        let refusal = |table| st.refused.iter().find(|r| r.same(0, table));
+        let mut r = refusal(None)?;
+        let mut n = version.levels.first()?.len();
+        while n > 1 {
+            let fits = (1..n)
+                .map_while(|k| compaction::pick_l0_oldest(version, k))
+                .take_while(|p| r.need_now(p) <= r.room)
+                .last();
+            let part = fits.or_else(|| compaction::pick_l0_oldest(version, n / 2))?;
+            n = part.upper.len();
+            let table = part.upper.first().map(|t| t.meta.number);
+            if let Some(step) = self.next_step(st, version, part, table, false) {
+                return Some(step);
+            }
+            r = refusal(table)?;
+        }
+        None
+    }
+
+    /// Whether L0 holds `table`. While it does not, none older is there either:
+    /// L0's compactions take the oldest tables, or all.
+    fn l0_holds(&self, table: Option<u64>) -> bool {
+        let version = Arc::clone(&self.current().version);
+        let l0 = version.levels.first();
+        table.is_some_and(|n| l0.is_some_and(|l| l.iter().any(|t| t.meta.number == n)))
+    }
+
+    /// The error of an explicit call that leaves tables in L0: `e`, the last
+    /// refusal, and that no part of L0 fits either.
+    fn l0_stands(&self, e: Error) -> Error {
+        match e {
+            Error::OverBudget(why) => Error::OverBudget(format!(
+                "L0 keeps {} tables: not even the oldest one alone, with the L1 tables it \
+                 overlaps, fits a compaction: {why}",
+                self.l0_tables()
+            )),
+            e => e,
+        }
     }
 
     /// Whether the room a carry has now reaches what the refused one needed.
@@ -7874,7 +7992,8 @@ impl Core {
         };
         Error::OverBudget(format!(
             "L0 holds {} tables, at its stop trigger, and its compaction was refused: the \
-             range tombstones it carries {cause}",
+             range tombstones it carries {cause} (Db::compact may merge L0 a few tables at a \
+             time)",
             self.l0_tables()
         ))
     }
