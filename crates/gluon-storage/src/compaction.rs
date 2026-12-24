@@ -33,9 +33,10 @@
 //!
 //! # Moving
 //!
-//! A pick that overlaps nothing in the output level, and that a rewrite would
-//! not change, is not merged: the engine moves its tables one level down with
-//! a manifest edit ([`moves`]).
+//! A pick that overlaps nothing in the output level, and in which a rewrite
+//! would clean up nothing, is not merged: the engine moves its tables one level
+//! down with a manifest edit ([`moves`]). A triggered pick takes the tables
+//! after it along, as far as the level is over its target ([`followers`]).
 //!
 //! # Dropping
 //!
@@ -228,39 +229,78 @@ pub(crate) fn form_id(
 const FORM_VERSION: u64 = 1;
 
 /// Whether the upper inputs of `pick` go to the output level as they are, with
-/// a manifest edit and no rewrite. All of this holds, else the job merges:
+/// a manifest edit and no rewrite: each one [`may_move`], and
 ///
-/// - They come from L1 or deeper, so none overlaps another. (L0's tables
+/// - they come from L1 or deeper, so none overlaps another. (L0's tables
 ///   overlap in general, and are pinned in memory while their handle lives.)
-/// - There is no lower input: they overlap nothing in the output level.
+/// - there is no lower input: they overlap nothing in the output level.
 ///   `Db::compact_all` picks every table of that level, so it moves only into
 ///   an empty one.
-/// - A rewrite would write the same entries in the same form. None has a range
-///   tombstone, and each was written by a compaction with this job's options
-///   ([`Job::form_id`]). With nothing below the output, each is settled
-///   ([`FooterForm::settled`](crate::table2::FooterForm)): one version per
-///   key, no tombstone, seq 0 where the option asks for it. Else it holds one
-///   version per key, which [`DropRule`] keeps whatever the snapshots.
+pub(crate) fn moves(job: &Job<'_>, pick: &Pick, settle: bool) -> bool {
+    pick.level > 0
+        && !pick.in_place()
+        && pick.lower.is_empty()
+        && pick.cuts.is_empty()
+        && pick.upper.iter().all(|t| may_move(job, t, settle))
+}
+
+/// Whether a rewrite of `t`, which overlaps nothing in the output level, would
+/// clean up nothing: a compaction wrote it with this job's options
+/// ([`Job::form_id`]), and it holds one version per key and no range
+/// tombstone. With nothing below the output it holds no point tombstone
+/// either; above other data [`DropRule`] keeps one whatever the snapshots.
 ///
-/// It reads each footer, so it may load a table. A table that does not load is
-/// left to the merge, which reports it.
-pub(crate) fn moves(job: &Job<'_>, pick: &Pick) -> bool {
-    if pick.level == 0 || pick.in_place() || !pick.lower.is_empty() || !pick.cuts.is_empty() {
-        return false;
+/// A table written above other data keeps its sequence numbers in the bottom
+/// level then: they cost reads a little and change no answer. With `settle`
+/// (`Db::compact_all`) that is not enough, and the bottom level takes only
+/// tables in its own form ([`FooterForm::settled`](crate::table2::FooterForm)).
+///
+/// It reads the footer, so it may load the table. A table that does not load
+/// is left to the merge, which reports it.
+pub(crate) fn may_move(job: &Job<'_>, t: &Arc<TableHandle>, settle: bool) -> bool {
+    t.meta.rd.is_none()
+        && t.table().is_ok_and(|t| {
+            let f = t.table().footer();
+            f.form.id == job.form_id()
+                && f.distinct_keys == f.entries
+                && (!job.bottom || (f.tombstones == 0 && (f.form.settled || !settle)))
+        })
+}
+
+/// The tables that the step of `pick`, one table of a level over its `target`,
+/// may take along if it moves: those right after it in key order, until the
+/// level is within its target. Each overlaps nothing in the output level and
+/// is not `refused`. It reads no footer: [`may_move`] decides about each.
+pub(crate) fn followers(
+    v: &Version,
+    pick: &Pick,
+    target: u64,
+    mut refused: impl FnMut(&Pick) -> bool,
+) -> Vec<Arc<TableHandle>> {
+    let mut out = Vec::new();
+    let ([first], true) = (pick.upper.as_slice(), pick.lower.is_empty()) else {
+        return out;
+    };
+    let tables = &v.levels[pick.level];
+    let mut over = level_bytes(tables)
+        .saturating_sub(target)
+        .saturating_sub(first.meta.size);
+    let after = tables
+        .iter()
+        .skip_while(|t| t.meta.number != first.meta.number)
+        .skip(1);
+    for t in after {
+        if over == 0 {
+            break;
+        }
+        let p = pick_table(v, pick.level, t);
+        if !p.lower.is_empty() || refused(&p) {
+            break;
+        }
+        over = over.saturating_sub(t.meta.size);
+        out.push(Arc::clone(t));
     }
-    let id = job.form_id();
-    pick.upper.iter().all(|t| {
-        t.meta.rd.is_none()
-            && t.table().is_ok_and(|t| {
-                let f = t.table().footer();
-                f.form.id == id
-                    && if job.bottom {
-                        f.form.settled
-                    } else {
-                        f.distinct_keys == f.entries
-                    }
-            })
-    })
+    out
 }
 
 /// Bytes level `level` (≥ 1) may hold before it is compacted:

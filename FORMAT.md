@@ -378,7 +378,7 @@ The last page, type 6. Read it first, with the identity and page count from the 
 | … | to 0xFE8 | reserved | 0 |
 
 - `FORM`: a compaction wrote the table, and `form` is a hash of the options that shaped its bytes. A reader compares it only with a hash of its own; any other value, like no `FORM`, means that it does not know how the table was written. It decides whether a compaction may move the table to the next level instead of rewriting it, and nothing a read returns.
-- `SETTLED`: the table was written with no table below it, and with no reader at a sequence number below its newest. Only with `FORM`, `distinct_keys` equal to `entries`, `tombstones` 0 and no `HAS_RANGE_DELS`.
+- `SETTLED`: the table was written with no table below it, and with no reader at a sequence number below its newest. Only with `FORM`, `distinct_keys` equal to `entries`, `tombstones` 0 and no `HAS_RANGE_DELS`. A table in the lowest level need not have it: a compaction may move one there as it is, with its sequence numbers, and `compact_all` rewrites it later.
 - With `entries` 0, neither is set.
 - `run_value_bytes + large_value_bytes ≤ raw_value_bytes`.
 - If `codec_mask` is 0, `dict_first`, `dict_pages`, `dict_count` and `packed_raw_bytes` are 0.

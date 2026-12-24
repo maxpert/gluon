@@ -391,7 +391,7 @@ pub struct Footer {
 }
 
 /// How a compaction wrote its output, so that a later one knows whether a
-/// rewrite would change anything (`compaction::moves`). Flag bit 2 `FORM` with
+/// rewrite would clean up anything (`compaction::moves`). Flag bit 2 `FORM` with
 /// the `u64` at `0x980`, and flag bit 3 `SETTLED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FooterForm {

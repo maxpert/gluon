@@ -1510,6 +1510,12 @@ struct CompactionJob {
     /// with `bottom`, or when no input has fragments (a store with no range
     /// delete).
     deeper: Vec<Vec<Arc<TableHandle>>>,
+    /// The tables a triggered step takes along if it moves its pick
+    /// ([`compaction::followers`]).
+    followers: Vec<Arc<TableHandle>>,
+    /// A step of `Db::compact_all`: what it leaves in the bottom level has that
+    /// level's form ([`compaction::may_move`]).
+    settle: bool,
 }
 
 /// Which compaction `Core::begin_compaction` claims.
@@ -4845,11 +4851,15 @@ impl Db {
     /// every table of L and every table of L+1 into L+1, skipping an empty
     /// L (so data may pass through levels: L0 into L1, then L1 into L2). A
     /// step into an empty level that would write its tables again as they are
-    /// moves them there instead: nothing but the manifest is written.
+    /// moves them there instead: nothing but the manifest is written. If D
+    /// was the only level with tables, those that a rewrite would clean up
+    /// (they came there by a move, with their sequence numbers, or hold what
+    /// only a snapshot now gone needed) are rewritten in place.
     /// Tombstones are dropped only by the last step that has nothing
     /// below its output, and versions a live snapshot can read are kept.
-    /// On a store already in one level that is within its target, with an
-    /// empty memtable, it writes nothing; one over its target moves down.
+    /// On a store already in one level that is within its target and clean,
+    /// with an empty memtable, it writes nothing; one over its target moves
+    /// down.
     ///
     /// **Changed options.** Every table the call leaves has the
     /// `value_layout` and the codec of the options (`bottommost_codec`, else
@@ -7022,7 +7032,9 @@ impl Core {
     /// droppable tombstone, and would move a store whose merged data fits a
     /// level one level too deep. The steps run are the ones an up-front
     /// choice of the same D would run. A store already in one level within
-    /// its target runs no step and writes nothing.
+    /// its target runs no step, but the tables of it that a triggered move or
+    /// a snapshot left short of the bottom form are rewritten in place
+    /// ([`Core::unsettled`]); with none it writes nothing.
     ///
     /// Lock order: `Core::manual`, then as `flush` and `compact`: the
     /// writer mutex (held throughout in `Inline` and `Manual` modes, only
@@ -7058,6 +7070,8 @@ impl Core {
         let mut in_place: Vec<u64> = Vec::new();
         // The first number of a table this call writes.
         let mut first_new = 0;
+        // Whether the tables of D not in the bottom form were looked for.
+        let mut settled = false;
         // The larger of the first D and the level the size asked for.
         let mut asks = 0;
         loop {
@@ -7115,9 +7129,16 @@ impl Core {
                     // again at the loop's top (waiting for any running step).
                     let tables = self.layout_candidates(d);
                     let deeper = self.fits_above(d);
+                    let level = self.current().version.levels.get(d).cloned();
                     drop(st);
                     if !self.layout_differs(&tables, deeper)? {
-                        return Ok(());
+                        if !std::mem::replace(&mut settled, true) {
+                            in_place = self.unsettled(&level.unwrap_or_default())?;
+                        }
+                        if in_place.is_empty() {
+                            return Ok(());
+                        }
+                        continue;
                     }
                     deepest = Some(d + 1);
                     continue;
@@ -7197,6 +7218,24 @@ impl Core {
             let numbers = l.iter().map(|t| t.meta.number);
             numbers.filter(|&n| n < first_new).collect()
         })
+    }
+
+    /// The tables of `level`, the deepest that holds any, that a triggered
+    /// compaction moved there as they were, or that hold what only a snapshot
+    /// now gone needed: those not in the bottom form
+    /// ([`FooterForm::settled`](crate::table2::FooterForm)) that a rewrite in
+    /// place gives it. A table with a sequence some snapshot cannot read is left
+    /// out: its rewrite would not settle it, and every call would write it
+    /// again. Loads each table; a load's error is returned.
+    fn unsettled(&self, level: &[Arc<TableHandle>]) -> Result<Vec<u64>> {
+        let oldest = self.compaction_oldest();
+        let mut out = Vec::new();
+        for h in level {
+            if !h.table()?.table().footer().form.settled && table_last_seq(&h.meta) <= oldest {
+                out.push(h.meta.number);
+            }
+        }
+        Ok(out)
     }
 
     /// The tables `compact_all` checks for one of level `d` (into which it
@@ -7445,6 +7484,15 @@ impl Core {
         } else {
             deeper_tables(&version, &pick)
         };
+        let followers = if want == Want::Triggered && asked && pick.level > 0 {
+            let (base, multiplier) = (self.opts.level_base_bytes, self.opts.level_multiplier);
+            let target = compaction::level_target(base, multiplier, pick.level);
+            compaction::followers(&version, &pick, target, |p| {
+                st.first_unreadable(p).is_some()
+            })
+        } else {
+            Vec::new()
+        };
         st.compacting = true;
         st.compacting_l0 = pick.level == 0 && !pick.in_place();
         Some(Ok(CompactionJob {
@@ -7453,6 +7501,8 @@ impl Core {
             asked,
             bottom,
             deeper,
+            followers,
+            settle: matches!(want, Want::Level(_) | Want::InPlace(..)),
         }))
     }
 
@@ -7837,8 +7887,9 @@ impl Core {
         live.keys().next().map_or(visible, |&s| s.min(visible))
     }
 
-    /// One compaction. One that would write its upper inputs again as they are
-    /// moves them instead ([`compaction::moves`], [`Core::move_tables`]). Else:
+    /// One compaction. One that would clean up nothing in its upper inputs
+    /// moves them instead, and the job's `followers` up to the first that needs
+    /// a rewrite ([`compaction::moves`], [`Core::move_tables`]). Else:
     ///
     /// 1. Merge and write the outputs under their `build-` names, each
     ///    synced, then rename them all, sync the directory and open them. No
@@ -7867,9 +7918,11 @@ impl Core {
     /// outputs removed, nothing else done.
     fn compaction_body(&self, job: CompactionJob) -> Result<Option<Stopped>> {
         let CompactionJob {
-            pick,
+            mut pick,
             bottom,
             deeper,
+            followers,
+            settle,
             ..
         } = job;
         let started = self.counters.now();
@@ -7902,9 +7955,13 @@ impl Core {
             encode: self.encode(bottom),
         };
 
-        if compaction::moves(&cjob, &pick) {
+        if compaction::moves(&cjob, &pick, settle) {
+            let more = followers.into_iter();
+            pick.upper
+                .extend(more.take_while(|t| compaction::may_move(&cjob, t, settle)));
             return self.move_tables(&pick, (level_u8, out_level_u8), started);
         }
+        drop(followers);
 
         // Outputs synced, then named, then their directory entries.
         let (outputs, gc) = match compaction::run(&cjob, &pick, &self.next_file)? {
@@ -8135,6 +8192,9 @@ impl Core {
             self.caused(manifest.append(&edit))?;
             self.install(&mut st, moved);
             self.counters.moved(to, moving.len() as u64, started);
+            // A refusal names the level its table was in.
+            st.refused
+                .retain(|r| !r.table.is_some_and(|t| moving.contains(&t)));
             if let Some(last) = pick.upper.last() {
                 let last = TableBounds::of(&last.meta).to_bounds();
                 st.set_compact_pointer(from, last);

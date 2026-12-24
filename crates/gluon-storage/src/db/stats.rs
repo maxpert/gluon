@@ -148,7 +148,7 @@ pub struct BackgroundStats {
     /// zeros), up to the deepest level one wrote to.
     pub compactions: Vec<WorkStats>,
     /// Tables that compactions moved one level down without rewriting them,
-    /// because a rewrite would have changed nothing. Each such compaction is
+    /// because a rewrite would have cleaned up nothing. Each such compaction is
     /// also counted in `compactions`, with no bytes read or written.
     pub tables_moved: u64,
     /// Bytes of the records written to the log, their headers included.

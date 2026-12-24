@@ -86,6 +86,8 @@ fn first_down(db: &Db, l: usize) -> u64 {
         asked: true,
         bottom: version.is_bottom(l + 1),
         deeper: deeper_tables(&version, &pick),
+        followers: Vec::new(),
+        settle: false,
         pick,
     };
     drop(version);
@@ -333,4 +335,124 @@ fn a_manifest_roll_and_a_repair_keep_the_moved_tables() {
     assert_eq!(db.get(&key(4)).unwrap(), None);
     check(&db, 5..2000);
     db.close().unwrap();
+}
+
+/// Runs the step the triggers ask for; returns the number of tables moved.
+fn triggered(db: &Db) -> u64 {
+    let before = db.stats().background.tables_moved;
+    let job = db
+        .core
+        .begin_compaction(&mut db.core.state(), Want::Triggered);
+    let job = job.expect("a step is due").unwrap();
+    assert!(db.core.run_compaction(job).unwrap().is_none());
+    db.stats().background.tables_moved - before
+}
+
+/// L1 over its target, then `f`, on a store opened again with a target of
+/// `base`: `keys` above whatever `below` left in L2.
+fn over_target(below: std::ops::Range<u32>, fill: impl Fn(&Db), base: u64) -> Db {
+    let fs = SimFs::new();
+    let db = open(&fs, opts());
+    if !below.is_empty() {
+        put(&db, below);
+        compact(&db);
+        assert!(down(&db, 1) > 0);
+    }
+    fill(&db);
+    compact(&db);
+    db.close().unwrap();
+    let mut o = opts();
+    o.level_base_bytes = base;
+    o.level_multiplier = 1 << 20;
+    open(&fs, o)
+}
+
+#[test]
+fn a_triggered_step_moves_what_is_over_the_target() {
+    let bytes = |t: &[Arc<TableHandle>]| compaction::level_bytes(t);
+    let size = bytes(&level(&over_target(0..0, |db| put(db, 0..400), 1 << 30), 1));
+    let db = over_target(0..0, |db| put(db, 0..400), size / 2);
+    let before = level(&db, 1);
+    let moved = usize::try_from(triggered(&db)).unwrap();
+    let (l1, l2) = (level(&db, 1), level(&db, 2));
+    assert!(moved > 1 && moved < before.len(), "{moved}");
+    assert_eq!((l1.len(), l2.len()), (before.len() - moved, moved));
+    assert!(bytes(&l1) <= size / 2, "within the target");
+    assert!(
+        bytes(&l1) + l2[moved - 1].meta.size > size / 2,
+        "and not one table more"
+    );
+    check(&db, 0..400);
+
+    // The next step begins after the last one moved.
+    put(&db, 400..800);
+    compact(&db);
+    let deepest = level(&db, 2);
+    assert!(deepest.len() > moved);
+    assert_eq!(deepest[moved].meta.smallest, before[moved].meta.smallest);
+    check(&db, 0..800);
+}
+
+#[test]
+fn a_triggered_step_stops_at_the_first_table_that_must_be_rewritten() {
+    // An overlap with L2, a tombstone, a range tombstone, an old version.
+    type Fill = fn(&Db);
+    let cases: [(&str, std::ops::Range<u32>, Fill); 4] = [
+        ("overlap", 200..201, |_| {}),
+        ("tombstone", 900..910, |db| {
+            db.delete(b"k00200x").unwrap();
+        }),
+        ("range tombstone", 900..910, |db| {
+            std::mem::forget(db.snapshot());
+            db.delete_range(b"k00200x", Some(b"k00200y")).unwrap();
+        }),
+        ("old version", 900..910, |db| {
+            std::mem::forget(db.snapshot());
+            db.put(&key(200), &value(200)).unwrap();
+        }),
+    ];
+    for (what, below, dirt) in cases {
+        let fill = |db: &Db| {
+            put(db, 0..400);
+            dirt(db);
+        };
+        let db = over_target(below, fill, 1);
+        let holds = |t: &&Arc<TableHandle>| {
+            t.meta.smallest.as_slice() <= &key(200)[..]
+                && t.meta.largest.as_slice() >= &key(200)[..]
+        };
+        let l1 = level(&db, 1);
+        let at = l1.iter().position(|t| holds(&t)).unwrap();
+        assert!(at > 0 && at + 1 < l1.len(), "{what}: fixture");
+        // A rewrite waits for the readers of its inputs.
+        drop(l1);
+        // The tables next to it may share the dirt's bounds.
+        let moved = triggered(&db);
+        assert!(
+            moved <= at as u64 && moved + 1 >= at as u64,
+            "{what}: {moved} moved, dirt at {at}"
+        );
+        while level(&db, 1).iter().any(|t| holds(&t)) {
+            assert_eq!(triggered(&db), 0, "{what}: a rewrite moves nothing");
+        }
+        assert!(triggered(&db) > 0, "{what}: the rest");
+        assert!(level(&db, 1).is_empty(), "{what}");
+        check(&db, 0..400);
+    }
+}
+
+#[test]
+fn an_isolated_follower_stays() {
+    let db = over_target(0..0, |db| put(db, 0..400), 1);
+    let l1 = level(&db, 1);
+    let bad = l1[2].meta.number;
+    let planted = BadTable {
+        number: bad,
+        level: 1,
+        error: "planted".to_string(),
+        first_seen: 0,
+    };
+    db.core.state().bad.insert(bad, planted);
+    assert_eq!(triggered(&db), 2);
+    assert_eq!(level(&db, 1)[0].meta.number, bad);
 }
