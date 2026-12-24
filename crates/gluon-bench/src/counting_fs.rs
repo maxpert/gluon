@@ -171,6 +171,10 @@ impl WritableFile for CountingWriter {
         self.counters.syncs.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+    // Not counted: no bytes are written.
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        self.inner.preallocate(len)
+    }
     fn len(&self) -> u64 {
         self.inner.len()
     }

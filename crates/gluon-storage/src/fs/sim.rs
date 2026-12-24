@@ -94,6 +94,8 @@
 //!   - `Flush`: the bytes in the process are dropped (as `StdFs`'s writer
 //!     drops its buffer on error, so no retry writes them twice); with short
 //!     writes, a random strict prefix of them is handed over first.
+//!   - `Preallocate`: as `Flush`, with zeros as the bytes. A fault of kind
+//!     `Unsupported` always leaves the file empty.
 //!   - `Sync` (a writer's) and `SyncFile`: the hand-over succeeds, then the
 //!     sync fails as `set_fail_syncs` makes it fail: the file's pending
 //!     writes are lost for good (fsyncgate).
@@ -132,6 +134,8 @@
 //!   of the new data, exactly up to the capacity, are handed to the OS
 //!   first, and the process buffer is emptied (a `write(2)` that filled the
 //!   disk).
+//! - A [`WritableFile::preallocate`] is a hand-over of zeros: the bytes are
+//!   held from then on, in one mutating operation.
 //! - A hand-over (`flush`, or the first half of a `sync`) that would go
 //!   past it, because another writer handed bytes over meanwhile, fails the
 //!   same way: the process buffer is dropped (short writes on: what fits is
@@ -1750,6 +1754,34 @@ fn hand_over(node: &NodeRef, buf: &mut Data) -> Option<(u64, u64)> {
 }
 
 impl SimWritable {
+    /// Hands `self.buf` over as one operation of kind `op` (`Flush` or
+    /// `Preallocate`), unless a fault or the capacity fails it.
+    fn write_out(&mut self, op: SimOp) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let fs = self.fs.clone();
+        let mut st = lock(&fs.state);
+        if !st.powered_off && st.ops_left != Some(0) {
+            let path = self.path.clone();
+            if let Some(e) = SimFs::take_fault(&mut st, op, &[&path]) {
+                SimFs::tick(&mut st)?;
+                if op == SimOp::Preallocate && e.kind() == io::ErrorKind::Unsupported {
+                    // Refused: not even a short write.
+                    self.buf.clear();
+                    return Err(e);
+                }
+                return self.fail_write(&mut st, e);
+            }
+            // Another writer may have filled the disk meanwhile.
+            if let Some(e) = self.over_capacity(&mut st, op) {
+                SimFs::tick(&mut st)?;
+                return self.fail_full(&mut st, e);
+            }
+        }
+        self.hand_over_ticked(&mut st)
+    }
+
     /// The hand-over of a `flush` or `sync`, with its tick; a cut that
     /// strikes it leaves it in flight.
     fn hand_over_ticked(&mut self, st: &mut State) -> io::Result<()> {
@@ -1836,24 +1868,18 @@ impl WritableFile for SimWritable {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
+        self.write_out(SimOp::Flush)
+    }
+
+    /// A hand-over of `len` zeros in one operation: they are held at once
+    /// (the capacity counts them) and durable after a sync.
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        if !self.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let fs = self.fs.clone();
-        let mut st = lock(&fs.state);
-        if !st.powered_off && st.ops_left != Some(0) {
-            let path = self.path.clone();
-            if let Some(e) = SimFs::take_fault(&mut st, SimOp::Flush, &[&path]) {
-                SimFs::tick(&mut st)?;
-                return self.fail_write(&mut st, e);
-            }
-            // Another writer may have filled the disk meanwhile.
-            if let Some(e) = self.over_capacity(&mut st, SimOp::Flush) {
-                SimFs::tick(&mut st)?;
-                return self.fail_full(&mut st, e);
-            }
-        }
-        self.hand_over_ticked(&mut st)
+        let len = usize::try_from(len).map_err(|_| io::ErrorKind::Unsupported)?;
+        self.buf.resize_zeros(len);
+        self.write_out(SimOp::Preallocate)
     }
 
     fn sync(&mut self) -> io::Result<()> {

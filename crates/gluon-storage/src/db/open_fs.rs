@@ -59,8 +59,8 @@ struct Track {
     /// An fsync (`sync` after a successful `flush`, `sync_file`,
     /// `sync_dir`) failed with `StorageFull`.
     fsync_full: bool,
-    /// A `create`, an `append`, a hand-over to the OS (`flush`, or the
-    /// flush before a sync), a `rename` or a directory creation failed with
+    /// A `create`, an `append`, a `preallocate`, a hand-over to the OS
+    /// (`flush`, or the flush before a sync), a `rename` or a directory creation failed with
     /// `StorageFull`: out of space.
     out_of_space: bool,
 }
@@ -275,6 +275,11 @@ impl WritableFile for OpenWritable {
         self.shared.note_write(r)?;
         let r = self.inner.sync();
         self.shared.note_sync(r)
+    }
+
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        let r = self.inner.preallocate(len);
+        self.shared.note_write(r)
     }
 
     fn len(&self) -> u64 {

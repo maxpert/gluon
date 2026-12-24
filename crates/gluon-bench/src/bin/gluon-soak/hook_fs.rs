@@ -113,6 +113,11 @@ impl WritableFile for Writer {
     fn sync(&mut self) -> io::Result<()> {
         around(&*self.hook, "sync", self.on, || self.inner.sync())
     }
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        around(&*self.hook, "preallocate", self.on, || {
+            self.inner.preallocate(len)
+        })
+    }
     fn len(&self) -> u64 {
         self.inner.len()
     }

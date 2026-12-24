@@ -41,7 +41,7 @@
 //! The WAL, the manifest and every other file are opened as by [`StdFs`].
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -261,6 +261,19 @@ impl WritableFile for StdWritable {
         if self.uncached {
             drop_cached(&self.file, 0, 0);
         }
+        Ok(())
+    }
+
+    /// `gluon_sys::preallocate`: `ftruncate` and `F_PREALLOCATE` on macOS,
+    /// `fallocate(2)` on Linux, `Unsupported` elsewhere.
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        if self.len != 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        gluon_sys::preallocate(&self.file, len)?;
+        // Writes go to the file position, which the call left at 0.
+        self.file.seek(SeekFrom::Start(len))?;
+        self.len = len;
         Ok(())
     }
 

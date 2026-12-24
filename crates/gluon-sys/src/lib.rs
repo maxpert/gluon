@@ -13,6 +13,9 @@
 //! after each (now aligned, so effective) read where `O_DIRECT` cannot be
 //! opened, and after each table sync.
 //!
+//! [`preallocate`] takes disk space for a new file without writing it
+//! (macOS `F_PREALLOCATE`, Linux `fallocate(2)`).
+//!
 //! Aligned uncached reads:
 //!
 //! - [`io_alignment`] detects the offset and memory alignment that direct
@@ -160,6 +163,114 @@ pub fn open_direct(path: &std::path::Path) -> io::Result<std::fs::File> {
         .read(true)
         .custom_flags(libc::O_DIRECT)
         .open(path)
+}
+
+/// Makes the empty file `file` `len` bytes long, reading as zeros, with disk
+/// blocks allocated for all of them and none written (on HFS+ the sync still
+/// writes them). Durable after a sync of the file. The file position does not move.
+///
+/// Where the system or the file system cannot do it (`EOPNOTSUPP`, `ENOTSUP`,
+/// `EINVAL`, `ENOSYS`), or says it did and the file holds fewer blocks (ZFS
+/// on Linux only checks that the space is free), the error is of kind
+/// `Unsupported` and the file is empty again. Too little space is
+/// `StorageFull`; the file may then hold part of it.
+#[cfg(unix)]
+pub fn preallocate(file: &std::fs::File, len: u64) -> io::Result<()> {
+    match allocate(file, len) {
+        Ok(()) if holds(file, len)? => Ok(()),
+        Ok(()) => {
+            file.set_len(0)?;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the file system did not allocate the blocks",
+            ))
+        }
+        Err(e) if not_supported(&e) => {
+            file.set_len(0)?;
+            Err(io::Error::new(io::ErrorKind::Unsupported, e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `file` has blocks for `len` bytes.
+#[cfg(unix)]
+fn holds(file: &std::fs::File, len: u64) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // `st_blocks` counts 512-byte units on every platform here.
+    Ok(file.metadata()?.blocks().saturating_mul(512) >= len)
+}
+
+#[cfg(unix)]
+fn not_supported(e: &io::Error) -> bool {
+    // `EOPNOTSUPP` and `ENOTSUP` are one number on Linux, two on macOS.
+    e.kind() == io::ErrorKind::Unsupported
+        || [libc::EOPNOTSUPP, libc::ENOTSUP, libc::EINVAL, libc::ENOSYS]
+            .iter()
+            .any(|&c| e.raw_os_error() == Some(c))
+}
+
+/// APFS, where each step of this order matters:
+///
+/// - The length goes first. Blocks preallocated in an empty file are filled
+///   with zeros by the sync once `ftruncate` takes them into the file.
+/// - `F_ALLOCATEPERSIST`: without it the blocks are given back when the
+///   volume is next mounted, and the file keeps its length.
+/// - The last byte of the length goes last, so a crash in between never
+///   leaves a file of `len` bytes without its blocks.
+///
+/// HFS+ has no sparse files: `ftruncate` itself allocates the blocks, so the
+/// second step is skipped (it would take as many again), and the sync writes
+/// the zeros whatever the order.
+#[cfg(target_os = "macos")]
+fn allocate(file: &std::fs::File, len: u64) -> io::Result<()> {
+    let bytes = libc::off_t::try_from(len).map_err(|_| io::ErrorKind::Unsupported)?;
+    let short = len.saturating_sub(1);
+    file.set_len(short)?;
+    if !holds(file, short)? {
+        let mut store = libc::fstore_t {
+            // All of it or nothing.
+            fst_flags: libc::F_ALLOCATEALL | libc::F_ALLOCATEPERSIST,
+            fst_posmode: libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: bytes,
+            fst_bytesalloc: 0,
+        };
+        // SAFETY: the descriptor is open for as long as `file` is borrowed.
+        // `F_PREALLOCATE` reads and writes one `fstore_t` through the
+        // pointer, which is valid and exclusive for the call.
+        let r = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &raw mut store) };
+        if r == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    file.set_len(len)
+}
+
+/// Mode 0 allocates the blocks and extends the file. Not `posix_fallocate`,
+/// which writes to every block where the file system has no `fallocate`.
+#[cfg(target_os = "linux")]
+fn allocate(file: &std::fs::File, len: u64) -> io::Result<()> {
+    let len = libc::off_t::try_from(len).map_err(|_| io::ErrorKind::Unsupported)?;
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` is borrowed.
+        // `fallocate` takes only integers and changes no memory of this
+        // process.
+        let r = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // A signal: the same call again finishes the range.
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn allocate(_file: &std::fs::File, _len: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// The process's `RLIMIT_NOFILE` limits. `None` is unlimited

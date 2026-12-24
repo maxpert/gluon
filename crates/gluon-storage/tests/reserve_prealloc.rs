@@ -491,7 +491,7 @@ fn a_real_store_holds_the_blocks_of_its_reserve() {
         assert!(held >= len, "RESERVE holds {held} B of {len}");
         assert!(!d.join(RESERVE_TMP).exists());
         eprintln!("reserve of {len} B: the open appended {} B", fs.appended());
-        // macOS preallocates on both APFS and HFS+.
+        // Both APFS and HFS+ preallocate.
         if cfg!(target_os = "macos") {
             assert!(fs.appended() < 1 << 20, "wrote {} B", fs.appended());
         }
@@ -548,5 +548,5 @@ fn a_real_preallocation_past_the_free_space_is_storage_full() {
     let mut f = StdFs.create(&p).unwrap();
     let e = f.preallocate(1 << 50).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::StorageFull, "{e}");
-    assert_eq!(len_and_held(&p), (0, 0));
+    assert_eq!(len_and_held(&p).1, 0);
 }

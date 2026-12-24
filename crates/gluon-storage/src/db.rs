@@ -9,7 +9,7 @@
 //! build-{n:016x}.gtb  a table that a flush or compaction is writing
 //! wal/{n:016x}.log    the segments of the write-ahead log
 //! LOCK                the store lock: empty, never deleted
-//! RESERVE             zeros that keep disk space free
+//! RESERVE             a file that only keeps disk space free
 //! LOST.tmp            a copy on its way into lost/
 //! lost/               files that an open or a repair set aside
 //! ```
@@ -54,7 +54,7 @@
 //                           lists it; a leftover one is removed by open
 // <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
 // <dir>/LOCK                the store lock; empty, never deleted
-// <dir>/RESERVE             zeros kept free for a full disk;
+// <dir>/RESERVE             space kept free for a full disk;
 //                           not part of any format
 // <dir>/LOST.tmp            a copy on its way into lost/; a leftover one
 //                           is removed by open
@@ -237,7 +237,7 @@ pub(crate) const LOST_DIR: &str = "lost";
 /// holds a partial copy. A leftover one is a crash's: the next read-write open
 /// removes it.
 const LOST_TMP: &str = "LOST.tmp";
-/// The reserve file: zeros that a read-write open releases when it runs out of
+/// The reserve file: space that a read-write open releases when it runs out of
 /// space. Not a store file: recovery never reads, moves or reports it.
 const RESERVE_FILE: &str = "RESERVE";
 /// The file a read-write open grows `RESERVE` through: written in full and
@@ -245,7 +245,7 @@ const RESERVE_FILE: &str = "RESERVE";
 /// read-write open removes it and never renames it into place.
 const RESERVE_TMP: &str = "RESERVE.tmp";
 /// The largest append of the reserve's zeros, and the buffer it is
-/// written from.
+/// written from, where the space cannot be preallocated.
 const RESERVE_CHUNK: u64 = 1 << 20;
 /// Every file number is below this (FORMAT.md §2). A larger one is
 /// `Corruption` in a manifest or a segment header, and a name that holds one
@@ -362,7 +362,7 @@ pub struct Options {
     /// torn tail and ends recovery either way: a crash may have cut it, and no
     /// record says otherwise.
     pub paranoid_checks: bool,
-    /// The size of `<dir>/RESERVE`, a file of zeros that keeps that much of
+    /// The size of `<dir>/RESERVE`, a file that reads as zeros and keeps that much of
     /// the disk for the next open. `None`, the default, is `2 ×
     /// wal_segment_bytes + 2 × memtable_bytes` (256 MiB at the defaults),
     /// computed at open from the options given: room for the open to rewrite
@@ -371,8 +371,10 @@ pub struct Options {
     /// `RESERVE`.
     ///
     /// A read-write open creates the file, when it is missing or of
-    /// another size, as its last step (zeros, synced, its directory entry
-    /// synced). A shorter one is grown through `RESERVE.tmp` (written in
+    /// another size, as its last step (synced, its directory entry
+    /// synced). The space is allocated without writing it where the file
+    /// system can do that (APFS on macOS; ext4, XFS, btrfs and tmpfs on Linux);
+    /// elsewhere the open writes that many zeros. A shorter one is grown through `RESERVE.tmp` (written in
     /// full, synced, renamed over `RESERVE`, the directory synced), so that
     /// its bytes stay held until the larger one is in place; a leftover
     /// `RESERVE.tmp` is removed by every read-write open. If writing the
@@ -385,6 +387,10 @@ pub struct Options {
     /// fsync, a read or a directory creation before the lock is not
     /// retried, and the open fails with [`Error::NoSpace`]. A running store that runs out of space does not
     /// release it: it poisons, and the reserve is for the next open.
+    ///
+    /// Limit: an open checks the file's length, not its blocks. A tool that
+    /// copies a closed store may leave a sparse `RESERVE` that holds no
+    /// space: delete it from the copy, and the next open makes a new one.
     ///
     /// Limit: on a copy-on-write file system (btrfs, ZFS) removing a file
     /// may not free its space at once (snapshots, delayed frees), so the
@@ -3297,10 +3303,9 @@ fn reserve_len(fs: &dyn Fs, dir: &Path) -> Result<Option<u64>> {
 /// - `want` 0: an existing file is removed, then `dir` is synced.
 /// - A file of exactly `want` bytes is left alone (its bytes are never
 ///   read).
-/// - None there: a new one is written in place ([`write_zeros`]: zeros,
-///   appended and handed to the OS at most [`RESERVE_CHUNK`] at a time
-///   from one buffer charged to the background share, then synced), then
-///   `dir` is synced.
+/// - None there: a new one is written in place ([`write_reserve`]:
+///   preallocated, or else zeros appended, then synced), then `dir` is
+///   synced.
 /// - A longer one, or an empty one (a crash's, mid-creation: it holds no
 ///   space, so there is nothing to keep): removed, then written as a new
 ///   one (removing a longer one first frees the space the shorter one
@@ -3309,8 +3314,8 @@ fn reserve_len(fs: &dyn Fs, dir: &Path) -> Result<Option<u64>> {
 ///   synced, renamed over `RESERVE`, then `dir` is synced; until the rename
 ///   the old one's bytes stay held.
 ///
-/// Out of space (`NoSpace` from the create, an append, a hand-over or the
-/// fsync of the file written, or from the rename), the file written is
+/// Out of space (`NoSpace` from the create, the preallocation, an append, a
+/// hand-over or the fsync of the file written, or from the rename), the file written is
 /// removed, `dir` synced, and `Ok(true)` returned: the open succeeds without
 /// the reserve, or with the old, shorter one. A failure of that removal or
 /// sync fails the open, as does any other failure (after a best-effort removal
@@ -3344,7 +3349,7 @@ fn keep_reserve(
     } else {
         path.clone()
     };
-    let mut r = write_zeros(fs, &written, want, ledger);
+    let mut r = write_reserve(fs, &written, want, ledger);
     if grow && r.is_ok() {
         r = fs.rename(&written, &path).map_err(Error::from);
     }
@@ -3399,8 +3404,29 @@ fn remove_leftover_tmps(fs: &dyn Fs, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Creates `path` holding `len` zero bytes, synced (see [`keep_reserve`]).
-fn write_zeros(fs: &dyn Fs, path: &Path, len: u64, ledger: &Arc<Ledger>) -> Result<()> {
+/// Creates `path` holding the disk space of `len` zero bytes, synced (see
+/// [`keep_reserve`]): preallocated, or where that is not supported, written.
+///
+/// On a copy-on-write file system (btrfs, ZFS, APFS) a later write to
+/// preallocated blocks may need new ones. That does not matter here: nothing
+/// ever writes to this file, and removing it frees its blocks however they
+/// were taken (a snapshot that holds them keeps written zeros just the same).
+fn write_reserve(fs: &dyn Fs, path: &Path, len: u64, ledger: &Arc<Ledger>) -> Result<()> {
+    let mut f = fs.create(path)?;
+    match f.preallocate(len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            append_zeros(&mut *f, len, ledger)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    f.sync()?;
+    Ok(())
+}
+
+/// Appends `len` zeros to `f`, handed to the OS at most [`RESERVE_CHUNK`] at a
+/// time, from one buffer charged to the background share.
+fn append_zeros(f: &mut dyn WritableFile, len: u64, ledger: &Arc<Ledger>) -> Result<()> {
     let chunk = len.min(RESERVE_CHUNK);
     let _charge = budget::Charge::new(ledger, budget::Kind::Background, chunk);
     let zeros = vec![
@@ -3409,7 +3435,6 @@ fn write_zeros(fs: &dyn Fs, path: &Path, len: u64, ledger: &Arc<Ledger>) -> Resu
             "reserve chunk larger than memory".into()
         ))?
     ];
-    let mut f = fs.create(path)?;
     let mut left = len;
     while left > 0 {
         let n = zeros.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -3417,7 +3442,6 @@ fn write_zeros(fs: &dyn Fs, path: &Path, len: u64, ledger: &Arc<Ledger>) -> Resu
         f.flush()?;
         left -= n as u64;
     }
-    f.sync()?;
     Ok(())
 }
 
@@ -3514,9 +3538,10 @@ impl Db {
     ///    first, with `dir` synced between groups.
     ///
     /// 10. `<dir>/RESERVE` (see [`Options::reserve_bytes`]), the last write
-    ///     of the open: created if missing or of another size (zeros, at
-    ///     most 1 MiB an append from a buffer charged to the background
-    ///     share, synced, then `dir` synced; a shorter one is grown through
+    ///     of the open: created if missing or of another size (space
+    ///     preallocated, or else zeros written, at most 1 MiB an append
+    ///     from a buffer charged to the background share; synced, then
+    ///     `dir` synced; a shorter one is grown through
     ///     `RESERVE.tmp`, renamed over it), removed if `reserve_bytes` is
     ///     `Some(0)`, else left alone. Its length is read
     ///     right after the lock, before the open writes anything; then a

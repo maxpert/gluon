@@ -1110,6 +1110,10 @@ impl WritableFile for GatedWrite {
         let inner = &mut self.inner;
         self.g.op(IoKind::Write, bytes, || inner.sync())
     }
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        // No data goes to the device.
+        self.inner.preallocate(len)
+    }
     fn len(&self) -> u64 {
         self.inner.len()
     }
@@ -1134,6 +1138,11 @@ impl WritableFile for CountedWrite {
     fn sync(&mut self) -> io::Result<()> {
         self.g.ungated.op(0);
         self.inner.sync()
+    }
+    fn preallocate(&mut self, len: u64) -> io::Result<()> {
+        // One op of 0 bytes: no data goes to the device.
+        self.g.ungated.op(0);
+        self.inner.preallocate(len)
     }
     fn len(&self) -> u64 {
         self.inner.len()
