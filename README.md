@@ -67,20 +67,36 @@ For the full API documentation, run `cargo doc -p gluon-storage --no-deps --open
 
 ## Performance
 
-Gluon compared with RocksDB 11.8.1, both with direct I/O and equal cache sizes, on an Apple M3 Pro laptop:
+Gluon compared with RocksDB 11.8.1 on an Apple silicon Mac, with the data on an 8 GB RAM disk. Both engines used direct I/O and equal cache sizes. RocksDB ran without statistics. The stores have 10M keys, and the cache is 80 MiB. Throughput is in thousands of operations per second.
 
-| Workload | Gluon | RocksDB |
-|---|---:|---:|
-| Random reads, 8 threads | 240.1K ops/s | 237.0K ops/s |
-| Skewed reads (YCSB C), 8 threads | 625.3K ops/s | 628.3K ops/s |
-| Short scans (YCSB E), 8 threads | 350.2K ops/s | 153.0K ops/s |
-| Half reads, half updates (YCSB A), 1 thread | 261.9K ops/s | 223.9K ops/s |
-| Loading 1M JSON records, compressed | 3.78 s | 3.51 s |
-| Table size of those records | 628.9 MB | 606.7 MB |
+**Uncompressed**, 100-byte values:
 
-The first four rows use 10M keys with 100-byte values and no compression. Gluon is well ahead on scans, about level on point reads with many threads, and slightly behind on compressed load time and size.
+| Workload | Threads | Gluon | RocksDB | Speedup |
+|---|---|---:|---:|---:|
+| Random reads | 8 readers | 245.0 | 234.4 | 1.04 |
+| Skewed reads (YCSB C) | 8 readers | 648.7 | 616.3 | 1.06 |
+| Half reads, half updates (YCSB A) | 4 readers, 1 writer | 859.2 | 761.4 | 1.11 |
+| Half reads, half updates (YCSB A) | single | 274.6 | 228.1 | 1.21 |
+| Short scans (YCSB E) | 8 readers | 333.9 | 154.9 | 2.15 |
+| Reads of missing keys | single | 2,969 | 2,098 | 1.43 |
 
-Read these as indicative. Everything ran on a RAM disk on a shared laptop, the uncompressed RocksDB figures come from separate, earlier sessions, and the raw data is not published. [BENCHMARKS.md](BENCHMARKS.md) has every result, the method and the commands.
+**Compressed**, JSON values of about 300 bytes. Gluon uses its default codec. RocksDB uses LZ4, and ZSTD on the last level:
+
+| Workload | Threads | Gluon | RocksDB | Speedup |
+|---|---|---:|---:|---:|
+| Random reads | 8 readers | 251.8 | 236.6 | 1.06 |
+| Skewed reads (YCSB C) | 8 readers | 590.0 | 477.2 | 1.24 |
+| Half reads, half updates (YCSB A) | 4 readers, 1 writer | 861.9 | 711.6 | 1.21 |
+| Short scans (YCSB E) | 8 readers | 248.7 | 99.2 | 2.51 |
+
+RocksDB was better in these areas:
+
+- **Memory:** without compression, Gluon's peak memory was 9% to 17% higher on YCSB A and F, which are half updates.
+- **Bytes written:** loading 10M keys, Gluon wrote 8.3 GB against 7.0 GB without compression, and 11.3 GB against 9.5 GB with it.
+- **Tail latency:** on uncompressed random reads with 4 readers, the p99.9 was 41.7 µs for Gluon and 36.5 µs for RocksDB.
+- **Table size:** Gluon's compressed tables took 1,055 MB, and RocksDB's 785.3 MB.
+
+Random reads with 8 readers are limited by the RAM disk on both engines. The uncompressed runs do not use Gluon's default layout or memory budget. Results on an SSD will differ. [BENCHMARKS.md](BENCHMARKS.md) has every result, the settings and the commands.
 
 ## Durability
 
@@ -154,7 +170,7 @@ Gluon runs on Unix systems only. CI covers Linux on x86-64 and ARM64, and macOS 
 **Testing**
 - The SSE4.2, AVX2 and AVX-512 code is tested on real CPUs, but the speed of the AVX2 and AVX-512 code has not been measured.
 - Power loss has been tested in a simulator, not on real hardware.
-- Direct I/O on Linux (`O_DIRECT`) has had only light testing: in containers, and on one x86-64 laptop with ext4.
+- Direct I/O on Linux (`O_DIRECT`) has had only light testing: in containers, and on one x86-64 machine with ext4.
 
 **Memory**
 - The budget covers the engine's own structures, not the whole process. The system allocator may keep freed memory, so resident memory can be well above it.

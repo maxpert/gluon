@@ -70,7 +70,7 @@ All settings are fields of `Options`; those that start with `compression.` are f
 | `compression.min_value_bytes` | 128 | `64..=65_536` | Yes |
 | `compression.threads` | 4 | `1..=16` | No |
 
-The defaults were chosen on JSON records on one Apple M3 Pro with a RAM disk. Measure on your own data and hardware before you change a layout setting.
+The defaults were chosen on JSON records on one Apple silicon Mac with a RAM disk. Measure on your own data and hardware before you change a layout setting.
 
 ### `compression.codec` and `compression.bottommost_codec`
 
@@ -122,21 +122,16 @@ These suggestions follow from what each setting does. They are not benchmark res
 
 ## Size and speed
 
-These figures come from one Apple M3 Pro laptop (NEON). They show what compression costs, and will differ on other data and machines. They were measured with an earlier version of `simdlz` and with `compression.min_value_bytes` at 512. [BENCHMARKS.md](BENCHMARKS.md#compressed-json-1m-records) compares Gluon with RocksDB on compressed data.
+These figures come from an Apple silicon Mac (NEON). They show what compression costs, and will differ on other data and machines. The write and read speeds were measured with an earlier version of `simdlz` and with `compression.min_value_bytes` at 512. [BENCHMARKS.md](BENCHMARKS.md#compressed-values) compares Gluon with RocksDB on compressed data.
 
 ### Size
 
-1M GitHub event records (JSON) with 16-byte keys take 628.87 bytes per key after a full compaction with the default settings. RocksDB with LZ4 on the upper levels and ZSTD on the last one takes 606.69 bytes per key, so Gluon's tables are 1.037 times as large.
+GitHub event records (JSON) with 16-byte keys, after a full compaction with the default settings. RocksDB uses LZ4, and ZSTD on the last level, without a dictionary:
 
-| Part of the table | Bytes per key |
-|---|---:|
-| Key pages, with their inline values | 318.42 |
-| Value pages | 306.38 |
-| Index | 1.56 |
-| Filter | 1.42 |
-| Dictionaries | 0.66 |
-| Map for point reads | 0.39 |
-| Footer | 0.04 |
+| Data | Gluon, MB | RocksDB, MB |
+|---|---:|---:|
+| 1M records of about 2.8 KB | 608.7 | 606.7 |
+| 10M records of about 300 bytes | 1,055 | 785.3 |
 
 This counts table files only, not the log, the manifest or the reserve file.
 
@@ -289,4 +284,4 @@ db.close().unwrap();
 - Values above 65,536 bytes are not compressed. The largest value Gluon accepts is 64 MiB.
 - A damaged value page affects every value stored in it, and these can belong to several key pages. Reading a damaged value returns a `Corruption` error.
 - `gluon-fsck --repair` writes tables with the default settings, so it compresses a store that was written without compression. To undo that, open the store with compression off and convert it as above. A program that calls `repair` itself can choose the settings through `RepairOptions::open`.
-- The size and speed figures come from one data set and one machine. Other data, larger stores and x86 processors have not been measured with compression on.
+- The size and speed figures come from JSON-like data and one machine. Other kinds of data and x86 processors have not been measured with compression on.
