@@ -438,3 +438,55 @@ fn a_triggered_merge_is_split_only_when_writes_may_wait() {
         assert!(LAST_PARTS.get() > 1, "compact_all, {tables} tables");
     }
 }
+
+/// The parts borrow only what the metadata share has unused: with none, tables
+/// that readers loaded stay loaded, and there is one part.
+#[test]
+fn the_loan_evicts_no_table() {
+    let dir = std::env::temp_dir().join(format!("gluon-split-loan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut o = opts(2);
+    o.background = Background::Threads;
+    o.compression = crate::compress::CompressionOptions::off();
+    o.table_bytes = 1 << 20;
+    // A reserve that two parts pass by less than the idle tables hold.
+    o.l0_stop_trigger = 175;
+    let db = Db::open(Arc::new(crate::fs::StdFs), &dir, o).unwrap();
+    let ledger = &db.core.ledger;
+    // Past what the share pins, so that the tables loaded below L0 can go.
+    let mut other = budget::Charge::new(ledger, budget::Kind::Metadata, 0);
+    let half = ledger.limits.metadata / 2;
+    db.core.tables.set_pin_reserve(u64::MAX);
+    other.set(half);
+    // Many tables in the bottom level that the next merge does not read.
+    for i in 0..400_000u64 {
+        db.put(format!("a{i:07}").as_bytes(), &[1; 40]).unwrap();
+    }
+    db.compact_all().unwrap();
+    for full in [false, true] {
+        for t in 0..4u64 {
+            for i in 0..12_000u64 {
+                db.put(format!("b{:07}", i * 4 + t).as_bytes(), &[2; 100])
+                    .unwrap();
+            }
+            db.flush().unwrap();
+        }
+        other.set(half);
+        for i in (0..400_000u64).step_by(1_000) {
+            db.get(format!("a{i:07}").as_bytes()).unwrap().unwrap();
+        }
+        if full {
+            other.set(half + ledger.limits.metadata - ledger.live().2);
+        }
+        let idle = db.core.tables.idle_bytes(u64::MAX);
+        let need = budget::parts_need(&db.core.opts, None, 2, 4, 64, 9_000);
+        let want = need.saturating_sub(db.core.compaction_term());
+        assert!(want > 0 && want < idle, "fixture: {want} of {idle} B");
+        LAST_PARTS.set(0);
+        db.compact().unwrap();
+        assert_eq!(LAST_PARTS.get(), if full { 0 } else { 2 });
+    }
+    drop(other);
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

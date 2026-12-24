@@ -19,7 +19,8 @@
 //!   one list, charged and refused as a whole before the first output, and a
 //!   tombstone may span every part.
 //! - **Memory.** The parts together must fit the compaction's term of the
-//!   background reserve plus a limited loan from the metadata share
+//!   background reserve plus a limited loan of what the metadata share has
+//!   unused, which evicts no table that a reader loaded
 //!   (`budget::parts_need`, `budget::parts_loan`); if they do not, there are
 //!   fewer. Parts that run at the same time share one merge's read-ahead.
 //! - **Threads.** With `Background::Threads` on real files, the step's own
@@ -176,7 +177,7 @@ fn fit(job: &Job<'_>, most: u64, heads: u64, keys: u64) -> (u64, u64, Option<Car
             return (parts, most_keys.min(limit), None);
         }
         if want <= loan_cap {
-            let mut loan = CarryCharge::new(ledger, Some(job.tables), 0, loan_cap);
+            let mut loan = CarryCharge::new(ledger, None, 0, loan_cap);
             if loan.borrow(want) == want {
                 return (parts, keys, Some(loan));
             }
