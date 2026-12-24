@@ -408,3 +408,33 @@ fn a_merge_is_not_cut_below_a_table_a_part() {
     db.compact().unwrap();
     assert_eq!(LAST_PARTS.get(), 0, "parts smaller than a table");
 }
+
+/// A step the triggers start is split only while L0 is at half its stop
+/// trigger or above; one of `compact_all` always.
+#[test]
+fn a_triggered_merge_is_split_only_when_writes_may_wait() {
+    for (tables, split) in [(4u64, false), (9, false), (10, true)] {
+        let fs = SimFs::new();
+        let mut o = opts(4);
+        let db = open(&fs, o.clone());
+        for t in 0..tables {
+            for i in 0..300u64 {
+                db.put(&key(i * 10 + t), &[i as u8; 100]).unwrap();
+            }
+            db.flush().unwrap();
+        }
+        drop(db);
+        o.l0_compaction_trigger = 4;
+        o.l0_stop_trigger = 20;
+        let db = open(&fs, o);
+        assert_eq!(db.shape().tables[0] as u64, tables);
+        LAST_PARTS.set(0);
+        assert!(db.run_background_once().unwrap());
+        assert_eq!(db.shape().tables[0], 0);
+        assert_eq!(LAST_PARTS.get() > 1, split, "{tables} tables in L0");
+        LAST_PARTS.set(0);
+        db.put(&key(5), b"new").unwrap();
+        db.compact_all().unwrap();
+        assert!(LAST_PARTS.get() > 1, "compact_all, {tables} tables");
+    }
+}

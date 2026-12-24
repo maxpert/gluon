@@ -337,9 +337,14 @@ pub struct Options {
     pub max_imms: usize,
     /// The most threads that one compaction runs on (RocksDB's
     /// `max_subcompactions`). A compaction that reads 32 MiB or more is split by
-    /// key range into up to this many parts, which run at the same time under
-    /// [`Background::Threads`]. `0..=16`; 0, the default, is the number of
-    /// cores, at most 4. 1 never splits.
+    /// key range into up to this many parts, each of at least `table_bytes`,
+    /// which run at the same time under [`Background::Threads`]. `0..=16`; 0,
+    /// the default, is the number of cores, at most 4. 1 never splits.
+    ///
+    /// [`Db::compact_all`] and [`Db::compact`] split. A compaction that the
+    /// store starts by itself runs on one thread, so that it takes no more
+    /// cores from reads and writes, until level 0 holds half of
+    /// `l0_stop_trigger` tables: then it splits too, before writes have to wait.
     ///
     /// Each part needs buffers of its own. When the background reserve and
     /// part of the spare metadata share cannot hold them, there are fewer
@@ -1564,6 +1569,8 @@ struct CompactionJob {
     /// A step of `Db::compact_all`: what it leaves in the bottom level has that
     /// level's form ([`compaction::may_move`]).
     settle: bool,
+    /// Whether the merge may be split into parts ([`Core::l0_presses`]).
+    split: bool,
 }
 
 /// Which compaction `Core::begin_compaction` claims.
@@ -7588,7 +7595,18 @@ impl Core {
             deeper,
             followers,
             settle: !matches!(want, Want::Triggered | Want::L0),
+            split: want != Want::Triggered || self.l0_presses(&version),
         }))
+    }
+
+    /// Whether writes may soon wait for L0: it holds half the tables of its
+    /// stop trigger or more, those that a compaction reads included. Only then
+    /// does a step that the triggers start split its merge. The parts take
+    /// cores from the reads and writes that go on meanwhile, and make the
+    /// slowest of them slower.
+    fn l0_presses(&self, version: &Version) -> bool {
+        let l0 = version.levels.first().map_or(0, Vec::len);
+        l0.saturating_mul(2) >= self.opts.l0_stop()
     }
 
     /// Counts a pick refused for an isolated table on `version`, unless one
@@ -8013,6 +8031,7 @@ impl Core {
             deeper,
             followers,
             settle,
+            split,
             ..
         } = job;
         let started = self.counters.now();
@@ -8049,7 +8068,11 @@ impl Core {
             encode: self.encode(bottom),
             split: compaction::Split {
                 opts: &self.opts,
-                most: self.opts.compaction_parts(parallel),
+                most: if split {
+                    self.opts.compaction_parts(parallel)
+                } else {
+                    1
+                },
                 threads: parallel,
             },
         };

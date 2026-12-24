@@ -49,7 +49,8 @@ thread_local! {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Split<'a> {
     pub opts: &'a Options,
-    /// The most parts (`Options::compaction_threads`, resolved).
+    /// The most parts (`Options::compaction_threads`, resolved; 1 for a step
+    /// the triggers start while writes are far from waiting for it).
     pub most: usize,
     /// Whether the parts run at the same time, each on a thread.
     pub threads: bool,

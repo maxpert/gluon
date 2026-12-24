@@ -88,6 +88,7 @@ fn first_down(db: &Db, l: usize) -> u64 {
         deeper: deeper_tables(&version, &pick),
         followers: Vec::new(),
         settle: false,
+        split: false,
         pick,
     };
     drop(version);
