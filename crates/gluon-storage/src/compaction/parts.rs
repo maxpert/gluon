@@ -21,7 +21,7 @@
 //! - **Memory.** The parts together must fit the compaction's term of the
 //!   background reserve plus a limited loan from the metadata share
 //!   (`budget::parts_need`, `budget::parts_loan`); if they do not, there are
-//!   fewer.
+//!   fewer. Parts that run at the same time share one merge's read-ahead.
 //! - **Threads.** With `Background::Threads` on real files, the step's own
 //!   thread runs the first part and starts one thread for each other. They
 //!   are joined before the step goes on, so none outlives it. In the other
@@ -62,6 +62,8 @@ pub(super) struct Plan {
     cuts: Vec<Vec<u8>>,
     /// The most distinct keys of one output.
     most_keys: u64,
+    /// The pages each part reads ahead.
+    read_pages: u64,
     /// The loan from the metadata share, held until the job ends.
     _loan: Option<CarryCharge>,
 }
@@ -104,6 +106,11 @@ pub(super) fn plan(job: &Job<'_>, pick: &Pick) -> std::result::Result<Option<Pla
     Ok((!cuts.is_empty()).then_some(Plan {
         cuts,
         most_keys,
+        read_pages: if job.split.threads {
+            budget::part_read_pages(job.read_pages, parts)
+        } else {
+            job.read_pages
+        },
         _loan: loan,
     }))
 }
@@ -246,6 +253,7 @@ pub(super) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64, plan: &Plan
             from: i.checked_sub(1).map(|b| plan.cuts[b].as_slice()),
             to: plan.cuts.get(i).map(Vec::as_slice),
             most_keys: plan.most_keys,
+            read_pages: plan.read_pages,
             stop: Some(&stop),
             encoders: Some(&encoders),
         };

@@ -215,8 +215,6 @@ fn the_parts_fit_the_budget() {
     ] {
         let mut most = 0;
         for threads in [1u8, 4] {
-            let scratch = Scratch::new(&format!("parts-{name}-{threads}"));
-            let fs = HookFs::new(Arc::new(StdFs));
             let mut o = Options::default();
             if !codec {
                 o.compression = CompressionOptions::off();
@@ -231,71 +229,86 @@ fn the_parts_fit_the_budget() {
             o.l0_compaction_trigger = 100;
             o.l0_stop_trigger = 100;
             o.compaction_threads = threads;
-            o.reserve_bytes = Some(0);
-            let db = Db::open(fs.clone(), &scratch.db(), o.clone()).unwrap();
-            let mut rng = SimRng::new(3);
             let keys = 128 * MIB / mib_scale / (value_len as u64 + 32);
-            for i in 0..keys {
-                // Every key once, in an order that spreads each table.
-                let k = format!("{:016}", i * 7_919 % keys);
-                let v = value(&mut rng, value_len, value_len / if codec { 2 } else { 3 });
-                db.put(k.as_bytes(), &v).unwrap();
-            }
-            db.flush().unwrap();
-            db.close().unwrap();
-            // Opened again: `base` must not count the load's last memtable,
-            // which the merge would free while it runs.
-            let db = Arc::new(Db::open(fs.clone(), &scratch.db(), o.clone()).unwrap());
-            let names = Arc::new(Mutex::new(BTreeSet::new()));
-            let seen = Arc::clone(&names);
-            // The most charged to the metadata share while the merge runs: the
-            // tables, and what the parts borrow.
-            let charged = Arc::new(AtomicU64::new(0));
-            let (store, most_charged) = (Arc::clone(&db), Arc::clone(&charged));
-            fs.set_hook(move |ev| {
-                if let Ev::Create(p) = ev
-                    && is_build(p)
-                {
-                    let id = format!("{:?}", thread::current().id());
-                    seen.lock().unwrap().insert(id);
-                }
-                if matches!(ev, Ev::Append { .. }) {
-                    let live = store.memory_usage().metadata.live;
-                    most_charged.fetch_max(live, Ordering::Relaxed);
-                }
-                Ok(())
-            });
-            let base = heap::live();
-            let meta = db.memory_usage().metadata.live;
-            heap::reset_peak();
-            db.compact_all().unwrap();
-            let peak = (heap::peak() - base) as u64;
-            fs.clear_hook();
-            let u = db.memory_usage();
-            let term = reserve_terms(&o).1;
-            let charged = charged.load(Ordering::Relaxed).saturating_sub(meta);
-            let parts = names.lock().unwrap().len();
-            println!(
-                "{name}, {threads} threads: {parts} parts, heap {:.1} MiB, reserve {:.1} MiB, \
-                 metadata and loan {:.1} MiB",
-                mib(peak),
-                mib(term),
-                mib(charged)
-            );
-            assert_eq!(u.background.live, 0);
-            assert!(!u.over);
-            assert!(u.metadata.live <= meta + MIB, "the loan was given back");
-            assert!(
-                peak <= term + charged,
-                "{name}, {threads} threads: {peak} B on the heap, {term} B of reserve, \
-                 {charged} B charged to the metadata share"
-            );
-            assert!(parts <= usize::from(threads));
-            most = parts;
-            Arc::into_inner(db).unwrap().close().unwrap();
+            let raw = value_len / if codec { 2 } else { 3 };
+            most = fits(name, &o, keys, value_len, raw, 0);
         }
         assert!(most > 1, "{name}: the merge was not split");
     }
+}
+
+/// Loads `keys` keys into L0 with values of `value_len` bytes, `raw` of them
+/// random, the first `early` of them merged into L1 at once, and merges all.
+/// Checks the heap, and returns the parts.
+fn fits(name: &str, o: &Options, keys: u64, value_len: usize, raw: usize, early: u64) -> usize {
+    let mut o = o.clone();
+    o.reserve_bytes = Some(0);
+    let threads = o.compaction_threads;
+    let scratch = Scratch::new(&format!("parts-{name}-{threads}"));
+    let fs = HookFs::new(Arc::new(StdFs));
+    let db = Db::open(fs.clone(), &scratch.db(), o.clone()).unwrap();
+    let mut rng = SimRng::new(3);
+    for i in 0..keys {
+        if early > 0 && i == early {
+            db.compact().unwrap();
+        }
+        // Every key once, in an order that spreads each table.
+        let k = format!("{:016}", i * 7_919 % keys);
+        let v = value(&mut rng, value_len, raw);
+        db.put(k.as_bytes(), &v).unwrap();
+    }
+    db.flush().unwrap();
+    db.close().unwrap();
+    // Opened again: `base` must not count the load's last memtable,
+    // which the merge would free while it runs.
+    let db = Arc::new(Db::open(fs.clone(), &scratch.db(), o.clone()).unwrap());
+    let names = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = Arc::clone(&names);
+    // The most charged to the metadata share while the merge runs: the
+    // tables, and what the parts borrow.
+    let charged = Arc::new(AtomicU64::new(0));
+    let (store, most_charged) = (Arc::clone(&db), Arc::clone(&charged));
+    fs.set_hook(move |ev| {
+        if let Ev::Create(p) = ev
+            && is_build(p)
+        {
+            let id = format!("{:?}", thread::current().id());
+            seen.lock().unwrap().insert(id);
+        }
+        if matches!(ev, Ev::Append { .. }) {
+            let live = store.memory_usage().metadata.live;
+            most_charged.fetch_max(live, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let base = heap::live();
+    let meta = db.memory_usage().metadata.live;
+    heap::reset_peak();
+    db.compact_all().unwrap();
+    let peak = (heap::peak() - base) as u64;
+    fs.clear_hook();
+    let u = db.memory_usage();
+    let term = reserve_terms(&o).1;
+    let charged = charged.load(Ordering::Relaxed).saturating_sub(meta);
+    let parts = names.lock().unwrap().len();
+    println!(
+        "{name}, {threads} threads: {parts} parts, heap {:.1} MiB, reserve {:.1} MiB, \
+         metadata and loan {:.1} MiB",
+        mib(peak),
+        mib(term),
+        mib(charged)
+    );
+    assert_eq!(u.background.live, 0);
+    assert!(!u.over);
+    assert!(u.metadata.live <= meta + MIB, "the loan was given back");
+    assert!(
+        peak <= term + charged,
+        "{name}, {threads} threads: {peak} B on the heap, {term} B of reserve, \
+         {charged} B charged to the metadata share"
+    );
+    assert!(threads == 0 || parts <= usize::from(threads));
+    Arc::into_inner(db).unwrap().close().unwrap();
+    parts
 }
 
 /// Raw tables merged into packed ones: the outputs hold far more keys than
@@ -342,7 +355,27 @@ fn raw_inputs_give_full_packed_tables() {
     }
     let ((one, _), (split, parts)) = (counts[0], counts[1]);
     println!("{one} tables in one part, {split} in {parts}");
-    assert!(split < one + parts, "{one} tables, then {split} in {parts} parts");
+    assert!(
+        split < one + parts,
+        "{one} tables, then {split} in {parts} parts"
+    );
+}
+
+/// The default options and budget: a merge of packed tables runs in two parts,
+/// and its heap stays within what is charged.
+#[test]
+fn two_packed_parts_run_in_the_default_budget() {
+    let _one = serial();
+    let scale: u64 = if cfg!(debug_assertions) { 4 } else { 1 };
+    let mut o = Options::default();
+    o.memtable_bytes /= scale as usize;
+    o.table_bytes /= scale;
+    o.compaction_split_bytes /= scale;
+    o.l0_compaction_trigger = 20;
+    // Of 300 bytes, about 80 stored: over two tables, whose key hashes take
+    // more than the prefix buffer. As in a load, most of L0 was merged before.
+    let parts = fits("default", &o, 2_000_000 / scale, 300, 60, 1_400_000 / scale);
+    assert!(parts >= 2, "{parts} part");
 }
 
 #[test]

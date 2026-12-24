@@ -357,15 +357,32 @@ fn compaction_base(o: &Options) -> u64 {
 /// a flush's cursor.)
 const PART_FIXED: u64 = 192 << 10;
 
+/// What a part's builder holds of a table's filter and index as it ends it, per
+/// distinct key: 10 bits of filter, and the index entries.
+const PART_BUILT_BYTES: u64 = 2;
+
+/// The pages that each of `parts` parts of one compaction reads ahead, of the
+/// `read_pages` that one merge does.
+pub(crate) fn part_read_pages(read_pages: u64, parts: u64) -> u64 {
+    (read_pages / parts.max(1)).max(1)
+}
+
 /// The most that `parts` parts of one compaction hold at once, each with one
-/// output of at most `keys` distinct keys open and `heads` merge heads that
-/// read `read_pages` pages at a time.
+/// output of at most `keys` distinct keys open and `heads` merge heads, which
+/// share a read-ahead of `read_pages` pages ([`part_read_pages`]).
 ///
 /// `encode`: with a codec, whether the outputs have dictionaries, and the
 /// encode threads. The parts share those, one window of batches, and one
-/// trainer, which copies its samples (`compress::TRAINER_BYTES`) while its
-/// part's window is empty. A part keeps no key hash of note while it fills its
-/// prefix buffer, so it needs room for the larger of the two.
+/// trainer.
+///
+/// A part keeps no key hash of note while it fills its prefix buffer, so it
+/// needs room for the larger of the two. One part trains at a time
+/// (`compress::TRAINER_BYTES` and a copy of its samples), with a full prefix
+/// buffer, no key hashes and an empty window. So the most is the larger of two
+/// moments: one part trains and the others are at their most, or none trains.
+///
+/// A part that ends its table holds the hashes and the filter and index made of
+/// them ([`PART_BUILT_BYTES`]), and has given back its window and its encoder.
 pub(crate) fn parts_need(
     o: &Options,
     encode: Option<(bool, usize)>,
@@ -375,33 +392,45 @@ pub(crate) fn parts_need(
     keys: u64,
 ) -> u64 {
     use crate::compress as c;
-    let head = head_cost(o.block_bytes as u64)
-        .saturating_add(read_pages.saturating_mul(crate::page::PAGE_SIZE as u64));
+    let head = head_cost(o.block_bytes as u64).saturating_add(
+        part_read_pages(read_pages, parts).saturating_mul(crate::page::PAGE_SIZE as u64),
+    );
     let mut part = WRITE_BUFFER
         .saturating_add(PART_FIXED)
         .saturating_add(block_cost(o.block_bytes as u64))
         .saturating_add(ilv_held(o))
         .saturating_add(heads.saturating_mul(head));
-    let mut grows = keys.saturating_mul(HASH_BYTES);
+    let hashes = keys.saturating_mul(HASH_BYTES);
+    let built = keys.saturating_mul(PART_BUILT_BYTES);
     let mut shared = 0;
+    let mut grow = parts.saturating_mul(hashes.saturating_add(built));
     if let Some((dictionaries, threads)) = encode {
         let threads = threads as u64;
         let window = threads.saturating_mul(c::ENCODE_WINDOW_TERM);
         part = part.saturating_add(c::ENCODER_CONTEXT_BYTES + c::ENCODE_SCRATCH_BYTES);
         shared = threads.saturating_mul(c::ENCODER_CONTEXT_BYTES);
+        let own_window = window / parts.max(1);
+        let given_back = own_window.saturating_add(c::ENCODER_CONTEXT_BYTES);
+        let mut most = hashes.saturating_add(built.saturating_sub(given_back));
         if dictionaries {
             part = part.saturating_add(c::ENC_DICT_BYTES);
-            grows = grows.max(c::PREFIX_BUFFER_BYTES);
-            let training = c::TRAINER_BYTES + c::PREFIX_BYTES as u64;
-            let others = window - window / parts.max(1);
-            shared = shared.saturating_add(window.max(training.saturating_add(others)));
-        } else {
-            shared = shared.saturating_add(window);
+            most = most.max(c::PREFIX_BUFFER_BYTES);
+        }
+        grow = parts.saturating_mul(most).saturating_add(window);
+        if dictionaries {
+            let training = parts
+                .saturating_sub(1)
+                .saturating_mul(most)
+                .saturating_add(c::PREFIX_BUFFER_BYTES)
+                .saturating_add(c::TRAINER_BYTES + c::PREFIX_BYTES as u64)
+                .saturating_add(window - own_window);
+            grow = grow.max(training);
         }
     }
     parts
-        .saturating_mul(part.saturating_add(grows))
+        .saturating_mul(part)
         .saturating_add(shared)
+        .saturating_add(grow)
 }
 
 /// The most a split compaction borrows from a metadata share of `metadata`
@@ -1226,5 +1255,23 @@ mod tests {
              evictable tables left"
         );
         assert!(l.live().2 <= 1_000, "the share ends within its limit");
+    }
+
+    /// At the default options, two parts of a merge of packed tables fit what
+    /// a compaction may hold: five sources, and 300-byte values stored in a
+    /// third.
+    #[test]
+    fn two_packed_parts_fit_the_default_budget() {
+        let o = Options::default();
+        let l = Limits::of(&o).unwrap();
+        let room = reserve_terms(&o).1 + parts_loan(l.metadata);
+        let encode = Some((true, usize::from(o.compression.threads)));
+        let need = |parts, keys| parts_need(&o, encode, parts, 5, 64, keys);
+        assert!(need(2, 750_000) <= room, "{} > {room}", need(2, 750_000));
+        // Outputs of the most keys, which raw inputs may give, do not.
+        assert!(need(2, output_key_limit(o.table_bytes)) > room);
+        // While one part trains, the others may be at their most keys.
+        let keys = 1_000_000;
+        assert!(need(3, keys) - need(2, keys) >= keys * HASH_BYTES);
     }
 }

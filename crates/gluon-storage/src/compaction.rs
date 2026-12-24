@@ -1248,7 +1248,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     //
     // Inputs are loaded through the table cache as they are reached: every L0
     // table is loaded already.
-    let mut set = ReadSet::compaction(job.read_pages);
+    let mut set = ReadSet::compaction(job.read_pages.min(w.part.read_pages));
     if pick.level == 0 {
         for t in &pick.upper {
             set.table(t)
@@ -1438,6 +1438,8 @@ struct Part<'j> {
     /// The most distinct keys of one output, if fewer than
     /// `budget::output_key_limit`.
     most_keys: u64,
+    /// The pages it reads ahead, if fewer than the job's.
+    read_pages: u64,
     /// Set once a part failed: the others end.
     stop: Option<&'j AtomicBool>,
     /// What the parts' encoders share.
@@ -1450,6 +1452,7 @@ impl Default for Part<'_> {
             from: None,
             to: None,
             most_keys: u64::MAX,
+            read_pages: u64::MAX,
             stop: None,
             encoders: None,
         }
