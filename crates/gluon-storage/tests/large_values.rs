@@ -545,6 +545,91 @@ fn contents_match_a_model() {
     }
 }
 
+/// Every version of every key through a flush, a merge that keeps them all, and
+/// one that drops the hidden ones: large values under small, empty and deleted
+/// ones and over them. A merge or a scan that took an unread large value for
+/// an empty one would show here, at the snapshot that sees it.
+#[test]
+fn merges_and_scans_keep_large_versions_apart_from_empty_ones() {
+    const KEYS: usize = 2 * LENS.len();
+    for cache in [0, 8 << 20] {
+        let (_w, db) = sim(&opts(cache));
+        let mut m = Model::new();
+        let mut old = Vec::new();
+        for ver in 0..5usize {
+            for i in 0..KEYS {
+                match (i + 2 * ver) % 7 {
+                    0 => {
+                        db.delete(&key(i)).unwrap();
+                        m.remove(&key(i));
+                    }
+                    n => {
+                        let len = [70_000, 0, 200_000, 50, 65_537, 0][n - 1];
+                        let v = value((1000 * ver + i) as u64, len);
+                        db.put(&key(i), &v).unwrap();
+                        m.insert(key(i), v);
+                    }
+                }
+            }
+            old.push((db.snapshot(), m.clone()));
+            // Versions 1 and 2 share a table, so one table hides some too.
+            if ver != 1 {
+                db.flush().unwrap();
+            }
+        }
+        for stage in ["flushed", "merged with snapshots", "merged without"] {
+            match stage {
+                "merged with snapshots" => db.compact_all().unwrap(),
+                "merged without" => {
+                    old.clear();
+                    db.put(&key(0), b"last").unwrap();
+                    m.insert(key(0), b"last".to_vec());
+                    db.compact_all().unwrap();
+                }
+                _ => {}
+            }
+            let ctx = format!("cache {cache}, {stage}");
+            check(&db, &m, None, &ctx);
+            for (n, (snap, m)) in old.iter().enumerate() {
+                check(&db, m, Some(snap), &format!("{ctx}, snapshot {n}"));
+            }
+        }
+        db.close().unwrap();
+    }
+}
+
+/// `value()` twice at one position lends the same bytes, in the same place,
+/// and reads the device once.
+#[test]
+fn a_value_asked_for_twice_is_read_once() {
+    let (w, db) = sim(&opts(0));
+    for i in 0..3 {
+        db.put(&key(i), &value(i as u64, 100_000)).unwrap();
+    }
+    db.flush().unwrap();
+    let mut it = db.iter(IterOptions::default()).unwrap();
+    for back in [false, true] {
+        if back {
+            it.seek_to_last()
+        } else {
+            it.seek_to_first()
+        }
+        .unwrap();
+        for step in 0..3 {
+            let i = if back { 2 - step } else { step };
+            let (first, a) = w.during(|| it.value().unwrap());
+            let (second, b) = w.during(|| it.value().unwrap());
+            assert!(a == value(i as u64, 100_000), "back {back}, key {i}");
+            assert!(std::ptr::eq(a, b), "back {back}, key {i}: moved");
+            assert!(first >= 100_000, "back {back}, key {i}: {first} B read");
+            assert_eq!(second, 0, "back {back}, key {i}: read again");
+            if back { it.prev() } else { it.next() }.unwrap();
+        }
+    }
+    drop(it);
+    db.close().unwrap();
+}
+
 // ───────────────────────── damage ─────────────────────────
 
 /// Key 2 of five is damaged, or cannot be read. Walks that do not ask for its

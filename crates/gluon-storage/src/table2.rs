@@ -3273,6 +3273,38 @@ pub(crate) fn is_packed(k: ValueKind) -> bool {
     (PACKED >> (k as u8 & 7)) & 1 == 1
 }
 
+/// Whether a merge's source leaves an entry of kind `k` where it is until its
+/// value is asked for: a packed or a large one.
+#[inline]
+pub(crate) fn is_deferred(k: ValueKind) -> bool {
+    const DEFERRED: u8 = (1 << ValueKind::PackedValue as u8)
+        | (1 << ValueKind::PackedRun as u8)
+        | (1 << ValueKind::Large as u8);
+    (DEFERRED >> (k as u8 & 7)) & 1 == 1
+}
+
+/// A large value a [`Table2Iter`] stands on and did not read
+/// ([`Table2Iter::leaving_large`]).
+#[derive(Clone, Copy)]
+pub(crate) struct LargeAt<'s> {
+    table: &'s Table2,
+    r: &'s LargeRef,
+}
+
+impl LargeAt<'_> {
+    /// The value as its table's file holds it, to keep past the iterator's
+    /// next step.
+    pub(crate) fn input(self) -> Result<LargeInput> {
+        self.table.large_input(self.r)
+    }
+}
+
+impl std::fmt::Debug for LargeAt<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LargeAt").field(self.r).finish()
+    }
+}
+
 /// A point read's decode hook. A read given one decodes a packed value (kinds
 /// 2 and 5) straight from where its stored bytes lie: an inline value, and a
 /// run value inside one page, from the page's frame; a run value that crosses
@@ -6357,8 +6389,7 @@ impl Table2 {
         Ok(())
     }
 
-    /// The large extent `r` of this table, unread: a compaction's output
-    /// copies it at its `finish`.
+    /// The large extent `r` of this table, unread, its bounds checked.
     fn large_input(&self, r: &LargeRef) -> Result<LargeInput> {
         large_extent_pages(r, self.footer.large_pages)?;
         let first = self
@@ -7993,8 +8024,10 @@ pub struct Table2Iter<
     /// ([`Table2Iter::read_span_rev`]). Cleared by [`Table2Iter::seek`].
     rev: bool,
     /// A compaction input: checks I6 and I7 as the groups pass. User iterators
-    /// do not. And leaves large values unread.
+    /// do not.
     input: bool,
+    /// Large values are left unread ([`Table2Iter::leaving_large`]).
+    leaves_large: bool,
     /// The ILV-only state, allocated once when the iterator is made over an
     /// ILV table; `None` over a runs table, whose per-entry path never looks
     /// into it.
@@ -8452,6 +8485,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             shell: None,
             rev: false,
             input: false,
+            leaves_large: false,
             ilv,
             ilv_walk: None,
             ilv_walk_ord: None,
@@ -8634,11 +8668,19 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
 
     /// A compaction input: checks I6 and I7 as the groups pass, and lends an
     /// ILV group's covered pages from the read-ahead buffer. For an iterator
-    /// with no cache that reads forward. It reads no large value: such an
-    /// entry has an empty `value`, and [`Table2Iter::large_input`] says where
-    /// the value is.
+    /// with no cache that reads forward.
     pub(crate) fn compaction_input(mut self) -> Self {
         self.input = true;
+        self
+    }
+
+    /// Reads no large value: such an entry comes with its kind
+    /// (`ValueKind::Large`) and an empty `value`, and [`Table2Iter::large_at`]
+    /// says where the value is. For a merge's sources, whose `value()` is a
+    /// type that tells the two apart (`iter::Val`); every other iterator reads
+    /// large values as it steps.
+    pub(crate) fn leaving_large(mut self) -> Self {
+        self.leaves_large = true;
         self
     }
 
@@ -10587,9 +10629,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                         Src::Owned
                     }
                 }
-                // A compaction takes the reference
-                // ([`Table2Iter::large_input`]).
-                ValueLoc::Large(_) if self.input => Src::Empty,
+                // The caller takes the reference ([`Table2Iter::large_at`]).
+                ValueLoc::Large(_) if self.leaves_large => Src::Empty,
                 ValueLoc::Large(r) => {
                     if let Err(e) = t.read_large_into(&r, &mut self.value) {
                         self.meta = None;
@@ -10642,12 +10683,15 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         })
     }
 
-    /// The large value of the entry a compaction input last yielded (with an
-    /// empty `value`), where the table holds it; `None` for any other entry.
-    pub(crate) fn large_input(&self) -> Result<Option<LargeInput>> {
+    /// Where the large value of the entry last yielded is, when it was left
+    /// unread ([`Table2Iter::leaving_large`]); `None` for any other entry.
+    pub(crate) fn large_at(&self) -> Option<LargeAt<'_>> {
         match &self.entry.value {
-            ValueLoc::Large(r) if self.input => lent(&self.table).large_input(r).map(Some),
-            _ => Ok(None),
+            ValueLoc::Large(r) if self.leaves_large => Some(LargeAt {
+                table: lent(&self.table),
+                r,
+            }),
+            _ => None,
         }
     }
 

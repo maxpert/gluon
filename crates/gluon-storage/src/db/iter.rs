@@ -77,12 +77,25 @@
 //! passed; both are part of the charge, and neither allocates per entry once
 //! grown.
 //!
+//! # Large values
+//!
+//! A value over 64 KiB that a table holds is not read as the iterator moves.
+//! `value()` reads it, once for the position, into a buffer that lives until
+//! the next move and has a charge of its own (made before the read); a walk
+//! that never asks reads none of its bytes. In reverse the saved entry keeps
+//! where the value is ([`LargeInput`], the table's file and the reference), not
+//! its bytes. The file is there whenever `value()` comes: the pinned version
+//! names every table a source reads, whatever a compaction replaced since, for
+//! a snapshot's reads as for any other.
+//!
 //! # Errors
 //!
 //! A positioning call that fails returns its error and leaves the
 //! iterator invalid; a later one starts afresh (it re-seeks every source,
 //! or rebuilds the merge if it was never built). `next` on an invalid
-//! iterator is `Ok`. A read error never poisons the store.
+//! iterator is `Ok`. A read error never poisons the store. `value()` cannot
+//! return an error: it gives `None`, and the next call that moves the iterator
+//! returns it.
 
 use std::cell::{Cell, OnceCell};
 use std::fmt;
@@ -91,9 +104,9 @@ use std::sync::Arc;
 
 use super::{Core, IterOptions, SuperVersion, seam};
 use crate::error::{Error, Result};
-use crate::iter::{Lazy, MergingIter, PackedRef, ReadSet, Source};
+use crate::iter::{Form, Lazy, MergingIter, PackedRef, ReadSet, Source, Val};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
-use crate::page::{Canary, planted};
+use crate::page::{Canary, LargeInput, planted};
 use crate::range_del::SpanCursor;
 use crate::table_cache::{LoadedTable, MetaCharge};
 
@@ -137,7 +150,8 @@ impl Drop for LongPin {
     }
 }
 
-/// An iterator's codec state.
+/// An iterator's state for the values it reads on demand: packed and large
+/// ones.
 #[derive(Default)]
 struct Codec {
     /// The saved packed value's table (`None`: one with no codec) and
@@ -145,10 +159,36 @@ struct Codec {
     table: Option<Arc<LoadedTable>>,
     dict: u16,
     lazy: Lazy,
-    /// After RocksDB's iterator status: a lazily decoded value that failed
+    /// The saved entry's large value, unread.
+    saved_large: Option<LargeInput>,
+    /// The large value `value()` read at this position, or `None` when that
+    /// failed. Every call that moves the iterator empties it.
+    large: OnceCell<Option<LargeRead>>,
+    /// After RocksDB's iterator status: a value whose decode or read failed
     /// in `value()` (which then returned `None`), sticky until the next
     /// positioning call, which returns it and leaves the iterator invalid.
     fault: Cell<Option<Error>>,
+}
+
+/// A large value read, with its charge.
+struct LargeRead {
+    bytes: Vec<u8>,
+    _charge: MetaCharge,
+}
+
+impl LargeRead {
+    /// Charged before the buffer is made.
+    fn new(core: &Core, v: &LargeInput) -> Result<LargeRead> {
+        let mut charge = MetaCharge::new(&core.ledger, Some(&core.tables));
+        charge.set(v.read_bytes() as u64);
+        let mut bytes = Vec::new();
+        v.read_into(&mut bytes)?;
+        charge.set(bytes.capacity() as u64);
+        Ok(LargeRead {
+            bytes,
+            _charge: charge,
+        })
+    }
 }
 
 struct State<'db> {
@@ -175,15 +215,17 @@ struct State<'db> {
     /// The saved entry's value: the newest visible version's value seen so
     /// far, grown to the largest visible value passed.
     saved_value: Vec<u8>,
-    /// The saved value is a packed value's stored bytes, decoded on the first
-    /// `value()` (its table, slot and decode in `codec`).
-    saved_packed: bool,
+    /// What the saved value is: its bytes; a packed value's stored bytes,
+    /// decoded on the first `value()` (its table, slot and decode in `codec`);
+    /// or nothing, for a large one (`codec` says where it is).
+    saved_form: Form,
     /// The saved buffers' capacities when last charged.
     saved_charged: usize,
-    /// The codec state, made on first need (a packed value saved, or a decode
-    /// failure): boxed, so an iterator over raw values stays its size.
+    /// The on-demand state, made on first need (a packed or large value saved,
+    /// a large one read, or a failure): boxed, so an iterator over raw values stays its size.
     codec: OnceCell<Box<Codec>>,
-    /// `IterOptions::keys_only`: the sources decode no packed value.
+    /// `IterOptions::keys_only`: the sources decode no packed value and point
+    /// to no large one.
     keys_only: bool,
     /// The span cursor, built with the merge when a range tombstone may exist;
     /// `None` otherwise. Boxed, as the merge.
@@ -251,7 +293,7 @@ impl<'db> DbIter<'db> {
                 rev: false,
                 saved_key: Vec::new(),
                 saved_value: Vec::new(),
-                saved_packed: false,
+                saved_form: Form::Raw,
                 saved_charged: 0,
                 codec: OnceCell::new(),
                 keys_only: o.keys_only,
@@ -382,17 +424,21 @@ impl<'db> DbIter<'db> {
     /// The value the iterator is on; `None` when not valid. Lent until the
     /// next `&mut self` call.
     ///
-    /// A compressed value is decoded on the first call for the current entry
-    /// (later calls lend the same bytes). If the decode fails this is `None`
-    /// and the iterator records a sticky `Corruption`, which the next
+    /// A compressed value is decoded, and a value over 64 KiB read from its
+    /// table, on the first call for the current entry (later calls lend the
+    /// same bytes; the next move frees a large value's). If that fails this is
+    /// `None` while [`DbIter::valid`] stays true, and the iterator records the
+    /// error (`Corruption`, or `Io` for a read that failed), which the next
     /// `next`, `prev` or `seek*` returns, leaving the iterator invalid. A
-    /// wrong byte is never lent.
+    /// wrong byte is never lent. So a `None` at a valid position is an error
+    /// to fetch with the next move, and a walk that never calls this does not
+    /// notice a damaged large value.
     pub fn value(&self) -> Option<&[u8]> {
-        self.state.value()
+        self.state.value(self.core)
     }
 
-    /// The sticky decode error, taken (the iterator is then invalid and holds
-    /// no saved entry's decode).
+    /// The start of every move: the large value read here is let go, and the
+    /// sticky error, if any, taken (the iterator is then invalid).
     #[inline]
     fn sticky(&mut self) -> Option<Error> {
         self.state.codec.get_mut()?;
@@ -402,7 +448,10 @@ impl<'db> DbIter<'db> {
     #[cold]
     #[inline(never)]
     fn take_sticky(&mut self) -> Option<Error> {
-        let e = self.state.codec.get_mut()?.fault.get_mut().take()?;
+        let c = self.state.codec.get_mut()?;
+        c.large.take();
+        c.saved_large = None;
+        let e = c.fault.get_mut().take()?;
         self.state.valid = false;
         Some(e)
     }
@@ -572,19 +621,28 @@ impl<'db> State<'db> {
         Some(m.source(m.current()?).key())
     }
 
-    fn value(&self) -> Option<&[u8]> {
+    fn value(&self, core: &Core) -> Option<&[u8]> {
         if !self.valid {
             return None;
         }
         let r = if self.rev {
-            if self.saved_packed {
-                self.saved_decoded()
-            } else {
-                return Some(&self.saved_value);
+            match self.saved_form {
+                Form::Raw => return Some(&self.saved_value),
+                Form::Packed => self.saved_decoded(),
+                Form::Large => self.large(core, || {
+                    self.codec()
+                        .saved_large
+                        .clone()
+                        .ok_or_else(|| Error::InvalidArgument("no large value saved".into()))
+                }),
             }
         } else {
             let m = self.merge.as_ref()?;
-            m.source(m.current()?).value()
+            match m.source(m.current()?).value() {
+                Ok(Val::Bytes(v)) => Ok(v),
+                Ok(Val::Large(at)) => self.large(core, || at.input()),
+                Err(e) => Err(e),
+            }
         };
         match r {
             Ok(v) => Some(v),
@@ -601,7 +659,28 @@ impl<'db> State<'db> {
             .get(|out| crate::iter::unpack(c.table.as_deref(), c.dict, &self.saved_value, out))
     }
 
-    /// A value whose decode failed: the error kept (sticky, the first one),
+    /// The current entry's large value, read on the first call from where
+    /// `at` says it is.
+    #[cold]
+    #[inline(never)]
+    fn large(&self, core: &Core, at: impl FnOnce() -> Result<LargeInput>) -> Result<&[u8]> {
+        let cell = &self.codec().large;
+        let mut failed = None;
+        let read = cell.get_or_init(|| {
+            at().and_then(|v| LargeRead::new(core, &v))
+                .map_err(|e| failed = Some(e))
+                .ok()
+        });
+        match read {
+            Some(r) => Ok(&r.bytes),
+            // Asked again after a failure: the first error is already kept.
+            None => {
+                Err(failed.unwrap_or_else(|| Error::corruption("a large value whose read failed")))
+            }
+        }
+    }
+
+    /// A value whose decode or read failed: the error kept (sticky, the first one),
     /// and no bytes lent.
     #[cold]
     #[inline(never)]
@@ -737,8 +816,9 @@ impl<'db> State<'db> {
                 if newest.is_none() || !planted(Canary::RevKeepsOldest) {
                     let kind = s.kind();
                     if kind == Kind::Value {
-                        // A packed version is copied as stored, not decoded:
-                        // only the one the key resolves to is, on `value()`.
+                        // A packed version is copied as stored, not decoded,
+                        // and of a large one only its place is kept: only the
+                        // one the key resolves to is read, on `value()`.
                         match s.packed() {
                             Some(p) => {
                                 if self.codec.get().is_none() {
@@ -747,13 +827,21 @@ impl<'db> State<'db> {
                                 if let Some(c) = self.codec.get_mut() {
                                     save_packed(&mut self.saved_value, &mut c.table, p);
                                     c.dict = p.dict;
-                                    self.saved_packed = true;
+                                    self.saved_form = Form::Packed;
                                 }
                             }
                             None => {
-                                self.saved_packed = false;
                                 self.saved_value.clear();
-                                self.saved_value.extend_from_slice(s.value()?);
+                                match s.value()? {
+                                    Val::Bytes(v) => {
+                                        self.saved_form = Form::Raw;
+                                        self.saved_value.extend_from_slice(v);
+                                    }
+                                    Val::Large(at) => {
+                                        save_large(&mut self.codec, at.input()?);
+                                        self.saved_form = Form::Large;
+                                    }
+                                }
                             }
                         }
                     }
@@ -773,7 +861,7 @@ impl<'db> State<'db> {
                     None => false,
                 };
                 if !covered {
-                    if self.saved_packed
+                    if self.saved_form == Form::Packed
                         && let Some(c) = self.codec.get_mut()
                     {
                         // The decoded buffer grown now, so the charge
@@ -785,6 +873,18 @@ impl<'db> State<'db> {
                 }
             }
         }
+    }
+}
+
+/// Keeps where visible version `v`, a large value, is.
+#[cold]
+#[inline(never)]
+fn save_large(codec: &mut OnceCell<Box<Codec>>, v: LargeInput) {
+    if codec.get().is_none() {
+        let _ = codec.set(Box::default());
+    }
+    if let Some(c) = codec.get_mut() {
+        c.saved_large = Some(v);
     }
 }
 

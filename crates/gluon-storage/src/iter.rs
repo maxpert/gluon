@@ -53,11 +53,11 @@ use crate::db::{TableHandle, Version};
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemRange, Memtable, key_prefix};
-use crate::page::{Canary, LargeInput, planted};
+use crate::page::{Canary, ValueKind, planted};
 use crate::range_del::SpanCursor;
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{EntryRef, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
+use crate::table2::{EntryRef, LargeAt, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -87,6 +87,38 @@ const PREFIX_LEN: usize = 8;
 /// compare (a prefix tie, then an indirect `mismatch` call) costs more
 /// than the replay's bookkeeping.
 pub(crate) const LINEAR_MAX_SOURCES: usize = 1;
+
+/// The value of a source's current entry ([`Source::value`]). A large value (over
+/// 64 KiB, which a table keeps apart) is not read as the source steps, and is a
+/// variant of its own, so no caller can take it for an empty one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Val<'s> {
+    Bytes(&'s [u8]),
+    /// In the table, unread.
+    Large(LargeAt<'s>),
+}
+
+impl Val<'_> {
+    /// The value's bytes in a buffer of their own, a large one read straight
+    /// into it.
+    #[inline]
+    fn into_vec(self) -> Result<Vec<u8>> {
+        match self {
+            Val::Bytes(b) => Ok(b.to_vec()),
+            Val::Large(l) => {
+                let mut out = Vec::new();
+                l.input()?.read_into(&mut out)?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// [`Val::into_vec`], for the unit tests.
+    #[cfg(test)]
+    fn to_vec(self) -> Vec<u8> {
+        self.into_vec().expect("a value that reads")
+    }
+}
 
 /// One run of entries in internal order.
 pub(crate) enum Source<'a> {
@@ -325,32 +357,22 @@ impl<'a> Source<'a> {
 
     /// The current entry's value, valid until the next step. A table's packed
     /// value is decoded on the first call for the entry; `Corruption` if that
-    /// fails (never its stored bytes).
+    /// fails (never its stored bytes). A table's large value is not read:
+    /// [`Val::Large`] says where it is. (A key-only scan's packed and large
+    /// values are empty.)
     #[inline]
-    pub(crate) fn value(&self) -> Result<&[u8]> {
+    pub(crate) fn value(&self) -> Result<Val<'_>> {
         match self {
-            Source::Mem(m) => Ok(m.value()),
-            Source::Table(t) => t.cur.value(|| t.it.lent()),
+            Source::Mem(m) => Ok(Val::Bytes(m.value())),
+            Source::Table(t) => t.cur.value(Some(&t.it)),
             Source::Level(l) => {
                 if l.live {
-                    l.cur.value(|| l.it.as_ref().and_then(TableIt::lent))
+                    l.cur.value(l.it.as_ref())
                 } else {
-                    Ok(&[])
+                    Ok(Val::Bytes(&[]))
                 }
             }
-            Source::V1(t) => Ok(t.value()),
-        }
-    }
-
-    /// A compaction input's current entry, when its value is large: where the
-    /// table holds it. Its [`Source::value`] is then empty: a compaction asks
-    /// here about a `Value` that reads as empty. `None` for any other entry,
-    /// and for a user scan's.
-    pub(crate) fn large_input(&self) -> Result<Option<LargeInput>> {
-        match self {
-            Source::Table(t) => t.it.large_input(),
-            Source::Level(l) if l.live => l.it.as_ref().map_or(Ok(None), TableIt::large_input),
-            _ => Ok(None),
+            Source::V1(t) => Ok(Val::Bytes(t.value())),
         }
     }
 
@@ -390,17 +412,20 @@ fn forward_only() -> Error {
 /// context checked out for that decode alone. A hidden version, one passed in
 /// place, or one whose value is never read is never decoded. A key-only scan
 /// copies nothing.
+///
+/// A **large** value is left in the table: nothing of it is read or held, and
+/// [`Current::value`] says where it is ([`Val::Large`]), asked of the source's
+/// iterator as a packed value's stored bytes are.
 #[derive(Debug)]
 struct Current {
     key: Vec<u8>,
     seq: Seq,
     kind: Kind,
-    /// A raw value's bytes (empty while `packed`: the stored bytes are lent by
-    /// the source's iterator).
+    /// A raw value's bytes (empty for a packed or a large one, which the
+    /// source's iterator lends).
     value: Vec<u8>,
-    /// `value` holds a packed value's stored bytes, decoded into `lazy` on the
-    /// first read of the value.
-    packed: bool,
+    /// Where the value is.
+    form: Form,
     /// The packed value's dictionary slot.
     dict: u16,
     /// The packed value's decode.
@@ -410,9 +435,20 @@ struct Current {
     /// table, whose packed entry (there is none in a table that parses) is
     /// `Corruption` when its value is read.
     codec: Option<Arc<LoadedTable>>,
-    /// A key-only scan (`IterOptions::keys_only`): a packed value is not
-    /// copied and reads as empty.
+    /// A key-only scan (`IterOptions::keys_only`): a packed or large value is
+    /// not looked at and reads as empty.
     keys_only: bool,
+}
+
+/// Where the value of a [`Current`] or of a `DbIter`'s saved entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// In the entry's own buffer.
+    Raw,
+    /// Packed: decoded on the first read of the value.
+    Packed,
+    /// Large: in its table, unread.
+    Large,
 }
 
 impl Current {
@@ -426,7 +462,7 @@ impl Current {
             seq: 0,
             kind: Kind::Value,
             value: Vec::new(),
-            packed: false,
+            form: Form::Raw,
             dict: 0,
             lazy: Lazy::default(),
             codec: None,
@@ -440,7 +476,7 @@ impl Current {
     /// dictionary.
     fn reading(&mut self, t: &Arc<LoadedTable>) {
         self.codec = (t.table().footer().codec.codec_mask != 0).then(|| Arc::clone(t));
-        if self.packed {
+        if self.form == Form::Packed {
             self.value.clear();
             self.lazy.reset(&[]);
         }
@@ -454,14 +490,14 @@ impl Current {
     }
 
     /// Copies entry `e`. A packed value (kinds 2 and 5) is set up for a lazy
-    /// decode instead (out of line).
+    /// decode instead, and a large one left in its table (out of line).
     #[inline]
     fn set(&mut self, e: &EntryRef<'_>) -> Result<()> {
-        if crate::table2::is_packed(e.kind) {
-            self.set_packed(e);
+        if crate::table2::is_deferred(e.kind) {
+            self.set_deferred(e);
             return Ok(());
         }
-        self.packed = false;
+        self.form = Form::Raw;
         self.key.clear();
         self.key.extend_from_slice(e.key);
         self.seq = e.seq;
@@ -473,34 +509,45 @@ impl Current {
 
     /// [`Current::set`] for a packed value: the decoded buffer grown to its
     /// raw length, its stored bytes left where the iterator lends them; no
-    /// decode (see the type's docs). A key-only scan sets up nothing: its
-    /// value reads as empty.
+    /// decode (see the type's docs); and for a large one, of which nothing is
+    /// kept. A key-only scan sets up nothing: its value reads as empty.
     #[cold]
     #[inline(never)]
-    fn set_packed(&mut self, e: &EntryRef<'_>) {
+    fn set_deferred(&mut self, e: &EntryRef<'_>) {
         self.key.clear();
         self.key.extend_from_slice(e.key);
         self.seq = e.seq;
         self.kind = kind_of(e.kind);
         self.value.clear();
         if self.keys_only {
-            self.packed = false;
+            self.form = Form::Raw;
             return;
         }
-        self.packed = true;
+        if e.kind == ValueKind::Large {
+            self.form = Form::Large;
+            return;
+        }
+        self.form = Form::Packed;
         self.dict = e.dict;
         self.lazy.reset(e.value);
     }
 
     /// The current entry's value: a packed one decoded on the first call,
-    /// from the stored bytes `stored` lends (`Corruption` if it fails:
-    /// never its stored bytes).
+    /// from the stored bytes the source's iterator `it` lends (`Corruption` if
+    /// it fails: never its stored bytes); a large one where `it` left it.
     #[inline]
-    fn value<'s>(&'s self, stored: impl FnOnce() -> Option<&'s [u8]>) -> Result<&'s [u8]> {
-        if self.packed {
-            return self.decoded(stored);
+    fn value<'s>(&'s self, it: Option<&'s TableIt<'_>>) -> Result<Val<'s>> {
+        match self.form {
+            Form::Raw => Ok(Val::Bytes(&self.value)),
+            Form::Packed => self.decoded(|| it.and_then(TableIt::lent)).map(Val::Bytes),
+            // Never read as the empty `value`.
+            Form::Large => it
+                .and_then(TableIt::large_at)
+                .map(Val::Large)
+                .ok_or_else(|| {
+                    Error::InvalidArgument("a large value read after its source moved".into())
+                }),
         }
-        Ok(&self.value)
     }
 
     /// [`Current::value`] for a packed value.
@@ -519,10 +566,10 @@ impl Current {
     }
 
     /// The packed entry's stored bytes (`stored`, lent by the source's
-    /// iterator), table and slot, while `packed`.
+    /// iterator), table and slot, for a packed one.
     #[inline]
     fn packed<'s>(&'s self, stored: Option<&'s [u8]>) -> Option<PackedRef<'s>> {
-        if !self.packed {
+        if self.form != Form::Packed {
             return None;
         }
         Some(PackedRef {
@@ -655,7 +702,7 @@ impl Borrow<Table2> for Held {
 /// reaches), or straight from the file (compaction, which must not fill the
 /// cache; a user scan of a store with no cache), reading ahead and verifying
 /// every group it reaches. It owns its table ([`Held`]) and its view of the
-/// cache.
+/// cache. It reads no large value ([`TableIt::large_at`]).
 pub(crate) enum TableIt<'a> {
     Cached(Table2Iter<'a, CacheRef<'a>, Held, CacheRef<'a>>),
     Direct(Table2Iter<'a, PageCache, Held, PageCache>),
@@ -695,7 +742,8 @@ impl<'a> TableIt<'a> {
         match pages {
             Some(p) => {
                 let it = Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))))
-                    .with_read_stats(stats);
+                    .with_read_stats(stats)
+                    .leaving_large();
                 TableIt::Cached(
                     match reads {
                         Reads::Hinted(limit) => it.hinted(limit),
@@ -705,7 +753,9 @@ impl<'a> TableIt<'a> {
                 )
             }
             None => {
-                let it = Table2::owning_iter(Held(t), None).with_read_stats(stats);
+                let it = Table2::owning_iter(Held(t), None)
+                    .with_read_stats(stats)
+                    .leaving_large();
                 TableIt::Direct(
                     match reads {
                         Reads::Hinted(limit) => it.adaptive().hinted(limit),
@@ -738,12 +788,13 @@ impl<'a> TableIt<'a> {
         }
     }
 
-    /// [`Source::large_input`] of the entry last stepped to.
+    /// Where the large value of the entry last stepped to is
+    /// ([`Table2Iter::large_at`]).
     #[inline]
-    fn large_input(&self) -> Result<Option<LargeInput>> {
+    fn large_at(&self) -> Option<LargeAt<'_>> {
         match self {
-            TableIt::Cached(_) => Ok(None),
-            TableIt::Direct(i) => i.large_input(),
+            TableIt::Cached(i) => i.large_at(),
+            TableIt::Direct(i) => i.large_at(),
         }
     }
 
@@ -1176,15 +1227,14 @@ impl<'a> ReadSet<'a> {
         }
     }
 
-    /// `IterOptions::keys_only`: the sources decode no packed value (the keys
-    /// are still read).
+    /// `IterOptions::keys_only`: the sources decode no packed value and point
+    /// to no large one (the keys are still read).
     pub(crate) fn keys_only(self, keys_only: bool) -> ReadSet<'a> {
         ReadSet { keys_only, ..self }
     }
 
     /// Compaction's set: from the files, in reads of `read_pages` pages
-    /// (`P_c`), within `1..=READAHEAD_PAGES`. Large values are left unread
-    /// ([`Source::large_input`]).
+    /// (`P_c`), within `1..=READAHEAD_PAGES`.
     pub(crate) fn compaction(read_pages: u64) -> ReadSet<'a> {
         ReadSet {
             reads: Reads::Direct(read_pages.clamp(1, READAHEAD_PAGES)),
@@ -1807,7 +1857,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             key: s.key().to_vec(),
             seq: s.seq(),
             kind: s.kind(),
-            value: s.value()?.to_vec(),
+            value: s.value()?.into_vec()?,
         };
         self.advance()?;
         Ok(Some(e))
@@ -1869,7 +1919,8 @@ enum Step {
 
 /// [`scan`], comparing keys through `kernels`.
 ///
-/// Only returned pairs are copied. Versions of the key last returned are
+/// Only returned pairs are copied, and of the large values only theirs are
+/// read, each straight into its pair. Versions of the key last returned are
 /// recognised by comparing with the result's last key; a visible tombstone
 /// makes the merge skip its key in every source in place
 /// ([`MergingIter::skip_user_key`]), so no key is kept aside.
@@ -1904,7 +1955,7 @@ fn scan_with(
         } else {
             match s.kind() {
                 Kind::Value => {
-                    out.push((key.to_vec(), s.value()?.to_vec()));
+                    out.push((key.to_vec(), s.value()?.into_vec()?));
                     Step::Take
                 }
                 Kind::Tombstone => Step::Drop,

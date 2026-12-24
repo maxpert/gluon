@@ -1264,9 +1264,11 @@ pub struct IterOptions<'a> {
     pub lower_bound: Option<&'a [u8]>,
     /// Exclusive upper bound on user keys. Copied by `Db::iter`.
     pub upper_bound: Option<&'a [u8]>,
-    /// A key-only scan. The iterator positions on the same keys and decodes
-    /// no packed value; `value()` is not meaningful (a packed value reads as
-    /// empty).
+    /// A key-only scan. The iterator positions on the same keys, decodes no
+    /// packed value and reads no large one; `value()` is not meaningful (a
+    /// packed or large value reads as empty). A damaged value is not found.
+    /// Without this, a value over 64 KiB is read by `value()` alone, so its
+    /// errors show there too ([`DbIter::value`]).
     pub keys_only: bool,
 }
 

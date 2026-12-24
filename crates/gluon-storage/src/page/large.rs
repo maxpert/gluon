@@ -108,6 +108,12 @@ impl LargeInput {
         }
     }
 
+    /// The memory [`LargeInput::read_into`] fills: the extent's pages.
+    pub(crate) fn read_bytes(&self) -> usize {
+        let shape = Shape::of(self.len());
+        (shape.dir_pages + shape.data_pages) * PAGE_SIZE
+    }
+
     /// Reads the value into `out` (replacing it), in one read, and checks it
     /// there. Every check of [`super::check_large`] runs on every byte before
     /// this returns; on any error `out` is empty.

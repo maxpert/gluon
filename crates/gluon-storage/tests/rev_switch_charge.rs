@@ -5,7 +5,8 @@
 //! A switch re-seeks every source (`seek_rev_before` turning back, `seek`
 //! turning forward). A source the switch re-seeks onto an entry larger
 //! than any it held before grows its buffers there (the entry copied into
-//! its cursor and, for a large value, the table iterator's value buffer).
+//! its cursor and, for a value across pages, the table iterator's value
+//! buffer). A value over 64 KiB is not read by a seek, so [`BIG`] is below.
 //! The test: right after the switching call returns, the iterator's charge
 //! The test: right after the switching call returns, the iterator's charge
 //! (observed as `memory_usage().metadata.live`) already includes that growth,
@@ -13,7 +14,7 @@
 //!
 //! The store: two L0 tables (no compaction: a high trigger), `t1` with
 //! `a/000` ..= `a/099` (100-byte values) and `t2` with two keys between
-//! them, one with a 256 KiB value ([`BIG`]), placed so that only the
+//! them, one with a 60 KiB value ([`BIG`]), placed so that only the
 //! switch's re-seek reaches it (the walks before never step `t2` onto it).
 //! Deterministic: `Background::Inline`, no threads, no sleeps.
 //!
@@ -30,8 +31,8 @@ use gluon_storage::{Db, DbIter, IterOptions};
 
 use iter_util::*;
 
-/// The large value's length.
-const BIG: usize = 256 << 10;
+/// The big value's length: the largest a source copies as it steps.
+const BIG: usize = 60 << 10;
 
 fn val(tag: &str, len: usize) -> Vec<u8> {
     let mut v = tag.as_bytes().to_vec();

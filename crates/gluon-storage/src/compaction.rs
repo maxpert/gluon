@@ -104,7 +104,7 @@ use crate::budget::{self, Charge, Ledger};
 use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::{Error, Result};
 use crate::fs::Fs;
-use crate::iter::{Fault, MergingIter, ReadSet, Source};
+use crate::iter::{Fault, MergingIter, ReadSet, Val};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
 use crate::page::{BuildError, Canary, LargeSource, PAYLOAD_END, planted};
@@ -1131,30 +1131,29 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             };
             // A packed value is decoded here, for a kept entry only; its
             // failure fails the input as a step's would.
-            let value = match s.value() {
-                Ok(v) => v,
-                Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
-            };
-            // A large value stays in its table until the output's `finish`
-            // copies it. It reads as empty here, so any other value pays this
-            // one test.
-            if value.is_empty()
-                && kind == Kind::Value
-                && keep_large(pick, w, s, wi, (stored, original), new_key)?
-            {
-                new_key = false;
-            } else {
-                let (b, size) = w.open()?;
-                if b.keys() == 0 && *size == 0 {
-                    new_key = true;
+            match s.value() {
+                Ok(Val::Bytes(value)) => {
+                    let (b, size) = w.open()?;
+                    if b.keys() == 0 && *size == 0 {
+                        new_key = true;
+                    }
+                    b.add_stored(key, stored, original, kind, value, new_key)?;
+                    *size = size
+                        .saturating_add(key.len() as u64)
+                        .saturating_add(value.len() as u64)
+                        .saturating_add(ENTRY_OVERHEAD);
                 }
-                b.add_stored(key, stored, original, kind, value, new_key)?;
-                new_key = false;
-                *size = size
-                    .saturating_add(key.len() as u64)
-                    .saturating_add(value.len() as u64)
-                    .saturating_add(ENTRY_OVERHEAD);
+                // It stays in its table until the output's `finish` copies it.
+                Ok(Val::Large(at)) => {
+                    let large = match at.input() {
+                        Ok(l) => LargeSource::Input(l),
+                        Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
+                    };
+                    keep_large(w, key, (stored, original), &large, new_key)?;
+                }
+                Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
             }
+            new_key = false;
         }
         // The step reads only the winner, `wi`.
         if let Err(e) = it.advance() {
@@ -1169,34 +1168,26 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     Ok(Ran::Outputs(std::mem::take(&mut w.outputs), dropped))
 }
 
-/// Adds the kept entry of `s` (source `wi`), a `Value` that reads as empty, to
-/// the output if its value is a large one: by reference, under its `(stored,
-/// original)` seqs. `false`, with nothing done, if the value is empty. Out of
-/// line: the merge loop keeps the code of the values it copies.
+/// Adds a kept entry whose value is large to the output, by reference, under
+/// its `(stored, original)` seqs. Out of line: the merge loop keeps the code of
+/// the values it copies.
 #[cold]
 #[inline(never)]
 fn keep_large(
-    pick: &Pick,
     w: &mut Writer<'_, '_>,
-    s: &Source<'_>,
-    wi: usize,
+    key: &[u8],
     (stored, original): (Seq, Seq),
+    large: &LargeSource,
     new_key: bool,
-) -> std::result::Result<bool, Fail> {
-    let large = match s.large_input() {
-        Ok(Some(l)) => LargeSource::Input(l),
-        Ok(None) => return Ok(false),
-        Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
-    };
-    let key = s.key();
+) -> Result<()> {
     let (b, size) = w.open()?;
     let new_key = new_key || (b.keys() == 0 && *size == 0);
-    b.add_large(key, stored, original, &large, new_key)?;
+    b.add_large(key, stored, original, large, new_key)?;
     *size = size
         .saturating_add(key.len() as u64)
         .saturating_add(large.len() as u64)
         .saturating_add(ENTRY_OVERHEAD);
-    Ok(true)
+    Ok(())
 }
 
 /// The outputs of one [`run`] as they are written.
