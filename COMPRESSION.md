@@ -131,7 +131,7 @@ GitHub event records (JSON) with 16-byte keys, after a full compaction with the 
 | Data | Gluon, MB | RocksDB, MB |
 |---|---:|---:|
 | 1M records of about 2.8 KB | 608.7 | 606.7 |
-| 10M records of about 300 bytes | 1,055 | 785.3 |
+| 10M records of about 300 bytes (1M distinct values, each used ten times) | 1,055 | 785.3 |
 
 This counts table files only, not the log, the manifest or the reserve file.
 
@@ -212,11 +212,11 @@ db.delete(b"some-unused-key")?;
 db.compact_all()?;
 ```
 
-The write matters because `compact_all` may otherwise leave a fully compacted store as it is. On its own it notices a changed layout (`Runs` or `Interleaved`) or codec, but not a change to a setting such as `inline_value_max`. Even for a layout or codec change, it can skip a store whose data already sits in a deeper level than its size needs. A new write is merged down through every level, which rewrites every table.
+The write matters because `compact_all` may otherwise leave a fully compacted store as it is. On its own it notices a changed layout (`Runs` or `Interleaved`) or codec, but not a change to a setting such as `inline_value_max`. Even for a layout or codec change, it can skip a store whose data already sits in a deeper level than its size needs. With a new write in the store, `compact_all` merges all levels into one, which rewrites every table.
 
 A full compaction takes time, and needs enough free disk space for the new tables beside the old ones.
 
-If compression is on and a table holds no value that compresses, `compact_all` cannot tell it from a table written with compression off. It then rewrites the store once more, one level deeper, and leaves it alone after that.
+If a table holds no value that compresses and other options wrote it, `compact_all` may rewrite the store once more, one level deeper. After that it leaves it alone.
 
 ## Turning compression off
 

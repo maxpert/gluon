@@ -69,7 +69,16 @@ For the full API documentation, run `cargo doc -p gluon-storage --no-deps --open
 
 Gluon compared with RocksDB 11.8.1 on an Apple silicon Mac, with the data on an 8 GB RAM disk. Both engines used direct I/O and equal cache sizes. RocksDB ran without statistics. The stores have 10M keys, and the cache is 80 MiB. Throughput is in thousands of operations per second.
 
-**Uncompressed**, 100-byte values:
+**Compressed**, JSON values of about 300 bytes: 1M distinct values, each used ten times. Gluon uses its default codec and table layout. RocksDB uses LZ4, and ZSTD on the last level:
+
+| Workload | Threads | Gluon | RocksDB | Speedup |
+|---|---|---:|---:|---:|
+| Random reads | 8 readers | 251.8 | 236.6 | 1.06 |
+| Skewed reads (YCSB C) | 8 readers | 590.0 | 477.2 | 1.24 |
+| Half reads, half updates (YCSB A) | 4 readers, 1 writer | 861.9 | 711.6 | 1.21 |
+| Short scans (YCSB E, no inserts) | 8 readers | 248.7 | 99.2 | 2.51 |
+
+**Uncompressed, with a tuned layout**, 100-byte values. Gluon does not use its default table layout here:
 
 | Workload | Threads | Gluon | RocksDB | Speedup |
 |---|---|---:|---:|---:|
@@ -77,26 +86,23 @@ Gluon compared with RocksDB 11.8.1 on an Apple silicon Mac, with the data on an 
 | Skewed reads (YCSB C) | 8 readers | 648.7 | 616.3 | 1.06 |
 | Half reads, half updates (YCSB A) | 4 readers, 1 writer | 859.2 | 761.4 | 1.11 |
 | Half reads, half updates (YCSB A) | single | 274.6 | 228.1 | 1.21 |
-| Short scans (YCSB E) | 8 readers | 333.9 | 154.9 | 2.15 |
+| Short scans (YCSB E, no inserts) | 8 readers | 333.9 | 154.9 | 2.15 |
 | Reads of missing keys | single | 2,969 | 2,098 | 1.43 |
-
-**Compressed**, JSON values of about 300 bytes. Gluon uses its default codec. RocksDB uses LZ4, and ZSTD on the last level:
-
-| Workload | Threads | Gluon | RocksDB | Speedup |
-|---|---|---:|---:|---:|
-| Random reads | 8 readers | 251.8 | 236.6 | 1.06 |
-| Skewed reads (YCSB C) | 8 readers | 590.0 | 477.2 | 1.24 |
-| Half reads, half updates (YCSB A) | 4 readers, 1 writer | 861.9 | 711.6 | 1.21 |
-| Short scans (YCSB E) | 8 readers | 248.7 | 99.2 | 2.51 |
 
 RocksDB was better in these areas:
 
+- **Table size:** Gluon's compressed tables were 34% larger (1,055 MB against 785.3 MB), and its uncompressed ones 4% larger.
 - **Memory:** without compression, Gluon's peak memory was 9% to 17% higher on YCSB A and F, which are half updates.
 - **Bytes written:** loading 10M keys, Gluon wrote 8.3 GB against 7.0 GB without compression, and 11.3 GB against 9.5 GB with it.
-- **Tail latency:** on uncompressed random reads with 4 readers, the p99.9 was 41.7 µs for Gluon and 36.5 µs for RocksDB.
-- **Table size:** Gluon's compressed tables took 1,055 MB, and RocksDB's 785.3 MB.
+- **Tail latency:** on uncompressed random reads with 4 readers, the p99.9 was 41.7 µs for Gluon and 36.5 µs for RocksDB. In most other tests Gluon's was lower.
 
-Random reads with 8 readers are limited by the RAM disk on both engines. The uncompressed runs do not use Gluon's default layout or memory budget. Results on an SSD will differ. [BENCHMARKS.md](BENCHMARKS.md) has every result, the settings and the commands.
+Keep in mind:
+
+- The runs are short, and the update tests do not reach compaction.
+- Random reads and YCSB C with 8 readers are limited by the RAM disk on both engines, so small leads there say little about the engines. Results on an SSD will differ.
+- In both tables, Gluon had a larger memory budget than its default of 256 MiB: 326 MiB with compression and 334 MiB without.
+
+[BENCHMARKS.md](BENCHMARKS.md) has every result, the settings and the commands.
 
 ## Durability
 
@@ -132,7 +138,7 @@ You can change any of them between opens; existing tables stay readable. Other o
 - `sync_writes` (off): sync the log on every write.
 - `background` (`Threads`): where flushes and compactions run. `Inline` runs them inside the write that triggers them.
 - `l0_stop_trigger` (20): writes wait while level 0, the newest level, holds this many tables.
-- `compaction_threads` (the number of cores, at most 4): the threads that one large compaction runs on. `compact_all` uses them. A compaction that runs by itself uses one, until level 0 holds half of `l0_stop_trigger` tables. With compression on, the default `memory_budget` of 256 MiB has room for two threads; a larger one allows more.
+- `compaction_threads` (the number of cores, at most 4): the threads that one large compaction runs on. `compact_all` uses them. A compaction that runs by itself uses one, until level 0 holds half of `l0_stop_trigger` tables. With compression on, the default `memory_budget` of 256 MiB has room for two threads, or one if it compresses uncompressed tables; a larger one allows more. Compactions with range deletes are not split.
 - `StdFs::uncached()` in place of `StdFs`: table reads bypass the operating system's file cache.
 
 ## Operations
