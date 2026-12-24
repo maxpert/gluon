@@ -7505,6 +7505,7 @@ impl Core {
                         // steps.
                         Some(e) => return if l0 { Err(e) } else { Ok(()) },
                     }
+                    seam::seam(seam::Point::CompactStep);
                     st = self.state();
                 }
                 // Refused for an isolated table, as above.
@@ -7848,8 +7849,9 @@ impl Core {
     /// below can make room ([`Core::next_step`]), and L0 has at most grown
     /// since: the oldest tables of L0 with the tables of L1 they overlap, as
     /// many as fit, by estimate from the last refusal (half of those refused
-    /// where it says none do). `None`: not even the oldest one fits. State lock
-    /// held.
+    /// where it says none do). L0's only table is one such part where the merge
+    /// refused took more of L1 ([`Want::Level`]). `None`: not even the oldest
+    /// one fits. State lock held.
     ///
     /// - *Order*: see [`compaction::pick_l0_oldest`].
     /// - *It ends*: each round takes fewer tables, or runs a compaction; one
@@ -7865,6 +7867,11 @@ impl Core {
         let refusal = |table| st.refused.iter().find(|r| r.same(0, table));
         let mut r = refusal(None)?;
         let mut n = version.levels.first()?.len();
+        // A step of `compact_all` takes all of L1, so L0's only table may still
+        // fit with fewer tables of L1.
+        if n == 1 && r.changed(&compaction::pick_l0(version)?) {
+            n = 2;
+        }
         while n > 1 {
             let fits = (1..n)
                 .map_while(|k| compaction::pick_l0_oldest(version, k))

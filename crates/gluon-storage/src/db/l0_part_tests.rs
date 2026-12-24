@@ -182,11 +182,11 @@ fn l0_is_merged_in_parts_where_all_of_it_does_not_fit() {
     }
 }
 
-/// Runs `f` before each step of this thread's `compact_all`.
-fn before_each_step(mut f: impl FnMut() + 'static) {
-    at_seam(Point::CompactAllStep, move || {
+/// Runs `f` each time this thread reaches `point`.
+fn at_each(point: Point, mut f: impl FnMut() + 'static) {
+    at_seam(point, move || {
         f();
-        before_each_step(f);
+        at_each(point, f);
     });
 }
 
@@ -204,7 +204,7 @@ fn reads_between_the_parts_are_right() {
     let seen = Rc::new(Cell::new((0, 0)));
     let (d, set) = (Arc::downgrade(&db), Rc::clone(&seen));
     let model = m.clone();
-    before_each_step(move || {
+    at_each(Point::CompactAllStep, move || {
         let db = d.upgrade().unwrap();
         let left = l0(&db);
         check(&db, &model, &old, &format!("{left} tables left"));
@@ -257,44 +257,101 @@ fn one_table_too_large_is_refused() {
     }
 }
 
+/// L0's only table fits with the tables of L1 that it overlaps, but not with
+/// all of L1, which cannot make room: a table of L1 and one of L2 do not fit
+/// together. `compact_all` merges the L0 table, and its error is about those
+/// two.
+#[test]
+fn the_last_table_does_not_wait_for_l1_tables_it_does_not_overlap() {
+    // Any two of the tables do not fit one compaction.
+    const MANY: u64 = 180;
+    let o = Options {
+        // A table each.
+        table_range_del_bytes: 4 << 20,
+        ..opts(Background::Manual)
+    };
+    let db = open(&SimFs::new(), o);
+    let mut m = Model::new();
+    for i in 0..POINTS {
+        put(&db, &mut m, point(i), b"base".to_vec());
+    }
+    let old = [(db.snapshot(), m.clone())];
+    let deletes = |m: &mut Model, from: u64, step: u64| {
+        for i in (from..).step_by(step as usize).take(MANY as usize) {
+            delete_range(&db, m, &long_key(i, b'a'), &long_key(i, b'b'));
+        }
+        db.flush().unwrap();
+    };
+    let levels = || -> Vec<usize> {
+        let v = Arc::clone(&db.core.current().version);
+        v.levels.iter().map(Vec::len).collect()
+    };
+    // The second one moves the first out of its way, to L2, and stays in L1.
+    deletes(&mut m, 10_000, 2);
+    db.compact().unwrap();
+    deletes(&mut m, 10_001, 2);
+    db.compact().unwrap();
+    assert_eq!(levels()[..3], [0, 1, 1], "fixture");
+    deletes(&mut m, 20_000, 1);
+    assert_eq!(levels()[..3], [1, 1, 1], "fixture");
+    for again in [false, true] {
+        let Err(Error::OverBudget(why)) = db.compact_all() else {
+            panic!("again {again}: fixture: L1 and L2 fit")
+        };
+        assert_eq!(l0(&db), 0, "again {again}: {why}");
+        assert!(!why.contains("oldest one alone"), "again {again}: {why}");
+        check(&db, &m, &old, &format!("again {again}"));
+    }
+    drop(old);
+    put(&db, &mut m, b"z".to_vec(), b"after".to_vec());
+    check(&db, &m, &[], "after");
+    assert!(db.verify().unwrap().is_clean());
+}
+
 /// A writer that flushes more between two steps than a part takes does not
 /// keep the call from ending. (Its tables come so fast that L0 changes before
 /// every step: each part must be taken without trying all of L0 again.)
 #[test]
 fn a_writer_does_not_keep_the_parts_going() {
     const MOST: u64 = 80;
-    let db = open(&SimFs::new(), opts(Background::Threads));
-    let mut m = base(&db);
-    let snap = db.snapshot();
-    let at = m.clone();
-    for t in 0..TABLES {
-        table(&db, &mut m, t);
-    }
-    let rounds = Rc::new(Cell::new(0));
-    let (d, set) = (Arc::downgrade(&db), Rc::clone(&rounds));
-    let mut next = 10_000;
-    before_each_step(move || {
-        let db = d.upgrade().unwrap();
-        let l1 = |st: &BgState| {
-            st.manual_floor.is_some_and(|f| f > 0) || st.refused.iter().any(|r| r.same(1, None))
-        };
-        if l1(&db.core.state()) || set.get() == MOST {
-            return;
+    let points = [Point::CompactStep, Point::CompactAllStep];
+    for ((name, call), point) in CALLS.into_iter().zip(points) {
+        let db = open(&SimFs::new(), opts(Background::Threads));
+        let mut m = base(&db);
+        let snap = db.snapshot();
+        let at = m.clone();
+        for t in 0..TABLES {
+            table(&db, &mut m, t);
         }
-        set.set(set.get() + 1);
-        for _ in 0..10 {
-            for _ in 0..DELETES {
-                db.delete_range(&long_key(next, b'a'), Some(&long_key(next, b'b')))
-                    .unwrap();
-                next += 1;
+        let rounds = Rc::new(Cell::new(0));
+        let (d, set) = (Arc::downgrade(&db), Rc::clone(&rounds));
+        let mut next = 10_000;
+        at_each(point, move || {
+            let db = d.upgrade().unwrap();
+            let l1 = |st: &BgState| {
+                st.manual_floor.is_some_and(|f| f > 0) || st.refused.iter().any(|r| r.same(1, None))
+            };
+            if l1(&db.core.state()) || set.get() == MOST {
+                return;
             }
-            db.flush().unwrap();
-        }
-    });
-    db.compact_all().unwrap();
-    assert!(rounds.get() < MOST, "L0's step went on");
-    assert!(l0(&db) > 0, "fixture: the writer was slower than the parts");
-    check(&db, &m, &[(snap, at)], "after");
+            set.set(set.get() + 1);
+            for _ in 0..10 {
+                for _ in 0..DELETES {
+                    db.delete_range(&long_key(next, b'a'), Some(&long_key(next, b'b')))
+                        .unwrap();
+                    next += 1;
+                }
+                db.flush().unwrap();
+            }
+        });
+        call(&db).unwrap();
+        assert!(rounds.get() < MOST, "{name}: L0's step went on");
+        assert!(
+            l0(&db) > 0,
+            "{name}: fixture: the writer was slower than the parts"
+        );
+        check(&db, &m, &[(snap, at)], name);
+    }
 }
 
 /// Power is lost during `compact` in parts, before each operation in turn (some
