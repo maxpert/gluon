@@ -1118,6 +1118,9 @@ pub fn build(
     let sim = SimFs::new();
     let mut o = options(None, Cache::Warm);
     o.table_bytes = table_bytes;
+    // One merge. A merge split by key range ends each part with a short table,
+    // whose index may be a single page (`index_levels` 1).
+    o.compaction_threads = 1;
     let db = open(Arc::new(sim.clone()), o);
     let mut i = 0;
     while i < n {
