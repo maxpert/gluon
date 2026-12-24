@@ -326,12 +326,17 @@ fn compaction_reserve(o: &Options) -> u64 {
     compaction_base(o).saturating_add(encode_term(o, true))
 }
 
+/// The input sources a compaction's reserve holds a merge head for.
+pub(crate) fn merge_heads(o: &Options) -> u64 {
+    (o.l0_stop() as u64)
+        .saturating_add(o.max_imms as u64)
+        .saturating_add(1)
+}
+
 /// [`compaction_reserve`] without the encode term (compression off).
 fn compaction_base(o: &Options) -> u64 {
     let block = o.block_bytes as u64;
-    let heads = (o.l0_stop() as u64)
-        .saturating_add(o.max_imms as u64)
-        .saturating_add(1);
+    let heads = merge_heads(o);
     let keys = output_key_limit(o.table_bytes);
     JOB_FIXED
         .saturating_add(WRITE_BUFFER)

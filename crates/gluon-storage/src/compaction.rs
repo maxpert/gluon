@@ -22,6 +22,10 @@
 //!   of level n+1, overlapping or not, into n+1. A full compaction runs one
 //!   such pick per level, from L0 down to the deepest non-empty level, and on
 //!   down while the level it reached is over its target.
+//! - Every level at once (`Db::compact_all`, [`pick_whole`]): every table of
+//!   the store into the deepest non-empty level, in place of the picks a level
+//!   at a time that would end there, which write the upper levels' data again
+//!   for each level.
 //! - In place: one table of level n (at least 1), rewritten in level n, cut so
 //!   that each part overlaps fewer tables of level n+1 ([`split_in_place`]),
 //!   or to drop range tombstones at the bottom ([`pick_in_place`]). Only in a
@@ -135,14 +139,19 @@ pub(crate) const MAX_LEVELS: usize = 32;
 /// output's size: the seq, the block's per-entry columns and index share.
 pub(crate) const ENTRY_OVERHEAD: u64 = 16;
 
-/// The inputs of one compaction: tables of `level` and of `level + 1`.
+/// The inputs of one compaction: tables of `level` and of `level + 1`, or of
+/// every level from `level` to a deeper output level ([`pick_whole`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Pick {
-    /// The level the upper inputs come from; outputs go to `level + 1`.
+    /// The level the upper inputs come from; outputs go to `level + 1`, or
+    /// one deeper for each level of `between`.
     pub level: usize,
     /// Inputs from `level`, newest first for L0.
     pub upper: Vec<Arc<TableHandle>>,
-    /// Inputs from `level + 1` that overlap the upper inputs, sorted.
+    /// The inputs of the levels between `level` and the output level, from
+    /// the shallowest, each level sorted. None but in [`pick_whole`]'s pick.
+    pub between: Vec<Vec<Arc<TableHandle>>>,
+    /// Inputs from the output level that overlap the others, sorted.
     pub lower: Vec<Arc<TableHandle>>,
     /// Keys, ascending, at which an output must end ([`split_in_place`]); none
     /// for every other pick.
@@ -152,7 +161,27 @@ pub(crate) struct Pick {
 impl Pick {
     /// The output level.
     pub(crate) fn output_level(&self) -> usize {
-        self.level + 1
+        self.level + 1 + self.between.len()
+    }
+
+    /// The inputs of each level, from `level` to the output level.
+    pub(crate) fn levels(&self) -> impl Iterator<Item = (usize, &[Arc<TableHandle>])> {
+        std::iter::once(&self.upper)
+            .chain(&self.between)
+            .chain(std::iter::once(&self.lower))
+            .enumerate()
+            .map(|(i, tables)| (self.level + i, tables.as_slice()))
+    }
+
+    /// Every input with its level, the shallowest level first.
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = (usize, &Arc<TableHandle>)> {
+        self.levels()
+            .flat_map(|(level, tables)| tables.iter().map(move |t| (level, t)))
+    }
+
+    /// Whether this is [`pick_whole`]'s pick.
+    pub(crate) fn whole(&self) -> bool {
+        !self.between.is_empty()
     }
 
     /// Whether the pick rewrites tables of `output_level` in place: it takes
@@ -239,6 +268,7 @@ const FORM_VERSION: u64 = 1;
 pub(crate) fn moves(job: &Job<'_>, pick: &Pick, settle: bool) -> bool {
     pick.level > 0
         && !pick.in_place()
+        && !pick.whole()
         && pick.lower.is_empty()
         && pick.cuts.is_empty()
         && pick.upper.iter().all(|t| may_move(job, t, settle))
@@ -343,6 +373,7 @@ pub(crate) fn pick_l0(v: &Version) -> Option<Pick> {
     Some(Pick {
         level: 0,
         upper,
+        between: Vec::new(),
         lower,
         cuts: Vec::new(),
     })
@@ -363,9 +394,35 @@ pub(crate) fn pick_level(v: &Version, level: usize) -> Option<Pick> {
     Some(Pick {
         level,
         upper,
+        between: Vec::new(),
         lower,
         cuts: Vec::new(),
     })
+}
+
+/// Every table of the store, into `deepest`, the deepest level that holds one
+/// (`Db::compact_all`). `None` if that saves nothing: no table lies two levels
+/// or more above it, so [`pick_level`] writes each entry once too. `None` also
+/// if the merge would have more than `heads` sources, what the compaction's
+/// reserve holds buffers for (`budget::merge_heads`): one per L0 table and one
+/// per deeper level.
+pub(crate) fn pick_whole(v: &Version, deepest: usize, heads: u64) -> Option<Pick> {
+    let level = v.levels.iter().position(|l| !l.is_empty())?;
+    if level + 1 >= deepest || deepest >= MAX_LEVELS {
+        return None;
+    }
+    let pick = Pick {
+        level,
+        upper: v.levels[level].clone(),
+        between: v.levels.get(level + 1..deepest)?.to_vec(),
+        lower: v.levels.get(deepest)?.clone(),
+        cuts: Vec::new(),
+    };
+    let sources = |(level, tables): (usize, &[Arc<TableHandle>])| match level {
+        0 => tables.len() as u64,
+        _ => u64::from(!tables.is_empty()),
+    };
+    (pick.levels().map(sources).sum::<u64>() <= heads).then_some(pick)
 }
 
 /// `table` of `level` (at least 1) and the tables of `level + 1` it overlaps.
@@ -379,6 +436,7 @@ pub(crate) fn pick_table(v: &Version, level: usize, table: &Arc<TableHandle>) ->
     Pick {
         level,
         upper: vec![Arc::clone(table)],
+        between: Vec::new(),
         lower,
         cuts: Vec::new(),
     }
@@ -390,6 +448,7 @@ pub(crate) fn pick_in_place(level: usize, table: &Arc<TableHandle>) -> Pick {
     Pick {
         level: level.saturating_sub(1),
         upper: Vec::new(),
+        between: Vec::new(),
         lower: vec![Arc::clone(table)],
         cuts: Vec::new(),
     }
@@ -459,10 +518,8 @@ pub(crate) fn relief_picks<'a>(
 /// The range tombstone fragments of `pick`'s inputs, by their manifest
 /// records.
 pub(crate) fn fragments(pick: &Pick) -> u64 {
-    pick.upper
-        .iter()
-        .chain(&pick.lower)
-        .filter_map(|t| t.meta.rd)
+    pick.inputs()
+        .filter_map(|(_, t)| t.meta.rd)
         .fold(0, |n, rd| n.saturating_add(u64::from(rd.fragments)))
 }
 
@@ -533,10 +590,8 @@ pub(crate) fn first_bad<V>(pick: &Pick, bad: &std::collections::BTreeMap<u64, V>
     if bad.is_empty() {
         return None;
     }
-    pick.upper
-        .iter()
-        .chain(&pick.lower)
-        .map(|t| t.meta.number)
+    pick.inputs()
+        .map(|(_, t)| t.meta.number)
         .find(|n| bad.contains_key(n))
 }
 
@@ -992,15 +1047,9 @@ fn input_error(pick: &Pick, e: Error, number: Option<u64>) -> Fail {
     if !matches!(e, Error::Corruption(_) | Error::UnsupportedVersion { .. }) {
         return Fail::Other(e);
     }
-    let has = |ts: &[Arc<TableHandle>], n: u64| ts.iter().any(|t| t.meta.number == n);
     let level = number.and_then(|n| {
-        if has(&pick.upper, n) {
-            Some(pick.level)
-        } else if has(&pick.lower, n) {
-            Some(pick.output_level())
-        } else {
-            None
-        }
+        let mut inputs = pick.inputs();
+        inputs.find(|(_, t)| t.meta.number == n).map(|(l, _)| l)
     });
     match (number, level) {
         (Some(number), Some(level)) => Fail::Input(CorruptInput {
@@ -1104,39 +1153,50 @@ pub(crate) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64) -> Result<R
 
 /// The body of [`run`], writing through `w`.
 fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Result<Ran, Fail> {
-    // The upper inputs' lists first; the skip is decided from them and the
-    // lower inputs' manifest fields, before any lower list is loaded. A
-    // skipped input is neither loaded nor read; the caller's edit removes it
-    // with the others.
+    // The upper inputs' lists first, then each level's below: which of its
+    // inputs to skip is decided from the lists above it and their manifest
+    // fields, before any of its lists is loaded. A skipped input is neither
+    // loaded nor read; the caller's edit removes it with the others.
     //
     // Inputs that cannot fit are refused before their lists are loaded
     // ([`CarryFloor`]).
     let own = pick
-        .upper
-        .iter()
-        .chain(&pick.lower)
-        .fold(0u64, |n, t| n.saturating_add(t.pinned_bytes()));
+        .inputs()
+        .fold(0u64, |n, (_, t)| n.saturating_add(t.pinned_bytes()));
     let mut floor = CarryFloor::new(pick.level == 0);
     let mut lists = Vec::new();
     if let Some(refused) = floor
-        .load(job, own, &pick.upper, true, &mut lists)
+        .load(job, own, &pick.upper, &mut lists)
         .map_err(|(e, n)| input_error(pick, e, Some(n)))?
     {
         return Ok(Ran::Refused(refused));
     }
-    let skip = skips(job, pick, &lists);
-    let lower: Vec<Arc<TableHandle>> = pick
-        .lower
-        .iter()
-        .zip(&skip)
-        .filter(|&(_, &s)| !s)
-        .map(|(t, _)| Arc::clone(t))
-        .collect();
-    if let Some(refused) = floor
-        .load(job, own, &lower, false, &mut lists)
-        .map_err(|(e, n)| input_error(pick, e, Some(n)))?
-    {
-        return Ok(Ran::Refused(refused));
+    // A skipped input's versions are all covered by a `gc` above them: each is
+    // a version GC drops, counted as the merged ones are (`entries`, its
+    // manifest field), so the counter does not depend on whether the input was
+    // merged or skipped.
+    let mut dropped = GcDropped::default();
+    // The inputs of each level below the upper ones that are not skipped.
+    let mut below: Vec<Vec<Arc<TableHandle>>> = Vec::with_capacity(pick.between.len() + 1);
+    for (_, tables) in pick.levels().skip(1) {
+        let skip = skips(job, tables, &lists);
+        let mut kept = Vec::with_capacity(tables.len());
+        for (t, skip) in tables.iter().zip(skip) {
+            if skip {
+                dropped.skipped += 1;
+                dropped.versions = dropped.versions.saturating_add(t.meta.entries);
+                dropped.skipped_bytes = dropped.skipped_bytes.saturating_add(t.meta.size);
+            } else {
+                kept.push(Arc::clone(t));
+            }
+        }
+        if let Some(refused) = floor
+            .load(job, own, &kept, &mut lists)
+            .map_err(|(e, n)| input_error(pick, e, Some(n)))?
+        {
+            return Ok(Ran::Refused(refused));
+        }
+        below.push(kept);
     }
     // The carry first: a refusal must come before any output exists.
     let mut carry = match gather(job, lists, own)? {
@@ -1149,27 +1209,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     let mut gc = m
         .as_deref()
         .map(|l| range_del::GcCursor::new(l, job.oldest, planted(Canary::GcIgnoresOldest)));
-    // A skipped input's versions are all covered by a `gc` above them: each is
-    // a version GC drops, counted as the merged ones are (`entries`, its
-    // manifest field), so the counter does not depend on whether the input was
-    // merged or skipped.
-    let (skipped, skipped_versions, skipped_bytes) =
-        pick.lower.iter().zip(&skip).filter(|&(_, &s)| s).fold(
-            (0u64, 0u64, 0u64),
-            |(n, v, b), (t, _)| {
-                (
-                    n + 1,
-                    v.saturating_add(t.meta.entries),
-                    b.saturating_add(t.meta.size),
-                )
-            },
-        );
-    let mut dropped = GcDropped {
-        versions: skipped_versions,
-        floors: carry.as_ref().map_or(0, |c| c.floors),
-        skipped,
-        skipped_bytes,
-    };
+    dropped.floors = carry.as_ref().map_or(0, |c| c.floors);
     // The inputs are read straight from their files (read ahead, every group
     // verified when reached), never through the block cache: a compaction
     // reads each page once, and its inputs are about to be deleted.
@@ -1190,8 +1230,8 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     } else if !pick.in_place() {
         set.level(&pick.upper);
     }
-    if !lower.is_empty() {
-        set.level(&lower);
+    for tables in below.iter().filter(|l| !l.is_empty()) {
+        set.level(tables);
     }
     let mut it = MergingIter::new_attributed(set.sources(std::iter::empty()))
         .map_err(|(e, f)| input_error(pick, e, fault_table(pick, f)))?;
@@ -1219,11 +1259,9 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     // its original seq; the largest `max_seq` of the inputs that hold such
     // entries (`min_seq` 0) bounds it.
     let zero_bound = pick
-        .upper
-        .iter()
-        .chain(&pick.lower)
-        .filter(|t| t.meta.min_seq == 0)
-        .map(|t| t.meta.max_seq)
+        .inputs()
+        .filter(|(_, t)| t.meta.min_seq == 0)
+        .map(|(_, t)| t.meta.max_seq)
         .max()
         .unwrap_or(0);
     // Z4 checked in debug builds against the output list, after the floor
@@ -2074,8 +2112,8 @@ fn needs_prune(l: &FragList, oldest: Seq) -> bool {
     })
 }
 
-/// Totals over the range tombstones of one side of a pick (its upper or its
-/// lower inputs).
+/// Totals over the range tombstones of one side of a pick (its inputs of one
+/// level).
 #[derive(Debug, Default, Clone, Copy)]
 struct SideTotals {
     /// Fragments: a loaded list's own, else the manifest's count.
@@ -2109,14 +2147,14 @@ struct SideTotals {
 ///   all above `oldest`.
 ///
 /// Other inputs only add to the output, so each side bounds it alone. The
-/// two sides may hold the same ranges, which then merge into one fragment
-/// each: the bound takes the larger side, never the sum. L0's tables
+/// sides may hold the same ranges, which then merge into one fragment
+/// each: the bound takes the largest side, never the sum. L0's tables
 /// overlap one another, so its side is not counted (L0 cannot be split
-/// either). Lower inputs that [`skips`] leaves out are not in the merge and
-/// not counted, which is why the upper side comes first.
+/// either). Inputs that [`skips`] leaves out are not in the merge and
+/// not counted, which is why the upper sides come first.
 struct CarryFloor {
-    upper: SideTotals,
-    lower: SideTotals,
+    /// The sides loaded so far, from the upper inputs'.
+    sides: Vec<SideTotals>,
     /// The upper inputs are L0's.
     l0: bool,
 }
@@ -2124,37 +2162,36 @@ struct CarryFloor {
 impl CarryFloor {
     fn new(l0: bool) -> CarryFloor {
         CarryFloor {
-            upper: SideTotals::default(),
-            lower: SideTotals::default(),
+            sides: Vec::new(),
             l0,
         }
     }
 
     fn bytes(&self) -> u64 {
-        let (mut a, b) = (self.upper, self.lower);
-        if self.l0 {
-            a = SideTotals::default();
-        }
-        list_bound(a.frags.max(b.frags), a.seqs.max(b.seqs), a.keys.max(b.keys))
+        let counted = || self.sides.iter().skip(usize::from(self.l0));
+        let most = |total: fn(&SideTotals) -> u64| counted().map(total).max().unwrap_or(0);
+        list_bound(most(|s| s.frags), most(|s| s.seqs), most(|s| s.keys))
     }
 
-    /// What the merge likely needs: both sides added, and the bounds of the
+    /// What the merge likely needs: the sides added, and the bounds of the
     /// lists not loaded as long as those of the loaded ones. For a refusal's
     /// `need`, which decides when the pick is tried again.
     fn likely(&self) -> u64 {
-        let (a, b) = (self.upper, self.lower);
-        let frags = a.frags.saturating_add(b.frags);
-        let loaded = a.loaded.saturating_add(b.loaded).max(1);
-        let keys =
-            u128::from(a.keys.saturating_add(b.keys)) * u128::from(frags) / u128::from(loaded);
+        let sum = |total: fn(&SideTotals) -> u64| {
+            let sides = self.sides.iter().map(total);
+            sides.fold(0, u64::saturating_add)
+        };
+        let frags = sum(|s| s.frags);
+        let loaded = sum(|s| s.loaded).max(1);
+        let keys = u128::from(sum(|s| s.keys)) * u128::from(frags) / u128::from(loaded);
         list_bound(
             frags,
-            a.seqs.saturating_add(b.seqs),
+            sum(|s| s.seqs),
             u64::try_from(keys).unwrap_or(u64::MAX),
         )
     }
 
-    /// Pushes the non-empty lists of `tables`, one side of the pick, loading
+    /// Pushes the non-empty lists of `tables`, the pick's next side, loading
     /// each table that is not loaded. `Some`: the merge cannot fit, found
     /// before the first load or after any. An error comes with the number of
     /// the table that raised it. `own`: see [`gather`].
@@ -2163,17 +2200,16 @@ impl CarryFloor {
         job: &Job<'_>,
         own: u64,
         tables: &[Arc<TableHandle>],
-        upper: bool,
         into: &mut Vec<Arc<FragList>>,
     ) -> std::result::Result<Option<Refused>, (Error, u64)> {
         let count = |t: &TableHandle| t.meta.rd.map_or(0, |rd| u64::from(rd.fragments));
         let all = tables.iter().fold(0u64, |n, t| n.saturating_add(count(t)));
-        let side = if upper {
-            &mut self.upper
-        } else {
-            &mut self.lower
-        };
-        (side.frags, side.seqs) = (all, all);
+        let at = self.sides.len();
+        self.sides.push(SideTotals {
+            frags: all,
+            seqs: all,
+            ..SideTotals::default()
+        });
         if let Some(r) = self.refusal(job, own) {
             return Ok(Some(r));
         }
@@ -2190,11 +2226,7 @@ impl CarryFloor {
             } else {
                 n
             };
-            let side = if upper {
-                &mut self.upper
-            } else {
-                &mut self.lower
-            };
+            let side = &mut self.sides[at];
             side.frags = side.frags.saturating_sub(count(t)).saturating_add(n);
             side.seqs = side.seqs.saturating_sub(count(t)).saturating_add(kept);
             side.keys = side.keys.saturating_add(l.key_bytes());
@@ -2213,9 +2245,10 @@ impl CarryFloor {
         if bytes <= carry_most(ledger, job.builder_reserve, job.flush_rd_part) {
             return None;
         }
+        let frags: Vec<String> = self.sides.iter().map(|s| s.frags.to_string()).collect();
         let what = format!(
-            "at least the merge of its inputs' lists ({} and {} fragments in the two levels)",
-            self.upper.frags, self.lower.frags
+            "at least the merge of its inputs' lists ({} fragments, level by level)",
+            frags.join(" and ")
         );
         let room = carry_room(ledger, job.builder_reserve, job.flush_rd_part);
         Some(refused(
@@ -2229,18 +2262,19 @@ impl CarryFloor {
     }
 }
 
-/// Per lower input of `pick`, whether it is skipped: its extended bounds
-/// (`TableBounds::of`) lie inside one run of touching fragments of `U`, the
-/// upper inputs' merged lists (`uppers`), whose every fragment has `gc` above
-/// both its `max_seq` and its `rd_max_seq` ([`range_del::run_covers`]).
-/// Decided from the lower inputs' manifest fields and `U` alone: no lower list
-/// is loaded, no lower file read.
+/// Per input of one level (`tables`, below the upper inputs), whether it is
+/// skipped: its extended bounds (`TableBounds::of`) lie inside one run of
+/// touching fragments of `U`, the merged lists of the inputs above that are not
+/// skipped (`uppers`), whose every fragment has `gc` above both its `max_seq`
+/// and its `rd_max_seq` ([`range_del::run_covers`]). Decided from the inputs'
+/// manifest fields and `U` alone: none of their lists is loaded, none of their
+/// files read.
 ///
 /// - `gc` is never a fragment's newest sequence, only its newest at or
 ///   below `oldest`: a tombstone above `oldest` (a snapshot below it)
 ///   never justifies a skip.
-/// - Only upper fragments count, so two inputs never justify skipping one
-///   another.
+/// - Only fragments of the levels above that the merge takes count, so two
+///   inputs never justify skipping one another.
 /// - A skipped input's versions are all below a `gc` that covers them,
 ///   so the merge would drop each one; its own fragments are below that `gc`
 ///   over their whole range, which `U`'s run, carried in `M`, covers (and
@@ -2249,9 +2283,9 @@ impl CarryFloor {
 /// A quick bound first: every `gc` of `U` is at most the largest of the
 /// uppers' `min(max_seq, oldest)`, so a lower input whose sequences reach
 /// it is not walked.
-fn skips(job: &Job<'_>, pick: &Pick, uppers: &[Arc<FragList>]) -> Vec<bool> {
-    let mut skip = vec![false; pick.lower.len()];
-    if uppers.is_empty() || pick.lower.is_empty() {
+fn skips(job: &Job<'_>, tables: &[Arc<TableHandle>], uppers: &[Arc<FragList>]) -> Vec<bool> {
+    let mut skip = vec![false; tables.len()];
+    if uppers.is_empty() || tables.is_empty() {
         return skip;
     }
     // The canaries: `SkipIgnoresSnapshot` reads each fragment's newest
@@ -2270,7 +2304,7 @@ fn skips(job: &Job<'_>, pick: &Pick, uppers: &[Arc<FragList>]) -> Vec<bool> {
         .max()
         .unwrap_or(0);
     let refs: Vec<&FragList> = uppers.iter().map(|a| &**a).collect();
-    for (t, s) in pick.lower.iter().zip(&mut skip) {
+    for (t, s) in tables.iter().zip(&mut skip) {
         let rd = if rd_seq {
             t.meta.rd.map_or(0, |r| r.max_seq)
         } else {

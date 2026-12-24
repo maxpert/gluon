@@ -1431,7 +1431,7 @@ struct Refusal {
 impl Refusal {
     /// `job`, not refused yet.
     fn of(job: &CompactionJob) -> Refusal {
-        let inputs = || job.pick.upper.iter().chain(&job.pick.lower);
+        let inputs = || job.pick.inputs().map(|(_, t)| t);
         Refusal {
             level: job.pick.level,
             table: job.table,
@@ -1455,7 +1455,7 @@ impl Refusal {
 
     /// Whether `pick` has other inputs than the ones refused.
     fn changed(&self, pick: &Pick) -> bool {
-        let now = pick.upper.iter().chain(&pick.lower).map(|t| t.meta.number);
+        let now = pick.inputs().map(|(_, t)| t.meta.number);
         !now.eq(self.inputs.iter().copied())
     }
 
@@ -1530,6 +1530,11 @@ enum Want {
     /// non-empty (one step of `Db::compact_all`, the only caller, so
     /// `BgState::manual_floor` never declines it).
     Level(usize),
+    /// Every table of the store into this level, the deepest that holds one
+    /// (`compact_all`'s first step). None is claimed if
+    /// [`compaction::pick_whole`] finds nothing to save or too many inputs,
+    /// or if an input is not readable: the steps a level at a time decide.
+    Whole(usize),
     /// This table of this level (at least 1), rewritten in its own level
     /// (`compact_all` too, so never declined either).
     InPlace(usize, u64),
@@ -1571,7 +1576,7 @@ fn bad_refusal(st: &BgState, dir: &Path, n: u64, what: &str) -> Error {
 /// and disjoint, as in the version). Empty when no input has fragments: then
 /// no floor is ever asked about.
 fn deeper_tables(version: &Version, pick: &Pick) -> Vec<Vec<Arc<TableHandle>>> {
-    let inputs = || pick.upper.iter().chain(&pick.lower);
+    let inputs = || pick.inputs().map(|(_, t)| t);
     if !inputs().any(|t| t.meta.rd.is_some()) {
         return Vec::new();
     }
@@ -4847,11 +4852,14 @@ impl Db {
     /// as the steps go: once the data is merged into a level that is over
     /// its target, the next step moves it one level down.
     ///
-    /// For each level L from 0 to D − 1 it runs one ordinary compaction of
-    /// every table of L and every table of L+1 into L+1, skipping an empty
-    /// L (so data may pass through levels: L0 into L1, then L1 into L2). A
-    /// step into an empty level that would write its tables again as they are
-    /// moves them there instead: nothing but the manifest is written. If D
+    /// One compaction takes every table of every level into D, so each entry
+    /// is written once. The call goes a level at a time instead (every table
+    /// of L and of L+1 into L+1, for each L from 0 to D − 1, an empty L
+    /// skipped) where one compaction cannot do: more inputs at once than its
+    /// memory reserve is for, more range deletes than it can hold, or an
+    /// isolated table among them. If D is then over its target, its tables go
+    /// one level further: moved there, with nothing written but the manifest,
+    /// unless a rewrite would clean something up. If D
     /// was the only level with tables, those that a rewrite would clean up
     /// (they came there by a move, with their sequence numbers, or hold what
     /// only a snapshot now gone needed) are rewritten in place.
@@ -4897,7 +4905,8 @@ impl Db {
     /// - Writes during the call can push D over its target afterwards, in
     ///   which case the worker moves tables on.
     /// - A writer stalled on L0's stop trigger before the first step waits
-    ///   for that step.
+    ///   for that step. The step's own L0 tables count towards the trigger
+    ///   until it ends, and it may be the merge of the whole store.
     ///
     /// A failed step poisons the store, as any compaction does, except a
     /// step that read a corrupt input table: that table is isolated
@@ -6984,7 +6993,15 @@ impl Core {
     ///    call must write nothing.
     /// 2. Once no compaction runs, D starts as the deepest non-empty level
     ///    (L1 if only L0 holds tables); none means an empty store: done.
-    /// 3. For L = 0, 1, ..., raise the floor to L, claim the compaction
+    /// 3. Every level at once ([`Want::Whole`]), with the floor at L0: one
+    ///    merge of every table of the version current then into D, with
+    ///    `bottom`, committed by one edit; then step 5. Where it does not
+    ///    apply (only D−1 and D hold tables, so step 4 is that merge; or
+    ///    [`compaction::pick_whole`] or an unreadable input declines it) or is
+    ///    refused at the range tombstone carry, before it wrote anything:
+    ///    step 4, a level at a time. That refusal is not recorded or counted;
+    ///    a step's own is.
+    /// 4. For L = 0, 1, ..., raise the floor to L, claim the compaction
     ///    slot (waiting for a running step), pick every table of L and of
     ///    L+1 from the version current then, and run it through
     ///    `compaction_body`: the same durability ordering, `oldest` and
@@ -6996,7 +7013,7 @@ impl Core {
     ///    else removes a table at or below the floor. So the step into D
     ///    runs, with `bottom`, over every table of D, unless no level above
     ///    D held a table (the no-op case).
-    /// 4. When L reaches D, D is extended by one, and step 3 runs for L = D,
+    /// 5. When L reaches D, D is extended by one, and step 4 runs for L = D,
     ///    if D is not the deepest level and either the bytes of D and below
     ///    exceed `level_target(D)` or a level below D holds a table (which
     ///    the floor rules out while the call runs; kept as a guard).
@@ -7015,7 +7032,7 @@ impl Core {
     /// are done. Were the lower table moved out of its way, the two would
     /// meet again one level down, and so on to the deepest level. Hence:
     /// - *Per call*, the deepest level rises to what the size asks for (step
-    ///   4), and at most one level past the larger of that and D as it was.
+    ///   5), and at most one level past the larger of that and D as it was.
     ///   Every step writes into a level at most D, but one: L0's step moves
     ///   tables of L1 to L2, below D if D is L1. The other rise is the one
     ///   `layout_differs` asks for: at most one, as it leaves no table of an
@@ -7027,11 +7044,13 @@ impl Core {
     ///   next level; what is refused is not tried again while nothing
     ///   changed ([`Core::next_step`]); and L only rises, to D at most.
     ///
-    /// D is decided from the merged bytes in step 4, not from the bytes of
+    /// D is decided from the merged bytes in step 5, not from the bytes of
     /// the inputs before the call: those count every shadowed version and
     /// droppable tombstone, and would move a store whose merged data fits a
-    /// level one level too deep. The steps run are the ones an up-front
-    /// choice of the same D would run. A store already in one level within
+    /// level one level too deep. An up-front choice would save no write: what
+    /// the merge wrote into the first D has the bottom form, so step 5 moves
+    /// it (but for a snapshot that keeps old versions).
+    /// A store already in one level within
     /// its target runs no step, but the tables of it that a triggered move or
     /// a snapshot left short of the bottom form are rewritten in place
     /// ([`Core::unsettled`]); with none it writes nothing.
@@ -7060,6 +7079,8 @@ impl Core {
         self.flush_until(target, !threads)?;
 
         let mut first = true;
+        // Whether every level at once was tried.
+        let mut whole = false;
         let mut deepest: Option<usize> = None;
         let mut level = 0usize;
         // The last refusal of this level's step, while it is done in parts.
@@ -7147,6 +7168,18 @@ impl Core {
                     asks = d + 1;
                 }
                 deepest = Some(d + 1);
+            }
+            if !std::mem::replace(&mut whole, true)
+                && let Some(job) = self.begin_compaction(&mut st, Want::Whole(d))
+            {
+                drop(st);
+                match self.run_compaction(job?)? {
+                    None => level = d,
+                    // Too many range deletes for one merge: level by level.
+                    Some(Error::OverBudget(_)) => {}
+                    Some(e) => return Err(e),
+                }
+                continue;
             }
             match self.begin_compaction(&mut st, Want::Level(level)) {
                 Some(Ok(job)) => {
@@ -7429,6 +7462,11 @@ impl Core {
             match want {
                 Want::L0 => compaction::pick_l0(&version).filter(|p| !skip(p)),
                 Want::Level(level) => compaction::pick_level(&version, level).filter(|p| !skip(p)),
+                Want::Whole(deepest) => {
+                    let heads = budget::merge_heads(&self.opts);
+                    compaction::pick_whole(&version, deepest, heads)
+                        .filter(|p| state.first_unreadable(p).is_none())
+                }
                 Want::InPlace(level, n) => version
                     .levels
                     .get(level)
@@ -7456,14 +7494,14 @@ impl Core {
         let pick = pick?;
         let table = match want {
             Want::InPlace(_, n) => Some(n),
-            Want::Level(_) => None,
+            Want::Level(_) | Want::Whole(_) => None,
             Want::Triggered | Want::L0 if pick.level == 0 => None,
             Want::Triggered | Want::L0 => pick.upper.first().map(|t| t.meta.number),
         };
         let wanted = (pick.level, table);
         // A pick refused at the carry is not retried while its refusal stands;
         // tables below it move down, or are cut, instead.
-        let (pick, table) = if pick.in_place() {
+        let (pick, table) = if pick.in_place() || pick.whole() {
             (pick, table)
         } else {
             let sink = !matches!(want, Want::Level(_));
@@ -7473,8 +7511,7 @@ impl Core {
         // One below the level its upper inputs come from; a table rewritten
         // in place counts as an upper input of its own level.
         let below = pick.output_level() + usize::from(pick.in_place());
-        if !matches!(want, Want::Level(_) | Want::InPlace(..))
-            && st.manual_floor.is_some_and(|f| below > f)
+        if matches!(want, Want::Triggered | Want::L0) && st.manual_floor.is_some_and(|f| below > f)
         {
             return None;
         }
@@ -7502,7 +7539,7 @@ impl Core {
             bottom,
             deeper,
             followers,
-            settle: matches!(want, Want::Level(_) | Want::InPlace(..)),
+            settle: !matches!(want, Want::Triggered | Want::L0),
         }))
     }
 
@@ -7807,10 +7844,11 @@ impl Core {
         };
         let mut record = Refusal::of(&job);
         let l0 = job.pick.level == 0 && !job.pick.in_place();
+        let whole = job.pick.whole();
         match self.compaction_body(job) {
             Ok(None) => {
                 let mut st = self.state();
-                if l0 {
+                if l0 || whole {
                     st.refused.clear();
                 } else {
                     let gone = |t: u64| record.inputs.contains(&t);
@@ -7839,11 +7877,15 @@ impl Core {
                 record.need = refused.need;
                 record.room = refused.room;
                 record.transient = refused.transient();
-                let mut st = self.state();
-                st.refused.retain(|r| !r.same(record.level, record.table));
-                st.refused.push(record);
-                drop(st);
-                self.carry_refusals.fetch_add(1, Ordering::Relaxed);
+                // `compact_all` then goes a level at a time: a step of its
+                // that does not fit either is the refusal to keep and count.
+                if !whole {
+                    let mut st = self.state();
+                    st.refused.retain(|r| !r.same(record.level, record.table));
+                    st.refused.push(record);
+                    drop(st);
+                    self.carry_refusals.fetch_add(1, Ordering::Relaxed);
+                }
                 guard.release(None);
                 let held = self.snapshots_held();
                 Ok(Some(Error::OverBudget(refused.why + &held)))
@@ -7931,7 +7973,8 @@ impl Core {
             .ok()
             .filter(|&l| usize::from(l) < MAX_LEVELS)
             .ok_or_else(|| Error::corruption(format!("compaction into L{out_level}")))?;
-        let level_u8 = out_level_u8 - 1;
+        let level_u8 = u8::try_from(pick.level)
+            .map_err(|_| Error::corruption(format!("compaction from L{}", pick.level)))?;
         let cjob = Job {
             fs: &self.fs,
             dir: &self.dir,
@@ -7988,37 +8031,22 @@ impl Core {
         // `run` skipped (never loaded or read) are inputs like the others:
         // removed here, then deleted after the synced edit or deferred.
         let mut edit = VersionEdit::new();
-        for t in &pick.upper {
-            edit.remove_table(level_u8, t.meta.number);
-        }
-        for t in &pick.lower {
-            edit.remove_table(out_level_u8, t.meta.number);
+        // Until their removal is durable, every manifest roll carries the
+        // inputs' proof.
+        let mut awaiting: Vec<(u8, TableMeta)> = Vec::new();
+        for (level, (_, tables)) in (level_u8..).zip(pick.levels()) {
+            for t in tables {
+                edit.remove_table(level, t.meta.number);
+                awaiting.push((level, t.meta.clone()));
+            }
         }
         for h in &handles {
             edit.add_table(out_level_u8, h.meta.clone());
         }
-        let gone: Vec<u64> = pick
-            .upper
-            .iter()
-            .chain(&pick.lower)
-            .map(|t| t.meta.number)
-            .collect();
-        let sizes: Vec<u64> = pick
-            .upper
-            .iter()
-            .chain(&pick.lower)
-            .map(|t| t.meta.size)
-            .collect();
+        let gone: Vec<u64> = awaiting.iter().map(|(_, m)| m.number).collect();
+        let sizes: Vec<u64> = awaiting.iter().map(|(_, m)| m.size).collect();
         let input_bytes = sizes.iter().fold(0, |a: u64, &n| a.saturating_add(n));
         let output_bytes = compaction::level_bytes(&handles);
-        // Until their removal is durable, every manifest roll carries the
-        // inputs' proof.
-        let awaiting: Vec<(u8, TableMeta)> = pick
-            .upper
-            .iter()
-            .map(|t| (level_u8, t.meta.clone()))
-            .chain(pick.lower.iter().map(|t| (out_level_u8, t.meta.clone())))
-            .collect();
         let groups = deletion_groups(&awaiting);
         let pointer = (pick.level > 0)
             .then(|| {
@@ -8031,20 +8059,16 @@ impl Core {
         // What the deletion waits for, or a deferral keeps: the inputs'
         // handles. This step held them through the pick: let go first (the
         // version still holds them until the install).
-        let inputs: Vec<std::sync::Weak<TableHandle>> = pick
-            .upper
-            .iter()
-            .chain(&pick.lower)
-            .map(Arc::downgrade)
-            .collect();
+        let inputs: Vec<std::sync::Weak<TableHandle>> =
+            pick.inputs().map(|(_, t)| Arc::downgrade(t)).collect();
         drop(pick);
         let compacted = |cur: &SuperVersion| {
             let mut version = (*cur.version).clone();
             while version.levels.len() <= out_level {
                 version.levels.push(Vec::new());
             }
-            for l in [pick_level, out_level] {
-                version.levels[l].retain(|t| !gone.contains(&t.meta.number));
+            for l in &mut version.levels[pick_level..=out_level] {
+                l.retain(|t| !gone.contains(&t.meta.number));
             }
             let lower = &mut version.levels[out_level];
             lower.extend(handles.iter().cloned());
