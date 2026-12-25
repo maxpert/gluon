@@ -5,6 +5,7 @@
 //! - Cutting outputs at the section cap does not copy the start of every
 //!   fragment left at each cut: that took memory nothing charged, and time
 //!   that grew with fragments × outputs.
+//! - Carried range tombstones add no allocation per user key of the merge.
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_cut_alloc`.
 
@@ -103,4 +104,40 @@ fn a_cut_does_not_copy_every_fragment_left() {
         "{n} allocations to carry {N} fragments into {tables} tables"
     );
     drop(snap);
+}
+
+/// 20,000 keys in two overlapping tables, and one range delete past them, if
+/// `rd`, above a snapshot, so that it is carried.
+fn compact_keys(rd: bool) -> u64 {
+    let db = open();
+    let snap = db.snapshot();
+    for half in 0..2 {
+        for i in (half..KEYS).step_by(2) {
+            db.put(format!("k{i:06}").as_bytes(), b"value").unwrap();
+        }
+        if rd && half == 1 {
+            let mut b = WriteBatch::new();
+            b.delete_range(b"x", Some(b"y"));
+            db.write(&b, false).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    let n = allocations(|| db.compact_all().unwrap());
+    let tables = db.shape().tables;
+    assert_eq!(tables[0], 0, "fixture: merged, {tables:?}");
+    drop(snap);
+    n
+}
+
+const KEYS: u64 = 20_000;
+
+/// The section cap is asked at every user key. It allocated the key's successor
+/// each time.
+#[test]
+fn a_carried_range_delete_costs_no_allocation_per_key() {
+    let (plain, carried) = (compact_keys(false), compact_keys(true));
+    assert!(
+        carried < plain + KEYS / 10,
+        "{carried} allocations to merge {KEYS} keys with a range delete, {plain} without"
+    );
 }

@@ -2768,6 +2768,8 @@ struct Sections {
     /// position; their records (starts clipped at `lo`) sum to `sum`.
     b: usize,
     sum: u64,
+    /// [`Sections::step`]'s buffer: the successor of the next key.
+    past: Vec<u8>,
 }
 
 impl Sections {
@@ -2779,6 +2781,7 @@ impl Sections {
             a: 0,
             b: 0,
             sum: 0,
+            past: Vec::new(),
         }
     }
 
@@ -2840,30 +2843,28 @@ impl Sections {
         (bytes, pieces, b, sum)
     }
 
-    /// The pending bytes and pieces if the open output ended at `x`.
-    fn peek(&self, x: Option<&[u8]>) -> (u64, usize) {
-        let (bytes, pieces, _, _) = self.measure(self.b, self.sum, x);
-        (bytes, pieces)
-    }
-
-    /// Advances the committed state to `x` (every later query is at or
-    /// past it).
-    fn commit(&mut self, x: Option<&[u8]>) {
-        let (_, _, b, sum) = self.measure(self.b, self.sum, x);
-        self.b = b;
-        self.sum = sum;
-    }
-
     /// One step of [`Writer::section_cap`] with the open output's last key
     /// `last` (`None` when no output is open) and the next key `next`:
     /// commit up to just past `next` if the pending section is within the
     /// cap or one piece, else the cut [`Sections::choose`] makes, which
     /// must advance or this is an error.
     fn step(&mut self, last: Option<&[u8]>, next: Option<&[u8]>) -> Result<Step> {
-        let succ_next = next.map(succ);
-        let (bytes, pieces) = self.peek(succ_next.as_deref());
+        // Asked for every user key of the merge: one buffer for all.
+        let mut past = std::mem::take(&mut self.past);
+        let x = match next {
+            Some(k) => {
+                past.clear();
+                past.extend_from_slice(k);
+                past.push(0);
+                Some(past.as_slice())
+            }
+            None => None,
+        };
+        let (bytes, pieces, b, sum) = self.measure(self.b, self.sum, x);
+        self.past = past;
         if bytes <= self.cap || pieces <= 1 {
-            self.commit(succ_next.as_deref());
+            // Committed: every later query is at or past `x`.
+            (self.b, self.sum) = (b, sum);
             return Ok(Step::Done(bytes));
         }
         let c = self.choose(last, next);
