@@ -6503,7 +6503,7 @@ impl Table2 {
     /// An iterator over every entry in internal order, reading the file
     /// directly (read-ahead, every group verified when reached).
     pub fn iter(&self) -> Table2Iter<'_, PageCache> {
-        Table2Iter::new(self, None)
+        Table2Iter::new(self, None, Room::Full)
     }
 
     /// An iterator over every entry in internal order, reading through
@@ -6513,7 +6513,7 @@ impl Table2 {
         &'t self,
         cache: &'t mut C,
     ) -> Table2Iter<'t, C> {
-        Table2Iter::new(self, Some(cache))
+        Table2Iter::new(self, Some(cache), Room::Full)
     }
 
     /// As [`Table2::iter`] (`cache` `None`) or [`Table2::iter_cached`],
@@ -6524,7 +6524,16 @@ impl Table2 {
         table: T,
         cache: Option<C>,
     ) -> Table2Iter<'t, C, T, C> {
-        Table2Iter::new(table, cache)
+        Table2Iter::new(table, cache, Room::Full)
+    }
+
+    /// As [`Table2::owning_iter`], its buffers made as `room` says.
+    pub(crate) fn owning_iter_in<'t, T: Borrow<Table2>, C: Table2Cache>(
+        table: T,
+        cache: Option<C>,
+        room: Room,
+    ) -> Table2Iter<'t, C, T, C> {
+        Table2Iter::new(table, cache, room)
     }
 }
 
@@ -6561,6 +6570,32 @@ impl Table2Cache for NoCache {
     }
 
     fn insert(&mut self, _: u64, _: u32, _: PageClass, _: Arc<CachedPage>) {}
+}
+
+/// When an iterator makes its buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// At once, for the longest key, a group's run pages and a page of value:
+    /// passing entries then allocates nothing as they vary, so what a bounded
+    /// scan allocates does not depend on the entries it hides.
+    Full,
+    /// As entries need them, each growing to the largest it held and keeping
+    /// that room: for a long-lived iterator, which is often opened for one seek
+    /// and stops allocating once warm.
+    OnDemand,
+}
+
+impl Room {
+    /// What a key buffer starts with. On demand, most keys fit, and a longer
+    /// one grows the buffer at most three times (`MAX_KEY_LEN`). Not less than
+    /// 128 bytes, the longest cache line: every step writes these buffers, and
+    /// smaller ones of two threads could share a line.
+    pub(crate) fn key(self) -> usize {
+        match self {
+            Room::Full => MAX_KEY_LEN,
+            Room::OnDemand => 128,
+        }
+    }
 }
 
 /// An entry buffer with room for the longest key.
@@ -8156,9 +8191,9 @@ pub struct Table2Iter<
     /// The ordinal the walk last loaded forward.
     ilv_walk_ord: Option<u32>,
     /// For `Db::stats`: the store's read counters this scan's ILV page events
-    /// count into (none for a table outside a store; a compaction input counts
-    /// nothing).
-    stats: Option<Arc<ReadCounters>>,
+    /// count into, asked of the table's owner when there is something to count
+    /// (none for a table outside a store; a compaction input counts nothing).
+    stats: Option<StatsOf<T>>,
     /// Where the last packed entry's stored bytes lie, while they are still
     /// there: set as it is yielded, cleared at every step and by
     /// [`Table2Iter::unlend`] ([`Table2Iter::lent_value`]).
@@ -8307,15 +8342,17 @@ struct IlvIterState {
     /// a cache) is a hole: `runs[j]` is a placeholder, filled before any value
     /// touching it is lent.
     holes: u64,
-    /// Through a cache, the key of the seek loading its group
-    /// (`seek_pending`), so `fill_ck` knows the scan's first entry before it
-    /// reads.
-    seek_key: Vec<u8>,
+    /// Through a cache, a seek is loading its group, and its key lies in the
+    /// iterator's `entry.key` (no entry is current then), so `fill_ck` knows
+    /// the scan's first entry before it reads.
     seek_pending: bool,
     /// The next forward read's first page, when `fill_ck` reads from the first
     /// needed page the cache lacks.
     span_start_at: Option<u32>,
 }
+
+/// How a table's owner lends its store's read counters.
+type StatsOf<T> = fn(&T) -> Option<&ReadCounters>;
 
 /// The iterator's `cur_at` while the loaded group's key page is moved
 /// into the carried-page buffer ([`IlvIterState::moved`]): no offset of
@@ -8430,7 +8467,7 @@ fn ilv_src(
             let (lo, hi) = sp.piece(sp.j0);
             return Ok(Src::RunPage(sp.j0 as usize, lo, hi));
         }
-        value.clear();
+        stitch_room(value, sp.j1 - sp.j0);
         for j in sp.j0..=sp.j1 {
             let (lo, hi) = sp.piece(j);
             let b = runs
@@ -8470,7 +8507,7 @@ fn ilv_src(
             return Ok(Src::Span(at0 + lo0, end));
         }
     }
-    value.clear();
+    stitch_room(value, sp.j1 - sp.j0);
     for j in sp.j0..=sp.j1 {
         let (lo, hi) = sp.piece(j);
         let b = ilv_loc_bytes(span, carried, loc(j)?)
@@ -8479,6 +8516,15 @@ fn ilv_src(
         value.extend_from_slice(b);
     }
     Ok(Src::Owned)
+}
+
+/// Empties `value` for a value stitched from `breaks + 1` pages, with room for
+/// `breaks` pages: every short value that crosses a page boundary fits from the
+/// first one on.
+#[inline]
+fn stitch_room(value: &mut Vec<u8>, breaks: u32) {
+    value.clear();
+    value.reserve(breaks as usize * PAGE_SIZE);
 }
 
 /// Where an entry's value bytes are in the iterator.
@@ -8562,7 +8608,11 @@ fn lent_cache<C: ?Sized, M: BorrowMut<C>>(m: &mut Option<M>) -> Option<&mut C> {
 }
 
 impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter<'t, C, T, M> {
-    fn new(table: T, cache: Option<M>) -> Self {
+    fn new(table: T, cache: Option<M>, room: Room) -> Self {
+        let (runs, value) = match room {
+            Room::Full => (MAX_RUN_PAGES, PAGE_SIZE),
+            Room::OnDemand => (0, 0),
+        };
         let adaptive = cache.is_some();
         let ilv = lent(&table)
             .is_ilv()
@@ -8586,19 +8636,17 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             spent: false,
             cur_at: 0,
             key: None,
-            // Pre-sized to their largest: a group's run pages, the longest key
-            // and a page of value, so that passing entries allocates nothing
-            // as they vary. A value across run pages longer than a page, or a
-            // large one, grows `value`.
-            runs: Vec::with_capacity(MAX_RUN_PAGES),
+            // A value across run pages longer than a page, or a large one,
+            // grows `value` whatever the room.
+            runs: Vec::with_capacity(runs),
             entry: PageEntry {
-                key: Vec::with_capacity(MAX_KEY_LEN),
+                key: Vec::with_capacity(room.key()),
                 seq: 0,
                 kind: ValueKind::Inline,
                 same_key: false,
                 value: ValueLoc::None,
             },
-            value: Vec::with_capacity(PAGE_SIZE),
+            value: Vec::with_capacity(value),
             shell: None,
             rev: false,
             input: false,
@@ -8802,10 +8850,10 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     }
 
     /// For `Db::stats`: counts the scan's ILV page events (carried pages read
-    /// apart, memo reuses, `fill_ck` loads, holes filled) into `stats`, a
-    /// store's read counters.
-    pub(crate) fn with_read_stats(mut self, stats: Option<Arc<ReadCounters>>) -> Self {
-        self.stats = stats;
+    /// apart, memo reuses, `fill_ck` loads, holes filled) into the read counters
+    /// `stats` finds, a store's.
+    pub(crate) fn with_read_stats(mut self, stats: StatsOf<T>) -> Self {
+        self.stats = Some(stats);
         self
     }
 
@@ -8872,16 +8920,17 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// Bytes of buffers this iterator holds (a long-lived iterator charges
     /// them): the read-ahead buffer, the value and key buffers and the
     /// run-page list; over an ILV table also its boxed state
-    /// ([`IlvIterState`]: the memo, the hole mask, the seek key and the
-    /// carried-page buffer).
+    /// ([`IlvIterState`]: the memo, the hole mask and the carried-page
+    /// buffer).
     pub(crate) fn buffer_bytes(&self) -> usize {
         self.span.as_ref().map_or(0, BlockBuf::alloc_len)
             + self.value.capacity()
             + self.entry.key.capacity()
             + self.runs.capacity() * size_of::<Arc<CachedPage>>()
-            + self.ilv.as_deref().map_or(0, |st| {
-                size_of::<IlvIterState>() + st.carried.capacity() + st.seek_key.capacity()
-            })
+            + self
+                .ilv
+                .as_deref()
+                .map_or(0, |st| size_of::<IlvIterState>() + st.carried.capacity())
     }
 
     /// Whether the read-ahead buffer holds group `ord`.
@@ -8915,8 +8964,8 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         // entry on.
         let ck = self.cache.is_some();
         if ck && let Some(st) = self.ilv.as_deref_mut() {
-            st.seek_key.clear();
-            st.seek_key.extend_from_slice(key);
+            self.entry.key.clear();
+            self.entry.key.extend_from_slice(key);
             st.seek_pending = true;
         }
         let r = self.load(ord);
@@ -9090,6 +9139,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         } else {
             v.run_pages()
         };
+        runs.reserve(run_pages as usize);
         for j in 0..run_pages {
             let rp = page_at(buf, at + (1 + j as usize) * PAGE_SIZE)
                 .ok_or_else(|| corrupt("a run page not read"))?;
@@ -9176,6 +9226,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             };
             hit = true;
             let run_pages = KeyPageView::attach(kp.bytes(), t.kernels, m).run_pages();
+            self.runs.reserve(run_pages as usize);
             for j in 0..run_pages {
                 match cache.get(id, g.page + 1 + j, PageClass::Run) {
                     Some(r) => self.runs.push(run_hit(r)?),
@@ -9427,7 +9478,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         st.carried_lp = Some(lp);
         count_carried_apart();
         count_scan(
-            self.stats.as_deref(),
+            self.stats.and_then(|s| s(&self.table)),
             self.input,
             ReadCounter::CarriedApart,
             1,
@@ -9465,7 +9516,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             let mut loc = self.ilv_loc(lp);
             if edge && fresh >> j & 1 == 0 && loc.is_some() && self.memo_of(lp, h).is_some() {
                 count_scan(
-                    self.stats.as_deref(),
+                    self.stats.and_then(|s| s(&self.table)),
                     self.input,
                     ReadCounter::MemoReuses,
                     1,
@@ -9578,7 +9629,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                     .read_exact_at(u64::from(base) * PAGE_SIZE as u64, &mut buf[key_at..slot])?;
                 count_carried_apart();
                 count_scan(
-                    self.stats.as_deref(),
+                    self.stats.and_then(|s| s(&self.table)),
                     self.input,
                     ReadCounter::CarriedApart,
                     1,
@@ -9643,13 +9694,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         };
         let mut want = [(0u32, 0u64); MAX_RUN_PAGES];
         let covered = ilv_want(&v, r.covered, gp, &mut want)?;
+        self.runs.reserve(covered);
         let mut missing = 0u64;
         for (j, &(lp, h)) in want.iter().enumerate().take(covered) {
             if j == 0 || j + 1 == covered {
                 if let Some(f) = self.memo_of(lp, h).and_then(|m| m.frame.clone()) {
                     self.runs.push(f);
                     count_scan(
-                        self.stats.as_deref(),
+                        self.stats.and_then(|s| s(&self.table)),
                         self.input,
                         ReadCounter::MemoReuses,
                         1,
@@ -9696,13 +9748,14 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         };
         let mut want = [(0u32, 0u64); MAX_RUN_PAGES];
         let covered = ilv_want(&v, r.covered, gp, &mut want)?;
+        self.runs.reserve(covered);
         let mut fresh = 0u64;
         for (j, &(lp, h)) in want.iter().enumerate().take(covered) {
             if j == 0 || j + 1 == covered {
                 if let Some(f) = self.memo_of(lp, h).and_then(|m| m.frame.clone()) {
                     self.runs.push(f);
                     count_scan(
-                        self.stats.as_deref(),
+                        self.stats.and_then(|s| s(&self.table)),
                         self.input,
                         ReadCounter::MemoReuses,
                         1,
@@ -9742,7 +9795,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                                 sc.read_frame(&*lent(&self.table).file, lp, cache.frames())?;
                             count_carried_apart();
                             count_scan(
-                                self.stats.as_deref(),
+                                self.stats.and_then(|s| s(&self.table)),
                                 self.input,
                                 ReadCounter::CarriedApart,
                                 1,
@@ -9797,7 +9850,12 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
     /// are holes, filled when an entry touches them
     /// ([`Table2Iter::fill_holes`]).
     fn fill_ck(&mut self, g: &GroupLoc, missing: u64) -> Result<()> {
-        count_scan(self.stats.as_deref(), self.input, ReadCounter::FillCk, 1);
+        count_scan(
+            self.stats.and_then(|s| s(&self.table)),
+            self.input,
+            ReadCounter::FillCk,
+            1,
+        );
         let t = lent(&self.table);
         let (k, id, gp) = (t.kernels, t.footer.object_id, t.footer.group_pages);
         let kp = self.key.clone().ok_or_else(|| corrupt("no key page"))?;
@@ -9815,7 +9873,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
             .as_deref()
             .ok_or_else(|| corrupt("an ILV group on a runs iterator"))?;
         let s = if st.seek_pending {
-            v.seek(&st.seek_key)
+            v.seek(&self.entry.key)
         } else {
             0
         };
@@ -9837,7 +9895,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
         let needed = need & missing;
         if needed == 0 {
             count_scan(
-                self.stats.as_deref(),
+                self.stats.and_then(|s| s(&self.table)),
                 self.input,
                 ReadCounter::FillCkEmpty,
                 1,
@@ -9954,7 +10012,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                     count_check();
                     sc.before_admit(&mut rp);
                     count_scan(
-                        self.stats.as_deref(),
+                        self.stats.and_then(|s| s(&self.table)),
                         self.input,
                         ReadCounter::HolesFilled,
                         1,
@@ -10732,7 +10790,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                         Src::RunPage(j0, s - j0 * PAGE_SIZE, e - j0 * PAGE_SIZE)
                     } else {
                         // Across run pages: stitched into `value`.
-                        self.value.clear();
+                        stitch_room(&mut self.value, (j1 - j0) as u32);
                         for j in j0..=j1 {
                             let lo = s.max(j * PAGE_SIZE) - j * PAGE_SIZE;
                             let hi = e.min((j + 1) * PAGE_SIZE) - j * PAGE_SIZE;

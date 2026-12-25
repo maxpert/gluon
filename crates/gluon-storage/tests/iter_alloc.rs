@@ -7,6 +7,9 @@
 //! - **Creation** allocates at most [`CREATE_FIXED`] plus one per source
 //!   (the memtable, each sealed memtable, each L0 table, each non-empty
 //!   level), measured at 1, 4 and 8 L0 tables.
+//! - **Open, one seek, drop** over tables in a warm cache: at most
+//!   [`OPEN_FIXED`] allocations plus [`OPEN_PER_TABLE`] per table read, holding
+//!   at most [`OPEN_BYTES`] per table, all freed by the drop.
 //! - **10,000 versions of one key**: a walk over them allocates nothing per
 //!   version (the same as over 100 versions, within [`WALK_SLACK`]).
 //! - **Memory**: eight threads, each holding an iterator through
@@ -120,6 +123,15 @@ fn serial() -> MutexGuard<'static, ()> {
 
 /// Allocations `Db::iter` may make besides one per source.
 const CREATE_FIXED: u64 = 16;
+/// Allocations opening an iterator and one seek may make besides those of each
+/// table read: the sources, the merge and its selection state.
+const OPEN_FIXED: u64 = 6;
+/// Per table read: two key buffers, the value, the group's page list and the
+/// layout's state.
+const OPEN_PER_TABLE: u64 = 5;
+/// Bytes held per table read after the seek (short keys, 100 B values): no
+/// buffer is made for a case the seek did not meet.
+const OPEN_BYTES: i64 = 2 << 10;
 /// Allocations a whole warm walk may make, whatever it passes over.
 const WALK_SLACK: u64 = 8;
 /// The largest value the memory test stores.
@@ -245,6 +257,59 @@ fn creation_allocates_a_constant_plus_one_per_source() {
         n2.saturating_sub(n0) <= s2 - s0,
         "creation grows by more than one allocation per source: {seen:?}"
     );
+}
+
+#[test]
+fn open_seek_and_drop_allocate_little_per_table() {
+    let _s = serial();
+    for (layout, mut o) in [
+        ("default", Options::default()),
+        ("runs", Options::legacy_runs()),
+    ] {
+        o.block_cache_bytes = 16 << 20;
+        o.background = Background::Inline;
+        o.l0_compaction_trigger = 64;
+        o.l0_stop_trigger = 64;
+        let db = open_on(Arc::new(SimFs::new()), &o, "open");
+        let key = |i: u32| format!("key{i:013}");
+        for i in 0..20_000 {
+            db.put(key(i).as_bytes(), &value("v", 100)).unwrap();
+        }
+        db.flush().unwrap();
+        db.compact_all().unwrap();
+        for t in 0..3 {
+            for i in 0..500 {
+                db.put(key(i * 40 + t).as_bytes(), &value("n", 100))
+                    .unwrap();
+            }
+            db.flush().unwrap();
+        }
+        let tables = 4;
+        let shape = db.shape().tables;
+        assert_eq!(shape[0], 3, "{layout}: test bug: {shape:?}");
+        assert_eq!(shape[1..].iter().filter(|&&n| n > 0).count(), 1);
+        // Warm: the cache, and what the first iterators set up once.
+        walk_all(&mut db.iter(IterOptions::default()).unwrap()).unwrap();
+        for i in (0..20_000).step_by(997) {
+            let k = key(i);
+            let base = LIVE.load(Ordering::SeqCst);
+            let (n, it) = allocations(|| {
+                let mut it = db.iter(IterOptions::default()).unwrap();
+                it.seek(k.as_bytes()).unwrap();
+                it
+            });
+            assert_eq!(it.key(), Some(k.as_bytes()));
+            let held = LIVE.load(Ordering::SeqCst) - base;
+            drop(it);
+            let left = LIVE.load(Ordering::SeqCst) - base;
+            assert!(
+                n <= OPEN_FIXED + OPEN_PER_TABLE * tables && held <= OPEN_BYTES * tables as i64,
+                "{layout}: open and seek to {k} over {tables} tables: {n} allocations, {held} B"
+            );
+            assert_eq!(left, 0, "{layout}: bytes left after the drop");
+        }
+        db.close().unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------

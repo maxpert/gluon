@@ -57,7 +57,10 @@ use crate::page::{Canary, ValueKind, planted};
 use crate::range_del::SpanCursor;
 use crate::table::TableIter;
 use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{EntryRef, LargeAt, PageCache, READAHEAD_PAGES, ReadAhead, Table2, Table2Iter};
+use crate::table2::{
+    EntryRef, LargeAt, PageCache, READAHEAD_PAGES, ReadAhead, ReadCounters, Room, Table2,
+    Table2Iter,
+};
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -146,22 +149,52 @@ impl fmt::Debug for Source<'_> {
     }
 }
 
-/// How an iterator's memtable source reads the table that replaces it.
+/// How a long-lived iterator (`DbIter`) reads its sources, and so the table
+/// that replaces a memtable's: through `pages` if the store has a cache, else
+/// from the files, in a user scan's adaptive reads with no limit hint. It makes
+/// each source where the caller keeps it, one at a time.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Over<'a> {
-    pages: Option<&'a Pages>,
-    keys_only: bool,
+    pub pages: Option<&'a Pages>,
+    /// `IterOptions::keys_only`: the sources decode no packed value and point
+    /// to no large one (the keys are still read).
+    pub keys_only: bool,
 }
 
 impl<'a> Over<'a> {
-    fn source(self, table: &Arc<TableHandle>) -> Result<TableSource<'a>> {
-        let t = table.table()?;
-        let mut cur = Current::new(self.keys_only);
-        cur.reading(&t);
-        Ok(TableSource {
-            it: TableIt::new(t, self.pages, Reads::Scan, ReadAhead::default()),
-            cur,
-        })
+    /// One table as its own source, loaded now.
+    pub(crate) fn table(self, h: &Arc<TableHandle>) -> Result<Source<'a>> {
+        Ok(Source::Table(self.source(h)?))
+    }
+
+    /// Level `level` of `version` as one source that owns the version: for a
+    /// reader that owns its pin.
+    pub(crate) fn level(self, version: &Arc<Version>, level: usize) -> Source<'a> {
+        let tables = LevelTables::Owned(Arc::clone(version), level);
+        Source::Level(LevelIter::new(
+            tables,
+            self.pages,
+            Reads::Scan,
+            self.keys_only,
+        ))
+    }
+
+    /// What `cell` holds: the memtable, or already the table its flush wrote.
+    /// Positioned as [`Source::mem`].
+    pub(crate) fn cell(self, cell: &Arc<MemCell>) -> Result<Source<'a>> {
+        let table = match &**cell.place() {
+            Place::Mem(_) => None,
+            Place::Table(t) => Some(Arc::clone(t)),
+        };
+        match table {
+            Some(t) => self.table(&t),
+            None => Ok(Source::Mem(MemCell::range(cell), Some(self))),
+        }
+    }
+
+    fn source(self, h: &Arc<TableHandle>) -> Result<TableSource<'a>> {
+        let t = h.table()?;
+        Ok(TableSource::new(t, self.pages, Reads::Scan, self.keys_only))
     }
 }
 
@@ -201,24 +234,6 @@ impl<'a> Source<'a> {
     /// only the seek.
     pub(crate) fn mem(mem: &Arc<Memtable>) -> Source<'a> {
         Source::Mem(mem.range(b""), None)
-    }
-
-    /// An iterator's source over what `cell` holds: the memtable, or already
-    /// the table its flush wrote. Positioned as [`Source::mem`].
-    pub(crate) fn cell(
-        cell: &Arc<MemCell>,
-        pages: Option<&'a Pages>,
-        keys_only: bool,
-    ) -> Result<Source<'a>> {
-        let over = Over { pages, keys_only };
-        let table = match &**cell.place() {
-            Place::Mem(_) => None,
-            Place::Table(t) => Some(Arc::clone(t)),
-        };
-        Ok(match table {
-            Some(t) => Source::Table(over.source(&t)?),
-            None => Source::Mem(MemCell::range(cell), Some(over)),
-        })
     }
 
     /// A step of a memtable source, either way, returned false. If its
@@ -530,13 +545,11 @@ pub(crate) enum Form {
 }
 
 impl Current {
-    /// The key buffer starts at the largest key (`MAX_KEY_LEN`, 1 KiB), so
-    /// it never grows: hidden entries with longer keys than the visible
-    /// ones cost no allocation. The value buffer grows to the largest value
-    /// the source passes.
-    fn new(keys_only: bool) -> Current {
+    /// The key buffer starts with `room`'s bytes ([`Room::key`]). It and the
+    /// value buffer grow to the largest the source passes and keep that room.
+    fn new(keys_only: bool, room: Room) -> Current {
         Current {
-            key: Vec::with_capacity(crate::key::MAX_KEY_LEN),
+            key: Vec::with_capacity(room.key()),
             seq: 0,
             kind: Kind::Value,
             value: Vec::new(),
@@ -769,6 +782,14 @@ fn failed_before() -> Error {
 /// moves on from a table lets it go.
 pub(crate) struct Held(Arc<LoadedTable>);
 
+impl Held {
+    /// For `Db::stats`: the read counters of the table's store. Looked up when
+    /// a scan event counts, so making an iterator moves no shared count.
+    fn read_stats(&self) -> Option<&ReadCounters> {
+        self.0.read_stats().map(|s| &**s)
+    }
+}
+
 impl Borrow<Table2> for Held {
     #[inline]
     fn borrow(&self) -> &Table2 {
@@ -801,6 +822,17 @@ enum Reads {
     Direct(u64),
 }
 
+impl Reads {
+    /// A long-lived iterator makes its buffers as it needs them; a bounded
+    /// scan and a compaction at once.
+    fn room(self) -> Room {
+        match self {
+            Reads::Scan => Room::OnDemand,
+            Reads::Hinted(_) | Reads::Direct(_) => Room::Full,
+        }
+    }
+}
+
 impl<'a> TableIt<'a> {
     /// An iterator over `t`, through `pages` if given, starting from the
     /// read-ahead state `ra` (a buffer to reuse, a read size, the entries
@@ -811,17 +843,11 @@ impl<'a> TableIt<'a> {
         reads: Reads,
         ra: ReadAhead,
     ) -> TableIt<'a> {
-        // For `Db::stats`: the store's read counters, which only an ILV
-        // table's scan events count into.
-        let stats = if t.table().is_ilv() {
-            t.read_stats().cloned()
-        } else {
-            None
-        };
+        let room = reads.room();
         match pages {
             Some(p) => {
-                let it = Table2::owning_iter(Held(t), Some(CacheRef::new(Some(p))))
-                    .with_read_stats(stats)
+                let it = Table2::owning_iter_in(Held(t), Some(CacheRef::new(Some(p))), room)
+                    .with_read_stats(Held::read_stats)
                     .leaving_large();
                 TableIt::Cached(
                     match reads {
@@ -832,8 +858,8 @@ impl<'a> TableIt<'a> {
                 )
             }
             None => {
-                let it = Table2::owning_iter(Held(t), None)
-                    .with_read_stats(stats)
+                let it = Table2::owning_iter_in(Held(t), None, room)
+                    .with_read_stats(Held::read_stats)
                     .leaving_large();
                 TableIt::Direct(
                     match reads {
@@ -1030,7 +1056,22 @@ pub(crate) struct TableSource<'a> {
     cur: Current,
 }
 
-impl TableSource<'_> {
+impl<'a> TableSource<'a> {
+    #[inline]
+    fn new(
+        t: Arc<LoadedTable>,
+        pages: Option<&'a Pages>,
+        reads: Reads,
+        keys_only: bool,
+    ) -> TableSource<'a> {
+        let mut cur = Current::new(keys_only, reads.room());
+        cur.reading(&t);
+        TableSource {
+            it: TableIt::new(t, pages, reads, ReadAhead::default()),
+            cur,
+        }
+    }
+
     /// Steps to the entry a memtable cursor at `at` would have read next. The
     /// table may lack versions the memtable held, so the position is found by
     /// comparing, never by an exact match.
@@ -1114,6 +1155,25 @@ pub(crate) struct LevelIter<'a> {
 }
 
 impl<'a> LevelIter<'a> {
+    /// The level before its first table, none of them loaded.
+    #[inline]
+    fn new(
+        tables: LevelTables<'a>,
+        pages: Option<&'a Pages>,
+        reads: Reads,
+        keys_only: bool,
+    ) -> LevelIter<'a> {
+        LevelIter {
+            tables,
+            pages,
+            reads,
+            next: 0,
+            it: None,
+            cur: Current::new(keys_only, reads.room()),
+            live: false,
+        }
+    }
+
     /// Points the iterator at table `i`, before its first entry, loading
     /// the table through the table cache if it is not. Returns whether there
     /// is a table `i`. The table read before is let go first, so the level
@@ -1324,9 +1384,7 @@ pub(crate) struct ReadSet<'a> {
     pages: Option<&'a Pages>,
     reads: Reads,
     tables: Vec<Arc<LoadedTable>>,
-    levels: Vec<LevelTables<'a>>,
-    /// A key-only scan: its sources decode no packed value.
-    keys_only: bool,
+    levels: Vec<&'a [Arc<TableHandle>]>,
 }
 
 impl<'a> ReadSet<'a> {
@@ -1343,14 +1401,7 @@ impl<'a> ReadSet<'a> {
             },
             tables: Vec::new(),
             levels: Vec::new(),
-            keys_only: false,
         }
-    }
-
-    /// `IterOptions::keys_only`: the sources decode no packed value and point
-    /// to no large one (the keys are still read).
-    pub(crate) fn keys_only(self, keys_only: bool) -> ReadSet<'a> {
-        ReadSet { keys_only, ..self }
     }
 
     /// Compaction's set: from the files, in reads of `read_pages` pages
@@ -1372,16 +1423,6 @@ impl<'a> ReadSet<'a> {
         }
     }
 
-    /// A long-lived reader's set (`DbIter`): a user scan's adaptive reads (one
-    /// group, then doubling up to `READAHEAD_PAGES` pages), with no limit
-    /// hint, through `pages` if the store has a cache, else from the files.
-    pub(crate) fn user(pages: Option<&'a Pages>) -> ReadSet<'a> {
-        ReadSet {
-            reads: Reads::Scan,
-            ..ReadSet::new(pages)
-        }
-    }
-
     /// Adds one table as its own source, loading it now.
     pub(crate) fn table(&mut self, h: &Arc<TableHandle>) -> Result<()> {
         self.tables.push(h.table()?);
@@ -1390,14 +1431,7 @@ impl<'a> ReadSet<'a> {
 
     /// Adds a level (sorted, non-overlapping tables) as one source.
     pub(crate) fn level(&mut self, tables: &'a [Arc<TableHandle>]) {
-        self.levels.push(LevelTables::Borrowed(tables));
-    }
-
-    /// Adds level `level` of `version` as one source that owns the
-    /// version: for a reader that owns its pin.
-    pub(crate) fn owned_level(&mut self, version: &Arc<Version>, level: usize) {
-        self.levels
-            .push(LevelTables::Owned(Arc::clone(version), level));
+        self.levels.push(tables);
     }
 
     /// The sources, newest first: `mems`, then the tables in the order
@@ -1407,42 +1441,20 @@ impl<'a> ReadSet<'a> {
         &mut self,
         mems: impl IntoIterator<Item = &'m Arc<Memtable>>,
     ) -> Vec<Source<'a>> {
-        let mems = mems.into_iter();
-        let mut out = Vec::with_capacity(mems.size_hint().0 + self.len());
-        out.extend(mems.map(Source::mem));
-        self.append(&mut out);
-        out
-    }
-
-    /// The number of sources [`ReadSet::append`] adds.
-    pub(crate) fn len(&self) -> usize {
-        self.tables.len() + self.levels.len()
-    }
-
-    /// As [`ReadSet::sources`], after the memtables' sources in `out`.
-    pub(crate) fn append(&mut self, out: &mut Vec<Source<'a>>) {
-        let (pages, reads, keys_only) = (self.pages, self.reads, self.keys_only);
+        let (pages, reads) = (self.pages, self.reads);
         let tables = std::mem::take(&mut self.tables);
         let levels = std::mem::take(&mut self.levels);
+        let mems = mems.into_iter();
+        let mut out = Vec::with_capacity(mems.size_hint().0 + tables.len() + levels.len());
+        out.extend(mems.map(Source::mem));
         for t in tables {
-            let mut cur = Current::new(keys_only);
-            cur.reading(&t);
-            out.push(Source::Table(TableSource {
-                it: TableIt::new(t, pages, reads, ReadAhead::default()),
-                cur,
-            }));
+            out.push(Source::Table(TableSource::new(t, pages, reads, false)));
         }
-        for tables in levels {
-            out.push(Source::Level(LevelIter {
-                tables,
-                pages,
-                reads,
-                next: 0,
-                it: None,
-                cur: Current::new(keys_only),
-                live: false,
-            }));
+        for l in levels {
+            let tables = LevelTables::Borrowed(l);
+            out.push(Source::Level(LevelIter::new(tables, pages, reads, false)));
         }
+        out
     }
 }
 

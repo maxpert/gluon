@@ -19,11 +19,11 @@
 //! - **A merge over owned sources** ([`MergingIter`]): the memtable and
 //!   the sealed memtables (each a cursor over its cell), each L0 table
 //!   (loaded, owned), and each deeper level in its owned form
-//!   ([`ReadSet::owned_level`]). The merge is built at the first positioning
+//!   ([`Over::level`]). The merge is built at the first positioning
 //!   call, so `Db::iter` itself reads nothing and allocates nothing per
 //!   source; later positioning calls re-seek it in place. Reads go through the
 //!   block cache if the store has one, adaptive from one group, with no limit
-//!   hint (`ReadSet::user`).
+//!   hint ([`Over`]).
 //! - **Its buffers' charge**: the read-ahead, entry and cursor buffers of its
 //!   sources and the merge's own state, a metadata charge whose growth makes
 //!   room in the table cache (`MetaCharge`). The charge is recomputed after
@@ -109,7 +109,7 @@ use std::sync::Arc;
 
 use super::{Core, IterOptions, IterSeq, Snapshot, View, seam};
 use crate::error::{Error, Result};
-use crate::iter::{Form, Lazy, MergingIter, PackedRef, ReadSet, Source, Val};
+use crate::iter::{Form, Lazy, MergingIter, Over, PackedRef, Source, Val};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::memtable::Place;
 use crate::page::{Canary, LargeInput, planted};
@@ -541,24 +541,25 @@ impl<'db> State<'db> {
     /// value when `keys_only`). A memtable flushed since the iterator was made
     /// is its table by now, at the same place in the order.
     fn sources(&self, core: &'db Core) -> Result<Vec<Source<'db>>> {
-        let pages = core.cache.as_deref();
-        let mut set = ReadSet::user(pages).keys_only(self.keys_only);
-        let mut levels = self.view.version.levels.iter().enumerate();
-        if let Some((_, l0)) = levels.next() {
-            for t in l0 {
-                set.table(t)?;
-            }
-        }
-        for (i, l) in levels {
-            if !l.is_empty() {
-                set.owned_level(&self.view.version, i);
-            }
-        }
-        let mut out = Vec::with_capacity(self.view.cells.len() + set.len());
+        let over = Over {
+            pages: core.cache.as_deref(),
+            keys_only: self.keys_only,
+        };
+        let version = &self.view.version;
+        let l0 = version.levels.first().map_or(&[][..], Vec::as_slice);
+        let deeper = || (1..).zip(version.levels.iter().skip(1));
+        let deeper = || deeper().filter(|(_, l)| !l.is_empty());
+        let n = self.view.cells.len() + l0.len() + deeper().count();
+        let mut out = Vec::with_capacity(n);
         for c in &self.view.cells {
-            out.push(Source::cell(c, pages, self.keys_only)?);
+            out.push(over.cell(c)?);
         }
-        set.append(&mut out);
+        for t in l0 {
+            out.push(over.table(t)?);
+        }
+        for (i, _) in deeper() {
+            out.push(over.level(version, i));
+        }
         Ok(out)
     }
 

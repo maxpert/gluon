@@ -1161,11 +1161,6 @@ impl Cursor {
         let limit = self.refill;
         self.refill = (limit * 2).min(REFILL);
         self.clear();
-        // Room for a full refill from the start, so the buffers do not
-        // grow again as the refills double.
-        if self.slots.capacity() < REFILL {
-            self.slots.reserve(REFILL);
-        }
         let place;
         let map: &Map = match &self.map {
             MapRef::Own(m) => m,
@@ -1193,6 +1188,9 @@ impl Cursor {
         for e in map.range::<dyn LookupKey, _>((lo, Bound::Unbounded), guard) {
             let (k, v) = (e.key(), e.value());
             if k.seq <= self.max_seq {
+                // Room for a full refill at the first entry (a memtable with
+                // none costs nothing), so the buffers do not grow again as the
+                // refills double: the slots', and the bytes'.
                 // Grow for the rest of a full refill at this entry's sizes,
                 // not byte by byte: a buffer grows about once per refill
                 // size, and not at all once it holds a full refill.
@@ -1209,6 +1207,9 @@ impl Cursor {
                     self.vals.extend_from_slice(&v.value);
                     (start, self.vals.len())
                 };
+                if self.slots.capacity() < REFILL {
+                    self.slots.reserve(REFILL);
+                }
                 self.slots.push(Slot {
                     prefix: k.prefix,
                     key_start,
@@ -1250,9 +1251,6 @@ impl Cursor {
         let limit = self.refill;
         self.refill = (limit * 2).min(REFILL);
         self.clear();
-        if self.slots.capacity() < REFILL {
-            self.slots.reserve(REFILL);
-        }
         let place;
         let map: &Map = match &self.map {
             MapRef::Own(m) => m,
@@ -1293,6 +1291,9 @@ impl Cursor {
                 self.keys.extend_from_slice(&k.key);
                 let val_start = self.vals.len();
                 self.vals.extend_from_slice(&v.value);
+                if self.slots.capacity() < REFILL {
+                    self.slots.reserve(REFILL);
+                }
                 self.slots.push(Slot {
                     prefix: k.prefix,
                     key_start,
