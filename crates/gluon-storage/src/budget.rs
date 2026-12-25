@@ -129,9 +129,10 @@ pub struct MemoryUsage {
     /// be evicted (L0's, and those a read or a compaction holds) need more
     /// than the share, or iterators hold that much. Tables that could be
     /// evicted then keep at most about an eighth of the limit beyond it, in
-    /// their smallest form. Or, for a moment, a memtable just flushed that a call
-    /// in progress still holds: its bytes count here until the call ends, and
-    /// no table is evicted for them.
+    /// their smallest form. It can stay set after the last of those lets go,
+    /// until metadata next grows. Or, for a moment, a memtable just flushed
+    /// that a call in progress still holds: its bytes count here until the call
+    /// ends, and no table is evicted for them.
     pub over: bool,
     /// The metadata charge every table the current version holds loaded
     /// would take in its Full form: a Full table's charge; a shell's, its

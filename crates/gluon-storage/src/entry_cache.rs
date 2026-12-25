@@ -1175,7 +1175,7 @@ pub(crate) fn check_share(share_bytes: u64) -> Result<()> {
 /// `RawVecInner::try_allocate_in` (the `to_vec`) and the stripe's
 /// `RwLockReadGuard` drop out of line in `Db::get`, two calls per hit.
 /// `inline(never)` keeps the call, and so the hint, until the branch weights
-/// are set. (`std::hint::cold_path` needs Rust 1.95; the MSRV is 1.91.)
+/// are set.
 #[cold]
 #[inline(never)]
 fn refused_by_epoch() -> Option<Option<Vec<u8>>> {

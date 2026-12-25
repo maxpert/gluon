@@ -1780,7 +1780,8 @@ impl Drop for MetaCharge {
         // The pending count goes first, then the charge (with the field's
         // own drop): `make_room`, which reads `live` and then `pending`,
         // may see the bytes as still live but never as freed twice, so it
-        // can evict too much for a moment, never too little.
+        // can evict too much for a moment. Only shells within their part it may
+        // keep instead, until the next growth.
         let p = self.pending.load(Ordering::Relaxed);
         if p > 0
             && let Some(cache) = &self.room

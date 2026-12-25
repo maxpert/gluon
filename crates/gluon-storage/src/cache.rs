@@ -297,7 +297,7 @@ type Map<H> = HashMap<(u64, u64), MapEntry<H>, BuildHasherDefault<KeyHasher>>;
 
 /// A held entry, as the map stores it: the value, its ring slot (below
 /// `NIL`), and a prefetch hint ([`NO_HINT`] for none): for a page of
-/// [`Pages`], where its frame lies from its `CachedPage`, in 8-byte units. The
+/// [`Pages`], where its frame lies from its `CachedPage`, in 4 KiB pages. The
 /// hint takes half of the slot's former word, so the entry does not grow and
 /// [`ENTRY_OVERHEAD`] does not change.
 struct MapEntry<H> {
@@ -309,7 +309,8 @@ struct MapEntry<H> {
 /// No prefetch hint.
 const NO_HINT: i32 = i32::MIN;
 
-/// How an insert is admitted; see the module documentation, "Priorities".
+/// How an insert is admitted; see the module documentation, "Classes
+/// on the queues".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Priority {
     /// Kept against `Normal` and `Low` inserts while the protected entries
