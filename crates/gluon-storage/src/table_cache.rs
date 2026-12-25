@@ -1251,9 +1251,13 @@ impl TableCache {
             drop(t);
             h.own().in_ring.store(false, Ordering::Relaxed);
             // Dropped here if nothing else holds it: its charge is
-            // released, and its file closed.
+            // released, and its file closed. A get's guard shows as a holder
+            // only now: the swap gave it a reference.
             if let Some(old) = h.slot.swap(None) {
                 self.count_out(&old);
+                if Arc::strong_count(&old) > 1 {
+                    old.mark_pending();
+                }
             }
             self.evicted.fetch_add(1, Ordering::Relaxed);
             self.forms.shell_evictions.fetch_add(1, Ordering::Relaxed);
@@ -3998,6 +4002,27 @@ mod tests {
         drop(old);
         assert!(cache.wait_unreferenced(&waits, || false));
         assert_eq!((cache.stats().full, ledger.live().2), (0, 0));
+    }
+
+    /// A shell evicted under a get's guard, which no reference count shows
+    /// before the swap: its bytes count as pending, so no other goes for them.
+    #[test]
+    fn a_shell_evicted_under_a_guard_is_pending() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, _, _) = write_table(&fs, 23, 5_000);
+        let (ledger, cache) = cache_on(fs, 1);
+        let h = cache.handle(meta, false);
+        let bytes = h.table().unwrap().charged();
+        let guard = h.slot.load();
+        assert!(guard.as_ref().unwrap().table.is_shell(), "fixture");
+        guard.as_ref().unwrap().take_used();
+        assert!(cache.evict_shell(&mut cache.lock(), false));
+        assert_eq!(cache.pending.load(Ordering::SeqCst), bytes);
+        assert_eq!(ledger.live().2, bytes);
+        drop(guard);
+        assert_eq!(cache.pending.load(Ordering::SeqCst), 0);
+        assert_eq!(ledger.live().2, 0);
     }
 
     /// With the share over its limit by bytes no eviction frees, a growth keeps
