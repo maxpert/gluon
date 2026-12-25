@@ -6352,8 +6352,13 @@ impl Core {
         }
     }
 
-    /// Keeps the first error of a worker step for [`Db::close`].
+    /// Keeps the first error of a worker step for [`Db::close`]. `Poisoned` is
+    /// not kept: a worker that meets the poison of the other one's failed step
+    /// can come here before that one does with the error itself.
     fn record(&self, e: Error) {
+        if matches!(e, Error::Poisoned) {
+            return;
+        }
         let mut st = self.state();
         if st.error.is_none() {
             st.error = Some(e);
