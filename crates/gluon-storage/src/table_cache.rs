@@ -103,8 +103,9 @@
 //   the reading thread) when its Full charge fits the free room (its own
 //   shell charge counted as free) with `limit / 16` left over and no
 //   other promotion is in flight; the Full form is installed only if its
-//   exact charge fits so too. A promotion never evicts; a failed one is
-//   counted (`promote_failures`) and not retried. A scan never promotes.
+//   exact charge fits so too. A promotion makes room only out of replaced
+//   tables ("Replaced tables" below); a failed one is counted
+//   (`promote_failures`) and not retried. A scan never promotes.
 // - **F3:** room is made by demoting the least recently used unpinned
 //   Full table to a shell (built from it, no I/O), idle ones first; only
 //   when none is left is a shell evicted, idle ones first, and none
@@ -159,6 +160,30 @@
 // every L0 table.
 // The tables pinned below L0 have one handle, and an old iterator keeps them
 // pinned: the room rules above bound them.
+//
+// # Replaced tables
+//
+// A table that only old iterators still name is known to be replaced
+// (`Flags::current` is false) once its pinning handle drops or, for a table with
+// one handle, once its compaction defers its deletion (`DeferredTables::push`).
+// No get reads it any more. Left Full it could fill the share, and the current
+// tables would stay shells for as long as the iterators live. So a get on a
+// current table's shell that does not fit may demote replaced tables, only ones
+// that are not pinned and that nobody holds, and only if together they free
+// enough (`TableCache::make_way`).
+//
+// Tables cannot push each other out in turn: only a current table's shell
+// demotes, and only replaced tables are demoted; a table never becomes current
+// again. A demoted one stays a shell when its iterator reads it (a scan never
+// promotes). It loads Full again only after its shell was evicted, and only into
+// free room. It is not pinned then, so it can give the room back.
+//
+// The walk of the ring takes the cache lock, so `TableCache::replaced_idle`
+// remembers what the last one found, and a get compares that first (one load, on
+// a shell that does not fit). After a walk that did not find enough there is no
+// other, until a table is replaced or a replaced one loads Full, or a shell needs
+// no more than what was found. A table that an iterator lets go of without
+// dropping is therefore found only at the next of these.
 //
 // Eviction is CLOCK (second chance): an access sets the table's (or the
 // file's) reference bit with a relaxed store, only if clear; the hand
@@ -596,6 +621,10 @@ pub(crate) struct TableCache {
     meta_pages: Arc<MetaPageStats>,
     /// A promotion is in flight (at most one a store).
     promoting: AtomicBool,
+    /// The most bytes [`TableCache::make_way`] may free: what its last walk
+    /// found, or `u64::MAX` if tables were replaced since. 0 in a store where no
+    /// iterator outlives a compaction. Changed under the lock.
+    replaced_idle: AtomicU64,
     /// Handles made by [`TableCache::handle`] whose table has never loaded
     /// (`TableHandle::unloaded`).
     unloaded: AtomicU64,
@@ -657,6 +686,7 @@ impl TableCache {
             forms: FormStats::default(),
             meta_pages: Arc::new(MetaPageStats::default()),
             promoting: AtomicBool::new(false),
+            replaced_idle: AtomicU64::new(0),
             unloaded: AtomicU64::new(0),
             pinned_tables: AtomicU64::new(0),
             pin_reserve: AtomicU64::new(u64::MAX),
@@ -763,7 +793,9 @@ impl TableCache {
     /// "Pinned tables" in the notes at the top).
     fn pins(&self, h: &TableHandle, t: &LoadedTable) -> bool {
         let own = h.own();
-        if own.paired {
+        // A replaced table is never pinned: the pin would last as long as the
+        // old iterator.
+        if own.paired || !own.current.load(Ordering::Relaxed) {
             return own.current.load(Ordering::Relaxed);
         }
         // F4: a pinned table is Full.
@@ -894,8 +926,17 @@ impl TableCache {
             // The caller's reference is the last: the table goes with it.
             if Arc::strong_count(h) > 1 {
                 held.push_meta(h);
+                self.replaced_idle.store(u64::MAX, Ordering::Relaxed);
             }
         }
+    }
+
+    /// `h`'s table, one with a single handle, was replaced by a compaction, and
+    /// an old reader still names it.
+    fn replaced(&self, h: &TableHandle) {
+        let _held = self.lock();
+        h.own().current.store(false, Ordering::Relaxed);
+        self.replaced_idle.store(u64::MAX, Ordering::Relaxed);
     }
 
     /// A handle for a table just written (a flush's in L0, a compaction's
@@ -954,7 +995,7 @@ impl TableCache {
             }
             held = self.wait(held);
         }
-        let l0 = own.current.load(Ordering::Relaxed);
+        let l0 = own.paired && own.current.load(Ordering::Relaxed);
         drop(held);
         let r = LoadedTable::load(self, &h.meta, l0, whole);
         let mut held = self.lock();
@@ -987,6 +1028,9 @@ impl TableCache {
                 }
             } else {
                 held.push_meta(h);
+                if !own.current.load(Ordering::Relaxed) && !t.table.is_shell() {
+                    self.replaced_idle.store(u64::MAX, Ordering::Relaxed);
+                }
             }
             t
         });
@@ -1430,16 +1474,64 @@ impl TableCache {
         }
     }
 
-    /// **F2:** whether a promotion of `t` (a shell) may start: none is in
+    /// **F2:** whether a promotion of `t` (`h`'s shell) may start: none is in
     /// flight, its earlier one did not fail, and its Full charge fits the
-    /// share's free room with `limit / 16` left over. A relaxed pre-check
+    /// share's free room with `limit / 16` left over, or replaced tables may
+    /// make way for it ([`TableCache::make_way`]). A relaxed pre-check
     /// for the get path; [`TableCache::promote`] decides again as it
     /// charges (one compare-and-swap).
     #[inline]
-    fn may_promote(&self, t: &LoadedTable) -> bool {
-        !self.promoting.load(Ordering::Relaxed)
-            && t.table.shell().is_some_and(|s| !s.promote_failed())
-            && (planted(Canary::PromotionEvicts) || self.promotion_fits(t))
+    fn may_promote(&self, h: &TableHandle, t: &LoadedTable) -> bool {
+        if self.promoting.load(Ordering::Relaxed)
+            || t.table.shell().is_none_or(|s| s.promote_failed())
+        {
+            return false;
+        }
+        let lacks = self.promotion_lacks(t);
+        lacks == 0
+            || planted(Canary::PromotionEvicts)
+            || (lacks <= self.replaced_idle.load(Ordering::Relaxed)
+                && h.own().current.load(Ordering::Relaxed))
+    }
+
+    /// Whether `shell`, `h`'s, fits Full, once replaced tables have made way for
+    /// it if it does not and is in the current version: Full tables that are
+    /// not current, not pinned and held by nobody are demoted, in ring order,
+    /// until it fits, or none if all of them would not be enough. Their
+    /// reference bits are not asked: a current table goes before any of them.
+    /// See "Replaced tables" in the notes at the top.
+    fn make_way(self: &Arc<Self>, h: &TableHandle, shell: &LoadedTable) -> bool {
+        if self.promotion_fits(shell) || planted(Canary::PromotionEvicts) {
+            return true;
+        }
+        if !h.own().current.load(Ordering::Relaxed) {
+            return false;
+        }
+        let held = self.lock();
+        let lacks = self.promotion_lacks(shell);
+        let mut idle = 0u64;
+        for w in &held.rings.meta {
+            if idle >= lacks {
+                break;
+            }
+            if let Some((_, t)) = replaced_idle(w) {
+                let left = shell_charge(t.table.footer());
+                idle = idle.saturating_add(t.charged().saturating_sub(left));
+            }
+        }
+        if idle < lacks {
+            self.replaced_idle.store(idle, Ordering::Relaxed);
+            return false;
+        }
+        for w in &held.rings.meta {
+            if self.promotion_fits(shell) {
+                break;
+            }
+            if let Some((h, t)) = replaced_idle(w) {
+                self.demote_locked(&h, t);
+            }
+        }
+        self.promotion_fits(shell)
     }
 
     /// F2's room for `shell`: the share after the promotion, `live -
@@ -1449,13 +1541,19 @@ impl TableCache {
     /// Full replaces it. While the region is read both are charged, so
     /// they must also fit the limit together, `live + wanted ≤ limit`
     /// (the rule of `Charge::grow_locked`: the share is never over its limit,
-    /// not even for a moment, while something could be evicted; a promotion
-    /// evicts nothing). That second test binds only while the shell's charge
-    /// is above `limit / 16`, a share below about 16 shells.
+    /// not even for a moment, while something could be evicted). That second
+    /// test binds only while the shell's charge is above `limit / 16`, a share
+    /// below about 16 shells. Pending bytes count as live here.
     fn promotion_fits(&self, shell: &LoadedTable) -> bool {
+        self.promotion_lacks(shell) == 0
+    }
+
+    /// The bytes that must go before `shell`'s promotion fits.
+    fn promotion_lacks(&self, shell: &LoadedTable) -> u64 {
         let limit = self.ledger.limits.metadata;
         let live = self.ledger.live().2;
-        live.saturating_add(shell.wanted()) <= promotion_limit(limit, shell.charged())
+        live.saturating_add(shell.wanted())
+            .saturating_sub(promotion_limit(limit, shell.charged()))
     }
 
     /// **F2: promotes `shell`, `h`'s shell, to Full** on this thread, if it
@@ -1649,6 +1747,18 @@ impl TableCache {
     }
 }
 
+/// The table of `w`, an entry of the metadata ring, if it is Full, replaced, not
+/// pinned and held by nobody. Lock held.
+fn replaced_idle(w: &Weak<TableHandle>) -> Option<(Arc<TableHandle>, Arc<LoadedTable>)> {
+    let h = w.upgrade()?;
+    if h.own().current.load(Ordering::Relaxed) || h.is_pinned() {
+        return None;
+    }
+    let t = h.slot.load_full()?;
+    // `t` and the slot: 2. A third is a holder.
+    (!t.table.is_shell() && Arc::strong_count(&t) <= 2).then_some((h, t))
+}
+
 // ---------------------------------------------------------------------------
 // Deferred deletions
 
@@ -1675,8 +1785,16 @@ pub(crate) struct DeferredTables {
 
 impl DeferredTables {
     /// Defers one compaction's inputs: `numbers`, in the groups they are
-    /// deleted in, the size of their files and their handles.
+    /// deleted in, the size of their files and their handles. No new version
+    /// names them: from here on they are replaced tables to their cache (one with
+    /// two handles is once its pinning handle drops).
     pub(crate) fn push(&self, numbers: Vec<Vec<u64>>, bytes: u64, handles: Vec<Weak<TableHandle>>) {
+        // Before the list's lock, a leaf.
+        for h in handles.iter().filter_map(Weak::upgrade) {
+            if let Some(c) = h.cache().filter(|_| !h.own().paired) {
+                c.replaced(&h);
+            }
+        }
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         l.push(Deferred {
             numbers,
@@ -3003,7 +3121,8 @@ struct Flags {
     unloaded: AtomicBool,
     /// Has, or had, a pinning handle: only that one pins the table.
     paired: bool,
-    /// Its pinning handle lives (changed under the cache lock).
+    /// Not known to be replaced (see "Replaced tables" in the notes at the
+    /// top); if `paired`, its pinning handle lives. Changed under the cache lock.
     current: AtomicBool,
     /// Loaded while `current`: not evicted until the pinning handle drops
     /// (cache lock).
@@ -3017,7 +3136,7 @@ impl Flags {
             in_ring: AtomicBool::new(false),
             unloaded: AtomicBool::new(unloaded),
             paired,
-            current: AtomicBool::new(paired),
+            current: AtomicBool::new(true),
             kept: AtomicBool::new(false),
         }
     }
@@ -3163,7 +3282,8 @@ impl TableHandle {
     ///
     /// On a shell that may be promoted ([`TableCache::may_promote`]), `f` runs
     /// on the shell (paged), then this thread promotes it, so the next access
-    /// finds it Full. A read that failed does not promote.
+    /// finds it Full, if it fits once replaced tables have made way
+    /// ([`TableCache::make_way`]). A read that failed does not promote.
     #[inline(never)]
     fn with_unpinned<R>(self: &Arc<Self>, f: impl FnOnce(&LoadedTable) -> Result<R>) -> Result<R> {
         let g = self.slot.load();
@@ -3171,12 +3291,12 @@ impl TableHandle {
             t.touch();
             if t.table.is_shell()
                 && let Some(c) = self.cache()
-                && c.may_promote(t)
+                && c.may_promote(self, t)
             {
                 let shell = Arc::clone(t);
                 drop(g);
                 let r = f(&shell);
-                if r.is_ok() {
+                if r.is_ok() && c.make_way(self, &shell) {
                     drop(c.promote(self, &shell));
                 }
                 return r;
@@ -4021,6 +4141,147 @@ mod tests {
         drop(dict);
         assert_eq!((count(), cache.pending.load(Ordering::SeqCst)), (0, 0));
         assert_eq!(ledger.live().2, 2 * limit + 300);
+    }
+
+    /// Tables 31.. of 20,000 keys each in a cache whose share holds `full` of them
+    /// Full and three quarters of one more, F2's margin aside; and a Full charge.
+    fn share_of(tables: u64, full: u64) -> (Arc<Ledger>, Arc<TableCache>, Vec<TableMeta>, u64) {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let metas: Vec<_> = (0..tables)
+            .map(|i| write_table(&fs, 31 + i, 20_000).0)
+            .collect();
+        let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
+        let one = probe
+            .handle(metas[0].clone(), false)
+            .table()
+            .unwrap()
+            .charged();
+        let room = full * one + 3 * one / 4;
+        let limit = room * PROMOTION_MARGIN / (PROMOTION_MARGIN - 1);
+        let (ledger, cache) = cache_on(fs, limit);
+        (ledger, cache, metas, one)
+    }
+
+    /// As a compaction that an old iterator outlives.
+    fn defer(h: &Arc<TableHandle>) {
+        DeferredTables::default().push(vec![vec![h.meta.number]], 1, vec![Arc::downgrade(h)]);
+    }
+
+    fn is_shell(h: &Arc<TableHandle>) -> bool {
+        h.loaded().unwrap().table.is_shell()
+    }
+
+    fn get(h: &Arc<TableHandle>) {
+        h.with(|_| Ok(())).unwrap();
+    }
+
+    /// A get on a current shell demotes a replaced table, of L0 and of below,
+    /// and is Full from then on. The replaced one's reader gets its shell, takes
+    /// nothing back, and nothing changes form again, however often both read.
+    #[test]
+    fn a_replaced_table_makes_way_once() {
+        for l0 in [true, false] {
+            let (ledger, cache, metas, _) = share_of(2, 1);
+            let limit = ledger.limits.metadata;
+            let h = cache.handle(metas[0].clone(), l0);
+            assert!(!h.table().unwrap().table.is_shell(), "fixture");
+            let old = Arc::clone(h.unpinned());
+            let now = cache.handle(metas[1].clone(), false);
+            get(&now);
+            get(&now);
+            assert!(is_shell(&now) && !is_shell(&old), "both current: {l0}");
+            assert_eq!(cache.replaced_idle.load(Ordering::Relaxed), 0);
+            if !l0 {
+                defer(&h);
+            }
+            drop(h);
+            budget::take_metadata_peak();
+            get(&now);
+            assert!(
+                budget::take_metadata_peak() <= limit,
+                "never past the share"
+            );
+            assert!(!is_shell(&now) && is_shell(&old), "l0 {l0}");
+            for _ in 0..10 {
+                assert!(old.table().unwrap().table.is_shell());
+                get(&old);
+                get(&now);
+            }
+            let s = cache.stats();
+            assert_eq!((s.promotions, s.demotions, s.opened), (1, 1, 2), "l0 {l0}");
+            assert!(ledger.live().2 <= limit && s.pinned == 0);
+
+            // Evicted, it loads into the room there is: a shell, not pinned.
+            assert!(cache.evict_shell(&mut cache.lock(), false));
+            assert!(old.table().unwrap().table.is_shell() && !is_shell(&now));
+            // With the current one gone, it is Full again, and gives way again.
+            let gone = now.meta.clone();
+            drop(now);
+            assert!(cache.unload(&old));
+            assert!(!old.table().unwrap().table.is_shell() && old.pin.get().is_none());
+            let now = cache.handle(gone, false);
+            get(&now);
+            get(&now);
+            assert!(!is_shell(&now) && is_shell(&old));
+            assert!(ledger.live().2 <= limit);
+            drop((now, old));
+            assert_eq!(ledger.live().2, 0);
+        }
+    }
+
+    /// Two current tables with room for one: neither makes way.
+    #[test]
+    fn current_tables_do_not_make_way() {
+        let (_, cache, metas, _) = share_of(3, 1);
+        let hs: Vec<_> = metas.into_iter().map(|m| cache.handle(m, false)).collect();
+        for _ in 0..10 {
+            hs.iter().for_each(get);
+        }
+        let s = cache.stats();
+        assert_eq!((s.full, s.promotions, s.demotions), (1, 0, 0));
+        assert_eq!(cache.replaced_idle.load(Ordering::Relaxed), 0, "no walk");
+    }
+
+    /// A replaced table a reader holds stays, and so does an idle one that would
+    /// not free enough. The walk that found so is the only one until another
+    /// table is replaced.
+    #[test]
+    fn a_held_replaced_table_does_not_make_way() {
+        let (ledger, cache, metas, one) = share_of(4, 2);
+        let limit = ledger.limits.metadata;
+        let hs: Vec<_> = metas.into_iter().map(|m| cache.handle(m, false)).collect();
+        let (old, now, other) = (&hs[0], &hs[1], &hs[2]);
+        let reader = old.table().unwrap();
+        other.table().unwrap();
+        get(now);
+        assert!(
+            !is_shell(old) && !is_shell(other) && is_shell(now),
+            "fixture"
+        );
+        defer(old);
+        assert!(cache.may_promote(now, &now.loaded().unwrap()));
+        for _ in 0..10 {
+            get(now);
+        }
+        assert!(is_shell(now) && !is_shell(old) && !is_shell(other));
+        assert_eq!(cache.replaced_idle.load(Ordering::Relaxed), 0);
+        assert!(!cache.may_promote(now, &now.loaded().unwrap()), "no walk");
+        assert_eq!(cache.stats().demotions, 0);
+
+        // The reader lets go; the next table replaced makes both count.
+        assert_eq!(reader.charged(), one);
+        drop(reader);
+        defer(&hs[3]);
+        // More is missing than the one table frees: it stays Full.
+        let more = Charge::new(&ledger, budget::Kind::Metadata, 4 * one / 5);
+        get(now);
+        assert!(is_shell(now) && !is_shell(old));
+        assert_eq!(cache.stats().demotions, 0);
+        drop(more);
+        get(now);
+        assert!(!is_shell(now) && is_shell(old) && !is_shell(other));
+        assert!(ledger.live().2 <= limit);
     }
 
     /// `TableDicts::mark_pending` counts the entry's charge and every loaded
