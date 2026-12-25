@@ -1044,7 +1044,7 @@ pub fn value_rules(page: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
 }
 
 /// **K17 on a codec-0 page** (a page holds kinds 2 and 5 only when its trailer
-/// codec is 1): [`value_rules`] without packed kinds. Codes 2 and 5 are not
+/// codec is 4): [`value_rules`] without packed kinds. Codes 2 and 5 are not
 /// value classes: they break rule 3 (on every role), a code 5 step must be 0,
 /// and neither sets `FLAG_HAS_RUN` or keeps `all_run`.
 ///

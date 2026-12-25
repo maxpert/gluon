@@ -403,7 +403,7 @@ impl Kernels {
 
     /// K17 on a page whose trailer codec is known: `packed` false (codec 0,
     /// and every index page) is [`page::value_rules_plain`], which rejects
-    /// kinds 2 and 5; `packed` true (codec 1) is [`page::value_rules`]. The
+    /// kinds 2 and 5; `packed` true (codec 4) is [`page::value_rules`]. The
     /// same verdicts as [`Kernels::value_rules`] followed by "codec 0 has no
     /// packed kind", with no per-page look for the packed codes.
     #[inline]

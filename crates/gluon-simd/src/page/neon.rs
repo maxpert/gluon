@@ -2,7 +2,7 @@
 //! `#[target_feature(enable = "neon")]`, for the kernel table only; its scalar
 //! reference and documented semantics are in [`super`].
 //!
-//! All `unsafe` here is four load and store helpers over fixed-size arrays.
+//! All `unsafe` here is loads and stores over fixed-size arrays.
 
 use core::arch::aarch64::*;
 
