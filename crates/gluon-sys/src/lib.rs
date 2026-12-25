@@ -846,8 +846,8 @@ impl ReadBuf {
     /// into `[filled, len)`, as [`pread`] (and recorded like it by
     /// [`record_preads`], with `len - filled` as the length asked for and
     /// the address of byte `filled`). Advances `filled` by the count read
-    /// and returns it: short, or 0, only at the end of the file. An error
-    /// leaves `filled` unchanged.
+    /// and returns it, short or 0 as for [`pread`]. An error leaves `filled`
+    /// unchanged.
     #[cfg(unix)]
     pub fn pread(&mut self, fd: BorrowedFd<'_>, offset: u64) -> io::Result<usize> {
         let (dst, room) = self.spare();
@@ -1196,9 +1196,11 @@ thread_local! {
 }
 
 /// One `pread(2)` of up to `buf.len()` bytes at `offset` of `fd`; returns
-/// the count read, which is short only at the end of the file (0 at or
-/// past it). An offset that does not fit `off_t` is an error. `EINTR` is
-/// retried inside the call; it is still one call.
+/// the count read, which for a regular file is short only at the end of the
+/// file (0 at or past it). Reads of 2 GiB or more are the exception: Linux
+/// stops a page short of 2 GiB, macOS fails with `EINVAL`. An offset that
+/// does not fit `off_t` is an error. `EINTR` is retried inside the call; it
+/// is still one call.
 ///
 /// While [`record_preads`] runs on this thread, the call is recorded.
 #[cfg(unix)]
@@ -1655,7 +1657,7 @@ impl ArenaInner {
         head.next.0.get(slot % SLAB_FRAMES)
     }
 
-    /// Slot `slot`'s frame: in its slab's allocation, after the head.
+    /// Slot `slot`'s frame: in its slab's allocation, before the head.
     #[inline]
     fn frame(&self, slot: usize) -> Option<NonNull<u8>> {
         let (base, _) = self.slab(slot / SLAB_FRAMES)?;
