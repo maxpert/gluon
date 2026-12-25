@@ -30,7 +30,8 @@
 //!   pin count ([`pin_dropped_between_the_loads`], at the hidden hook point
 //!   `entry_cache::Point::CompactionPinsChecked`) still has its inputs
 //!   deleted, with no step and no reopen; in `Threads` a holder's drop alone
-//!   purges ([`threads_purge_on_drop`]); a `next` whose sources' buffers
+//!   purges ([`threads_purge_on_drop`]), and returns while a flush or a
+//!   compaction syncs the manifest ([`drop_during_an_install`]); a `next` whose sources' buffers
 //!   grew, landing or exhausting, is charged within that `next`
 //!   ([`hidden_growth`]).
 //!
@@ -49,7 +50,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use gluon_storage::db::Background;
 use gluon_storage::entry_cache::{Hook, Point};
@@ -1051,6 +1052,164 @@ fn deferred_inputs_go_when_their_flush_ends() {
 #[test]
 fn a_new_pin_ends_the_wait_for_a_call() {
     deferred_inputs_go_when_a_call_ends(Passing::Get, true);
+}
+
+/// A step whose install is stopped in the sync of the manifest, on the worker
+/// that runs it, with the state lock held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parked {
+    Flush,
+    Compaction,
+}
+
+/// `Threads`: an iterator that holds up a deletion drops while a flush or a
+/// compaction is stopped in the sync of its manifest edit. The drop returns
+/// while the sync is still stopped: it does not wait for the step's I/O.
+///
+/// Nor is its request to purge lost. A get holds one of the deferred inputs
+/// until the stopped step is over, so that step's own purge leaves them. They
+/// go once the get ends, with no later step.
+fn drop_during_an_install(step: Parked) {
+    let ctx = format!("an iterator dropped during the install of a {step:?}");
+    within(&ctx.clone(), move || {
+        let sim = SimFs::new();
+        let (sync, call) = (bg_util::Gate::new(), bg_util::Gate::new());
+        let armed = Arc::new(AtomicBool::new(false));
+        let hook_fs = bg_util::HookFs::over(&sim);
+        {
+            let (sync, armed) = (Arc::clone(&sync), Arc::clone(&armed));
+            let worker = match step {
+                Parked::Flush => "gluon-flush",
+                Parked::Compaction => "gluon-compact",
+            };
+            hook_fs.set_hook(move |ev| {
+                if let bg_util::Ev::Sync(p) = ev
+                    && bg_util::is_manifest(p)
+                    && armed.load(Ordering::SeqCst)
+                    && std::thread::current().name() == Some(worker)
+                {
+                    sync.pass();
+                }
+                Ok(())
+            });
+        }
+        let mut o = pin_opts(Background::Threads);
+        // The entry cache on: the hook needs it.
+        o.block_cache_bytes = 16 << 20;
+        o.entry_cache_share = 25;
+        let db = Arc::new(open_on(hook_fs.clone(), &o, &ctx));
+        let _sync = bg_util::OpenOnDrop(Arc::clone(&sync));
+        let _call = bg_util::OpenOnDrop(Arc::clone(&call));
+        let mut m = Model::new();
+        round(&db, &mut m, 0, &ctx);
+        let first = table_numbers(&sim);
+        assert_eq!(first.len(), 1, "{ctx}: fixture: one L0 table after round 0");
+
+        // The iterator, on a thread of its own.
+        let (drop_it, told) = mpsc::channel::<()>();
+        let (tell, dropper) = mpsc::channel::<&str>();
+        let iter = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let mut it = db.iter(IterOptions::default()).unwrap();
+                it.seek_to_first().unwrap();
+                tell.send("open").unwrap();
+                let _ = told.recv();
+                drop(it);
+                let _ = tell.send("dropped");
+            })
+        };
+        assert_eq!(dropper.recv_timeout(HANG / 2), Ok("open"), "{ctx}: fixture");
+        let hook: Hook = {
+            let call = Arc::clone(&call);
+            Arc::new(move |p: Point| {
+                if matches!(p, Point::GetSeqLoaded)
+                    && std::thread::current().name() == Some("passing get")
+                {
+                    call.pass();
+                }
+            })
+        };
+        db.set_entry_cache_hook(Some(hook));
+        let get = {
+            let db = Arc::clone(&db);
+            let get = std::thread::Builder::new().name("passing get".into());
+            get.spawn(move || db.get(b"key0000").unwrap()).unwrap()
+        };
+        assert!(
+            call.wait_waiters(1, HANG / 2),
+            "{ctx}: fixture: no get held"
+        );
+
+        round(&db, &mut m, 1, &ctx);
+        assert!(
+            wait_until(HANG / 2, || l0(&db.shape()) == 0),
+            "{ctx}: fixture: no compaction of rounds 0 and 1"
+        );
+        // Returns once no compaction runs: this one has deferred its inputs.
+        db.compact().unwrap();
+        let flushed = *table_numbers(&sim)
+            .difference(&first)
+            .next()
+            .expect("round 1's table");
+        let inputs: Vec<u64> = first.iter().copied().chain([flushed]).collect();
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: while held"));
+
+        // One more round is a flush, two are a compaction too.
+        armed.store(true, Ordering::SeqCst);
+        let writer = {
+            let (db, ctx) = (Arc::clone(&db), ctx.clone());
+            std::thread::spawn(move || {
+                round(&db, &mut m, 2, &ctx);
+                if step == Parked::Compaction {
+                    round(&db, &mut m, 3, &ctx);
+                }
+                m
+            })
+        };
+        assert!(
+            sync.wait_waiters(1, HANG / 2),
+            "{ctx}: fixture: no step reached the sync of the manifest"
+        );
+        drop_it.send(()).unwrap();
+        assert_eq!(
+            dropper.recv_timeout(HANG / 4),
+            Ok("dropped"),
+            "{ctx}: the drop waits for the sync of the manifest"
+        );
+        assert_eq!(sync.waiting(), 1, "{ctx}: the sync is still stopped");
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: during the sync"));
+
+        sync.open();
+        let m = writer.join().unwrap();
+        // Returns once no compaction runs or is due.
+        db.compact().unwrap();
+        assert_on_disk(&sim, &inputs, &format!("{ctx}: held by the get"));
+        call.open();
+        let set: BTreeSet<u64> = inputs.iter().copied().collect();
+        assert!(
+            wait_until(HANG / 2, || table_numbers(&sim).is_disjoint(&set)),
+            "{ctx}: inputs {inputs:?} still on disk with no pin and no call live (tables {:?})",
+            table_numbers(&sim)
+        );
+        assert!(get.join().unwrap().is_some(), "{ctx}: the held get");
+        iter.join().unwrap();
+        db.set_entry_cache_hook(None);
+        let got = db.scan(b"", None, usize::MAX).unwrap();
+        assert_pairs(&got, &pairs(&m), &format!("{ctx}: data"));
+        Arc::into_inner(db).expect("sole owner").close().unwrap();
+        reopen_holds(Arc::new(sim.clone()), &o, &m, &inputs, &[], &ctx);
+    })
+}
+
+#[test]
+fn an_iterator_drop_does_not_wait_for_a_flush_install() {
+    drop_during_an_install(Parked::Flush);
+}
+
+#[test]
+fn an_iterator_drop_does_not_wait_for_a_compaction_install() {
+    drop_during_an_install(Parked::Compaction);
 }
 
 /// In `Threads`, dropping the last holder of deferred inputs, with no
