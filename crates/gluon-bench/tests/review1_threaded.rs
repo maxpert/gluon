@@ -72,9 +72,10 @@ fn loaded_std(dir: &std::path::Path, s: &WorkloadSpec) -> (Db, CountingFs) {
 #[test]
 fn the_writer_is_active_across_the_readers_window() {
     for readers in [1usize, 2, 4] {
-        // Few writes against many reads: an unpaced writer is a burst.
+        // Few writes against many reads: an unpaced writer is a burst. Enough
+        // reads that a thread the system starts a few ms late does not matter.
         let s = WorkloadSpec {
-            op_count: 40_000,
+            op_count: 800_000,
             ..spec(11)
         };
         let tmp = TempDir::new(&format!("pace{readers}"));
