@@ -19,9 +19,15 @@
 //!
 //! An iterator does not keep a memtable after its flush: it reads on in the
 //! table the flush wrote. It does keep the tables it reads, also after a
-//! compaction replaced them. Once what readers keep of flushed memtables and of
-//! replaced tables' metadata takes as much as the memtables' share,
-//! [`Db::iter`](crate::Db::iter) returns `OverBudget`.
+//! compaction replaced them. Once the flushed memtables that readers keep take
+//! as much as the memtables' share, [`Db::iter`](crate::Db::iter) returns
+//! `OverBudget`.
+//!
+//! The tables that iterators keep loaded have no such bound. From its first seek
+//! until it drops, an iterator keeps the filters and indexes of its L0 tables in
+//! memory. Many positioned iterators, opened across many flushes, can so take
+//! the metadata share past its limit. [`MemoryUsage::over`] is then set, and
+//! reads get slower but stay correct.
 
 // Implementation notes.
 //
@@ -79,9 +85,12 @@
 //   buffers, a `MetaCharge` updated when their capacity changes.
 //
 // `Db::iter` refuses (`OverBudget`) once the retired memtables readers hold
-// and the metadata of the replaced tables they name together reach the memtables
-// share's limit (`Core::reader_held`). An evicted one counts too: a reader that
-// comes back to it loads it again.
+// reach the memtables share's limit (`Core::reader_held`). Replaced tables do
+// not count: with small memtables, the metadata of the few that calls in
+// progress hold can pass that limit with no iterator open. So nothing bounds
+// what positioned iterators keep loaded: many of them, opened across many
+// flushes, can take the metadata share past its limit. `MemoryUsage::over`
+// reports it; reads get slower but stay correct.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

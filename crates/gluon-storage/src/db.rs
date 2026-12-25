@@ -5893,9 +5893,15 @@ impl Db {
     /// compactions defer the deletion of the tables it holds, and a flush
     /// frees the memtable it reads, which goes on in the table written.
     /// `OverBudget`, at once and holding nothing, when the flushed memtables
-    /// and the metadata of replaced tables that readers hold are at or above
-    /// the memtables share (iterators already live keep working);
-    /// `InvalidArgument` when `lower_bound >= upper_bound`, both set.
+    /// that readers hold are at or above the memtables share (iterators already
+    /// live keep working); `InvalidArgument` when `lower_bound >= upper_bound`,
+    /// both set.
+    ///
+    /// Not bounded: from its first seek until it drops, an iterator keeps the
+    /// filters and indexes of its version's L0 tables in memory. Many positioned
+    /// iterators, opened across many flushes, can take the metadata share past
+    /// its limit. [`MemoryUsage::over`] is then set, and reads get slower but
+    /// stay correct. Drop iterators that are no longer needed.
     pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
         let r = DbIter::new(&self.core, opts);
         self.core.count_iterator(r.is_ok());
@@ -8742,12 +8748,11 @@ impl Core {
     // -----------------------------------------------------------------------
     // Long-lived read pins
 
-    /// What `Db::iter`'s cap counts: the flushed memtables readers hold, and
-    /// the pinned metadata of the replaced tables they hold.
+    /// What `Db::iter`'s cap counts: the flushed memtables readers hold. Not
+    /// the metadata of the tables they hold, which nothing bounds (see
+    /// "Reader-held bytes" in `budget.rs`).
     fn reader_held(&self) -> u64 {
-        let mems = self.ledger.reader_memtables();
-        let room = self.ledger.limits.memtables.saturating_sub(mems);
-        mems.saturating_add(self.deferred.pinned(room))
+        self.ledger.reader_memtables()
     }
 
     /// Whether a long-lived pin is live.

@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use super::seam::{Point, at_seam};
 use super::*;
-use crate::budget::ReaderCharge;
 use crate::fs::{SimFs, SimOp, SimRng};
 
 const MODES: [Background; 3] = [Background::Inline, Background::Threads, Background::Manual];
@@ -578,27 +577,45 @@ fn staggered_iterators_stay_within_the_budget() {
     }
 }
 
-/// The pinned metadata of the tables a compaction replaced and an iterator
-/// still holds counts in the cap of `Db::iter`.
+/// The tables a compaction replaced and an iterator still holds do not count in
+/// the cap of `Db::iter`, though their metadata is more than the memtables
+/// share: with small memtables a few tables are enough.
 #[test]
-fn replaced_tables_count_in_the_cap() {
-    let db = open(opts(Background::Manual));
-    db.put(b"k", b"1").unwrap();
-    db.flush().unwrap();
-    let it = latest(&db);
-    db.put(b"k", b"2").unwrap();
+fn replaced_tables_do_not_count_in_the_cap() {
+    let db = open(Options {
+        memtable_bytes: 64 << 10,
+        max_imms: 1,
+        l0_compaction_trigger: 1000,
+        l0_stop_trigger: 1000,
+        ..opts(Background::Manual)
+    });
+    let limit = db.memory_usage().memtables.limit;
+    let metadata = || db.table_charges().iter().map(|c| c.charge).sum::<u64>();
+    let mut old = Model::new();
+    while metadata() <= limit {
+        let i = old.len();
+        assert!(i < 500, "fixture: {} B of {limit} B", metadata());
+        let k = format!("k{i:03}").into_bytes();
+        db.put(&k, b"old").unwrap();
+        db.flush().unwrap();
+        old.insert(k, b"old".to_vec());
+    }
+    let mut held = latest(&db);
+    held.seek_to_first().unwrap();
+    let mut new = old.clone();
+    for (k, v) in &mut new {
+        *v = b"new".to_vec();
+        db.put(k, v).unwrap();
+    }
     db.compact_all().unwrap();
-    let pinned = db.core.deferred.pinned(0);
-    assert!(pinned > 0, "the replaced table is held");
-    let l = &db.core.ledger;
-    let mut other = ReaderCharge::new(l, None);
-    other.set(l.limits.memtables - pinned);
-    let refused = db.iter(IterOptions::default());
-    assert!(matches!(refused, Err(Error::OverBudget(_))), "{refused:?}");
-    // Not purged yet, but no longer held.
-    drop(it);
-    assert!(!db.core.deferred.is_empty());
-    drop(latest(&db));
+    let replaced = db.core.deferred.handles();
+    let replaced = replaced.iter().filter(|w| w.strong_count() > 0).count();
+    assert!(replaced >= old.len(), "fixture: {replaced} tables held");
+    assert_eq!(db.core.ledger.reader_memtables(), 0);
+
+    let it = db.iter(IterOptions::default());
+    check_all(&mut it.expect("an iterator"), &new, "a new iterator");
+    check_all(&mut held, &old, "the held iterator");
 }
 
 /// A compaction writes the same bytes whether iterators live or not.

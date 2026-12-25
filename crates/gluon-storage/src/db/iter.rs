@@ -266,8 +266,8 @@ impl<'db> DbIter<'db> {
         let (held, limit) = (core.reader_held(), core.ledger.limits.memtables);
         if held >= limit {
             return Err(Error::OverBudget(format!(
-                "readers hold {held} B of flushed memtables and of replaced tables' metadata, at \
-                 or above the memtables share's limit {limit} B: drop an iterator first"
+                "readers hold {held} B of flushed memtables, at or above the memtables share's \
+                 limit {limit} B: try again once some of them are done"
             )));
         }
         // Registered before the version is loaded: a compaction that

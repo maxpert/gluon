@@ -1658,10 +1658,7 @@ struct Deferred {
     numbers: Vec<Vec<u64>>,
     /// The size of their files.
     bytes: u64,
-    /// The sum of the bytes in `handles`.
-    pinned: u64,
-    /// Each with its [`TableHandle::replaced_bytes`] when deferred.
-    handles: Vec<(Weak<TableHandle>, u64)>,
+    handles: Vec<Weak<TableHandle>>,
 }
 
 /// The store's deferred deletions (see "Deleting tables" in the module
@@ -1673,31 +1670,18 @@ pub(crate) struct DeferredTables {
     list: Mutex<Vec<Deferred>>,
     /// Entries in `list`, readable without the lock.
     len: AtomicU64,
-    /// The sum of their `pinned`, likewise.
-    pinned: AtomicU64,
 }
 
 impl DeferredTables {
     /// Defers one compaction's inputs: `numbers`, in the groups they are
     /// deleted in, the size of their files and their handles.
     pub(crate) fn push(&self, numbers: Vec<Vec<u64>>, bytes: u64, handles: Vec<Weak<TableHandle>>) {
-        // Before the lock: a handle may drop here.
-        let handles: Vec<_> = handles
-            .into_iter()
-            .map(|w| {
-                let bytes = w.upgrade().map_or(0, |h| h.replaced_bytes());
-                (w, bytes)
-            })
-            .collect();
-        let pinned = handles.iter().map(|(_, n)| n).sum();
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         l.push(Deferred {
             numbers,
             bytes,
-            pinned,
             handles,
         });
-        self.pinned.fetch_add(pinned, Ordering::Relaxed);
         // SeqCst, here and in `is_empty`: see `Core::request_purge`.
         self.len.store(l.len() as u64, Ordering::SeqCst);
     }
@@ -1710,23 +1694,7 @@ impl DeferredTables {
     /// The handles of every deferred table.
     pub(crate) fn handles(&self) -> Vec<Weak<TableHandle>> {
         let l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        let handles = l.iter().flat_map(|d| &d.handles);
-        handles.map(|(w, _)| w.clone()).collect()
-    }
-
-    /// The metadata of the replaced tables long-lived readers name, as it was
-    /// when they were replaced, evicted since or not: what the readers hold if
-    /// all of them read on. If an upper bound, read without the lock, is below
-    /// `enough`, that.
-    pub(crate) fn pinned(&self, enough: u64) -> u64 {
-        let most = self.pinned.load(Ordering::Relaxed);
-        if most < enough {
-            return most;
-        }
-        let l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        let handles = l.iter().flat_map(|d| &d.handles);
-        let live = handles.filter(|(w, _)| w.strong_count() > 0);
-        live.map(|(_, n)| n).sum()
+        l.iter().flat_map(|d| &d.handles).cloned().collect()
     }
 
     /// The size of the files whose deletion is deferred.
@@ -1745,10 +1713,9 @@ impl DeferredTables {
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
         l.retain_mut(|d| {
-            let gone = ignore_weak || d.handles.iter().all(|(w, _)| w.strong_count() == 0);
+            let gone = ignore_weak || d.handles.iter().all(|w| w.strong_count() == 0);
             if gone {
                 out.append(&mut d.numbers);
-                self.pinned.fetch_sub(d.pinned, Ordering::Relaxed);
             }
             !gone
         });
@@ -3307,16 +3274,6 @@ impl TableHandle {
     pub(crate) fn pinned_bytes(&self) -> u64 {
         let t = self.is_pinned().then(|| self.loaded()).flatten();
         t.map_or(0, |t| t.charged())
-    }
-
-    /// What a replaced table's readers bring back when they read it again: its
-    /// Full charge if it was pinned until then, else 0.
-    fn replaced_bytes(&self) -> u64 {
-        if self.own().paired || self.is_pinned() {
-            self.wanted().unwrap_or(0)
-        } else {
-            0
-        }
     }
 
     /// [`LoadedTable::get`] through [`TableHandle::with`].
