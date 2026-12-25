@@ -50,7 +50,8 @@ const HELP: &str = "--repair writes the repaired tables with the default options
 
 /// What the fsck adds to an open error that an over-budget replay causes
 /// (the engine's text names `memory_budget` and `memtable_bytes`).
-const REPLAY_HINT: &str = "the WAL replay needs more memory than a read-only open has: pass                            --memory-budget <bytes> (and --memtable-bytes <bytes> if needed)";
+const REPLAY_HINT: &str = "the WAL replay needs more memory than a read-only open has: pass \
+     --memory-budget <bytes> (and --memtable-bytes <bytes> if needed)";
 
 /// The value after the flag `flag`, as a byte count.
 fn bytes_arg(flag: &str, v: Option<std::ffi::OsString>) -> Option<u64> {

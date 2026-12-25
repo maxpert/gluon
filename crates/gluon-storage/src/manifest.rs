@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! HEADER (64 bytes)
-//! 0x00 "GLUONMAN"  0x08 u32 version=1
+//! 0x00 "GLUONMAN"  0x08 u32 version=2
 //! 0x0C u32 features a reader must understand (written 0)
 //! 0x10 u64 manifest number (must equal the number CURRENT names)
 //! 0x18 u64 nonce (from Fs::nonce; binds the records to this file)

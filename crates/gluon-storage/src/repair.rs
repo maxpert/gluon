@@ -769,7 +769,7 @@ pub struct RepairReport {
     /// were lost: older versions may show through there.
     pub possible_resurrection: Vec<KeyRange>,
     /// True whenever `manifest_rebuilt`: an obsolete compaction input left
-    /// on disk could bring deleted keys back.
+    /// on disk could bring deleted keys or overwritten values back.
     pub leftover_risk: bool,
     /// The output tables' file numbers, ascending.
     pub output_tables: Vec<u64>,
