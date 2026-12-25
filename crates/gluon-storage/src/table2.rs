@@ -10047,7 +10047,7 @@ impl<'t, C: Table2Cache + ?Sized, T: Borrow<Table2>, M: BorrowMut<C>> Table2Iter
                 if !ok {
                     self.ilv_walk = None;
                     return Err(corrupt(format!(
-                        "I6: the range at key page ordinal {ord} does not continue the stream                          where the range before ended"
+                        "I6: the range at key page ordinal {ord} does not continue the stream where the range before ended"
                     )));
                 }
             } else if let Some(e) = prev
