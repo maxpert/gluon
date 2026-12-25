@@ -2404,9 +2404,10 @@ fn read_pages(f: &dyn ReadableFile, p: u32, n: u32) -> Result<Vec<PageBuf>> {
 
 /// What [`repair`] learns of one table before the merge: its regions,
 /// its range tombstones (salvaged up to the section's first bad page, into
-/// `frags`), and, without a footer, where its group region ends. Reads
-/// the footer (done by the caller), the section, and, only without a
-/// footer, the key pages' headers.
+/// `frags`; none if, without a footer, the section's start is not certain),
+/// and, without a footer, where its group region ends. Reads the footer (done
+/// by the caller), the section, and, only without a footer, the key pages'
+/// headers.
 #[allow(clippy::too_many_arguments)]
 fn probe(
     number: u64,
@@ -2602,8 +2603,25 @@ fn probe(
                     (false, None) => {}
                 }
             }
+            // Only a section read from its first page is used: a later page may
+            // start inside a record, whose bytes can decode as range tombstones
+            // that never were and hide good keys of every table. The page is the
+            // first when nothing lies before it, or a page of another type that
+            // verifies (the filter's last, in a table with entries). That page
+            // is read here: the walk may have passed it as a bad one.
+            let starts = match first.map(|s| s.checked_sub(1)) {
+                Some(Some(before)) => {
+                    let b = read_page(&f, before)?;
+                    table2::sealed_type(&b, seed, id.object_id, before, k)
+                        .is_some_and(|t| t != PAGE_TYPE_RANGE_DEL)
+                }
+                _ => true,
+            };
             let (got, whole) = match first {
-                Some(s) => table2::salvage_section_prefix(&pages_rd, s, seed, id.object_id, k),
+                Some(s) if starts => {
+                    table2::salvage_section_prefix(&pages_rd, s, seed, id.object_id, k)
+                }
+                Some(_) => (Vec::new(), false),
                 None => (Vec::new(), true),
             };
             let want = input

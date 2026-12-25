@@ -28,13 +28,17 @@ use std::sync::{Arc, Mutex};
 
 use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{Fs, SimFs};
+use gluon_storage::manifest::{TableMeta, TableRd};
+use gluon_storage::page::ObjectIdentity;
+use gluon_storage::range_del::FragListBuilder;
 use gluon_storage::repair::{RepairOptions, RepairReport, repair};
+use gluon_storage::table2::{MemSink, Table2Builder, Table2Options, extended_bounds};
 use gluon_storage::{Db, Options, Result};
 
 use bg_util::{Ev, HookFs, is_table};
 use repair_util::named::{DamageKind, damage};
 use repair_util::{PAGE, TableInfo, arc, dir, fill, key, model, opts, rewrite, sim_tables};
-use verify_util::image;
+use verify_util::{image, install_manifest, state, table_name};
 
 const EIO: i32 = 5;
 const ENXIO: i32 = 6;
@@ -371,6 +375,147 @@ fn an_unreadable_dictionary_costs_the_values_that_need_it() {
             }
         }
     }
+}
+
+// ───────────────────────────── range deletes, no footer ─────────────────────────────
+
+/// A range delete: its bounds and its sequence.
+type Del = (Vec<u8>, Vec<u8>, u64);
+
+/// A store of a table with 300 ordinary keys and one older key at the start of
+/// each of `dels`, under a table that holds only `dels`. That one is built
+/// here, for its exact sequences, and added to the manifest.
+fn only_range_deletes(dels: &[Del]) -> (SimFs, Options, TableInfo, Values) {
+    let o = opts();
+    let fs = SimFs::new();
+    let db = Db::open(arc(&fs), dir(), o.clone()).expect("open");
+    let mut want = Values::new();
+    for i in 0..300 {
+        db.put(&key(i), &fill(i, 100)).expect("put");
+        want.insert(key(i), Some(fill(i, 100)));
+    }
+    // Below every delete's sequence, but the first one's.
+    for (start, _, _) in &dels[1..] {
+        db.put(start, b"deleted").expect("put");
+        want.insert(start.clone(), None);
+    }
+    db.flush().expect("flush");
+    db.close().expect("close");
+
+    let mut st = state(&arc(&fs), dir());
+    assert!(
+        dels[1..].iter().all(|d| d.2 > st.last_seq),
+        "test bug: a delete is older than its key"
+    );
+    let id = ObjectIdentity {
+        store_uuid: st.identity.store_uuid,
+        origin_shard: st.identity.origin_shard,
+        object_id: st.next_file,
+        nonce: 77,
+    };
+    let bytes = dels.iter().map(|d| d.0.len() + d.1.len()).sum();
+    let mut l = FragListBuilder::with_capacity(dels.len(), dels.len(), bytes);
+    for (start, end, seq) in dels {
+        l.push(start, Some(end), &[*seq]).expect("push");
+    }
+    let mut b = Table2Builder::new(MemSink::default(), Table2Options::default(), id).expect("new");
+    b.range_dels(Arc::new(l.finish())).expect("range_dels");
+    let (sink, built) = b.finish().expect("finish");
+    let rd = built.footer.rd.expect("a section");
+    let (smallest, largest, bound_flags) =
+        extended_bounds(&built.footer, built.range_dels.as_deref());
+    let name = table_name(id.object_id);
+    let mut f = fs.create(&dir().join(&name)).expect("create");
+    f.append(sink.pages.as_flattened()).expect("append");
+    f.sync().expect("sync");
+    drop(f);
+    fs.sync_dir(dir()).expect("sync_dir");
+    st.levels[0].insert(
+        0,
+        TableMeta {
+            number: id.object_id,
+            size: u64::from(built.pages) * PAGE,
+            smallest,
+            largest,
+            min_seq: 0,
+            max_seq: 0,
+            entries: 0,
+            nonce: id.nonce,
+            store_uuid: id.store_uuid,
+            origin_shard: id.origin_shard,
+            rd: Some(TableRd {
+                bound_flags,
+                fragments: rd.fragments,
+                min_seq: rd.min_seq,
+                max_seq: rd.max_seq,
+                covered: 0,
+            }),
+        },
+    );
+    st.next_file += 1;
+    st.last_seq = st.last_seq.max(rd.max_seq);
+    install_manifest(&arc(&fs), dir(), st);
+    let t = sim_tables(&fs)
+        .into_iter()
+        .find(|t| t.name == name)
+        .expect("the table");
+    assert!(
+        t.rd_pages() == (0..t.pages() - 1) && t.pages() == 4,
+        "test bug: {} pages, range deletes in {:?}",
+        t.pages(),
+        t.rd_pages()
+    );
+    (fs, o, t, want)
+}
+
+/// The footer and `lost` pages of the section of [`only_range_deletes`] are
+/// bad: every ordinary key reads, and the report says that range deletes were
+/// lost when `lost` is not empty.
+#[track_caller]
+fn no_delete_is_made_up(dels: &[Del], what: &str) {
+    let (fs, o, t, want) = only_range_deletes(dels);
+    for lost in [vec![], vec![0], vec![0, 1], vec![1]] {
+        let ctx = format!("{what}, no footer, section pages {lost:?}");
+        let bad: Vec<u32> = lost.iter().copied().chain([t.pages() - 1]).collect();
+        // Also checks that each key reads as in `want` or is reported.
+        let r = as_if_zeroed(&fs, &o, &[(&t, bad)], false, &want, &ctx);
+        let tr = r.tables.iter().find(|x| x.number == t.meta.number);
+        let tr = tr.expect("the table's report");
+        assert_eq!(tr.range_dels_lost, !lost.is_empty(), "{ctx}: {r:?}");
+        assert_eq!(r.lost(), !lost.is_empty(), "{ctx}: {r:?}");
+        // So no ordinary key may have gone missing with a report.
+        assert!(r.tables.iter().all(|x| x.values_lost == 0), "{ctx}: {r:?}");
+        let ranges = &r.possible_resurrection;
+        assert!(
+            !(0..300).any(|i| ranges.iter().any(|x| x.contains(&key(i)))),
+            "{ctx}: an ordinary key in a reported range: {ranges:?}"
+        );
+        assert_eq!(r.last_seq, t.footer.rd.expect("a section").max_seq, "{ctx}");
+    }
+}
+
+/// The second page of this section starts inside a record, at bytes that
+/// decode as a range delete of every key with a newer sequence than any.
+#[test]
+fn salvage_makes_up_no_range_delete_of_every_key() {
+    let be = |i: u64| i.to_be_bytes().to_vec();
+    let mut end = be(2);
+    end.extend([1; 26]);
+    let mut dels = vec![(be(1), end, 5)];
+    dels.extend((1..400).map(|i| (be(10 * i), be(10 * i + 5), 1_000_000 + i)));
+    no_delete_is_made_up(&dels, "8-byte keys");
+}
+
+/// The second page of this section starts inside a record, at bytes that
+/// decode as a range delete with key text for its sequence, above the largest
+/// one there can be: no manifest could be written after it.
+#[test]
+fn salvage_makes_up_no_impossible_sequence() {
+    let text = |i: u64| format!("{i:048}").into_bytes();
+    let dels: Vec<Del> = (0..100)
+        .map(|i| (text(10 * i), text(10 * i + 5), 1_000 + i))
+        .collect();
+    no_delete_is_made_up(&dels, "48-byte text keys");
 }
 
 // ───────────────────────────── what still stops a repair ─────────────────────────────

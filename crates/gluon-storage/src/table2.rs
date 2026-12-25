@@ -11070,9 +11070,14 @@ pub(crate) fn salvage_section(
 /// does not verify as a section page (type 9, page `first + i` of `(object_id,
 /// seed)`), each page's stream bytes being its first `used` bytes (at most
 /// 4,064), and decoded up to the first record that does not decode whole (a
-/// record a lost page cut is dropped). Returns them, and whether every page
+/// record a lost page cut is dropped; one with a sequence of 0 or above
+/// [`MAX_SEQ`] does not decode). Returns them, and whether every page
 /// verified and the stream ended on a record boundary. Every read is
 /// bounds-checked: no panic on any bytes.
+///
+/// `first` must be the section's first page. A later one may start inside a
+/// record, and nothing in the bytes says so: they can decode as range
+/// tombstones that never were.
 pub(crate) fn salvage_section_prefix(
     pages: &[PageBuf],
     first: u32,
@@ -11123,13 +11128,15 @@ pub(crate) fn salvage_section_prefix(
         let bytes = n.checked_mul(8)?;
         let seqs = b.get(*at..at.checked_add(bytes)?)?;
         *at += bytes;
-        let seq = seqs
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .max()
-            .unwrap_or(0);
+        let mut seq = 0;
+        for c in seqs.as_chunks::<8>().0 {
+            let q = u64::from_le_bytes(*c);
+            // No writer has another one (`FragListBuilder::push`).
+            if q == 0 || q > MAX_SEQ {
+                return None;
+            }
+            seq = seq.max(q);
+        }
         if el > 0 && start.as_slice() >= end.as_slice() {
             return None;
         }
@@ -13016,6 +13023,29 @@ mod tests {
 
         fn finish(&mut self) -> Result<()> {
             Ok(())
+        }
+    }
+
+    /// A record with a sequence that no writer gives a range tombstone (0, or
+    /// above `MAX_SEQ`) ends a salvage: it and what follows it are not used.
+    #[test]
+    fn salvage_refuses_an_impossible_sequence() {
+        let k = gluon_simd::kernels();
+        let (seed, obj) = (3, 49);
+        let mut lb = crate::range_del::FragListBuilder::with_capacity(3, 3, 6);
+        for (s, e, q) in [("a", "b", 7), ("c", "d", MAX_SEQ), ("e", "f", 9)] {
+            lb.push(s.as_bytes(), Some(e.as_bytes()), &[q]).unwrap();
+        }
+        let list = lb.finish();
+        for (seq, kept) in [(MAX_SEQ, 3), (0, 1), (MAX_SEQ + 1, 1), (u64::MAX, 1)] {
+            let mut pages = section_pages(&list, 1);
+            // A record: three lengths, two keys of one byte, one sequence.
+            let at = RD_STREAM + 13 + 5;
+            assert_eq!(le64(&pages[0], at), MAX_SEQ, "the second record's");
+            put64(&mut pages[0], at, seq);
+            seal(&mut pages[0], obj, 0, PAGE_TYPE_RANGE_DEL, seed, k);
+            let (got, whole) = salvage_section_prefix(&pages, 0, seed, obj, k);
+            assert_eq!((got.len(), whole), (kept, kept == 3), "sequence {seq}");
         }
     }
 
