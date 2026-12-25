@@ -658,6 +658,17 @@ pub mod canary {
         /// The memtable's reverse refill restarts at its position inclusive (a
         /// duplicate entry).
         MemRevInclusive,
+        /// A flush drops the point versions only a registered iterator needs.
+        FlushPointsIgnoreIters,
+        /// A flush prunes the range tombstones only a registered iterator
+        /// needs.
+        FlushRangesIgnoreIters,
+        /// `Db::iter` loads its seq before it takes the lock it registers it
+        /// under.
+        IterSeqOutsideLock,
+        /// An iterator that goes on in the table of a handed-over memtable
+        /// skips the versions of its key it had not read yet.
+        IterResumeSkipsKey,
         /// The fragmenter's `insert` keeps only the newest sequence of each
         /// fragment it adds to.
         SingleSeqFragment,
@@ -944,6 +955,10 @@ mod canary {
         RevSkipsContCheck,
         #[allow(dead_code)]
         MemRevInclusive,
+        FlushPointsIgnoreIters,
+        FlushRangesIgnoreIters,
+        IterSeqOutsideLock,
+        IterResumeSkipsKey,
         #[allow(dead_code)]
         SingleSeqFragment,
         #[allow(dead_code)]

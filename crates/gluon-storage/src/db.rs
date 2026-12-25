@@ -200,12 +200,12 @@ use crate::fs::{FileLock, Fs, ReadableFile, WritableFile};
 use crate::iter::{self, ReadSet};
 use crate::key::{Kind, MAX_SEQ, Seq, key_hash};
 use crate::manifest::{self, ManifestWriter, TableMeta, VersionEdit, VersionState};
-use crate::memtable::{self, Memtable};
+use crate::memtable::{self, MemCell, Memtable};
 use crate::page::{Canary as PageCanary, LargeSource, MemLarge, planted as planted_page};
 use crate::pipeline::point::STAGING_CHARGE;
 use crate::range_del::{MemHeld, SpanCursor};
 use crate::table::{self, table_path};
-use crate::table_cache::{self, DeferredTables, LoadedTable, TableCache};
+use crate::table_cache::{self, DeferredTables, LoadedTable, THREAD_SHARDS, TableCache};
 use crate::table2::{ObjectIdentity, Table2Options, ValueKind};
 use crate::wal::{self, StoreKey, WalWriter};
 
@@ -216,11 +216,13 @@ mod db_iter;
 #[path = "db/stats.rs"]
 mod db_stats;
 #[cfg(test)]
+mod iter_flush_tests;
+#[cfg(test)]
 mod l0_part_tests;
 #[cfg(test)]
 mod move_tests;
 mod open_fs;
-mod seam;
+pub(crate) mod seam;
 #[cfg(test)]
 mod seam_tests;
 #[cfg(test)]
@@ -1177,8 +1179,9 @@ impl Options {
 pub(crate) use crate::table_cache::TableHandle;
 
 /// The tables of the store, per level: L0 newest first, L1+ sorted by key
-/// and non-overlapping.
+/// and non-overlapping. Aligned for the reason [`MemCell`] is.
 #[derive(Debug, Clone, Default)]
+#[repr(align(128))]
 pub(crate) struct Version {
     pub levels: Vec<Vec<Arc<TableHandle>>>,
     /// Per level, the indexes in `levels` of its marked tables (a tag 8
@@ -1241,18 +1244,39 @@ pub(crate) struct SuperVersion {
     mem: Arc<Memtable>,
     imms: Vec<Arc<Memtable>>,
     version: Arc<Version>,
+    /// What an iterator holds of it.
+    view: Arc<View>,
     /// Some table of `version` has fragments, or some sealed memtable has its
     /// flag set. Computed at install; the mutable memtable's flag is the only
     /// one read per operation.
     rd_static: bool,
 }
 
+/// A super version without its memtables: in their place the cell of `mem`,
+/// then those of `imms`. Aligned for the reason [`MemCell`] is.
+#[derive(Debug)]
+#[repr(align(128))]
+struct View {
+    version: Arc<Version>,
+    cells: Vec<Arc<MemCell>>,
+}
+
 impl SuperVersion {
-    fn new(mem: Arc<Memtable>, imms: Vec<Arc<Memtable>>, version: Arc<Version>) -> SuperVersion {
+    fn new(
+        mem: Arc<Memtable>,
+        imms: Vec<Arc<Memtable>>,
+        cells: Vec<Arc<MemCell>>,
+        version: Arc<Version>,
+    ) -> SuperVersion {
+        debug_assert_eq!(cells.len(), 1 + imms.len());
         let rd_static = version.has_range_dels() || imms.iter().any(|m| m.has_range_dels());
         SuperVersion {
             mem,
             imms,
+            view: Arc::new(View {
+                version: Arc::clone(&version),
+                cells,
+            }),
             version,
             rd_static,
         }
@@ -1267,10 +1291,28 @@ impl SuperVersion {
     }
 }
 
-/// Live snapshots: seq → count.
+/// The registered seqs: what flushes and compactions keep versions for.
 #[derive(Debug, Default)]
 struct Snapshots {
+    /// Live snapshots: seq → count.
     live: Mutex<BTreeMap<Seq, usize>>,
+    /// Live iterators, for flushes only ([`Core::flush_keep`]): the tables an
+    /// iterator needs are pinned, so a compaction may drop what it reads.
+    /// One shard per thread, as `TableCache`'s scratch: one lock for all makes
+    /// opening iterators on 8 threads twice as slow.
+    iters: [IterShard; THREAD_SHARDS],
+}
+
+/// The seqs of iterators opened on some threads, unordered.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct IterShard(Mutex<Vec<Seq>>);
+
+/// An iterator's entry in [`Snapshots::iters`].
+#[derive(Debug, Clone, Copy)]
+struct IterSeq {
+    seq: Seq,
+    shard: usize,
 }
 
 impl Snapshots {
@@ -1282,6 +1324,43 @@ impl Snapshots {
                 live.remove(&seq);
             }
         }
+    }
+
+    /// Registers an iterator that has loaded its version, at `at`, the seq of a
+    /// snapshot that lives until this returns, or at `visible`. As in
+    /// [`Db::snapshot`], `visible` is loaded under the lock, or a flush in
+    /// between could drop what the iterator reads.
+    fn register_iter(&self, at: Option<Seq>, visible: &Published) -> IterSeq {
+        // The canary: loaded before the lock.
+        let early = planted_page(PageCanary::IterSeqOutsideLock).then(|| {
+            let seq = visible.load();
+            seam::seam(seam::Point::IterLoaded);
+            seq
+        });
+        let shard = table_cache::thread_shard();
+        let mut iters = lock(&self.iters[shard].0);
+        let seq = at.or(early).unwrap_or_else(|| visible.load());
+        seam::seam(seam::Point::IterLoaded);
+        iters.push(seq);
+        IterSeq { seq, shard }
+    }
+
+    fn release_iter(&self, it: IterSeq) {
+        let mut iters = lock(&self.iters[it.shard].0);
+        if let Some(i) = iters.iter().rposition(|&s| s == it.seq) {
+            iters.swap_remove(i);
+        }
+    }
+
+    /// The iterators' seqs below `oldest`, ascending.
+    fn iters_below(&self, oldest: Seq) -> Vec<Seq> {
+        let mut out = Vec::new();
+        for s in &self.iters {
+            out.extend(lock(&s.0).iter().filter(|&&s| s < oldest));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -1389,6 +1468,8 @@ fn no_space_copy(e: &Error) -> Option<Error> {
 #[derive(Debug, Clone)]
 struct Sealed {
     mem: Arc<Memtable>,
+    /// Its cell, where the flush puts the table.
+    cell: Arc<MemCell>,
     /// The WAL segment the switch rolled to: every write in `mem` is in a
     /// segment below it, and every later write in it or above. The flush's
     /// edit records it as the log number.
@@ -1888,6 +1969,9 @@ struct Core {
     /// lives, a compaction does not wait for the readers of its inputs: it
     /// defers their deletion (see "Deleting tables" in `table_cache`).
     long_pins: AtomicU64,
+    /// Those that hold a super version, and so its memtables: the live
+    /// `VersionPin`s.
+    mem_pins: AtomicU64,
     /// Threads waiting in `Core::wait_released` (a compaction, the worker's
     /// purge): a new pin then wakes the cache's waiters. Paired with
     /// `long_pins` (SeqCst): either the waiting thread sees the pin, or the
@@ -2025,6 +2109,7 @@ impl Drop for VersionPin {
         // the worker is told to purge.
         drop(self.sv.take());
         if let Some(core) = self.core.upgrade() {
+            core.mem_pins.fetch_sub(1, Ordering::SeqCst);
             core.unpin_long();
         }
     }
@@ -2994,16 +3079,59 @@ struct TableOut<'a> {
 /// [`build_l0_table`], renamed, its directory entry synced, and registered
 /// in the table cache, loaded (an L0 table's metadata stays loaded until a
 /// compaction removes it).
-fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<Arc<TableHandle>> {
-    let meta = build_l0_table(out, imm, n, oldest)?;
+fn write_l0(
+    out: &TableOut<'_>,
+    imm: &Memtable,
+    n: u64,
+    keep: &FlushKeep,
+) -> Result<Arc<TableHandle>> {
+    let meta = build_l0_table(out, imm, n, keep)?;
     compaction::place_tables(&**out.fs, out.dir, [n])?;
     out.fs.sync_dir(out.dir)?;
     out.tables.register(meta, true)
 }
 
+/// The versions a flush keeps: those a reader at a seq from `oldest` on, or at
+/// one of `iters`, can read.
+#[derive(Debug, Default)]
+struct FlushKeep {
+    /// As a compaction's ([`Core::compaction_oldest`]).
+    oldest: Seq,
+    /// The iterators' seqs below `oldest`, ascending.
+    iters: Vec<Seq>,
+}
+
+impl FlushKeep {
+    /// With no iterator.
+    fn at(oldest: Seq) -> FlushKeep {
+        FlushKeep {
+            oldest,
+            iters: Vec::new(),
+        }
+    }
+
+    /// Whether an iterator reads the version at `seq` of a key whose next newer
+    /// version is at `newer`: `seq` is then the newest at or below its own.
+    fn read_by_iter(&self, seq: Seq, newer: Seq) -> bool {
+        let next = self.iters.partition_point(|&s| s < seq);
+        self.iters.get(next).is_some_and(|&s| s < newer)
+            && !planted_page(PageCanary::FlushPointsIgnoreIters)
+    }
+
+    /// The seq to prune range tombstones at, the oldest of which is at `first`:
+    /// the lowest an iterator can meet one at. An older iterator meets none.
+    fn range_floor(&self, first: Seq) -> Seq {
+        if planted_page(PageCanary::FlushRangesIgnoreIters) {
+            return self.oldest;
+        }
+        let next = self.iters.partition_point(|&s| s < first);
+        self.iters.get(next).copied().unwrap_or(self.oldest)
+    }
+}
+
 /// Writes `imm` as table `n` (table v2) in L0 order, keeping per user key
-/// every version above `oldest` and the newest at or below it (see
-/// `Core::build_l0`), and syncs it. It has its `build-` name: the caller
+/// every version above `keep.oldest`, the newest at or below it, and those an
+/// iterator reads (see `Core::build_l0`), and syncs it. It has its `build-` name: the caller
 /// renames it. The table's identity is its number, the store's uuid and shard
 /// and its own `Fs::nonce` draw. What the builder buffers (the open group, the
 /// index entries, the filter) counts against the background share while it
@@ -3013,7 +3141,12 @@ fn write_l0(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<A
 /// keeps where it is in `imm`, and its hashes, and copies it out at most 1 MiB
 /// at a time. The reference holds `imm`'s map itself, so it outlives whatever
 /// the caller does with `imm`.
-fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Result<TableMeta> {
+fn build_l0_table(
+    out: &TableOut<'_>,
+    imm: &Memtable,
+    n: u64,
+    keep: &FlushKeep,
+) -> Result<TableMeta> {
     let mut b = Output::create_build(
         out.fs,
         out.dir,
@@ -3028,20 +3161,24 @@ fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Re
     .without_hashes();
     // Internal order: user keys ascending, each key's versions newest
     // first, as the rule needs.
-    let mut rule = DropRule::new(oldest, false);
+    let mut rule = DropRule::new(keep.oldest, false);
     let mut prev: Option<Vec<u8>> = None;
     let mut new_key = true;
+    // The seq of the key's next newer version, kept or not.
+    let mut newer = Seq::MAX;
     let mut it = imm.flush_range();
     while it.advance() {
         let (key, seq, kind) = (it.key(), it.seq(), it.kind());
         if prev.as_deref() != Some(key) {
             rule.next_key();
             new_key = true;
+            newer = Seq::MAX;
             let p = prev.get_or_insert_with(Vec::new);
             p.clear();
             p.extend_from_slice(key);
         }
-        if rule.keep(seq, kind) {
+        let next_newer = std::mem::replace(&mut newer, seq);
+        if rule.keep(seq, kind) || keep.read_by_iter(seq, next_newer) {
             match it.left_value() {
                 Some(v) => {
                     let v = LargeSource::Memtable(MemLarge::new(v, gluon_simd::kernels())?);
@@ -3054,12 +3191,12 @@ fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Re
     }
     // Its buffers go before `finish` takes its own.
     drop(it);
-    // The memtable's range tombstones, pruned against `oldest` (no floor
+    // The memtable's range tombstones, pruned against what is kept (no floor
     // dropped: older sources may hold what they cover) and made canonical, as
     // the table's section; a memtable of range deletes only becomes an
     // entry-free table.
     let _rd_charge = match imm.range_dels().filter(|f| !f.is_empty()) {
-        Some(list) => Some(flush_range_dels(out, &mut b, &list, oldest)?),
+        Some(list) => Some(flush_range_dels(out, &mut b, &list, keep)?),
         None => None,
     };
     // Every user key of `imm` keeps a version (the rule keeps the newest
@@ -3069,7 +3206,7 @@ fn build_l0_table(out: &TableOut<'_>, imm: &Memtable, n: u64, oldest: Seq) -> Re
 }
 
 /// Gives the builder `b` the section of the memtable list `list`: flat
-/// (`MemFrags::to_list`), pruned against `oldest` with no floor dropped,
+/// (`MemFrags::to_list`), pruned against `keep` with no floor dropped,
 /// canonical. What the flat copy and the two lists derived from it hold at
 /// once is charged to the background share before any is built
 /// (`compaction::flush_list_bound`, an upper bound with their fences; the
@@ -3081,7 +3218,7 @@ fn flush_range_dels(
     out: &TableOut<'_>,
     b: &mut Output,
     list: &crate::range_del::MemFrags,
-    oldest: Seq,
+    keep: &FlushKeep,
 ) -> Result<budget::Charge> {
     use crate::range_del::{canonical, prune};
     let (mut frags, mut seqs, mut keys) = (0u64, 0u64, 0u64);
@@ -3104,7 +3241,7 @@ fn flush_range_dels(
     let floor = if planted_page(PageCanary::FlushPruneIgnoresSnapshot) {
         list.max_seq()
     } else {
-        oldest
+        keep.range_floor(list.min_seq())
     };
     let pruned = prune(&flat, floor, |_, _| false);
     drop(flat);
@@ -3250,7 +3387,7 @@ impl Replay<'_> {
             )));
         }
         let n = alloc_number(self.next_file)?;
-        let meta = build_l0_table(&self.out, &self.cur, n, last_seq)?;
+        let meta = build_l0_table(&self.out, &self.cur, n, &FlushKeep::at(last_seq))?;
         self.flushed.push(self.out.tables.register_build(meta)?);
         // Drops the flushed memtable, releasing its charge.
         self.cur = Memtable::charged(Arc::clone(self.out.tables.ledger()));
@@ -4696,7 +4833,9 @@ impl Db {
         } else {
             None
         };
-        let sv = SuperVersion::new(Arc::new(mem), Vec::new(), Arc::new(version.indexed()));
+        let mem = Arc::new(mem);
+        let cells = vec![MemCell::new(&mem)];
+        let sv = SuperVersion::new(mem, Vec::new(), cells, Arc::new(version.indexed()));
         let threads = opts.background == Background::Threads && !opts.read_only;
         // The tables read the gate's live `g`; the controller's charge
         // (`recover` took it) lives as long as the store.
@@ -4758,6 +4897,7 @@ impl Db {
             counters,
             stopping: AtomicBool::new(false),
             long_pins: AtomicU64::new(0),
+            mem_pins: AtomicU64::new(0),
             release_waits: AtomicU64::new(0),
             purge_due: AtomicBool::new(false),
             carry_refusals: AtomicU64::new(0),
@@ -5163,6 +5303,7 @@ impl Db {
     #[doc(hidden)]
     pub fn pin_version(&self) -> VersionPin {
         self.core.pin_long();
+        self.core.mem_pins.fetch_add(1, Ordering::SeqCst);
         VersionPin {
             sv: Some(self.core.current()),
             core: Arc::downgrade(&self.core),
@@ -5371,7 +5512,7 @@ impl Db {
     /// - metadata: every open table's metadata (what a table keeps resident,
     ///   its footer keys and a fixed handle overhead), until the table is
     ///   dropped (a removed one a reader still holds included), and what
-    ///   iterators hold: their buffers, and flushed memtables. The table
+    ///   readers hold: iterators' buffers, and flushed memtables. The table
     ///   cache keeps it within its share by evicting loaded tables; `over`
     ///   is set only while the tables it cannot evict (L0's, and those a
     ///   read or compaction holds) pass the share, or while calls in progress
@@ -5736,12 +5877,12 @@ impl Db {
     /// at `opts.snapshot`, or else at the latest visible seq now, and
     /// nothing written after changes what it returns. It may live across any
     /// writes, flushes and compactions, on any thread, its own included:
-    /// compactions defer the deletion of the tables it holds, and flushes
-    /// move the memtables it holds out of the memtables share. `OverBudget`,
-    /// at once and holding nothing, when the flushed memtables readers hold
-    /// are at or above the memtables share (iterators already live keep
-    /// working); `InvalidArgument` when `lower_bound >= upper_bound`, both
-    /// set.
+    /// compactions defer the deletion of the tables it holds, and a flush
+    /// frees the memtable it reads, which goes on in the table written.
+    /// `OverBudget`, at once and holding nothing, when the flushed memtables
+    /// and the metadata of replaced tables that readers hold are at or above
+    /// the memtables share (iterators already live keep working);
+    /// `InvalidArgument` when `lower_bound >= upper_bound`, both set.
     pub fn iter(&self, opts: IterOptions<'_>) -> Result<DbIter<'_>> {
         let r = DbIter::new(&self.core, opts);
         self.core.count_iterator(r.is_ok());
@@ -6830,7 +6971,10 @@ impl Core {
     ///    flush with log number R and the last seq it holds.
     /// 3. Signal the flush worker.
     fn seal(&self, w: &mut Writer, room: bool) -> Result<()> {
-        let mem = Arc::clone(&self.current().mem);
+        let (mem, cell) = {
+            let cur = self.current();
+            (Arc::clone(&cur.mem), Arc::clone(&cur.view.cells[0]))
+        };
         if mem.is_empty() {
             return Ok(());
         }
@@ -6849,16 +6993,22 @@ impl Core {
         let mut st = self.state();
         st.wal_segments.push(r);
         self.install(&mut st, |cur| {
+            let next = Arc::new(Memtable::charged(Arc::clone(&self.ledger)));
+            let cells = std::iter::once(MemCell::new(&next))
+                .chain(cur.view.cells.iter().cloned())
+                .collect();
             SuperVersion::new(
-                Arc::new(Memtable::charged(Arc::clone(&self.ledger))),
+                next,
                 std::iter::once(Arc::clone(&mem))
                     .chain(cur.imms.iter().cloned())
                     .collect(),
+                cells,
                 Arc::clone(&cur.version),
             )
         });
         st.pending.push_back(Sealed {
             mem,
+            cell,
             log_number: r,
             last_seq: w.last_seq,
         });
@@ -6943,12 +7093,16 @@ impl Core {
     ///    from starting meanwhile.
     /// 4. The purge of deferred compaction inputs.
     ///
-    /// The install retires the memtable if a reader still holds it
-    /// ([`Memtable::retire`]): its charge leaves the memtables share, so
-    /// writers never wait on a reader that holds it.
+    /// After the install, the iterators that read the memtable are handed the
+    /// table in its place ([`MemCell`]), idle ones too, and the memtable is
+    /// retired if some other reader still holds it ([`Memtable::retire`]): its
+    /// charge leaves the memtables share, so writers never wait on a reader
+    /// that holds it.
     fn flush_body(&self, job: &Sealed) -> Result<()> {
         let started = self.counters.now();
-        let handle = self.build_l0(&job.mem)?;
+        let keep = self.flush_keep();
+        let handle = self.build_l0(&job.mem, &keep)?;
+        seam::seam(seam::Point::FlushBuilt);
         let old: Vec<u64> = {
             let mut st = self.state();
             let mut edit = VersionEdit::new();
@@ -6970,6 +7124,12 @@ impl Core {
                         .filter(|m| !Arc::ptr_eq(m, &job.mem))
                         .cloned()
                         .collect(),
+                    cur.view
+                        .cells
+                        .iter()
+                        .filter(|c| !Arc::ptr_eq(c, &job.cell))
+                        .cloned()
+                        .collect(),
                     Arc::new(version.indexed()),
                 )
             });
@@ -6982,6 +7142,12 @@ impl Core {
                     .is_some_and(|s| Arc::ptr_eq(&s.mem, &job.mem))
             );
             drop(front);
+            seam::seam(seam::Point::FlushInstalled);
+            // Not a wait: a refill in progress keeps what it loaded.
+            let handed = self.kept_for_iters(&keep);
+            if handed {
+                job.cell.hand_over(&handle);
+            }
             // The installed version no longer holds the memtable; readers that
             // still do hold it as reader-held bytes, and writers no longer
             // wait for it. Only if a reader holds it: with `job` (this
@@ -6990,12 +7156,12 @@ impl Core {
             // this flush returns, its `Drop` releasing the memtables share.
             // Retiring it anyway would show its bytes as reader-held until
             // then, after the flush has been reported done.
-            // A long-lived reader registers its pin before it loads the
-            // version, and the install came before this load of the pin count
-            // (all SeqCst): with none live, no iterator holds the memtable,
-            // only calls in progress.
+            // A `VersionPin` counts itself before it loads the version, and
+            // the install came before this load of the count (all SeqCst): with
+            // none live, only calls in progress hold the memtable.
             if Arc::strong_count(&job.mem) > 1 {
-                job.mem.retire(Some(&self.tables), self.long_pins_live());
+                let long_lived = !handed || self.mem_pins.load(Ordering::SeqCst) > 0;
+                job.mem.retire(Some(&self.tables), long_lived);
             }
             st.flushed += 1;
             let r = job.log_number;
@@ -7023,7 +7189,8 @@ impl Core {
     /// it. Versions shadowed for every reader are dropped, by compaction's
     /// rule with no tombstone exception: per user key, every version above
     /// `oldest` and the newest at or below it are kept, a tombstone included,
-    /// since older data may sit below L0.
+    /// since older data may sit below L0. So is, per live iterator below
+    /// `oldest`, the newest at or below its seq.
     //
     // Why dropping is safe: as for compaction (see `Core::compaction_oldest`,
     // which computes `oldest` here too). It is computed once, before the
@@ -7046,8 +7213,17 @@ impl Core {
     //   If it pinned an earlier super version, it reads the sealed
     //   memtable itself, which the flush does not change; its `Arc` keeps
     //   it alive after the install.
+    // - An iterator that pinned an earlier super version reads the table too,
+    //   once the memtable is handed over. It registered its seq as it loaded
+    //   it, under the lock of its shard, which the flush takes after it
+    //   computed `oldest` (`Core::flush_keep`). Before the flush did: its seq is
+    //   in `keep.iters`, or `>= oldest`. After: its seq is `visible`, and so
+    //   `>= visible_c`, or that of a snapshot still live then. That one was
+    //   live when `oldest` was computed, or taken after, so its seq is
+    //   `>= oldest`, as above. (With `oldest` computed last, it could be
+    //   dropped in between, and neither list would have it.)
     //
-    // So every reader of the table reads at a seq `>= oldest`, and the
+    // So every other reader of the table reads at a seq `>= oldest`, and the
     // newest version of a key at or below such a seq is either above
     // `oldest` (kept) or the newest at or below `oldest` (kept). A dropped
     // version is older than a kept one of the same key in this memtable,
@@ -7059,8 +7235,7 @@ impl Core {
     // `last_seq` and `log_number` (`Core::flush_body`), even when a
     // version that carried them is dropped, so recovery and WAL deletion
     // are unchanged.
-    fn build_l0(&self, imm: &Memtable) -> Result<Arc<TableHandle>> {
-        let oldest = self.compaction_oldest();
+    fn build_l0(&self, imm: &Memtable, keep: &FlushKeep) -> Result<Arc<TableHandle>> {
         let n = alloc_shared(&self.next_file)?;
         let out = TableOut {
             fs: &self.fs,
@@ -7070,7 +7245,25 @@ impl Core {
             identity: self.identity,
             encode: flush_encode(&self.opts, self.write_mode, self.encode_pool.as_ref()),
         };
-        write_l0(&out, imm, n, oldest)
+        write_l0(&out, imm, n, keep)
+    }
+
+    /// What a flush that starts now keeps: `oldest`, and then the iterators'
+    /// seqs below it. In that order (see [`Core::build_l0`]).
+    fn flush_keep(&self) -> FlushKeep {
+        let oldest = self.compaction_oldest();
+        FlushKeep {
+            oldest,
+            iters: self.snapshots.iters_below(oldest),
+        }
+    }
+
+    /// Whether a table written with `keep` serves every iterator registered
+    /// now. It does (see [`Core::build_l0`]); if that were ever wrong, the
+    /// iterators would keep the memtable rather than read wrong data.
+    fn kept_for_iters(&self, keep: &FlushKeep) -> bool {
+        let now = self.snapshots.iters_below(keep.oldest);
+        now.iter().all(|s| keep.iters.binary_search(s).is_ok())
     }
 
     /// Releases a step's claim, poisons on failure (keeping `error` for
@@ -8167,6 +8360,10 @@ impl Core {
     // below it, which is the newest at or below any such seq. Writes that
     // publish after this load have larger seqs and are kept whatever they
     // are; they are in memtables anyway, not in the inputs.
+    //
+    // An iterator's seq may be older than `oldest`. A compaction need not know:
+    // the iterator pins the inputs and never reads the outputs. A flush does
+    // (`Core::flush_keep`).
     fn compaction_oldest(&self) -> Seq {
         let live = lock(&self.snapshots.live);
         let visible = self.visible.load();
@@ -8336,6 +8533,7 @@ impl Core {
             SuperVersion::new(
                 Arc::clone(&cur.mem),
                 cur.imms.clone(),
+                cur.view.cells.clone(),
                 Arc::new(version.indexed()),
             )
         };
@@ -8462,6 +8660,7 @@ impl Core {
             SuperVersion::new(
                 Arc::clone(&cur.mem),
                 cur.imms.clone(),
+                cur.view.cells.clone(),
                 Arc::new(version.indexed()),
             )
         };
@@ -8515,6 +8714,14 @@ impl Core {
 
     // -----------------------------------------------------------------------
     // Long-lived read pins
+
+    /// What `Db::iter`'s cap counts: the flushed memtables readers hold, and
+    /// the pinned metadata of the replaced tables they hold.
+    fn reader_held(&self) -> u64 {
+        let mems = self.ledger.reader_memtables();
+        let room = self.ledger.limits.memtables.saturating_sub(mems);
+        mems.saturating_add(self.deferred.pinned(room))
+    }
 
     /// Whether a long-lived pin is live.
     fn long_pins_live(&self) -> bool {
@@ -8695,7 +8902,7 @@ fn scan_sv(
     }
     let sources = set.sources(std::iter::once(&sv.mem).chain(&sv.imms));
     // The span cursor, only when a range tombstone may exist.
-    let mut span = span_cursor(sv, snapshot, false)?;
+    let mut span = span_cursor(sv, snapshot)?;
     iter::scan_spanned(sources, snapshot, start, end, limit, span.as_mut())
 }
 
@@ -8706,28 +8913,23 @@ fn scan_sv(
 /// tables are read by the scan anyway), then each level with marked tables
 /// (lazily).
 ///
-/// `owned`: the cursor outlives the call (`DbIter`), so it owns each
-/// memtable list's `Arc`; otherwise (a bounded scan) it holds them under
-/// `ArcSwapOption` guards and writes no shared count.
-pub(crate) fn span_cursor(
-    sv: &SuperVersion,
-    snapshot: Seq,
-    owned: bool,
-) -> Result<Option<SpanCursor>> {
+/// It holds the memtable lists under `ArcSwapOption` guards and writes no
+/// shared count: for a bounded scan (`DbIter` has its own).
+fn span_cursor(sv: &SuperVersion, snapshot: Seq) -> Result<Option<SpanCursor>> {
     if !sv.may_have_range_dels() {
         return Ok(None);
     }
     let mut span = SpanCursor::new(snapshot);
     for mem in std::iter::once(&sv.mem).chain(&sv.imms) {
-        if owned {
-            if let Some(f) = mem.range_dels() {
-                span.mem(MemHeld::Owned(f));
-            }
-        } else {
-            span.mem(MemHeld::Guard(mem.range_dels_guard()));
-        }
+        span.mem(MemHeld::Guard(mem.range_dels_guard()));
     }
-    let mut levels = sv.version.levels.iter().enumerate();
+    span_version(&mut span, &sv.version)?;
+    Ok((!span.is_empty()).then_some(span))
+}
+
+/// Adds the lists of `version`'s tables, newest first.
+fn span_version(span: &mut SpanCursor, version: &Arc<Version>) -> Result<()> {
+    let mut levels = version.levels.iter().enumerate();
     if let Some((_, l0)) = levels.next() {
         for t in l0.iter().filter(|t| t.meta.rd.is_some()) {
             if let Some(list) = t.range_dels()? {
@@ -8736,9 +8938,9 @@ pub(crate) fn span_cursor(
         }
     }
     for (i, _) in levels {
-        span.level(&sv.version, i);
+        span.level(version, i);
     }
-    Ok((!span.is_empty()).then_some(span))
+    Ok(())
 }
 
 /// The value a found table version reads as, moved out of `value`, the buffer
@@ -9982,7 +10184,7 @@ mod tests {
                 encode: None,
             };
             let n = 7 + oldest;
-            let handle = write_l0(&out, &mem, n, oldest).unwrap();
+            let handle = write_l0(&out, &mem, n, &FlushKeep::at(oldest)).unwrap();
             let id = table_cache::identity(&handle.meta);
             let sink = crate::table2::FileSink::create(&fs, &table_path(b, n)).unwrap();
             let mut builder = crate::table2::Table2Builder::new(sink, opts, id).unwrap();

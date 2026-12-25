@@ -391,13 +391,15 @@ impl SpanCursor {
         Ok(best)
     }
 
-    /// The bytes of the lists the level sources hold: a reader holds them
-    /// beyond the table cache's charge, so its reader-held charge counts them.
+    /// The bytes of the lists the level sources hold, and of the memtable
+    /// lists the cursor owns: a reader holds them beyond the table cache's
+    /// charge and the memtable's, so its reader-held charge counts them.
     pub(crate) fn held_bytes(&self) -> u64 {
         self.sources
             .iter()
             .map(|s| match s {
                 Source::Level(l) => l.held_bytes(),
+                Source::Mem(MemHeld::Owned(f), _) => f.bytes(),
                 _ => 0,
             })
             .sum()

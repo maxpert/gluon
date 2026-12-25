@@ -17,8 +17,10 @@
 //! store then still keeps a few kilobytes for each of the other tables, up to an
 //! eighth of the share, so that reads need not open them again.
 //!
-//! An iterator keeps the memtables it reads, also after their flush. Once such
-//! flushed memtables take as much as the memtables' share,
+//! An iterator does not keep a memtable after its flush: it reads on in the
+//! table the flush wrote. It does keep the tables it reads, also after a
+//! compaction replaced them. Once what readers keep of flushed memtables and of
+//! replaced tables' metadata takes as much as the memtables' share,
 //! [`Db::iter`](crate::Db::iter) returns `OverBudget`.
 
 // Implementation notes.
@@ -64,16 +66,20 @@
 //   (`Memtable::retire`), and is charged as reader-held (`ReaderCharge`)
 //   until its last holder drops it. So writers never wait on a memtable
 //   that a reader holds. These bytes are also counted apart
-//   (`Ledger::reader_memtables`). The cache evicts for them only while a
-//   long-lived pin (a `DbIter`) lives. Else only calls in progress hold the
-//   memtable: its bytes count as pending (freed when the last call lets go),
-//   because the tables evicted for them would be loaded again at once, by the
-//   very reads that run meanwhile;
+//   (`Ledger::reader_memtables`). A `DbIter` holds none: the flush hands it
+//   the table instead (`MemCell`). The cache evicts for them only while a
+//   `VersionPin` lives. Else only calls in progress hold the memtable: its
+//   bytes count as pending (freed when the last call lets go), because the
+//   tables evicted for them would be loaded again at once, by the very reads
+//   that run meanwhile;
+// - **replaced tables:** a table a compaction replaced stays pinned while a
+//   long-lived reader's version names it. It is charged as any table is;
 // - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
 //   buffers, a `MetaCharge` updated when their capacity changes.
 //
-// `Db::iter` refuses (`OverBudget`) once the retired memtables readers
-// hold reach the memtables share's limit (`Ledger::readers_at_cap`).
+// `Db::iter` refuses (`OverBudget`) once the retired memtables readers hold
+// and the pinned metadata of the replaced tables together reach the memtables
+// share's limit (`Core::reader_held`).
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -876,12 +882,6 @@ impl Ledger {
     /// live bytes.
     pub(crate) fn reader_memtables(&self) -> u64 {
         self.reader_memtables.load(Ordering::Acquire)
-    }
-
-    /// Whether a new long-lived reader must be refused: the retired memtables
-    /// readers hold are at or above the memtables share's limit.
-    pub(crate) fn readers_at_cap(&self) -> bool {
-        self.reader_memtables() >= self.limits.memtables
     }
 
     /// The live bytes of the shares this ledger counts: (memtables,

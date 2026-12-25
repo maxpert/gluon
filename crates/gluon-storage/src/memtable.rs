@@ -42,17 +42,18 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 
 use crossbeam_epoch as epoch;
 use crossbeam_skiplist::base::{self, SkipList};
 
 use crate::budget::{Ledger, ReaderCharge};
+use crate::db::seam::{Point, seam};
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq, key_hash};
 use crate::page::{Canary, RUN_VALUE_MAX, planted};
 use crate::range_del::MemFrags;
-use crate::table_cache::TableCache;
+use crate::table_cache::{TableCache, TableHandle};
 
 /// Estimated bookkeeping bytes per entry on top of its key and value bytes,
 /// derived from the current types: the map's key and value structs (the key
@@ -100,7 +101,8 @@ type Item = (Vec<u8>, Seq, Kind, Vec<u8>);
 /// An in-memory sorted buffer of entries. `Send + Sync`: one writer inserts
 /// while readers on other threads call `get`, `iter` and `range`.
 pub struct Memtable {
-    /// Shared with every open iterator, which keeps it alive.
+    /// Shared with the cursors over it, which keep it alive. A `DbIter`'s does
+    /// not ([`MemCell`]).
     map: Arc<Map>,
     /// Sum of key, value and [`ENTRY_OVERHEAD`] bytes over every insert.
     bytes: AtomicUsize,
@@ -123,6 +125,64 @@ pub struct Memtable {
     /// Set (release) before the first list is swapped in, never cleared:
     /// a reader that loads it set (acquire) finds the list.
     has_range_dels: AtomicBool,
+}
+
+/// What an iterator holds in place of a memtable: the memtable, until its flush
+/// puts the table it wrote there instead ([`MemCell::hand_over`]). The iterator
+/// then holds no byte of the memtable, whether it is called again or not.
+///
+/// One swap: the flush never waits for a reader, and a refill in progress keeps
+/// what it loaded. A super version has one beside each of its memtables. The
+/// memtable must not lead to its cell: whoever held it across its flush would
+/// hold the table too, and in `Inline` mode that is the writer, whose own
+/// compaction then waits for the table to be let go.
+///
+/// Aligned so that a refill does not read the cache line of the `Arc`'s count,
+/// which every iterator opened or dropped writes.
+#[derive(Debug)]
+#[repr(align(128))]
+pub(crate) struct MemCell(ArcSwap<Place>);
+
+/// Where the entries of a [`MemCell`] are.
+#[derive(Debug)]
+pub(crate) enum Place {
+    Mem(Arc<Memtable>),
+    Table(Arc<TableHandle>),
+}
+
+impl MemCell {
+    pub(crate) fn new(mem: &Arc<Memtable>) -> Arc<MemCell> {
+        Arc::new(MemCell(ArcSwap::from_pointee(Place::Mem(Arc::clone(mem)))))
+    }
+
+    /// For a short read: a guard kept across calls would keep the memtable.
+    pub(crate) fn place(&self) -> Guard<Arc<Place>> {
+        self.0.load()
+    }
+
+    /// The memtable's flush wrote and installed `table`, which holds every
+    /// version a holder of the cell may read.
+    pub(crate) fn hand_over(&self, table: &Arc<TableHandle>) {
+        self.0.store(Arc::new(Place::Table(Arc::clone(table))));
+    }
+}
+
+/// Where a [`Cursor`]'s map is.
+enum MapRef {
+    Own(Arc<Map>),
+    /// An iterator's: looked up at each refill.
+    Cell(Arc<MemCell>),
+}
+
+/// The position of a cursor whose memtable was handed over to a table
+/// ([`MemRange::moved`]): where the refill that found it gone would have read
+/// on. The fields are the cursor's own.
+pub(crate) struct Moved<'c> {
+    pub table: Arc<TableHandle>,
+    pub key: &'c [u8],
+    pub after: Option<Seq>,
+    pub rev: bool,
+    pub from_end: bool,
 }
 
 /// A retired memtable's charge.
@@ -658,8 +718,9 @@ impl Drop for Memtable {
     /// Releases the memtable's charge: from the memtables share, or, once
     /// retired, from the reader-held charge, which the `retired` field
     /// releases as it drops. Cursors that still hold the map keep its entries
-    /// alive a little longer; a long-lived reader (`DbIter`) holds the
-    /// memtable itself, so its entries stay charged while it lives.
+    /// alive a little longer; a long-lived reader holds the memtable itself
+    /// (`VersionPin`), so its entries stay charged while it lives, or none of
+    /// it (`DbIter`).
     fn drop(&mut self) {
         let Some(l) = &self.ledger else {
             return;
@@ -698,6 +759,16 @@ impl Memtable {
     }
 }
 
+impl MemCell {
+    /// As [`Memtable::range`] from the first entry, of the memtable in `cell`,
+    /// which it does not keep between refills. Once the memtable is handed
+    /// over, the next refill finds nothing, and [`MemRange::moved`] says where
+    /// to read on.
+    pub(crate) fn range(cell: &Arc<MemCell>) -> MemRange {
+        MemRange(Cursor::over(MapRef::Cell(Arc::clone(cell)), b"", Seq::MAX))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Iterators
 // ---------------------------------------------------------------------------
@@ -729,7 +800,10 @@ impl Memtable {
 /// [`reserve_for`]'s, so they stay about a refill's bytes whatever the
 /// refill's alignment.
 struct Cursor {
-    map: Arc<Map>,
+    map: MapRef,
+    /// A refill found the memtable handed over to a table. `done` is set too;
+    /// the position is untouched.
+    gone: bool,
     /// Key bytes of the buffered entries, end to end.
     keys: Vec<u8>,
     /// Value bytes of the buffered entries, end to end.
@@ -805,8 +879,13 @@ impl fmt::Debug for Cursor {
 impl Cursor {
     /// A cursor at `start`. Reads nothing until the first step.
     fn new(map: Arc<Map>, start: &[u8], max_seq: Seq) -> Self {
+        Cursor::over(MapRef::Own(map), start, max_seq)
+    }
+
+    fn over(map: MapRef, start: &[u8], max_seq: Seq) -> Self {
         Cursor {
             map,
+            gone: false,
             keys: Vec::new(),
             vals: Vec::new(),
             slots: Vec::new(),
@@ -832,6 +911,7 @@ impl Cursor {
         self.after = None;
         self.refill = FIRST_REFILL;
         self.done = false;
+        self.gone = false;
         self.rev = false;
         self.from_end = false;
     }
@@ -940,6 +1020,7 @@ impl Cursor {
         self.after = after;
         self.refill = FIRST_REFILL;
         self.done = false;
+        self.gone = false;
         self.rev = true;
         self.from_end = false;
     }
@@ -1085,6 +1166,19 @@ impl Cursor {
         if self.slots.capacity() < REFILL {
             self.slots.reserve(REFILL);
         }
+        let place;
+        let map: &Map = match &self.map {
+            MapRef::Own(m) => m,
+            MapRef::Cell(c) => {
+                place = c.place();
+                let Place::Mem(m) = &**place else {
+                    (self.gone, self.done) = (true, true);
+                    return;
+                };
+                seam(Point::CellRefill);
+                &m.map
+            }
+        };
         // Seq::MAX sorts before every version of `key`, so `Included` takes
         // them all, including one at `MAX_SEQ`.
         let probe = Probe::new(&self.key, self.after.unwrap_or(Seq::MAX));
@@ -1096,10 +1190,7 @@ impl Cursor {
         let mut read = 0;
         let guard = &epoch::pin();
         let mut last: Option<base::Entry<'_, '_, InternalKey, Entry>> = None;
-        for e in self
-            .map
-            .range::<dyn LookupKey, _>((lo, Bound::Unbounded), guard)
-        {
+        for e in map.range::<dyn LookupKey, _>((lo, Bound::Unbounded), guard) {
             let (k, v) = (e.key(), e.value());
             if k.seq <= self.max_seq {
                 // Grow for the rest of a full refill at this entry's sizes,
@@ -1162,6 +1253,19 @@ impl Cursor {
         if self.slots.capacity() < REFILL {
             self.slots.reserve(REFILL);
         }
+        let place;
+        let map: &Map = match &self.map {
+            MapRef::Own(m) => m,
+            MapRef::Cell(c) => {
+                place = c.place();
+                let Place::Mem(m) = &**place else {
+                    (self.gone, self.done) = (true, true);
+                    return;
+                };
+                seam(Point::CellRefill);
+                &m.map
+            }
+        };
         let probe = Probe::new(&self.key, self.after.unwrap_or(0));
         let probe: &dyn LookupKey = &probe;
         let hi = match self.after {
@@ -1173,8 +1277,7 @@ impl Cursor {
         let mut read = 0;
         let guard = &epoch::pin();
         let mut last: Option<base::Entry<'_, '_, InternalKey, Entry>> = None;
-        for e in self
-            .map
+        for e in map
             .range::<dyn LookupKey, _>((Bound::Unbounded, hi), guard)
             .rev()
         {
@@ -1343,12 +1446,38 @@ impl MemRange {
     /// [`Memtable::flush_range`] does).
     pub(crate) fn left_value(&self) -> Option<MemValue> {
         let s = self.0.slot().filter(|s| s.val_start == LEFT)?;
+        let MapRef::Own(map) = &self.0.map else {
+            return None; // only a flush's cursor leaves values
+        };
         Some(MemValue {
-            map: Arc::clone(&self.0.map),
+            map: Arc::clone(map),
             key: self.key().into(),
             seq: s.seq,
             len: s.val_end,
         })
+    }
+
+    /// After a step, either way, that returned false: whether that is because
+    /// the memtable was handed over ([`MemCell`]), and then where to read on.
+    #[cold]
+    pub(crate) fn moved(&self) -> Option<Moved<'_>> {
+        let c = &self.0;
+        let MapRef::Cell(cell) = &c.map else {
+            return None;
+        };
+        if !c.gone {
+            return None;
+        }
+        match &**cell.place() {
+            Place::Mem(_) => None,
+            Place::Table(t) => Some(Moved {
+                table: Arc::clone(t),
+                key: &c.key,
+                after: c.after,
+                rev: c.rev,
+                from_end: c.from_end,
+            }),
+        }
     }
 
     /// Bytes of buffers the cursor holds (a long-lived iterator charges them):

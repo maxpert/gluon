@@ -74,7 +74,7 @@
 //     less pending bytes is at most `U` + limit/8 + one shell or dictionary for
 //     each thread that just loaded one. While `U` fits the limit, a growth
 //     evicts shells to hold the limit, whatever they take. When `U` falls back
-//     within it (an iterator is dropped), nothing is evicted at once: the next
+//     within it (a version pin is dropped), nothing is evicted at once: the next
 //     growth that does not fit, or the next L0 table, does it.
 //   Pinned tables (below) are never evicted. A table a read or compaction
 //   holds by `Arc` is evicted only when no idle one is left: it leaves its
@@ -586,7 +586,7 @@ pub(crate) struct TableCache {
     read_stats: Arc<crate::table2::ReadCounters>,
     /// The readers' codec scratch not in use, each charged to the metadata
     /// share while the store keeps it. A packed read takes one and gives it
-    /// back. In [`SCRATCH_SHARDS`] shards, one per reader thread (see
+    /// back. In [`THREAD_SHARDS`] shards, one per reader thread (see
     /// [`TableCache::take_scratch`]), so readers never share a lock.
     scratch: Box<[ScratchShard]>,
     rings: Mutex<Rings>,
@@ -637,7 +637,7 @@ impl TableCache {
             waiters: AtomicU64::new(0),
             loads: Mutex::new(std::collections::BTreeMap::new()),
             read_stats: Arc::new(crate::table2::ReadCounters::default()),
-            scratch: (0..SCRATCH_SHARDS)
+            scratch: (0..THREAD_SHARDS)
                 .map(|_| ScratchShard::default())
                 .collect(),
             building: Mutex::default(),
@@ -649,7 +649,7 @@ impl TableCache {
     /// A reader's codec scratch, one the store keeps if one is free, else a
     /// new one (charged as it grows).
     ///
-    /// From this thread's shard (its number mod [`SCRATCH_SHARDS`]) by one try
+    /// From this thread's shard (its number mod [`THREAD_SHARDS`]) by one try
     /// of its lock, never a wait; with the shard empty, or another thread (one
     /// more than 16 apart in number) holding its lock now, a new one. A thread
     /// never touches another shard: taking another thread's free scratch would
@@ -659,7 +659,7 @@ impl TableCache {
     /// threads come and go, where one list kept as many as ran at once.
     fn take_scratch(&self) -> CodecScratch {
         count_scratch(|c| c.takes += 1);
-        let free = match self.scratch[scratch_shard()].try_pop() {
+        let free = match self.scratch[thread_shard()].try_pop() {
             Ok(sc) => sc,
             Err(()) => {
                 count_scratch(|c| c.busy += 1);
@@ -688,7 +688,7 @@ impl TableCache {
     /// given to another shard, which would gather what its threads never
     /// take).
     fn give_scratch(&self, sc: CodecScratch) {
-        if let Err(sc) = self.scratch[scratch_shard()].try_push(sc) {
+        if let Err(sc) = self.scratch[thread_shard()].try_push(sc) {
             count_scratch(|c| c.busy += 1);
             drop(sc);
         }
@@ -1593,6 +1593,8 @@ struct Deferred {
     numbers: Vec<Vec<u64>>,
     /// The size of their files.
     bytes: u64,
+    /// The metadata of the pinned ones, when deferred.
+    pinned: u64,
     handles: Vec<Weak<TableHandle>>,
 }
 
@@ -1605,18 +1607,24 @@ pub(crate) struct DeferredTables {
     list: Mutex<Vec<Deferred>>,
     /// Entries in `list`, readable without the lock.
     len: AtomicU64,
+    /// The sum of their `pinned`, likewise.
+    pinned: AtomicU64,
 }
 
 impl DeferredTables {
     /// Defers one compaction's inputs: `numbers`, in the groups they are
     /// deleted in, the size of their files and their handles.
     pub(crate) fn push(&self, numbers: Vec<Vec<u64>>, bytes: u64, handles: Vec<Weak<TableHandle>>) {
+        // Before the lock: a handle may drop here.
+        let pinned = pinned_bytes(&handles);
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         l.push(Deferred {
             numbers,
             bytes,
+            pinned,
             handles,
         });
+        self.pinned.fetch_add(pinned, Ordering::Relaxed);
         // SeqCst, here and in `is_empty`: see `Core::request_purge`.
         self.len.store(l.len() as u64, Ordering::SeqCst);
     }
@@ -1630,6 +1638,17 @@ impl DeferredTables {
     pub(crate) fn handles(&self) -> Vec<Weak<TableHandle>> {
         let l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         l.iter().flat_map(|d| d.handles.iter().cloned()).collect()
+    }
+
+    /// The metadata bytes long-lived readers keep pinned: those of the
+    /// deferred tables whose handles still live. If an upper bound, read
+    /// without the lock, is below `enough`, that.
+    pub(crate) fn pinned(&self, enough: u64) -> u64 {
+        let most = self.pinned.load(Ordering::Relaxed);
+        if most < enough {
+            return most;
+        }
+        pinned_bytes(&self.handles())
     }
 
     /// The size of the files whose deletion is deferred.
@@ -1651,12 +1670,18 @@ impl DeferredTables {
             let gone = ignore_weak || d.handles.iter().all(|w| w.strong_count() == 0);
             if gone {
                 out.append(&mut d.numbers);
+                self.pinned.fetch_sub(d.pinned, Ordering::Relaxed);
             }
             !gone
         });
         self.len.store(l.len() as u64, Ordering::Release);
         out
     }
+}
+
+fn pinned_bytes(handles: &[Weak<TableHandle>]) -> u64 {
+    let live = handles.iter().filter_map(Weak::upgrade);
+    live.map(|h| h.pinned_bytes()).sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,7 +2033,7 @@ impl TableDicts {
 
 /// The shards of a store's free codec scratch ([`TableCache::take_scratch`]);
 /// 16, as `ReadCounters`' shards: up to 16 reader threads never share one.
-const SCRATCH_SHARDS: usize = 16;
+pub(crate) const THREAD_SHARDS: usize = 16;
 
 /// One shard of a store's free codec scratch, on cache lines of its own. Its
 /// lock is only ever tried on the read path (held for one `pop` or `push`),
@@ -2050,15 +2075,15 @@ impl ScratchShard {
 static SCRATCH_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 thread_local! {
-    /// This thread's number, `usize::MAX` until its first packed read.
+    /// This thread's number, `usize::MAX` until it first asks for its shard.
     static SCRATCH_THREAD: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
-/// This thread's shard of a store's free codec scratch: its number (handed out
-/// in the order threads first take a scratch) mod [`SCRATCH_SHARDS`]; shard 0
+/// This thread's shard of a store's free codec scratch, and of its iterators'
+/// seqs: its number (handed out in the order threads first ask) mod [`THREAD_SHARDS`]; shard 0
 /// once the thread's locals are gone.
 #[inline]
-fn scratch_shard() -> usize {
+pub(crate) fn thread_shard() -> usize {
     SCRATCH_THREAD
         .try_with(|t| {
             let n = t.get();
@@ -2070,7 +2095,7 @@ fn scratch_shard() -> usize {
             n
         })
         .unwrap_or(0)
-        % SCRATCH_SHARDS
+        % THREAD_SHARDS
 }
 
 /// Test hook: what this thread did with the readers' codec scratch of any

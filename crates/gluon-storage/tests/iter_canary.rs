@@ -19,8 +19,8 @@
 //! | `IterUpperInclusive`: `upper_bound` is inclusive | `upper_bound_is_exclusive` |
 //! | `PurgeIgnoresWeak`: the purge deletes a held input | `purge_keeps_inputs_a_live_holder_pins` (`Manual`, an iterator) |
 //! | `DeferBeforeEditSynced`: deferral starts before the edit is synced | `every_cut_point_of_a_deferred_purge` (an iterator) |
-//! | `RetireSkipped`: a flush does not retire the memtable | `writer_never_waits_on_a_held_memtable` (`Inline`, an iterator: the hang guard) |
-//! | `RetireKeepsMemtableCharge`: `retire` does not release the memtables counter | `flush_moves_the_held_memtable_charge` (`Inline`, an iterator) |
+//! | `RetireSkipped`: a flush does not retire the memtable | `writer_never_waits_on_a_held_memtable` (`Inline`, a version pin: the hang guard) |
+//! | `RetireKeepsMemtableCharge`: `retire` does not release the memtables counter | `flush_moves_the_held_memtable_charge` (`Inline`, a version pin) |
 
 #![cfg(gluon_canary)]
 
@@ -107,7 +107,7 @@ fn retire_skipped() {
     canary(
         Canary::RetireSkipped,
         "writer_never_waits_on_a_held_memtable",
-        &|| named::writer_never_waits_on_a_held_memtable(Background::Inline, PinKind::Iter),
+        &|| named::writer_never_waits_on_a_held_memtable(Background::Inline, PinKind::Version),
     );
 }
 
@@ -116,6 +116,6 @@ fn retire_keeps_memtable_charge() {
     canary(
         Canary::RetireKeepsMemtableCharge,
         "flush_moves_the_held_memtable_charge",
-        &|| named::flush_moves_the_held_memtable_charge(Background::Inline, PinKind::Iter),
+        &|| named::flush_moves_the_held_memtable_charge(Background::Inline, PinKind::Version),
     );
 }

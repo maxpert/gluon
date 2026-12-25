@@ -4,7 +4,7 @@
 //! finds it evicted opens the file and reads its footer again. So shells of up
 //! to an eighth of the metadata share are kept:
 //!
-//! - while an iterator holds a flushed memtable larger than the share, which no
+//! - while a version pin holds a flushed memtable larger than the share, which no
 //!   eviction can free;
 //! - while pinned tables fill the share: tables are pinned for speed only where
 //!   that leaves room for L0's tables and the shells.
@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use gluon_storage::table_cache::TableForm;
-use gluon_storage::{Db, IterOptions, Options};
+use gluon_storage::{Db, Options};
 
 use meta_util::*;
 
@@ -153,30 +153,29 @@ fn no_table_loads_twice(db: &Db, before: &BTreeMap<u64, u64>, ctx: &str) {
     );
 }
 
-/// An iterator holds the flushed memtable: far more than the share.
+/// A version pin holds the flushed memtable: far more than the share.
 #[test]
-fn iterator_across_a_flush_keeps_the_shells() {
+fn a_held_memtable_keeps_the_shells() {
     let f = fixture();
     let limit = limit_for_all_shells(f);
     let db = open(Arc::new(f.sim.fork()), opts(Some(limit)));
     pass(&db);
     fill(&db);
-    let mut it = db.iter(IterOptions::default()).unwrap();
-    it.seek_to_first().unwrap();
+    let pin = db.pin_version();
     let before = db.table_load_counts();
     db.flush().unwrap();
     let u = db.memory_usage();
     assert!(u.metadata.live > 2 * limit && u.over, "fixture: {u:?}");
-    no_table_loads_twice(&db, &before, "an iterator across a flush");
-    drop(it);
-    // The iterator gone, the next growths bring the share back within.
+    no_table_loads_twice(&db, &before, "a pin across a flush");
+    drop(pin);
+    // The pin gone, the next growths bring the share back within.
     pass(&db);
     let u = db.memory_usage();
     assert!(u.metadata.live <= limit && !u.over, "{u:?}");
     db.close().unwrap();
 }
 
-/// No iterator: L0's table takes most of the share, and tables pinned for
+/// No pin: L0's table takes most of the share, and tables pinned for
 /// speed before it came must not take the rest from the shells.
 #[test]
 fn pinned_tables_leave_the_shells_their_part() {
@@ -193,7 +192,7 @@ fn pinned_tables_leave_the_shells_their_part() {
     db.close().unwrap();
 }
 
-/// More tables than the shells' part holds, under an iterator that holds the
+/// More tables than the shells' part holds, under a pin that holds the
 /// share: shells are evicted, down to their part, and `live` stays within what
 /// cannot be evicted, the part, and the shell just loaded.
 #[test]
@@ -203,8 +202,7 @@ fn shells_past_their_part_are_evicted() {
     let limit = PART * (f.tables * f.shell / 2);
     let db = open(Arc::new(f.sim.fork()), opts(Some(limit)));
     fill(&db);
-    let mut it = db.iter(IterOptions::default()).unwrap();
-    it.seek_to_first().unwrap();
+    let pin = db.pin_version();
     db.flush().unwrap();
     let start = db.table_cache_stats();
     let fixed = db.memory_usage().metadata.live - shell_sum(&db);
@@ -229,11 +227,11 @@ fn shells_past_their_part_are_evicted() {
     let end = db.table_cache_stats();
     assert!(end.shell_evictions > start.shell_evictions, "{end:?}");
     assert!(most > limit / PART / 2, "the part is used: {most} B");
-    drop(it);
+    drop(pin);
     db.close().unwrap();
 }
 
-/// The same with no iterator and room for two shells beside L0's table: the
+/// The same with no pin and room for two shells beside L0's table: the
 /// share's limit holds, whatever the shells' part.
 #[test]
 fn the_limit_comes_before_the_shells_part() {

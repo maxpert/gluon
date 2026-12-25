@@ -2,17 +2,22 @@
 //!
 //! # What it holds
 //!
-//! - **One pin.** The super version current at creation, by `Arc`
-//!   (`load_full`: one shared increment, at creation only), and the seq it
-//!   reads at: the snapshot's, or `visible` loaded after the version, the
-//!   order and argument of `Core::pin`. It registers no snapshot: the
-//!   pinned version holds every memtable and table that seq needs. It is a
-//!   long-lived pin: a compaction whose inputs it holds defers their deletion
-//!   instead of waiting for it, and a flush retires the memtables it holds. So
-//!   it may live across any writes, flushes and compactions, its own thread's
-//!   included, in every `Background` mode.
+//! - **One pin.** The version current at creation, by `Arc`, the
+//!   `MemCell`s of its memtables, and the seq it reads at: the snapshot's, or
+//!   `visible` loaded after the version, the order and argument of
+//!   `Core::pin`. It is a long-lived pin: a compaction whose inputs it holds
+//!   defers their deletion instead of waiting for it. So it may live across any
+//!   writes, flushes and compactions, its own thread's included, in every
+//!   `Background` mode.
+//! - **No memtable.** When a memtable flushes, the flush puts its table in the
+//!   cell, and the memtable is freed, whether the iterator is called again or
+//!   not. The source over it goes on in the table at its next refill
+//!   (`Source::follow`). For the table to hold what the iterator reads, the
+//!   seq is registered for as long as it lives (`Snapshots::register_iter`).
+//!   Only flushes look at it, so it costs compactions nothing: the tables an
+//!   iterator needs are pinned.
 //! - **A merge over owned sources** ([`MergingIter`]): the memtable and
-//!   the sealed memtables (each a cursor that owns its map), each L0 table
+//!   the sealed memtables (each a cursor over its cell), each L0 table
 //!   (loaded, owned), and each deeper level in its owned form
 //!   ([`ReadSet::owned_level`]). The merge is built at the first positioning
 //!   call, so `Db::iter` itself reads nothing and allocates nothing per
@@ -32,10 +37,10 @@
 //!   `Db::scan`'s unwatched merge carries no such check. The ledger is touched
 //!   only when the bytes changed. Released on drop.
 //! - **Its drop** ([`LongPin`], the last field, so it runs after the pin
-//!   and the sources are gone) releases the charge and ends the
-//!   long-lived pin, with no I/O. It holds the store's core by `Arc`: a
-//!   destructor that borrowed the `Db` would make every holder's drop
-//!   order matter to the borrow checker.
+//!   and the sources are gone) releases the charge, takes the seq out of the
+//!   register and ends the long-lived pin, with no I/O. It holds the store's
+//!   core by `Arc`: a destructor that borrowed the `Db` would make every
+//!   holder's drop order matter to the borrow checker.
 //!
 //! # Resolution (forward)
 //!
@@ -102,12 +107,13 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use super::{Core, IterOptions, SuperVersion, seam};
+use super::{Core, IterOptions, IterSeq, Snapshot, View, seam};
 use crate::error::{Error, Result};
 use crate::iter::{Form, Lazy, MergingIter, PackedRef, ReadSet, Source, Val};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
+use crate::memtable::Place;
 use crate::page::{Canary, LargeInput, planted};
-use crate::range_del::SpanCursor;
+use crate::range_del::{MemHeld, SpanCursor};
 use crate::table_cache::{LoadedTable, MetaCharge};
 
 /// `next` calls between two checks of the buffers' charge (see the module
@@ -138,14 +144,15 @@ struct LongPin {
     /// The iterator's buffers, charged to the metadata share; released as
     /// the field drops.
     charge: MetaCharge,
-    /// The bytes `charge` holds.
-    charged: u64,
+    /// The iterator's seq, registered.
+    seq: IterSeq,
 }
 
 impl Drop for LongPin {
     /// No I/O: a deferred deletion this pin held up is purged by the worker
     /// (`Threads`) or the next background step.
     fn drop(&mut self) {
+        self.core.snapshots.release_iter(self.seq);
         self.core.unpin_long();
     }
 }
@@ -192,7 +199,7 @@ impl LargeRead {
 }
 
 struct State<'db> {
-    sv: Arc<SuperVersion>,
+    view: Arc<View>,
     seq: Seq,
     lower: Option<Box<[u8]>>,
     upper: Option<Box<[u8]>>,
@@ -237,7 +244,7 @@ impl fmt::Debug for DbIter<'_> {
         f.debug_struct("DbIter")
             .field("seq", &self.state.seq)
             .field("valid", &self.state.valid)
-            .field("charged", &self.pin.charged)
+            .field("charged", &self.pin.charge.bytes())
             .finish_non_exhaustive()
     }
 }
@@ -256,35 +263,33 @@ impl<'db> DbIter<'db> {
                 hi.len()
             )));
         }
-        if core.ledger.readers_at_cap() {
+        let (held, limit) = (core.reader_held(), core.ledger.limits.memtables);
+        if held >= limit {
             return Err(Error::OverBudget(format!(
-                "readers hold {} B of flushed memtables, at or above the memtables share's \
-                 limit {} B: drop an iterator first",
-                core.ledger.reader_memtables(),
-                core.ledger.limits.memtables
+                "readers hold {held} B of flushed memtables and of replaced tables' metadata, at \
+                 or above the memtables share's limit {limit} B: drop an iterator first"
             )));
         }
         // Registered before the version is loaded: a compaction that
-        // waits for readers of an older version stops waiting. From here `pin`
-        // ends it, on every path.
+        // waits for readers of an older version stops waiting. `pin` ends it;
+        // nothing before that can fail.
         core.pin_long();
+        // The version first, then the seq (`Core::pin`), registered as it is
+        // loaded.
+        let view = Arc::clone(&core.current.load().view);
+        seam::seam(seam::Point::PinLoads);
+        let at = o.snapshot.map(Snapshot::seq);
+        let at = core.snapshots.register_iter(at, &core.visible);
         let pin = LongPin {
             core: Arc::clone(arc),
             charge: MetaCharge::new(&core.ledger, Some(&core.tables)),
-            charged: 0,
-        };
-        // The version first, then the seq (`Core::pin`).
-        let sv = core.current.load_full();
-        seam::seam(seam::Point::PinLoads);
-        let seq = match o.snapshot {
-            Some(s) => s.seq(),
-            None => core.visible.load(),
+            seq: at,
         };
         Ok(DbIter {
             core,
             state: State {
-                sv,
-                seq,
+                view,
+                seq: at.seq,
                 lower: o.lower_bound.map(Box::from),
                 upper: o.upper_bound.map(Box::from),
                 merge: None,
@@ -525,14 +530,66 @@ impl<'db> DbIter<'db> {
             (size_of::<SpanCursor>() as u64).saturating_add(sp.held_bytes())
         }));
         let pin = &mut self.pin;
-        if bytes != pin.charged {
+        if bytes != pin.charge.bytes() {
             pin.charge.set(bytes);
-            pin.charged = bytes;
         }
     }
 }
 
 impl<'db> State<'db> {
+    /// The sources of the merge, newest first, unpositioned (decoding no packed
+    /// value when `keys_only`). A memtable flushed since the iterator was made
+    /// is its table by now, at the same place in the order.
+    fn sources(&self, core: &'db Core) -> Result<Vec<Source<'db>>> {
+        let pages = core.cache.as_deref();
+        let mut set = ReadSet::user(pages).keys_only(self.keys_only);
+        let mut levels = self.view.version.levels.iter().enumerate();
+        if let Some((_, l0)) = levels.next() {
+            for t in l0 {
+                set.table(t)?;
+            }
+        }
+        for (i, l) in levels {
+            if !l.is_empty() {
+                set.owned_level(&self.view.version, i);
+            }
+        }
+        let mut out = Vec::with_capacity(self.view.cells.len() + set.len());
+        for c in &self.view.cells {
+            out.push(Source::cell(c, pages, self.keys_only)?);
+        }
+        set.append(&mut out);
+        Ok(out)
+    }
+
+    /// The span cursor over the same sources, which it owns, or `None` when
+    /// they hold no range tombstone the iterator can meet (a memtable's flag is
+    /// loaded after `seq` was, as in `SuperVersion::may_have_range_dels`). The
+    /// list of a memtable flushed later stays with the cursor.
+    fn span_cursor(&self) -> Result<Option<Box<SpanCursor>>> {
+        let mut span = SpanCursor::new(self.seq);
+        for c in &self.view.cells {
+            let table = match &**c.place() {
+                Place::Mem(m) => {
+                    if m.has_range_dels()
+                        && let Some(f) = m.range_dels()
+                    {
+                        span.mem(MemHeld::Owned(f));
+                    }
+                    None
+                }
+                Place::Table(t) => Some(Arc::clone(t)),
+            };
+            if let Some(list) = table.map(|t| t.range_dels()).transpose()?.flatten() {
+                span.table(list);
+            }
+        }
+        if self.view.version.has_range_dels() {
+            super::span_version(&mut span, &self.view.version)?;
+        }
+        Ok((!span.is_empty()).then(|| Box::new(span)))
+    }
+
     fn seek(&mut self, core: &'db Core, key: Option<&[u8]>) -> Result<()> {
         self.rev = false;
         let target = match (key, self.lower.as_deref()) {
@@ -549,10 +606,9 @@ impl<'db> State<'db> {
         match self.merge.as_mut() {
             Some(m) => m.seek(target)?,
             None => {
-                self.span = super::span_cursor(&self.sv, self.seq, true)?.map(Box::new);
-                self.merge = Some(Box::new(
-                    build(core, &self.sv, target, self.keys_only)?.watched(),
-                ));
+                self.span = self.span_cursor()?;
+                let sources = self.sources(core)?;
+                self.merge = Some(Box::new(MergingIter::new(sources, target)?.watched()));
             }
         }
         self.resolve()
@@ -726,8 +782,8 @@ impl<'db> State<'db> {
             return Ok(());
         }
         if self.merge.is_none() {
-            self.span = super::span_cursor(&self.sv, self.seq, true)?.map(Box::new);
-            let sources = sources(core, &self.sv, self.keys_only)?;
+            self.span = self.span_cursor()?;
+            let sources = self.sources(core)?;
             self.merge = Some(Box::new(MergingIter::unpositioned(sources).watched()));
         }
         let Some(m) = self.merge.as_mut() else {
@@ -904,38 +960,4 @@ fn save_packed(value: &mut Vec<u8>, table: &mut Option<Arc<LoadedTable>>, p: Pac
     if !same {
         *table = p.table.cloned();
     }
-}
-
-/// The merge over `sv` (see "What it holds" in the module docs), from the
-/// first entry whose user key is `>= start` (from the beginning if
-/// `None`).
-fn build<'db>(
-    core: &'db Core,
-    sv: &Arc<SuperVersion>,
-    start: Option<&[u8]>,
-    keys_only: bool,
-) -> Result<MergingIter<'db>> {
-    MergingIter::new(sources(core, sv, keys_only)?, start)
-}
-
-/// The sources over `sv`, newest first, unpositioned (decoding no packed value
-/// when `keys_only`).
-fn sources<'db>(
-    core: &'db Core,
-    sv: &Arc<SuperVersion>,
-    keys_only: bool,
-) -> Result<Vec<Source<'db>>> {
-    let mut set = ReadSet::user(core.cache.as_deref()).keys_only(keys_only);
-    let mut levels = sv.version.levels.iter().enumerate();
-    if let Some((_, l0)) = levels.next() {
-        for t in l0 {
-            set.table(t)?;
-        }
-    }
-    for (i, l) in levels {
-        if !l.is_empty() {
-            set.owned_level(&sv.version, i);
-        }
-    }
-    Ok(set.sources(std::iter::once(&sv.mem).chain(&sv.imms)))
 }

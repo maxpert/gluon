@@ -306,7 +306,7 @@ fn purge_script(
         PinKind::Iter => {
             let mut it = db.iter(IterOptions::default())?;
             it.seek_to_first()?;
-            Holder::Iter(it)
+            Holder::Iter(Box::new(it))
         }
     };
     for i in 15..45 {
@@ -449,8 +449,9 @@ pub fn writer_never_waits_on_a_held_memtable(mode: Background, kind: PinKind) {
 }
 
 /// A flush moves the held memtable's charge from the memtables counter to the
-/// reader-held charge (the metadata share). With `M` the memtable's charge,
-/// `B` the holder's own charge and `T` the flushed table's metadata:
+/// reader-held charge (the metadata share), or, if the holder is an iterator,
+/// which the flush hands the table instead, frees it. With `M` the memtable's
+/// charge (0 from the flush on for an iterator), `B` the holder's own charge and `T` the flushed table's metadata:
 ///
 /// - after the flush, `memtables.live` dropped by `M` (to 0);
 /// - `metadata.live` rose by `M + T`, so the ledger's sum
@@ -483,7 +484,15 @@ pub fn flush_moves_the_held_memtable_charge(mode: Background, kind: PinKind) {
             "{ctx}: a holder released metadata: {u0:?} -> {u1:?}"
         );
         let own = u1.metadata.live - u0.metadata.live;
+        let kept = match kind {
+            PinKind::Version => mem,
+            PinKind::Iter => 0,
+        };
         db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
+        // (`Threads`: a memtable nobody holds goes as the flush worker returns.)
+        if kind == PinKind::Iter {
+            wait_until(HANG, || db.memory_usage().memtables.live == 0);
+        }
         let u2 = db.memory_usage();
         assert_eq!(
             u2.memtables.live, 0,
@@ -494,11 +503,11 @@ pub fn flush_moves_the_held_memtable_charge(mode: Background, kind: PinKind) {
         // The drop releases the holder's own charge and the retired
         // memtable's. (`Threads`: the flush worker may still hold its
         // `Arc` of the memtable for a moment.)
-        let released = own + mem;
+        let released = own + kept;
         let want = u2.metadata.live.checked_sub(released).unwrap_or_else(|| {
             panic!(
                 "{ctx}: the reader-held charge after the flush ({} B of metadata) does not \
-                 hold the retired memtable ({mem} B) and the holder's buffers ({own} B): \
+                 hold the retired memtable ({kept} B) and the holder's buffers ({own} B): \
                  before {u1:?}, after {u2:?}",
                 u2.metadata.live
             )
@@ -506,7 +515,7 @@ pub fn flush_moves_the_held_memtable_charge(mode: Background, kind: PinKind) {
         assert!(
             wait_until(HANG, || db.memory_usage().metadata.live == want),
             "{ctx}: after the drop, metadata.live is {} B, want {want} B (the flush's \
-             {} B minus the memtable's {mem} B and the holder's {own} B)",
+             {} B minus the memtable's {kept} B and the holder's {own} B)",
             db.memory_usage().metadata.live,
             u2.metadata.live
         );
@@ -514,7 +523,7 @@ pub fn flush_moves_the_held_memtable_charge(mode: Background, kind: PinKind) {
             panic!("{ctx}: metadata fell below its baseline after the drop: {u0:?}")
         });
         assert_eq!(
-            u2.memtables.live + u2.metadata.live,
+            u2.memtables.live + u2.metadata.live + (mem - kept),
             u1.memtables.live + u1.metadata.live + table,
             "{ctx}: the ledger's sum changed across the flush by more than the new table's \
              metadata ({table} B): {u1:?} -> {u2:?}"

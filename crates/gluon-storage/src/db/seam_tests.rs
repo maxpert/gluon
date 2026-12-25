@@ -197,13 +197,13 @@ fn a_flush_under_a_get_evicts_no_table() {
     );
 }
 
-/// An iterator may hold it for long: the tables make room.
+/// A version pin may hold it for long: the tables make room.
 #[test]
-fn a_flush_under_an_iterator_makes_room() {
+fn a_flush_under_a_version_pin_makes_room() {
     let (before, during) = retire_past_the_share(|db, flush| {
-        let it = db.iter(IterOptions::default()).unwrap();
+        let pin = db.pin_version();
         flush();
-        drop(it);
+        drop(pin);
     });
     assert!(during.demotions > before.demotions, "{during:?}");
 }

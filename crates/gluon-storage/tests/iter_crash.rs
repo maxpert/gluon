@@ -224,7 +224,7 @@ fn run_ops(
                     } else {
                         let mut it = db.iter(IterOptions::default())?;
                         it.seek_to_first()?;
-                        Holder::Iter(it)
+                        Holder::Iter(Box::new(it))
                     };
                     holders.push((h, *last));
                 }

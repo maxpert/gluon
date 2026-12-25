@@ -119,14 +119,14 @@ pub const KINDS: [PinKind; 2] = [PinKind::Version, PinKind::Iter];
 /// A live holder.
 pub enum Holder<'a> {
     Version(VersionPin),
-    Iter(DbIter<'a>),
+    Iter(Box<DbIter<'a>>),
 }
 
 impl<'a> Holder<'a> {
     /// The iterator, if this holder is one.
     pub fn iter(&mut self) -> Option<&mut DbIter<'a>> {
         match self {
-            Holder::Iter(it) => Some(it),
+            Holder::Iter(it) => Some(&mut **it),
             Holder::Version(_) => None,
         }
     }
@@ -143,7 +143,7 @@ pub fn hold<'a>(db: &'a Db, kind: PinKind, ctx: &str) -> Holder<'a> {
                 .unwrap_or_else(|e| panic!("{ctx}: Db::iter: {e}"));
             it.seek_to_first()
                 .unwrap_or_else(|e| panic!("{ctx}: seek_to_first: {e}"));
-            Holder::Iter(it)
+            Holder::Iter(Box::new(it))
         }
     }
 }

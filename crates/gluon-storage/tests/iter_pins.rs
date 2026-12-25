@@ -22,9 +22,9 @@
 //! - **Memtables**: the flushed memtable's charge moves to the reader-held
 //!   charge; the ledger returns to the twin store's without holders; a writer
 //!   never waits on a held memtable.
-//! - **Cap** and **charge**: `Db::iter` is `OverBudget` once reader-held
-//!   bytes reach the memtables share, changes nothing, and live iterators
-//!   keep working; an iterator's buffers appear in `memory_usage()` and go on
+//! - **Cap** and **charge**: `Db::iter` is `OverBudget` once the memtables
+//!   that version pins hold reach the memtables share, changes nothing, and
+//!   live iterators keep working; an iterator's buffers appear in `memory_usage()` and go on
 //!   drop.
 //! - **Edge cases**: a pin dropped between a compaction's two loads of the
 //!   pin count ([`pin_dropped_between_the_loads`], at the hidden hook point
@@ -714,6 +714,7 @@ fn cap(mode: Background) {
         }
         db.flush().unwrap();
         let mut iters: Vec<(DbIter<'_>, Model)> = Vec::new();
+        let mut pins = Vec::new();
         let mut refused = None;
         for g in 0..12u32 {
             let before = db.memory_usage();
@@ -730,7 +731,8 @@ fn cap(mode: Background) {
                 }
                 Err(e) => panic!("{ctx}: generation {g}: Db::iter: {e}"),
             }
-            // About 840 KB of memtable, which the iterator just taken pins.
+            // About 840 KB of memtable, which the pin just taken holds.
+            pins.push(db.pin_version());
             for i in 0..200 {
                 let k = format!("g{g:02}-{i:04}").into_bytes();
                 let v = value(&format!("g{g}-{i}"), 4096);
@@ -741,7 +743,7 @@ fn cap(mode: Background) {
         }
         let g = refused.unwrap_or_else(|| {
             panic!(
-                "{ctx}: Db::iter never refused, with 12 iterators each pinning a flushed \
+                "{ctx}: Db::iter never refused, with 12 pins each holding a flushed \
                  memtable ({:?})",
                 db.memory_usage()
             )
@@ -756,15 +758,15 @@ fn cap(mode: Background) {
                 .unwrap_or_else(|e| panic!("{ctx}: live iterator {n} while over the cap: {e}"));
             assert_pairs(&got, &pairs(want), &format!("{ctx}: live iterator {n}"));
         }
-        let (newest, _) = iters.pop().unwrap();
-        drop(newest);
+        drop(pins.pop().unwrap());
         let mut it = db
             .iter(IterOptions::default())
-            .unwrap_or_else(|e| panic!("{ctx}: Db::iter after dropping one iterator: {e}"));
+            .unwrap_or_else(|e| panic!("{ctx}: Db::iter after dropping one pin: {e}"));
         let got = walk_all(&mut it).unwrap();
         assert_pairs(&got, &pairs(&m), &format!("{ctx}: the new iterator"));
         drop(it);
         drop(iters);
+        drop(pins);
         db.close().unwrap();
     })
 }

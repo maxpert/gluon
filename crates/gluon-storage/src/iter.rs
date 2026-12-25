@@ -52,7 +52,7 @@ use crate::cache::{CacheRef, Pages};
 use crate::db::{TableHandle, Version};
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
-use crate::memtable::{MemRange, Memtable, key_prefix};
+use crate::memtable::{MemCell, MemRange, Memtable, Moved, Place, key_prefix};
 use crate::page::{Canary, ValueKind, planted};
 use crate::range_del::SpanCursor;
 use crate::table::TableIter;
@@ -122,8 +122,10 @@ impl Val<'_> {
 
 /// One run of entries in internal order.
 pub(crate) enum Source<'a> {
-    /// A memtable, streamed from its range cursor.
-    Mem(MemRange),
+    /// A memtable, streamed from its range cursor. An iterator's becomes
+    /// `Table` once the memtable is handed over to its table
+    /// ([`Source::follow`]), and keeps how to read that one.
+    Mem(MemRange, Option<Over<'a>>),
     /// One table v2.
     Table(TableSource<'a>),
     /// A level of non-overlapping tables sorted by key, read one at a time.
@@ -136,11 +138,30 @@ pub(crate) enum Source<'a> {
 impl fmt::Debug for Source<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Source::Mem(_) => f.write_str("Source::Mem"),
+            Source::Mem(..) => f.write_str("Source::Mem"),
             Source::Table(_) => f.write_str("Source::Table"),
             Source::Level(l) => write!(f, "Source::Level({} tables)", l.tables.get().len()),
             Source::V1(_) => f.write_str("Source::V1"),
         }
+    }
+}
+
+/// How an iterator's memtable source reads the table that replaces it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Over<'a> {
+    pages: Option<&'a Pages>,
+    keys_only: bool,
+}
+
+impl<'a> Over<'a> {
+    fn source(self, table: &Arc<TableHandle>) -> Result<TableSource<'a>> {
+        let t = table.table()?;
+        let mut cur = Current::new(self.keys_only);
+        cur.reading(&t);
+        Ok(TableSource {
+            it: TableIt::new(t, self.pages, Reads::Scan, ReadAhead::default()),
+            cur,
+        })
     }
 }
 
@@ -170,7 +191,7 @@ impl<'a> Source<'a> {
                 at.and_then(|at| l.tables.get().get(at))
                     .map(|h| h.meta.number)
             }
-            Source::Mem(_) | Source::Table(_) | Source::V1(_) => None,
+            Source::Mem(..) | Source::Table(_) | Source::V1(_) => None,
         };
         Fault { source: i, table }
     }
@@ -179,7 +200,44 @@ impl<'a> Source<'a> {
     /// reads nothing until the first step, so a seek right after costs
     /// only the seek.
     pub(crate) fn mem(mem: &Arc<Memtable>) -> Source<'a> {
-        Source::Mem(mem.range(b""))
+        Source::Mem(mem.range(b""), None)
+    }
+
+    /// An iterator's source over what `cell` holds: the memtable, or already
+    /// the table its flush wrote. Positioned as [`Source::mem`].
+    pub(crate) fn cell(
+        cell: &Arc<MemCell>,
+        pages: Option<&'a Pages>,
+        keys_only: bool,
+    ) -> Result<Source<'a>> {
+        let over = Over { pages, keys_only };
+        let table = match &**cell.place() {
+            Place::Mem(_) => None,
+            Place::Table(t) => Some(Arc::clone(t)),
+        };
+        Ok(match table {
+            Some(t) => Source::Table(over.source(&t)?),
+            None => Source::Mem(MemCell::range(cell), Some(over)),
+        })
+    }
+
+    /// A step of a memtable source, either way, returned false. If its
+    /// memtable was handed over to the table its flush wrote, this becomes a
+    /// source over that table, on the entry the step was to reach. On an error
+    /// it stays as it was, and a seek tries again.
+    #[cold]
+    #[inline(never)]
+    fn follow(&mut self) -> Result<bool> {
+        let Source::Mem(m, Some(over)) = self else {
+            return Ok(false);
+        };
+        let Some(at) = m.moved() else {
+            return Ok(false);
+        };
+        let mut t = over.source(&at.table)?;
+        let live = t.resume(&at)?;
+        *self = Source::Table(t);
+        Ok(live)
     }
 
     /// Positions the source so that the next step reaches its first entry
@@ -189,7 +247,7 @@ impl<'a> Source<'a> {
     /// would move one, then replay the selection).
     fn seek(&mut self, key: &[u8]) -> Result<()> {
         match self {
-            Source::Mem(m) => {
+            Source::Mem(m, _) => {
                 // The cursor seeks in the skiplist on its next refill;
                 // nothing before `key` is read or copied.
                 m.seek(key);
@@ -205,7 +263,12 @@ impl<'a> Source<'a> {
     #[inline]
     fn advance(&mut self) -> Result<bool> {
         match self {
-            Source::Mem(m) => Ok(m.advance()),
+            Source::Mem(m, _) => {
+                if m.advance() {
+                    return Ok(true);
+                }
+                self.follow()
+            }
             Source::Table(t) => t.it.step(&mut t.cur),
             Source::Level(l) => l.advance(),
             Source::V1(t) => t.advance(),
@@ -216,7 +279,12 @@ impl<'a> Source<'a> {
     /// first entry with a larger one; `Ok(false)` at the end.
     fn skip_user_key(&mut self) -> Result<bool> {
         match self {
-            Source::Mem(m) => Ok(m.skip_user_key()),
+            Source::Mem(m, _) => {
+                if m.skip_user_key() {
+                    return Ok(true);
+                }
+                self.follow()
+            }
             Source::Table(t) => t.it.skip(&mut t.cur),
             Source::Level(l) => l.skip_user_key(),
             Source::V1(t) => t.skip_user_key(),
@@ -229,7 +297,7 @@ impl<'a> Source<'a> {
     /// (`V1`).
     fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         match self {
-            Source::Mem(m) => {
+            Source::Mem(m, _) => {
                 match key {
                     Some(k) => m.seek_rev(k),
                     None => m.seek_to_last(),
@@ -249,7 +317,7 @@ impl<'a> Source<'a> {
     /// `< key` (a direction switch).
     fn seek_rev_before(&mut self, key: &[u8]) -> Result<()> {
         match self {
-            Source::Mem(m) => {
+            Source::Mem(m, _) => {
                 m.seek_rev_before(key);
                 Ok(())
             }
@@ -263,7 +331,12 @@ impl<'a> Source<'a> {
     #[inline]
     fn prev(&mut self) -> Result<bool> {
         match self {
-            Source::Mem(m) => Ok(m.prev()),
+            Source::Mem(m, _) => {
+                if m.prev() {
+                    return Ok(true);
+                }
+                self.follow()
+            }
             Source::Table(t) => t.it.step_back(&mut t.cur),
             Source::Level(l) => l.prev(),
             Source::V1(_) => Err(forward_only()),
@@ -274,7 +347,12 @@ impl<'a> Source<'a> {
     /// to the last entry with a smaller one; `Ok(false)` before the first.
     fn skip_user_key_back(&mut self) -> Result<bool> {
         match self {
-            Source::Mem(m) => Ok(m.skip_user_key_back()),
+            Source::Mem(m, _) => {
+                if m.skip_user_key_back() {
+                    return Ok(true);
+                }
+                self.follow()
+            }
             Source::Table(t) => t.it.skip_back(&mut t.cur),
             Source::Level(l) => l.skip_user_key_back(),
             Source::V1(_) => Err(forward_only()),
@@ -290,7 +368,7 @@ impl<'a> Source<'a> {
                     it.restart_read_ahead();
                 }
             }
-            Source::Mem(_) | Source::V1(_) => {}
+            Source::Mem(..) | Source::V1(_) => {}
         }
     }
 
@@ -298,7 +376,7 @@ impl<'a> Source<'a> {
     #[inline]
     pub(crate) fn key(&self) -> &[u8] {
         match self {
-            Source::Mem(m) => m.key(),
+            Source::Mem(m, _) => m.key(),
             Source::Table(t) => &t.cur.key,
             Source::Level(l) => {
                 if l.live {
@@ -316,7 +394,7 @@ impl<'a> Source<'a> {
     fn prefix(&self) -> u64 {
         match self {
             // Kept from the skiplist node; not recomputed.
-            Source::Mem(m) => m.prefix(),
+            Source::Mem(m, _) => m.prefix(),
             _ => key_prefix(self.key()),
         }
     }
@@ -325,7 +403,7 @@ impl<'a> Source<'a> {
     #[inline]
     pub(crate) fn seq(&self) -> Seq {
         match self {
-            Source::Mem(m) => m.seq(),
+            Source::Mem(m, _) => m.seq(),
             Source::Table(t) => t.cur.seq,
             Source::Level(l) => l.cur.seq,
             Source::V1(t) => t.seq(),
@@ -336,7 +414,7 @@ impl<'a> Source<'a> {
     #[inline]
     pub(crate) fn kind(&self) -> Kind {
         match self {
-            Source::Mem(m) => m.kind(),
+            Source::Mem(m, _) => m.kind(),
             Source::Table(t) => t.cur.kind,
             Source::Level(l) => l.cur.kind,
             Source::V1(t) => t.kind(),
@@ -348,7 +426,7 @@ impl<'a> Source<'a> {
     #[inline]
     fn held_bytes(&self) -> usize {
         match self {
-            Source::Mem(m) => m.buffer_bytes(),
+            Source::Mem(m, _) => m.buffer_bytes(),
             Source::Table(t) => t.cur.held_bytes() + t.it.held_bytes(),
             Source::Level(l) => l.cur.held_bytes() + l.it.as_ref().map_or(0, TableIt::held_bytes),
             Source::V1(_) => 0,
@@ -363,7 +441,7 @@ impl<'a> Source<'a> {
     #[inline]
     pub(crate) fn value(&self) -> Result<Val<'_>> {
         match self {
-            Source::Mem(m) => Ok(Val::Bytes(m.value())),
+            Source::Mem(m, _) => Ok(Val::Bytes(m.value())),
             Source::Table(t) => t.cur.value(Some(&t.it)),
             Source::Level(l) => {
                 if l.live {
@@ -952,6 +1030,47 @@ pub(crate) struct TableSource<'a> {
     cur: Current,
 }
 
+impl TableSource<'_> {
+    /// Steps to the entry a memtable cursor at `at` would have read next. The
+    /// table may lack versions the memtable held, so the position is found by
+    /// comparing, never by an exact match.
+    fn resume(&mut self, at: &Moved<'_>) -> Result<bool> {
+        let (it, cur) = (&mut self.it, &mut self.cur);
+        // The canary: the versions of the key not read yet are lost.
+        let after = if planted(Canary::IterResumeSkipsKey) {
+            at.after.map(|_| if at.rev { Seq::MAX } else { 0 })
+        } else {
+            at.after
+        };
+        if !at.rev {
+            // From the first version of `key`, or strictly after `(key, q)`:
+            // older ones.
+            it.seek(at.key)?;
+            let mut live = it.step(cur)?;
+            if let Some(q) = after {
+                while live && cur.seq >= q && cur.key == at.key {
+                    live = it.step(cur)?;
+                }
+            }
+            return Ok(live);
+        }
+        match after {
+            _ if at.from_end => it.seek_to_last()?,
+            // Before every version of `key`.
+            Some(Seq::MAX) => it.seek_before(at.key)?,
+            _ => it.seek_for_prev(at.key)?,
+        }
+        let mut live = it.step_back(cur)?;
+        // Strictly before `(key, q)`: newer versions.
+        if let Some(q) = after.filter(|_| !at.from_end) {
+            while live && cur.seq <= q && cur.key == at.key {
+                live = it.step_back(cur)?;
+            }
+        }
+        Ok(live)
+    }
+}
+
 /// The tables a [`LevelIter`] reads: borrowed from a version the caller pins
 /// for the merge's life (compaction, `Db::scan`: no atomic on their path), or
 /// owned through the version itself (a `DbIter`, which owns its pin and cannot
@@ -1288,13 +1407,23 @@ impl<'a> ReadSet<'a> {
         &mut self,
         mems: impl IntoIterator<Item = &'m Arc<Memtable>>,
     ) -> Vec<Source<'a>> {
+        let mems = mems.into_iter();
+        let mut out = Vec::with_capacity(mems.size_hint().0 + self.len());
+        out.extend(mems.map(Source::mem));
+        self.append(&mut out);
+        out
+    }
+
+    /// The number of sources [`ReadSet::append`] adds.
+    pub(crate) fn len(&self) -> usize {
+        self.tables.len() + self.levels.len()
+    }
+
+    /// As [`ReadSet::sources`], after the memtables' sources in `out`.
+    pub(crate) fn append(&mut self, out: &mut Vec<Source<'a>>) {
         let (pages, reads, keys_only) = (self.pages, self.reads, self.keys_only);
         let tables = std::mem::take(&mut self.tables);
         let levels = std::mem::take(&mut self.levels);
-        let mems = mems.into_iter();
-        let mut out: Vec<Source<'a>> =
-            Vec::with_capacity(mems.size_hint().0 + tables.len() + levels.len());
-        out.extend(mems.map(Source::mem));
         for t in tables {
             let mut cur = Current::new(keys_only);
             cur.reading(&t);
@@ -1314,7 +1443,6 @@ impl<'a> ReadSet<'a> {
                 live: false,
             }));
         }
-        out
     }
 }
 

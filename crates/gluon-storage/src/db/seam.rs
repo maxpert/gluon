@@ -13,7 +13,7 @@ use crate::key::Seq;
 
 /// The newest seq readers may see (`Core::visible`).
 #[derive(Debug)]
-pub(super) struct Published(AtomicU64);
+pub(crate) struct Published(AtomicU64);
 
 impl Published {
     pub(super) fn new(seq: Seq) -> Published {
@@ -36,12 +36,23 @@ impl Published {
 
 /// Where a [`seam`] lies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Point {
+pub(crate) enum Point {
     /// Between the loads of the version and of `visible`, in `Core::pin`
     /// and `DbIter::new`.
     PinLoads,
     /// After the load of `visible` in `Db::snapshot`.
     SnapshotLoaded,
+    /// After the load of `visible` in `Snapshots::register_iter`.
+    IterLoaded,
+    /// In a refill of an iterator's memtable cursor, which has loaded the
+    /// memtable and not read it yet.
+    CellRefill,
+    /// In a flush, its table written and not installed; no lock held but, for
+    /// `Db::flush` in `Inline` and `Manual` mode, the writer mutex.
+    FlushBuilt,
+    /// In a flush, its table installed and the memtable not yet handed over.
+    /// State lock held.
+    FlushInstalled,
     /// Before the store of `visible`.
     BeforePublish,
     /// Before each step of `Db::compact_all`, no lock held but
@@ -54,7 +65,7 @@ pub(super) enum Point {
 
 /// Runs the step a unit test armed at `point`. Nothing outside unit tests.
 #[inline(always)]
-pub(super) fn seam(point: Point) {
+pub(crate) fn seam(point: Point) {
     #[cfg(test)]
     armed::run(point);
     #[cfg(not(test))]
