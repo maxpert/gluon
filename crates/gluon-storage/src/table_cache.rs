@@ -13,7 +13,9 @@
 //!   cache.
 //!
 //! A table that fits the share is loaded Full. When room runs out, the least
-//! recently used tables become shells, and then shells are dropped. Some tables
+//! recently used tables become shells, and then shells are dropped. While memory
+//! that cannot be freed takes the whole share, shells of up to an eighth of it
+//! are kept all the same: dropping them would not help. Some tables
 //! are **pinned**: they stay Full. Those are the tables of L0, and tables loaded
 //! while the share still had plenty of room.
 //!
@@ -58,10 +60,22 @@
 //   the background share.) Every charge that grows goes through
 //   `MetaCharge::set`, which first evicts the least recently used unpinned
 //   table until the growth fits the share, under the cache lock, so
-//   `metadata.live` never passes the limit while something could be evicted.
-//   One exception: a flushed memtable that only calls in progress hold is
-//   charged with no eviction (`ReaderCharge::set_passing`), so `live` may pass
-//   the limit by its bytes until they, and its flush, let go of it.
+//   `metadata.live` never passes the limit while evicting could bring it back
+//   within. Two exceptions:
+//   - a flushed memtable that only calls in progress hold is charged with no
+//     eviction (`ReaderCharge::set_passing`), so `live` may pass the limit by
+//     its bytes until they, and its flush, let go of it;
+//   - **the shells' part**, an eighth of the limit (`SHELL_PART`). Let `U` be
+//     the bytes no eviction frees: pinned tables, tables still loading, what
+//     readers hold. While `U` alone passes the limit, evicting every shell
+//     would not bring `live` back, and the next gets would load them again.
+//     So shells (with their dictionaries) are then evicted only down to their
+//     part. Each growth checks this before it adds its own bytes, so `live`
+//     less pending bytes is at most `U` + limit/8 + one shell or dictionary for
+//     each thread that just loaded one. While `U` fits the limit, a growth
+//     evicts shells to hold the limit, whatever they take. When `U` falls back
+//     within it (an iterator is dropped), nothing is evicted at once: the next
+//     growth that does not fit, or the next L0 table, does it.
 //   Pinned tables (below) are never evicted. A table a read or compaction
 //   holds by `Arc` is evicted only when no idle one is left: it leaves its
 //   slot, and its bytes stay live (and `over` set) until its last holder drops
@@ -93,28 +107,35 @@
 //   counted (`promote_failures`) and not retried. A scan never promotes.
 // - **F3:** room is made by demoting the least recently used unpinned
 //   Full table to a shell (built from it, no I/O), idle ones first; only
-//   when none is left is a shell evicted, idle ones first.
+//   when none is left is a shell evicted, idle ones first, and none
+//   within the shells' part while that cannot help ("Two bounds" above). Both
+//   questions are answered from counters, with no walk of the ring.
 // - **F4:** a pinned table is Full and is never demoted.
 //
 // # Pinned tables
 //
 // A table is pinned when it loads if it is in L0 (its metadata is loaded
 // at flush or open and kept until a compaction removes it), or if the
-// metadata share's live bytes, the new table's included, are at most
-// either
-// - a quarter of the limit (`PIN_FRACTION`), or
+// metadata share's live bytes, the new table's included, leave room for the
+// shells' part (`SHELL_PART`) and are at most either
+// - a quarter of the limit (`PIN_FRACTION`), with room left for L0 at its
+//   compaction trigger (`l0_reserve` file bytes), or
 // - the limit less a reserve: the metadata that L0, flushes and an L0
-//   compaction may still load, estimated as the new table's metadata per
-//   file byte times `pin_reserve` file bytes.
+//   compaction may still load (`pin_reserve` file bytes).
+// The metadata of those file bytes is estimated at the new table's metadata per
+// file byte.
 //
 // A pinned table stays loaded until its handle drops (a compaction
 // removed it) and is read through a `OnceLock` with no reference count
 // and no reference bit. Pinned bytes are part of `live` at every pin, so
 // non-L0 pinned tables never take the reserve or, when the reserve is
 // larger, more than a quarter of the share: the rest stays for L0,
-// builders and evictable tables. A store whose metadata fits the share
-// less the reserve pins every table; a larger one pins what loaded first
-// and pages the rest. Pins are never undone. (a get through an unpinned
+// builders and evictable tables. L0's tables must stay and pins are never undone,
+// so a pin that left no room for L0 would have L0 push out the shells, to be
+// loaded again by the next gets. (Only L0 past its trigger, or tables with more
+// metadata per byte than the estimate, can still do that.) A store whose
+// metadata fits the share less the reserve and the shells' part pins every
+// table; a larger one pins what loaded first and pages the rest. (a get through an unpinned
 // table's `ArcSwap` guard costs about 85 instructions more, and about 2% of a
 // cached get's time, `tests/table_cache_pin_bench.rs`. A reserve without the
 // compaction's outputs let `live` pass the share in `table_cache_metadata`'s
@@ -234,6 +255,11 @@ use crate::table2::{MetaPageStats, ObjectIdentity, PAGE_SIZE, Table2, Table2Cach
 /// `limit / PIN_FRACTION` are pinned (see "Pinned tables" in the notes
 /// at the top).
 const PIN_FRACTION: u64 = 4;
+
+/// The shells' part of the metadata share is `limit / SHELL_PART`: pins leave
+/// it free, and shells within it stay while evicting them could not bring the
+/// share within its limit (see "Two bounds" in the notes at the top).
+const SHELL_PART: u64 = 8;
 
 /// F2: a shell is promoted only when its Full charge fits the share's free
 /// room with `limit / PROMOTION_MARGIN` left over.
@@ -514,6 +540,9 @@ pub(crate) struct TableCache {
     /// File bytes whose metadata pins leave room for ([`pin_reserve`]);
     /// `u64::MAX` until set: the quarter rule alone.
     pin_reserve: AtomicU64,
+    /// File bytes of L0 at its compaction trigger, whose metadata the quarter
+    /// rule leaves room for; 0 until set.
+    l0_reserve: AtomicU64,
 
     /// The reader gap `g` its tables' point reads use
     /// (`Options::read_gap_pages`). Live; each table holds this cell and reads
@@ -527,6 +556,9 @@ pub(crate) struct TableCache {
     /// Bytes of tables evicted while held, still charged until their last
     /// holder drops them (see [`TableCache::evict_shell`]).
     pending: AtomicU64,
+    /// Bytes charged for shells and their dictionaries, less those pending
+    /// ([`MetaCharge::count_as_shell`]).
+    shell_bytes: AtomicU64,
     /// The counters and gauges of the two forms.
     forms: FormStats,
     /// Index and filter page reads and hits of every shell.
@@ -590,12 +622,14 @@ impl TableCache {
             evicted: AtomicU64::new(0),
             pinned_files: AtomicU64::new(0),
             pending: AtomicU64::new(0),
+            shell_bytes: AtomicU64::new(0),
             forms: FormStats::default(),
             meta_pages: Arc::new(MetaPageStats::default()),
             promoting: AtomicBool::new(false),
             unloaded: AtomicU64::new(0),
             pinned_tables: AtomicU64::new(0),
             pin_reserve: AtomicU64::new(u64::MAX),
+            l0_reserve: AtomicU64::new(0),
             read_gap: Arc::new(AtomicU8::new(
                 crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
             )),
@@ -666,6 +700,12 @@ impl TableCache {
         self.pin_reserve.store(file_bytes, Ordering::Relaxed);
     }
 
+    /// Sets the file bytes of L0 at its compaction trigger, whose metadata a
+    /// pin by the quarter rule leaves room for.
+    pub(crate) fn set_l0_reserve(&self, file_bytes: u64) {
+        self.l0_reserve.store(file_bytes, Ordering::Relaxed);
+    }
+
     /// For `Db::stats`: the store's read counters.
     pub(crate) fn read_stats(&self) -> &Arc<crate::table2::ReadCounters> {
         &self.read_stats
@@ -700,14 +740,19 @@ impl TableCache {
         }
         let limit = self.ledger.limits.metadata;
         let live = self.ledger.live().2;
-        if live <= limit / PIN_FRACTION {
-            return true;
-        }
-        // The reserve's metadata, at `t`'s metadata per file byte.
-        let meta = u128::from(t.metadata_bytes());
-        let reserve = u128::from(self.pin_reserve.load(Ordering::Relaxed)).saturating_mul(meta)
-            / u128::from(h.meta.size.max(1));
-        u128::from(live).saturating_add(reserve) <= u128::from(limit)
+        // The metadata of `bytes` file bytes, at `t`'s metadata per file byte.
+        let meta = |bytes: &AtomicU64| {
+            u128::from(bytes.load(Ordering::Relaxed)).saturating_mul(u128::from(t.metadata_bytes()))
+                / u128::from(h.meta.size.max(1))
+        };
+        let leaves = |reserve: u128| {
+            u128::from(live)
+                .saturating_add(u128::from(limit / SHELL_PART))
+                .saturating_add(reserve)
+                <= u128::from(limit)
+        };
+        (live <= limit / PIN_FRACTION && leaves(meta(&self.l0_reserve)))
+            || leaves(meta(&self.pin_reserve))
     }
 
     pub(crate) fn ledger(&self) -> &Arc<Ledger> {
@@ -746,7 +791,8 @@ impl TableCache {
         // Never below 0 (a missed `count_in` would only skew the gauge).
         let mut n = g.load(Ordering::Relaxed);
         while n > 0 {
-            match g.compare_exchange_weak(n, n - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            // Release: see `has_demotable`.
+            match g.compare_exchange_weak(n, n - 1, Ordering::Release, Ordering::Relaxed) {
                 Ok(_) => break,
                 Err(now) => n = now,
             }
@@ -883,6 +929,11 @@ impl TableCache {
             }
             t
         });
+        // L0's estimate, charged first, may have passed the limit by itself and
+        // so kept the shells. Its exact charge may not: then they make room now.
+        if h.l0 && r.is_ok() {
+            self.make_room(&mut held, 0);
+        }
         drop(held);
         self.cv.notify_all();
         r
@@ -1151,21 +1202,38 @@ impl TableCache {
         false
     }
 
+    /// Whether a Full table that is not pinned is in a slot, from the gauges.
+    /// Lock held: only a handle's drop changes them without it, and that
+    /// lowers `pinned_tables` before `full`, which is read first here, so a
+    /// demotable table is never missed.
+    fn has_demotable(&self) -> bool {
+        self.forms.full.load(Ordering::Acquire) > self.pinned_tables.load(Ordering::Relaxed)
+    }
+
     /// Makes room until `extra` more metadata bytes fit the share, or
     /// nothing more can be done (F3). Lock held. In order: demote an idle
     /// Full table, then a held one; only when no Full table is left to
     /// demote, evict an idle shell, then a held one. A held table's bytes
     /// (pending) count as freed: they are, when its last holder drops it,
-    /// with no further call here. Returns whether `extra` fits; `false` means
-    /// nothing more can be demoted or evicted (`MetaCharge::set` charges
-    /// regardless only then).
+    /// with no further call here. Shells within their part (`SHELL_PART`)
+    /// stay if the share would be over its limit without any of them. Returns
+    /// whether `extra` fits; `false` means nothing more can be demoted or
+    /// evicted to that end (`MetaCharge::set` charges regardless only then).
     fn make_room(self: &Arc<Self>, held: &mut Held<'_>, extra: u64) -> bool {
         while self.over_by(extra) {
-            if !self.demote_one(held, false)
-                && !self.demote_one(held, true)
-                && !self.evict_shell(held, false)
-                && !self.evict_shell(held, true)
+            if self.has_demotable() && (self.demote_one(held, false) || self.demote_one(held, true))
             {
+                continue;
+            }
+            // Read before the live bytes, which a shell's drop lowers first:
+            // so what would remain is never taken as more than it is.
+            let shells = self.shell_bytes.load(Ordering::Acquire);
+            if shells <= self.ledger.limits.metadata / SHELL_PART
+                && self.over_without(extra, shells)
+            {
+                return false;
+            }
+            if !self.evict_shell(held, false) && !self.evict_shell(held, true) {
                 return false;
             }
         }
@@ -1205,7 +1273,14 @@ impl TableCache {
         // times (each round evicts or finds nothing left to evict).
         for _ in 0..64 {
             while self.ledger.live().2.saturating_add(want) > limit {
-                if !self.demote_one(&mut guard, false) && !self.evict_shell(&mut guard, false) {
+                if self.has_demotable() && self.demote_one(&mut guard, false) {
+                    continue;
+                }
+                // With every shell gone there would still be nothing to take.
+                let shells = self.shell_bytes.load(Ordering::Acquire);
+                if self.ledger.live().2.saturating_sub(shells) >= limit
+                    || !self.evict_shell(&mut guard, false)
+                {
                     break;
                 }
             }
@@ -1262,11 +1337,17 @@ impl TableCache {
     /// Whether `extra` more bytes would pass the share, pending bytes
     /// counted as freed.
     fn over_by(&self, extra: u64) -> bool {
+        self.over_without(extra, 0)
+    }
+
+    /// [`TableCache::over_by`] with `less` of the live bytes gone.
+    fn over_without(&self, extra: u64, less: u64) -> bool {
         self.ledger
             .live()
             .2
             .saturating_sub(self.pending.load(Ordering::SeqCst))
             .saturating_add(extra)
+            .saturating_sub(less)
             > self.ledger.limits.metadata
     }
 
@@ -1592,6 +1673,8 @@ pub(crate) struct MetaCharge {
     /// The bytes counted in `TableCache::pending` for this charge (see
     /// `TableCache::demote_locked`, `TableCache::evict_shell`); 0 if none.
     pending: AtomicU64,
+    /// Counted in `TableCache::shell_bytes`, until pending.
+    shell: bool,
 }
 
 impl Drop for MetaCharge {
@@ -1605,6 +1688,12 @@ impl Drop for MetaCharge {
             && let Some(cache) = &self.room
         {
             cache.pending.fetch_sub(p, Ordering::SeqCst);
+        } else if self.shell
+            && let Some(cache) = &self.room
+        {
+            // The live bytes first: `make_room` reads them last.
+            self.charge.set(0);
+            cache.shell_bytes.fetch_sub(self.bytes, Ordering::Release);
         }
     }
 }
@@ -1616,6 +1705,17 @@ impl MetaCharge {
             bytes: 0,
             room: room.cloned(),
             pending: AtomicU64::new(0),
+            shell: false,
+        }
+    }
+
+    /// Counts the charge, at its final size, as a shell's (the shell or one of
+    /// its dictionaries) in `TableCache::shell_bytes`. Once.
+    fn count_as_shell(&mut self) {
+        debug_assert!(!self.shell);
+        if let Some(cache) = &self.room {
+            cache.shell_bytes.fetch_add(self.bytes, Ordering::AcqRel);
+            self.shell = true;
         }
     }
 
@@ -1631,6 +1731,9 @@ impl MetaCharge {
                 .is_ok()
         {
             cache.pending.fetch_add(self.bytes, Ordering::SeqCst);
+            if self.shell {
+                cache.shell_bytes.fetch_sub(self.bytes, Ordering::Release);
+            }
         }
     }
 
@@ -2375,6 +2478,9 @@ impl LoadedTable {
             dicts: OnceLock::new(),
         };
         charge.set(t.metadata_bytes());
+        if t.table.is_shell() {
+            charge.count_as_shell();
+        }
         t.charge = Some(charge);
         Ok(t)
     }
@@ -2393,6 +2499,7 @@ impl LoadedTable {
         };
         let mut charge = MetaCharge::in_cache(cache);
         charge.set_raw(t.metadata_bytes());
+        charge.count_as_shell();
         t.charge = Some(charge);
         t
     }
@@ -2469,6 +2576,9 @@ impl LoadedTable {
         let n = self.table.footer().codec.dicts.len();
         let mut charge = MetaCharge::in_cache(cache);
         charge.set(DICT_ENTRY_BYTES);
+        if self.table.is_shell() {
+            charge.count_as_shell();
+        }
         let made = Box::new(TableDicts {
             slots: (0..n).map(|_| OnceLock::new()).collect(),
             charge,
@@ -2503,6 +2613,9 @@ impl LoadedTable {
                 Ok(dict) => {
                     let mut charge = MetaCharge::in_cache(cache);
                     charge.set(dict.as_bytes().len() as u64);
+                    if self.table.is_shell() {
+                        charge.count_as_shell();
+                    }
                     SlotDict::Loaded { dict, charge }
                 }
                 Err(Error::Corruption(m)) => SlotDict::Bad(m),
@@ -3654,6 +3767,46 @@ mod tests {
         assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
         drop(h);
     }
+
+    /// With the share over its limit by bytes no eviction frees, a growth keeps
+    /// a shell within the shells' part, and evicts it once a dictionary takes
+    /// the part over. The count of their bytes returns to 0.
+    #[test]
+    fn a_dictionary_counts_toward_the_shells_part() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, _, _) = write_table(&fs, 15, 5_000);
+        let shell = {
+            let (_, probe) = cache_on(Arc::clone(&fs), 1);
+            let h = probe.handle(meta.clone(), false);
+            h.table().unwrap().charged()
+        };
+        let part = shell + 1_000;
+        let limit = part * SHELL_PART;
+        let (ledger, cache) = cache_on(fs, limit);
+        let _held = Charge::new(&ledger, budget::Kind::Metadata, 2 * limit);
+        let count = || cache.shell_bytes.load(Ordering::SeqCst);
+        let h = cache.handle(meta, false);
+        assert!(h.table().unwrap().table.is_shell(), "fixture");
+        assert_eq!(count(), shell);
+        let mut other = MetaCharge::in_cache(&cache);
+        other.set(100);
+        other.set(200);
+        assert!(h.slot.load().is_some(), "within the part: kept");
+        let mut dict = MetaCharge::in_cache(&cache);
+        dict.set(2_000);
+        dict.count_as_shell();
+        assert_eq!(count(), shell + 2_000);
+        other.set(300);
+        assert!(h.slot.load().is_none(), "past the part: evicted");
+        assert_eq!(count(), 2_000);
+        dict.mark_pending();
+        assert_eq!(count(), 0, "pending bytes are counted there only");
+        drop(dict);
+        assert_eq!((count(), cache.pending.load(Ordering::SeqCst)), (0, 0));
+        assert_eq!(ledger.live().2, 2 * limit + 300);
+    }
+
     /// `TableDicts::mark_pending` counts the entry's charge and every loaded
     /// slot's charge as pending, each once; a slot not loaded yet or kept as
     /// `Bad` adds nothing.

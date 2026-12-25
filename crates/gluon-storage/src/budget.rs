@@ -13,7 +13,9 @@
 //!
 //! A write waits while the memtables' share is full. The metadata share is kept
 //! by dropping the metadata of tables that are not in use;
-//! [`MemoryUsage::over`] is set while those in use need more than the share.
+//! [`MemoryUsage::over`] is set while those in use need more than the share. The
+//! store then still keeps a few kilobytes for each of the other tables, up to an
+//! eighth of the share, so that reads need not open them again.
 //!
 //! An iterator keeps the memtables it reads, also after their flush. Once such
 //! flushed memtables take as much as the memtables' share,
@@ -34,7 +36,7 @@
 // | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (an estimate), from its first insert until its flush installs (the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
 // | block cache | `block_cache_bytes` | the cache's own charge | the cache |
 // | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
-// | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table::TABLE_OVERHEAD`); and the index and filter a builder is writing; reader-held bytes | not yet: `over` reports an overrun |
+// | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table_cache::TABLE_OVERHEAD`); and the index and filter a builder is writing; reader-held bytes | the table cache, which evicts; `over` reports what it cannot ("Two bounds" in `table_cache.rs`) |
 //
 // A compaction that runs in parts (`compaction::parts`) may hold more than its
 // term of the background share. It charges the difference to the metadata share
@@ -53,7 +55,9 @@
 //
 // What a reader holds across calls is charged to the metadata share
 // (through the table cache's make-room path, as `MetaCharge` grows, so the
-// cache evicts rather than let the share pass its limit):
+// cache evicts rather than let the share pass its limit; if these bytes and
+// the other ones it cannot evict pass the limit by themselves, it still keeps
+// shells of up to an eighth of the limit, `table_cache::SHELL_PART`):
 //
 // - **retired memtables:** a flushed memtable leaves the memtables share
 //   when the flush installs the version that drops it
@@ -115,7 +119,9 @@ pub struct MemoryUsage {
     pub metadata: Share,
     /// Metadata's live bytes exceed its limit: the tables that cannot
     /// be evicted (L0's, and those a read or a compaction holds) need more
-    /// than the share. Or, for a moment, a memtable just flushed that a call
+    /// than the share, or iterators hold that much. Tables that could be
+    /// evicted then keep at most about an eighth of the limit beyond it, in
+    /// their smallest form. Or, for a moment, a memtable just flushed that a call
     /// in progress still holds: its bytes count here until the call ends, and
     /// no table is evicted for them.
     pub over: bool,
@@ -945,12 +951,13 @@ impl Charge {
     /// eviction (cache lock held by the caller): `make_room(extra)` evicts
     /// until `extra` more bytes fit the share, less the bytes `pending`
     /// counts as freed, and returns whether they fit; `false` means
-    /// nothing is left to evict (`TableCache::make_room`). The growth is
+    /// evicting cannot make it fit (`TableCache::make_room`). The growth is
     /// then added with [`Charge::try_grow`]'s check, so the share is never
-    /// over its limit, not even for a moment, while something could be
-    /// evicted. If a lock-free growth elsewhere took the room first, the check
-    /// fails and room is made again. Only with nothing left to evict is the
-    /// growth charged regardless (tables held or pinned past the share).
+    /// over its limit, not even for a moment, while evicting could keep it
+    /// within. If a lock-free growth elsewhere took the room first, the check
+    /// fails and room is made again. Only when evicting cannot help is the
+    /// growth charged regardless (tables held or pinned, and what readers
+    /// hold, past the share).
     pub(crate) fn grow_locked(
         &mut self,
         bytes: u64,

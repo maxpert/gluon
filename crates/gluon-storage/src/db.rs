@@ -4118,6 +4118,9 @@ impl Db {
             opts.l0_stop_trigger,
             opts.table_bytes,
         ));
+        tables.set_l0_reserve(
+            (opts.memtable_bytes as u64).saturating_mul(opts.l0_compaction_trigger as u64),
+        );
         tables.set_read_gap(opts.read_gap_pages);
         tables.set_ilv_get_pages(opts.interleave_get_pages);
         let mut version = Version::default();
