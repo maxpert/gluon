@@ -1605,9 +1605,9 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// it removed.
     ///
     /// Takes each shard's write lock in turn and walks its slots: O(slots),
-    /// for a rare event (a compaction's deletion). Allocates nothing in a
-    /// sized cache ([`BlockCache::for_pages`]): the freed slots go to a free
-    /// list that already has room for every slot; the removed values are
+    /// for a rare event (a compaction's deletion). Under a lock it allocates
+    /// nothing in a sized cache ([`BlockCache::for_pages`]): the freed slots go
+    /// to a free list that already has room for every slot; the removed values are
     /// dropped under the lock, as evicted ones are (a free, never an
     /// allocation).
     ///
@@ -1622,6 +1622,10 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         for &f in files {
             self.traced(f, 0, TraceKind::EraseFile);
         }
+        // Sorted for the search per slot: readers of the shard wait for the
+        // walk, and a compaction of everything deletes thousands of tables.
+        let mut files = files.to_vec();
+        files.sort_unstable();
         for shard in self.shards.iter() {
             if shard.capacity == 0 {
                 continue;
@@ -1631,7 +1635,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             for i in 0..g.ring.len() {
                 let dead = {
                     let s = &g.ring[i];
-                    s.list != FREE && files.contains(&s.key.0)
+                    s.list != FREE && files.binary_search(&s.key.0).is_ok()
                 };
                 if dead {
                     drop(g.remove_slot(i));
