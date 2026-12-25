@@ -179,7 +179,9 @@ fn over_budget_replay(e: &Error) -> bool {
 /// `--repair`: runs the repair and prints its report; exit 0 when nothing
 /// was lost, 1 when something was, 2 when the repair failed.
 fn run_repair(dir: &std::path::Path, ro: &RepairOptions, json: bool) -> ExitCode {
-    match repair(Arc::new(StdFs), dir, ro) {
+    // Uncached: a table page that the OS still holds must not pass for one that
+    // the device can read.
+    match repair(StdFs::uncached(), dir, ro) {
         Ok(r) => {
             if json {
                 println!("{}", r.to_json());

@@ -587,9 +587,11 @@
 //   the same path, with the same report.
 // - **A lost device** can give that same error for every read. So after a bad
 //   spot another page of the file must read ([`SpotFile::other_reads`]); if
-//   none does, the repair fails, before the commit. This also fails it for one
-//   table that does not read anywhere: move that file away, and the next
-//   repair reports its whole range lost.
+//   none does, the repair fails, before the commit. That page must come from
+//   the device, not from the OS page cache, so the file system must be an
+//   uncached one ([`repair`]). This also fails the repair for one table that
+//   does not read anywhere: move that file away, and the next repair reports
+//   its whole range lost.
 // - **Every other error** (no such device, a stale handle, a timeout, no
 //   permission) fails the repair at once. So does any error of a write or a
 //   sync: those never go through `SpotFile`.
@@ -989,6 +991,13 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 /// store in which a newer build, or one from before the format was settled,
 /// wrote anything is
 /// [`Error::UnsupportedVersion`], before the first write.
+///
+/// `fs` should not read tables through the OS page cache: pass
+/// [`StdFs::uncached`](crate::fs::StdFs::uncached), as `gluon-fsck` does. When
+/// a page does not read, repair reads others of the same file to tell a bad
+/// spot from a device that is gone. The page cache can answer those reads for
+/// a device that is gone, and repair then reports every page that is not in the
+/// cache as lost instead of failing.
 ///
 /// The steps, on the caller's thread, in a fixed order:
 ///
