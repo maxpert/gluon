@@ -3643,15 +3643,18 @@ fn set_aside(
 /// sector and `EILSEQ` for one that fails the device's integrity check. A
 /// device that is gone may give `EIO` too: [`SpotFile::other_reads`] tells.
 fn is_spot(e: &io::Error) -> bool {
-    const EIO: i32 = 5;
-    const LINUX_ENODATA: i32 = 61;
-    const LINUX_EILSEQ: i32 = 84;
-    match e.raw_os_error() {
-        Some(EIO) => cfg!(unix),
-        Some(LINUX_ENODATA | LINUX_EILSEQ) => cfg!(target_os = "linux"),
-        _ => false,
-    }
+    e.raw_os_error().is_some_and(|c| SPOT_CODES.contains(&c))
 }
+
+/// The OS error codes of [`is_spot`] here: `EIO`, and on Linux also `ENODATA`
+/// and `EILSEQ`, whose numbers mean other errors elsewhere.
+const SPOT_CODES: &[i32] = if cfg!(target_os = "linux") {
+    &[5, 61, 84]
+} else if cfg!(unix) {
+    &[5]
+} else {
+    &[]
+};
 
 /// How often a page of a range that failed is read alone before it counts as
 /// unreadable.
@@ -4967,6 +4970,19 @@ mod tests {
             end: e.map(|e| e.as_bytes().to_vec()),
             seq,
         }
+    }
+
+    /// `EIO` is an unreadable spot on every Unix, 61 and 84 only on Linux
+    /// (elsewhere they are other errors), and no other code or kind is one.
+    #[test]
+    fn the_error_codes_of_an_unreadable_spot() {
+        let linux = cfg!(target_os = "linux");
+        for code in 0..200 {
+            let want = code == 5 && cfg!(unix) || [61, 84].contains(&code) && linux;
+            let e = io::Error::from_raw_os_error(code);
+            assert_eq!(is_spot(&e), want, "code {code}");
+        }
+        assert!(!is_spot(&io::ErrorKind::UnexpectedEof.into()));
     }
 
     #[test]
