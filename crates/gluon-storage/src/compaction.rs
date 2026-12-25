@@ -2905,60 +2905,42 @@ impl Sections {
             (Some(l), Some(lo)) => Some(if l > lo { l } else { lo }),
             (l, lo) => l.or(lo),
         };
-        let mut cands: Vec<Vec<u8>> = Vec::new();
-        if self.a >= self.list().len() {
+        let list = self.list();
+        if self.a >= list.len() {
             return next.map(<[u8]>::to_vec);
         }
-        if let Some(l) = last
-            && l.len() < MAX_KEY_LEN
-        {
-            cands.push(succ(l));
-        }
-        let n = self.list().len();
-        let mut j = floor.map_or(
+        let past = last.filter(|l| l.len() < MAX_KEY_LEN).map(succ);
+        let past = past.as_deref();
+        let from = floor.map_or(
             // The first output with nothing before: every start above the
             // first fragment's.
             1,
             |f| self.first_start_above(f),
         );
-        while j < n {
-            let s = self.list().start(j);
-            if next.is_some_and(|x| s >= x) {
-                break;
-            }
-            if cands.last().is_none_or(|c| c.as_slice() < s) {
-                cands.push(s.to_vec());
-            }
-            j += 1;
-        }
-        if let Some(x) = next
-            && cands.last().is_none_or(|c| c.as_slice() < x)
-        {
-            cands.push(x.to_vec());
-        }
+        // Lent, not collected: with few user keys they are the starts of every
+        // fragment left, asked again at each cut.
+        let new = |c: &&[u8]| past.is_none_or(|p| p < *c);
+        let cands = || {
+            let starts = (from..list.len()).map(|j| list.start(j));
+            let starts = starts.take_while(|s| next.is_none_or(|x| *s < x));
+            past.into_iter().chain(starts.chain(next).filter(new))
+        };
         let (mut b, mut sum) = (self.b, self.sum);
-        let mut best: Option<Vec<u8>> = None;
-        for c in cands.iter() {
+        let mut best: Option<&[u8]> = None;
+        for c in cands() {
             let (bytes, _, nb, ns) = self.measure(b, sum, Some(c));
             if bytes > self.cap {
                 break;
             }
             (b, sum) = (nb, ns);
-            best = Some(c.clone());
+            best = Some(c);
         }
         // None fits: the first fragment pending is over the cap alone. Cut
         // at the first candidate past its end, so it is written whole in
         // one output, not split in two over-cap pieces; else the smallest.
-        best.or_else(|| {
-            let whole = match self.list().end(self.a) {
-                Some(e) => cands.iter().position(|c| c.as_slice() >= e),
-                None => None,
-            };
-            match whole {
-                Some(i) => Some(cands.swap_remove(i)),
-                None => cands.into_iter().next(),
-            }
-        })
+        best.or_else(|| list.end(self.a).and_then(|e| cands().find(|c| *c >= e)))
+            .or_else(|| cands().next())
+            .map(<[u8]>::to_vec)
     }
 
     /// The open output's section, ending at `c`, and the next output's

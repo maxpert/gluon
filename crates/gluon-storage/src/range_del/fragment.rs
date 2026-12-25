@@ -831,9 +831,15 @@ pub fn prune(
 /// The parts inside `[lo, hi)`; `None` is unbounded on that side. A fragment
 /// that spans a bound is cut there, and each piece keeps the whole list.
 pub fn clip(frags: &FragList, lo: Option<&[u8]>, hi: Option<&[u8]>) -> FragList {
+    // Only the fragments that meet the range are visited: a compaction clips
+    // one list once for each output.
+    let from = lo.map_or(0, |l| frags.locate(l).unwrap_or_else(|gap| gap));
     build_with(|sink| {
-        for i in 0..frags.len() {
+        for i in from..frags.len() {
             let s = frags.start(i);
+            if !below(s, hi) {
+                break;
+            }
             let s = match lo {
                 Some(l) if l > s => l,
                 _ => s,
