@@ -6,7 +6,7 @@
 //! `adaptive_io = false`, at `force_limits(T = 1, B = 1)` (`Db::force_io_limits`), at a live gap
 //! forced to 0 and to 63, and on a `SimFs` with no device (static, no clock). Readers check the
 //! immutable set A exactly (gets, multi-gets, scans) and every version of the writer's set B they
-//! see; the end state is checked whole. After each run nothing is in flight or waiting
+//! see ([`check_b`]); the end state is checked whole. After each run nothing is in flight or waiting
 //! (quiescence).
 //!
 //! **No deadlock.** At `force_limits(1, 1)` with `l0_stop_trigger` 2 and `max_imms` 1, writers
@@ -113,6 +113,53 @@ fn stop_background(db: &Db, ctx: &str) {
         .unwrap_or_else(|e| panic!("{ctx}: drain: compact: {e}"));
 }
 
+/// Checks `v`, what a get of B key `i` returned: every byte is that of a version of this key, and
+/// the writer has begun that version. `begun` is the newest version whose write had begun, loaded
+/// after the get. The writer publishes a version before it writes it: a get may return a value
+/// before the writer's `put` returns.
+fn check_b(i: usize, v: &[u8], begun: u64) -> Result<(), String> {
+    let head = String::from_utf8_lossy(&v[..v.len().min(24)]);
+    let what = match parse_b(v) {
+        None => "wrong bytes: not a whole value of any version".to_string(),
+        Some((j, _)) if j != i => format!("wrong key: the value is one of B {j}"),
+        Some((_, ver)) if ver > begun => {
+            format!("version too new: {ver}, and the writer has begun only {begun}")
+        }
+        Some(_) => return Ok(()),
+    };
+    Err(format!(
+        "B {i} read a value that was never written: {what}: {head:?}, {} bytes",
+        v.len()
+    ))
+}
+
+/// [`check_b`] refuses each kind of value that was never written, and says which it is.
+#[test]
+fn check_b_names_what_is_wrong() {
+    let v = b_val(231, 659);
+    for begun in [659, 660] {
+        assert_eq!(check_b(231, &v, begun), Ok(()), "begun {begun}");
+    }
+    let refused = |i, v: &[u8], begun, why: &str| {
+        let e = check_b(i, v, begun).expect_err(why);
+        assert!(e.contains(why), "{e}");
+    };
+    refused(231, &v, 658, "version too new");
+    refused(230, &v, 659, "wrong key");
+    // Any byte, also far behind the ones the message shows, and any length.
+    for at in 0..v.len() {
+        let mut bad = v.clone();
+        bad[at] ^= 1;
+        assert!(check_b(231, &bad, 659).is_err(), "byte {at}");
+    }
+    let mut last = v.clone();
+    *last.last_mut().unwrap() ^= 1;
+    refused(231, &last, 659, "wrong bytes");
+    refused(231, &v[..v.len() - 1], 659, "wrong bytes");
+    refused(231, &[&v[..], b"9"].concat(), 659, "wrong bytes");
+    refused(231, b"", 659, "wrong bytes");
+}
+
 /// The concurrent run of the "results unchanged" tests on `fs` at `dir`.
 fn concurrent_results(fs: Arc<dyn Fs>, dir: &Path, mode: Mode, ctx: &str) {
     let db = Db::open(fs, dir, opts_for(mode)).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
@@ -120,15 +167,17 @@ fn concurrent_results(fs: Arc<dyn Fs>, dir: &Path, mode: Mode, ctx: &str) {
     let a = Arc::new(load_a(&db, N_A));
     db.compact().unwrap();
     let db = Arc::new(db);
-    let max_ver = Arc::new(AtomicU64::new(0));
+    let begun = Arc::new(AtomicU64::new(0));
     let ctx = ctx.to_string();
 
     let writer = {
-        let (db, max_ver) = (Arc::clone(&db), Arc::clone(&max_ver));
+        let (db, begun) = (Arc::clone(&db), Arc::clone(&begun));
         thread::spawn(move || {
             let mut rng = SimRng::new(0xB0B);
             let mut m: BTreeMap<usize, Option<u64>> = BTreeMap::new();
             for ver in 1..=WRITER_OPS {
+                // Before the write: a reader may see it before `put` returns.
+                begun.store(ver, Ordering::SeqCst);
                 let i = rng.below(N_B as u64) as usize;
                 if rng.chance(1, 8) {
                     db.delete(&b_key(i)).unwrap();
@@ -137,17 +186,16 @@ fn concurrent_results(fs: Arc<dyn Fs>, dir: &Path, mode: Mode, ctx: &str) {
                     db.put(&b_key(i), &b_val(i, ver)).unwrap();
                     m.insert(i, Some(ver));
                 }
-                max_ver.store(ver, Ordering::SeqCst);
             }
             m
         })
     };
     let readers: Vec<_> = (0..READERS)
         .map(|t| {
-            let (db, a, max_ver, ctx) = (
+            let (db, a, begun, ctx) = (
                 Arc::clone(&db),
                 Arc::clone(&a),
-                Arc::clone(&max_ver),
+                Arc::clone(&begun),
                 ctx.clone(),
             );
             thread::spawn(move || {
@@ -185,13 +233,9 @@ fn concurrent_results(fs: Arc<dyn Fs>, dir: &Path, mode: Mode, ctx: &str) {
                         _ => {
                             let i = rng.below(N_B as u64) as usize;
                             if let Some(v) = db.get(&b_key(i)).unwrap() {
-                                let seen = parse_b(&v);
-                                let top = max_ver.load(Ordering::SeqCst);
-                                assert!(
-                                    seen.is_some_and(|(j, ver)| j == i && ver <= top),
-                                    "{ctx}: B {i} read a value that was never written: {:?}",
-                                    String::from_utf8_lossy(&v[..v.len().min(24)])
-                                );
+                                // After the get, so it covers what the get saw.
+                                let begun = begun.load(Ordering::SeqCst);
+                                check_b(i, &v, begun).unwrap_or_else(|e| panic!("{ctx}: {e}"));
                             }
                         }
                     }
