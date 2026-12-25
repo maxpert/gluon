@@ -6,7 +6,7 @@
 //! CURRENT             names the manifest in use
 //! MANIFEST-{n:016x}   the manifest: which tables make up the store
 //! {n:016x}.gtb        tables
-//! build-{n:016x}.gtb  a table that a flush or compaction is writing
+//! build-{n:016x}.gtb  a table that a flush, compaction or repair is writing
 //! wal/{n:016x}.log    the segments of the write-ahead log
 //! LOCK                the store lock: empty, never deleted
 //! RESERVE             a file that only keeps disk space free
@@ -49,7 +49,8 @@
 // <dir>/CURRENT             names the manifest (manifest.rs)
 // <dir>/MANIFEST-{n:016x}   the manifest (manifest.rs)
 // <dir>/{n:016x}.gtb        tables (table2.rs)
-// <dir>/build-{n:016x}.gtb  a table a flush or a compaction is writing
+// <dir>/build-{n:016x}.gtb  a table that a flush, a compaction, a repair or
+//                           an open's replay is writing,
 //                           renamed right before the manifest edit that
 //                           lists it; a leftover one is removed by open
 // <dir>/wal/{n:016x}.log    WAL segments (wal.rs)
@@ -4714,8 +4715,9 @@ impl Db {
                 Some(x) => x != m && !unread_manifests.contains(&name),
                 // A leftover `LOST.tmp` is a crash's: step 6 removed or
                 // renamed any it made.
-                // A flush's or a compaction's that never got its name: no
-                // manifest can list it.
+                // A `build-` file is a table (a flush's, a compaction's, a
+                // repair's or an open's) that never got its name: no manifest
+                // can list it.
                 None => {
                     name == CURRENT_TMP || name == LOST_TMP || parse_build_name(&name).is_some()
                 }

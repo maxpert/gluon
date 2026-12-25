@@ -155,7 +155,8 @@
 // When the last super version with the table goes, the pinning handle drops and
 // the table enters the ring, to be demoted or evicted as any other
 // (`TableCache::unpin`). An iterator that comes back to it loads it again, never
-// pinned; one that stands in it holds what it loaded, as in any table.
+// pinned; from its first seek until it drops, its merge holds what it loaded of
+// every L0 table.
 // The tables pinned below L0 have one handle, and an old iterator keeps them
 // pinned: the room rules above bound them.
 //
@@ -527,9 +528,9 @@ impl Held<'_> {
 /// The eviction orders, under the cache lock.
 #[derive(Debug, Default)]
 struct Rings {
-    /// Tables whose metadata may be evicted (loaded, not L0), in CLOCK
-    /// order. Entries whose handle is gone or not loaded are dropped when
-    /// the hand reaches them.
+    /// Tables whose metadata may be evicted (loaded and not pinned, so L0
+    /// tables only once replaced), in CLOCK order. Entries whose handle is
+    /// gone or not loaded are dropped when the hand reaches them.
     meta: VecDeque<Weak<TableHandle>>,
     /// Ring length after the last sweep of dead entries.
     meta_swept: usize,

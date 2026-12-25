@@ -79,8 +79,9 @@
 //   tables evicted for them would be loaded again at once, by the very reads
 //   that run meanwhile;
 // - **replaced tables:** once a compaction replaced an L0 table, it is evicted
-//   as any other, though a long-lived reader's version still names it. One the
-//   reader stands in stays loaded. It is charged as any table is;
+//   as any other, though a long-lived reader's version still names it. But
+//   from its first seek an iterator's merge keeps every L0 table of its version
+//   loaded until the iterator drops. A replaced table is charged as any table is;
 // - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
 //   buffers, a `MetaCharge` updated when their capacity changes.
 //

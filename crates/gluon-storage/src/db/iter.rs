@@ -14,8 +14,8 @@
 //!   not. The source over it goes on in the table at its next refill
 //!   (`Source::follow`). For the table to hold what the iterator reads, the
 //!   seq is registered for as long as it lives (`Snapshots::register_iter`).
-//!   Only flushes look at it, so it costs compactions nothing: the tables an
-//!   iterator needs are pinned.
+//!   Only flushes look at it, so it costs compactions nothing: the files of
+//!   the tables an iterator needs stay until it drops.
 //! - **A merge over owned sources** ([`MergingIter`]): the memtable and
 //!   the sealed memtables (each a cursor over its cell), each L0 table
 //!   (loaded, owned), and each deeper level in its owned form
