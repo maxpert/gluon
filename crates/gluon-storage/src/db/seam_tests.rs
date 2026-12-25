@@ -127,6 +127,16 @@ fn a_snapshot_keeps_its_versions_from_a_flush_during_its_registration() {
     assert_eq!(db.get(K).unwrap().as_deref(), Some(V2));
 }
 
+/// A signal between a worker's look for work and its wait ends the wait.
+#[test]
+fn a_signal_before_the_wait_is_not_lost() {
+    let work = WorkSignal::default();
+    let seen = work.seen();
+    work.signal();
+    work.wait(seen);
+    assert_ne!(work.seen(), seen);
+}
+
 /// The metadata share has room for the tables and little more, and a flush
 /// retires a memtable larger than that room. What the flush did to the table
 /// cache while `hold` held the memtable, and what is live after.

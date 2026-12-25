@@ -78,7 +78,9 @@
 // version) from an [`ArcSwap`], then the visible seq from an atomic, and
 // read through the pinned `Arc`s. A table a compaction removed stays
 // readable through its handle until the last reader drops it. Only
-// `snapshot()` and a snapshot's drop take a lock: the snapshot list's.
+// `snapshot()` and a snapshot's drop take a lock: the snapshot list's. The drop
+// of an iterator takes only leaf locks held for no I/O, never the state lock
+// (`Core::request_purge`).
 //
 // Writers and background work use two locks:
 //
@@ -98,8 +100,9 @@
 //
 // **Lock order:** `Core::manual` (held only by `Db::compact_all`, across
 // the whole call), then the writer mutex, then the state lock, then the
-// snapshot list's lock (a leaf; nothing is taken under it). The lock of the
-// rare counters (`db/stats.rs`) is a leaf too. Background work never takes
+// snapshot list's lock (a leaf; nothing is taken under it). The locks of the
+// rare counters (`db/stats.rs`) and of the workers' signal (`WorkSignal`) are
+// leaves too. Background work never takes
 // `Core::manual` or the writer mutex. In `Threads` and `Manual` modes no
 // thread holds both the writer mutex and the state lock across I/O: the writer
 // takes the state lock only to install the switched memtable or to record a
@@ -1705,6 +1708,50 @@ fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cv.wait(g).unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Tells the workers that there may be work. A worker takes the count
+/// ([`WorkSignal::seen`]), then looks for work, then waits for the count to
+/// move past the one it took ([`WorkSignal::wait`]). Whoever makes work changes
+/// the state first, then signals.
+///
+/// No wakeup is lost, whatever lock the change was made under, if any. The
+/// count is read and moved under one mutex, so a signal comes either before the
+/// worker took the count, and then the worker's look, which comes after, sees
+/// the change; or after it, and then the counts differ and the wait returns at
+/// once, or is woken. So a signal needs no engine lock.
+///
+/// The mutex is a leaf of the lock order, held only for the count (and by a
+/// waiting worker, which releases it while it waits): never across I/O, and
+/// nothing is taken under it. A signal never waits for a step.
+#[derive(Debug, Default)]
+struct WorkSignal {
+    count: Mutex<u64>,
+    moved: Condvar,
+}
+
+impl WorkSignal {
+    /// The count now. Taken before the look for work.
+    fn seen(&self) -> u64 {
+        *lock(&self.count)
+    }
+
+    /// After the change that made the work.
+    fn signal(&self) {
+        let mut n = lock(&self.count);
+        *n = n.wrapping_add(1);
+        drop(n);
+        self.moved.notify_all();
+    }
+
+    /// Returns once there was a signal after `seen` was taken. The caller
+    /// holds no lock.
+    fn wait(&self, seen: u64) {
+        let mut n = lock(&self.count);
+        while *n == seen {
+            n = wait(&self.moved, n);
+        }
+    }
+}
+
 /// The kind of background step a claim is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StepKind {
@@ -1773,7 +1820,7 @@ impl ManualFloor<'_> {
 impl Drop for ManualFloor<'_> {
     fn drop(&mut self) {
         self.core.state().manual_floor = None;
-        self.core.work.notify_all();
+        self.core.work.signal();
         self.core.progress.notify_all();
     }
 }
@@ -1807,8 +1854,8 @@ struct Core {
     /// The state lock: see [`BgState`] and the notes at the top.
     state: Mutex<BgState>,
     /// Signals the workers: a memtable was sealed, a flush or compaction
-    /// finished (more may be due), or shutdown.
-    work: Condvar,
+    /// finished (more may be due), a purge is due, or shutdown.
+    work: WorkSignal,
     /// Signals waiters (stalled writers, `flush`, `compact`): a flush or a
     /// compaction installed or finished, or the store was poisoned.
     progress: Condvar,
@@ -1824,8 +1871,8 @@ struct Core {
     /// The store's identity, the origin of every table it writes.
     identity: manifest::Identity,
     /// Set by any failed write, flush or compaction step; never cleared.
-    /// Set under the state lock or followed by taking it, then both
-    /// condition variables are notified, so no waiter misses it.
+    /// Set under the state lock or followed by taking it, then `work` and
+    /// `progress` are signalled, so no waiter misses it.
     poisoned: AtomicBool,
     /// The error that poisoned the store first ([`Db::background_error`]). Set
     /// before `poisoned`, so whoever sees a poisoned store finds it here.
@@ -1848,7 +1895,7 @@ struct Core {
     release_waits: AtomicU64,
     /// `Threads`: deletions are deferred and a long-lived pin dropped, or none
     /// was live once they were; the compaction worker purges
-    /// (`Core::purge_released`).
+    /// (`Core::purge_released`). Set with no lock, before `work` is signalled.
     purge_due: AtomicBool,
     /// Compactions refused at the range tombstone carry since open
     /// (`MemoryUsage::carry_refusals`).
@@ -4697,7 +4744,7 @@ impl Db {
                 newer: BTreeMap::new(),
                 bad_counted: None,
             }),
-            work: Condvar::new(),
+            work: WorkSignal::default(),
             progress: Condvar::new(),
             current: ArcSwap::from_pointee(sv),
             visible: Published::new(last_seq),
@@ -4779,7 +4826,7 @@ impl Db {
         }
         self.core.state().shutdown = true;
         self.core.stopping.store(true, Ordering::Release);
-        self.core.work.notify_all();
+        self.core.work.signal();
         self.core.progress.notify_all();
         // A compaction waiting for readers of its inputs.
         self.core.tables.wake_waiters();
@@ -5884,23 +5931,22 @@ fn flush_worker(core: &Core) {
 }
 
 fn flush_loop(core: &Core) {
-    let mut st = core.state();
     loop {
+        // Before the look at the state: no wakeup is lost (`WorkSignal`).
+        let seen = core.work.seen();
+        let mut st = core.state();
         if st.shutdown || core.is_poisoned() {
             return;
         }
-        // Checked and waited for under one hold of the lock, and every
-        // change that makes work signals `work` after changing the state
-        // under it: no wakeup is lost.
-        match core.begin_flush(&mut st) {
+        let job = core.begin_flush(&mut st);
+        drop(st);
+        match job {
             Some(job) => {
-                drop(st);
                 if let Err(e) = core.run_flush(job) {
                     core.record(e);
                 }
-                st = core.state();
             }
-            None => st = wait(&core.work, st),
+            None => core.work.wait(seen),
         }
     }
 }
@@ -5912,8 +5958,11 @@ fn compaction_worker(core: &Core) {
 }
 
 fn compaction_loop(core: &Core) {
-    let mut st = core.state();
     loop {
+        // Before the look at the state and at `purge_due`: no wakeup is lost
+        // (`WorkSignal`).
+        let seen = core.work.seen();
+        let mut st = core.state();
         if st.shutdown || core.is_poisoned() {
             return;
         }
@@ -5924,31 +5973,28 @@ fn compaction_loop(core: &Core) {
             if let Err(e) = core.guard(core.purge_released()) {
                 core.record(e);
             }
-            st = core.state();
             continue;
         }
-        match core.begin_compaction(&mut st, Want::Triggered) {
+        let job = core.begin_compaction(&mut st, Want::Triggered);
+        drop(st);
+        match job {
             Some(Ok(job)) => {
-                drop(st);
                 // A refusal is not an error; the pick waits for a new version
                 // or a higher `oldest`. Nor is a job that found a corrupt
                 // input (`Ok(Some(_))`): the table is isolated.
                 if let Err(e) = core.run_compaction(job) {
                     core.record(e);
                 }
-                st = core.state();
             }
             // The `RefusalBusyLoops` canary: a pick refused for an isolated
             // table is retried at once.
             Some(Err(_)) if planted_page(PageCanary::RefusalBusyLoops) => {
-                drop(st);
                 thread::yield_now();
-                st = core.state();
             }
             // A pick refused for an isolated table waits for the next change,
             // as one with nothing to do: every change that could alter the
             // pick (a flush, a compaction) signals `work`.
-            Some(Err(_)) | None => st = wait(&core.work, st),
+            Some(Err(_)) | None => core.work.wait(seen),
         }
     }
 }
@@ -6052,7 +6098,7 @@ impl Core {
         let st = self.state();
         self.poisoned.store(true, Ordering::Release);
         drop(st);
-        self.work.notify_all();
+        self.work.signal();
         self.progress.notify_all();
         self.ledger.wake();
         // A compaction waiting for readers of its inputs.
@@ -6696,7 +6742,7 @@ impl Core {
             return Some(self.l0_refused(l0.is_some_and(|r| r.transient)));
         };
         st.refused.retain(|r| !r.same(pick.level, table));
-        self.work.notify_all();
+        self.work.signal();
         None
     }
 
@@ -6815,7 +6861,7 @@ impl Core {
         });
         st.sealed += 1;
         drop(st);
-        self.work.notify_all();
+        self.work.signal();
         Ok(())
     }
 
@@ -6958,7 +7004,7 @@ impl Core {
         // A sealed slot is free and L0 grew: wake stalled writers and the
         // compaction worker now, not after the deletions.
         self.progress.notify_all();
-        self.work.notify_all();
+        self.work.signal();
 
         if !old.is_empty() {
             for s in &old {
@@ -7050,7 +7096,7 @@ impl Core {
             st.error = Some(e);
         }
         drop(st);
-        self.work.notify_all();
+        self.work.signal();
         self.progress.notify_all();
         if failed {
             self.ledger.wake();
@@ -7200,7 +7246,7 @@ impl Core {
             if st.manual_floor != Some(floor) {
                 st.manual_floor = Some(floor);
                 // The worker may have declined a pick the new floor allows.
-                self.work.notify_all();
+                self.work.signal();
             }
             while st.compacting {
                 self.check()?;
@@ -8483,9 +8529,10 @@ impl Core {
     }
 
     /// Ends a long-lived pin, after its holder let go of its version. No
-    /// I/O: if deletions are deferred, the compaction worker is told to purge
-    /// (`Threads`); `Inline` and `Manual` purge at their next background step,
-    /// flush, compaction or `close`.
+    /// I/O, and no wait for any: the state lock, which an install holds while
+    /// it syncs the manifest, is not taken. If deletions are deferred, the
+    /// compaction worker is told to purge (`Threads`); `Inline` and `Manual`
+    /// purge at their next background step, flush, compaction or `close`.
     fn unpin_long(&self) {
         self.long_pins.fetch_sub(1, Ordering::SeqCst);
         self.request_purge();
@@ -8508,23 +8555,27 @@ impl Core {
     /// deletions are deferred. Called after a pin dropped, and after a deferral
     /// that then finds no pin live: the pin count and the deferred list are
     /// each written before the other is read (SeqCst), so one of the two calls
-    /// sees both. The state lock is not held.
+    /// sees both. Takes no engine lock.
+    ///
+    /// The request is not lost: it is set, then signalled, and the worker takes
+    /// the signal's count, then the request, then waits ([`WorkSignal`]). A
+    /// worker busy with a step or a purge finds it on its next round. Requests
+    /// made together share one purge. It sees each of their pins ended: every
+    /// write of the flag is a swap (AcqRel), so taking it comes after them
+    /// all. On poison and at shutdown the worker returns instead, and `close`
+    /// or the next open deletes the files.
     fn request_purge(&self) {
         if self.opts.background == Background::Threads && !self.deferred.is_empty() {
-            // Set and signalled under the state lock, which the worker
-            // checks it under: no wakeup is lost.
-            let st = self.state();
-            self.purge_due.store(true, Ordering::Release);
-            drop(st);
-            self.work.notify_all();
+            self.purge_due.swap(true, Ordering::AcqRel);
+            self.work.signal();
         }
     }
 
     /// The compaction worker's purge, holding no compaction claim: what no call
-    /// holds goes at once. For the rest, with no long-lived pin live, it waits for the calls in progress that hold
-    /// a deferred input, as a compaction waits for those that hold its own. A
-    /// pin taken meanwhile ends the wait, and its drop asks for the purge
-    /// again.
+    /// holds goes at once. For the rest, with no long-lived pin live, it waits
+    /// for the calls in progress that hold a deferred input, as a compaction
+    /// waits for those that hold its own. A pin taken meanwhile ends the wait,
+    /// and its drop asks for the purge again.
     fn purge_released(&self) -> Result<()> {
         self.purge(false)?;
         self.wait_released(&self.deferred.handles());
