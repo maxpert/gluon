@@ -224,12 +224,16 @@ const OPT1_LOADED_TABLE_GROWTH: u64 = 16;
 /// The footer's `form: FooterForm`, how a compaction wrote the table (`id: u64`
 /// and `settled: bool`, padded: 16 B).
 const FORM_LOADED_TABLE_GROWTH: u64 = 16;
+/// The charge's `shell: bool` (`MetaCharge`, in `LoadedTable`), whether its
+/// bytes count as a shell's, padded: 8 B.
+const SHELL_LOADED_TABLE_GROWTH: u64 = 8;
 const TABLE_OVERHEAD_GROWTH: u64 = LOADED_TABLE_GROWTH
     + TABLE_HANDLE_GROWTH
     + IL2_LOADED_TABLE_GROWTH
     + CB_LOADED_TABLE_GROWTH
     + OPT1_LOADED_TABLE_GROWTH
-    + FORM_LOADED_TABLE_GROWTH;
+    + FORM_LOADED_TABLE_GROWTH
+    + SHELL_LOADED_TABLE_GROWTH;
 /// The filter pages inside both base figures, at 10,000 millibits per key. The
 /// store is built by a flush, which takes the default density, so the figures
 /// are compared without the filter pages: this test is about the column, not
@@ -265,7 +269,8 @@ fn the_column_costs_8_bytes_per_key_page() {
         MAIN_METADATA_LIVE + TABLE_OVERHEAD_GROWTH + 8 * kp + COLUMN_HANDLE,
         "metadata.live: the base {MAIN_METADATA_LIVE} B plus {TABLE_OVERHEAD_GROWTH} B of \
          TABLE_OVERHEAD growth (range-tombstone fields, get map, footer codec fields, 48 B, the \
-         dictionary handle, 16 B, and the footer's `form`, 16 B) plus 8 B for each of {kp} key pages plus \
+         dictionary handle, 16 B, the footer's `form`, 16 B, and the charge's `shell`, 8 B) plus 8 B for each of {kp} \
+         key pages plus \
          {COLUMN_HANDLE} B for the table's column handle (got {m}, {} B more than the base)",
         m as i64 - MAIN_METADATA_LIVE as i64
     );
