@@ -1760,6 +1760,10 @@ struct Input {
     /// The group region's end: the footer's `group_pages`, else found by
     /// walking the key pages ([`group_end_by_walk`]).
     group_end: u32,
+    /// With no footer, the entries the manifest records when the walk met no
+    /// page of a later region: the file may be cut inside the group region,
+    /// and only this count tells ([`TableReader::next`]).
+    open_end: Option<u64>,
     /// The large region: its first page and its pages (without the footer,
     /// everything from the group region's end to the last page).
     large_first: u32,
@@ -2397,6 +2401,7 @@ fn probe(
         unsupported: false,
         ilv: false,
         group_end: 0,
+        open_end: None,
         large_first: 0,
         large_pages: 0,
         cutoffs: Vec::new(),
@@ -2489,7 +2494,13 @@ fn probe(
         None => {
             // No footer (the manifest path only: its record gives the
             // identity). Every candidate `(C, O)`, the group region's end
-            // found by walking, the large region up to the last page.
+            // found by walking, the large region up to the last page. In a
+            // file cut short that page is no footer: it is read as the others.
+            let cut = input
+                .meta
+                .as_ref()
+                .is_some_and(|m| u64::from(pages) < m.size / PAGE_SIZE as u64);
+            let last = if cut { pages } else { last };
             input.cutoffs = cands.to_vec();
             input.window = window_pages(MAX_RUN_PAGES as u32, last);
             let ctx = |c: Cutoffs, ilv: bool| TableContext {
@@ -2509,6 +2520,9 @@ fn probe(
                 .collect();
             let walk = group_end_by_walk(&*f, last, &ctxs, input.window, k)?;
             input.group_end = walk.end;
+            if walk.open {
+                input.open_end = input.meta.as_ref().map(|m| m.entries);
+            }
             if walk.ilv && walk.runs {
                 // They disagree: the whole table is one lost range, the
                 // manifest record's, and nothing of it is read.
@@ -2701,6 +2715,7 @@ fn group_end_by_walk(
     let mut p = 0u32;
     let mut out = GroupWalk {
         end: 0,
+        open: false,
         ilv: false,
         runs: false,
     };
@@ -2746,6 +2761,7 @@ fn group_end_by_walk(
         p += 1;
     }
     out.end = dictionary_start(f, parsed_end, p.min(last), &auxes)?;
+    out.open = true;
     Ok(out)
 }
 
@@ -2787,10 +2803,12 @@ fn dictionary_start(f: &dyn ReadableFile, from: u32, to: u32, auxes: &[u32]) -> 
     Ok(from)
 }
 
-/// What [`group_end_by_walk`] found: where the group region ends, and
-/// whether key pages with `FLAG_ILV` and without it parsed.
+/// What [`group_end_by_walk`] found: where the group region ends, whether
+/// no page of a later region was met (`open`), and whether key pages with
+/// `FLAG_ILV` and without it parsed.
 struct GroupWalk {
     end: u32,
+    open: bool,
     ilv: bool,
     runs: bool,
 }
@@ -3742,6 +3760,8 @@ struct TableReader {
     prev_last: Option<Vec<u8>>,
     /// The lower bound of the lost range being walked, if any.
     lost_lower: Option<Option<Vec<u8>>>,
+    /// [`Input::open_end`].
+    open_end: Option<u64>,
     smallest: Option<Vec<u8>>,
     largest: Option<Vec<u8>>,
 }
@@ -3761,10 +3781,7 @@ impl TableReader {
             .copied()
             .map_or_else(|| Cutoffs::new(0, 0), Ok)?;
         let bound = if t.index_lost { 0 } else { t.group_end };
-        let large_end = t
-            .large_first
-            .saturating_add(t.large_pages)
-            .min(t.pages.saturating_sub(1));
+        let large_end = t.large_first.saturating_add(t.large_pages).min(t.pages);
         // The footer's codec context, so a codec-4 key page parses (it was
         // junk under `NONE`).
         let codec = t
@@ -3841,6 +3858,7 @@ impl TableReader {
             // The planted `RepairTrustsIndex` with a bad index finds no key
             // page: the whole table is one lost range.
             lost_lower: t.index_lost.then(|| t.smallest.clone()),
+            open_end: t.open_end,
             smallest: t.smallest.clone(),
             largest: t.largest.clone(),
         })
@@ -4037,6 +4055,16 @@ impl TableReader {
                 if let Some(lower) = self.lost_lower.take() {
                     rep.lost_ranges.push(KeyRange {
                         lower,
+                        upper: self.largest.clone(),
+                    });
+                } else if self
+                    .open_end
+                    .is_some_and(|n| rep.entries_recovered + rep.values_lost < n)
+                {
+                    // Every page left verified, and entries are missing: the
+                    // file was cut after them.
+                    rep.lost_ranges.push(KeyRange {
+                        lower: self.prev_last.clone().or_else(|| self.smallest.clone()),
                         upper: self.largest.clone(),
                     });
                 }
