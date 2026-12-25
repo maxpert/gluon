@@ -22,6 +22,10 @@
 //! - **A repair that failed can be run again.** It returns an error and leaves
 //!   the old store in place, except for damaged log segments that it had already
 //!   moved to `lost/`. The next run counts those as lost.
+//! - **An unreadable spot costs only what is on it.** A page of a table that
+//!   the device cannot read is treated as a damaged one: everything else is
+//!   kept and its keys are reported lost. A device or a table file that does
+//!   not read at all fails the repair, and so does any failed write.
 //! - **After the new manifest is in place, nothing fails the repair.** An
 //!   original that could not be moved is listed in [`RepairReport::not_moved`].
 //!   There is one exception: if the sync of the directory right after the switch
@@ -571,6 +575,30 @@
 // [`RepairReport::left_out`], and no loss of this store. Its name in
 // `lost/` is reserved with the tables', so a dry run reports the same one.
 //
+// # Unreadable spots
+//
+// Every read of a table that the salvage makes goes through [`SpotFile`].
+//
+// - **A bad spot** is a read that fails with an error that a device gives for
+//   the sectors asked ([`is_spot`]). The range is read again page by page,
+//   each page a few times, and a page that still fails reads as zeros. Zeros
+//   verify as no page of any kind, and a value or dictionary page is only used
+//   if its bytes hash right, so from there on the page is a damaged one, on
+//   the same path, with the same report.
+// - **A lost device** can give that same error for every read. So after a bad
+//   spot another page of the file must read ([`SpotFile::other_reads`]); if
+//   none does, the repair fails, before the commit. This also fails it for one
+//   table that does not read anywhere: move that file away, and the next
+//   repair reports its whole range lost.
+// - **Every other error** (no such device, a stale handle, a timeout, no
+//   permission) fails the repair at once. So does any error of a write or a
+//   sync: those never go through `SpotFile`.
+// - **A spot may fail on one read and not on another.** Each read is judged on
+//   its own; a key page that a later read of the window brings in again is
+//   verified again before it is used ([`TableReader::next`]).
+// - The log and the manifest are not covered: one that does not read fails the
+//   repair (`rebuild_manifest` does without the manifest).
+//
 // # What a repair refuses, and its codec
 //
 // - **Files of several stores** and nothing to say which one the directory
@@ -589,8 +617,9 @@
 //   and named in [`RepairReport::left_out`].
 // - **A footer that fails to read** (an I/O error, not a damaged one) fails
 //   the repair where the tables come from their footers: the table would
-//   be left out for good. A repair that takes them from the manifest goes
-//   on and salvages the table without its footer.
+//   be left out for good, a whole table for one page. A repair that takes
+//   them from the manifest goes on and salvages the table without its
+//   footer.
 // - **The outputs have the layout and the bottommost codec of
 //   [`RepairOptions::open`]**, whatever the inputs had: nothing lies below
 //   them. They are encoded on the caller's thread. They are cut by their
@@ -604,6 +633,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as Atomic};
 
 use gluon_simd::Kernels;
 
@@ -613,7 +643,7 @@ use crate::compaction::{self, DropRule, ENTRY_OVERHEAD, Encode, MAX_LEVELS, Outp
 use crate::compress::{Codec, WriteMode};
 use crate::db::{self, LostDir, Moved, Options};
 use crate::error::{Error, Result};
-use crate::fs::{BlockBuf, Fs, ReadableFile};
+use crate::fs::{AlignedBuf, BlockBuf, Fs, ReadableFile};
 use crate::key::{Kind, Seq};
 use crate::manifest::{self, Identity, ManifestWriter, TableMeta, VersionState};
 use crate::page::{
@@ -953,7 +983,8 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 /// when repair cannot run: the store is open ([`Error::Busy`]), no table or
 /// WAL can be identified, the files are of several stores and nothing says
 /// which one is meant ([`Error::InvalidArgument`]), the merge cannot fit the
-/// budget ([`Error::OverBudget`]), or an I/O error. A failed repair leaves the
+/// budget ([`Error::OverBudget`]), or an I/O error other than a table page that
+/// the device cannot read. A failed repair leaves the
 /// old store in place, but may have moved damaged log segments to `lost/`. A
 /// store in which a newer build, or one from before the format was settled,
 /// wrote anything is
@@ -1850,13 +1881,17 @@ fn plan_from_manifest(
         for m in metas {
             let id = identity_of(m);
             let name = table_name(m.number);
-            let footer = match open_table(fs, &dir.join(&name))? {
-                // One that fails to read is a damaged one here: the manifest
-                // lists the table, which is salvaged without it.
-                Some((f, pages)) => read_footer(&*f, pages, Some(&id))
-                    .ok()
-                    .flatten()
-                    .map(|(_, ft)| ft),
+            let path = dir.join(&name);
+            let footer = match open_table(fs, &path)? {
+                Some((f, pages)) => match read_footer(&f, pages, Some(&id)) {
+                    // An unreadable one is a damaged one here: the manifest
+                    // lists the table, which is salvaged without it.
+                    Err(Error::Io(e)) if is_spot(&e) => {
+                        f.other_reads(&e).map_err(|e| in_file(e.into(), &path))?;
+                        None
+                    }
+                    r => r.map_err(|e| in_file(e, &path))?.map(|(_, ft)| ft),
+                },
                 None => None,
             };
             probes.push((m.number, name, Some(level), Some(m.clone()), id, footer));
@@ -1942,7 +1977,7 @@ fn read_footers(fs: &Arc<dyn Fs>, dir: &Path, top: &[String]) -> Result<Footers>
 /// names itself; `None` when it does not verify.
 fn own_footer(fs: &Arc<dyn Fs>, path: &Path) -> Result<Option<(ObjectIdentity, Footer)>> {
     match open_table(fs, path)? {
-        Some((f, pages)) => read_footer(&*f, pages, None).map_err(|e| in_file(e, path)),
+        Some((f, pages)) => read_footer(&f, pages, None).map_err(|e| in_file(e, path)),
         None => Ok(None),
     }
 }
@@ -2323,28 +2358,30 @@ fn table_name(number: u64) -> String {
 
 /// Opens a table file: the file and its whole pages; `None` when it is
 /// missing or holds no whole page.
-fn open_table(fs: &Arc<dyn Fs>, path: &Path) -> Result<Option<(Arc<dyn ReadableFile>, u32)>> {
+fn open_table(fs: &Arc<dyn Fs>, path: &Path) -> Result<Option<(SpotFile, u32)>> {
     let f = match fs.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(in_file(e.into(), path)),
     };
     let pages = u32::try_from(f.len() / PAGE_SIZE as u64).unwrap_or(u32::MAX);
-    Ok((pages > 0).then_some((f, pages)))
+    Ok((pages > 0).then(|| (SpotFile::new(f), pages)))
 }
 
 /// The footer of a table file of `pages` whole pages, verified under `id`
 /// (the manifest's record), or under the identity it names itself; `None`
-/// when it does not verify, and an error when it does not read.
+/// when it does not verify, and an error when it does not read, an unreadable
+/// spot ([`is_spot`]) included.
 fn read_footer(
-    f: &dyn ReadableFile,
+    f: &SpotFile,
     pages: u32,
     id: Option<&ObjectIdentity>,
 ) -> Result<Option<(ObjectIdentity, Footer)>> {
     let Some(p) = pages.checked_sub(1) else {
         return Ok(None);
     };
-    let last = read_page(f, p)?;
+    let mut last = [0u8; PAGE_SIZE];
+    f.read_spot(u64::from(p) * PAGE_SIZE as u64, &mut last)?;
     let id = id
         .copied()
         .unwrap_or_else(|| table2::footer_identity(&last));
@@ -2377,7 +2414,7 @@ fn probe(
     level: Option<usize>,
     meta: Option<TableMeta>,
     id: ObjectIdentity,
-    file: Option<(Arc<dyn ReadableFile>, u32)>,
+    file: Option<(SpotFile, u32)>,
     footer: Option<Footer>,
     cands: &[Cutoffs],
     k: &'static Kernels,
@@ -2459,7 +2496,7 @@ fn probe(
                 // The planted bug: key pages found through the index (root
                 // and level 0), which must verify for any to be found.
                 let ok = (ft.index_first..ft.index_first.saturating_add(ft.index_pages)).all(|q| {
-                    read_page(&*f, q)
+                    read_page(&f, q)
                         .is_ok_and(|b| table2::sealed_type(&b, seed, id.object_id, q, k).is_some())
                 });
                 input.index_lost = !ok;
@@ -2473,9 +2510,8 @@ fn probe(
                     .and_then(|m| m.checked_sub(rd.pages));
                 let section = match first {
                     Some(first) if first.checked_add(rd.pages).is_some_and(|e| e <= last) => {
-                        read_pages(&*f, first, rd.pages)
-                            .ok()
-                            .map(|pages| table2::salvage_section(&ft, &pages, first, seed, k))
+                        let pages = read_pages(&f, first, rd.pages)?;
+                        Some(table2::salvage_section(&ft, &pages, first, seed, k))
                     }
                     _ => None,
                 };
@@ -2519,7 +2555,7 @@ fn probe(
                 .iter()
                 .flat_map(|&c| [ctx(c, false), ctx(c, true)])
                 .collect();
-            let walk = group_end_by_walk(&*f, last, &ctxs, input.window, k)?;
+            let walk = group_end_by_walk(&f, last, &ctxs, input.window, k)?;
             input.group_end = walk.end;
             if walk.open {
                 input.open_end = input.meta.as_ref().map(|m| m.entries);
@@ -2553,7 +2589,7 @@ fn probe(
             let mut ended = false;
             let mut gap = false;
             for q in input.group_end..last {
-                let b = read_page(&*f, q)?;
+                let b = read_page(&f, q)?;
                 let is_rd = table2::sealed_as(&b, seed, id.object_id, q, PAGE_TYPE_RANGE_DEL, k);
                 match (is_rd, first) {
                     (true, None) => {
@@ -3572,6 +3608,137 @@ fn set_aside(
     Ok(out)
 }
 
+// ───────────────────────────── unreadable spots ─────────────────────────────
+
+/// Whether a failed read says that the device cannot read the bytes asked for,
+/// and not that the device or the file is gone. `EIO` on every Unix; on Linux
+/// a direct read also returns the block layer's own codes, `ENODATA` for a bad
+/// sector and `EILSEQ` for one that fails the device's integrity check. A
+/// device that is gone may give `EIO` too: [`SpotFile::other_reads`] tells.
+fn is_spot(e: &io::Error) -> bool {
+    const EIO: i32 = 5;
+    const LINUX_ENODATA: i32 = 61;
+    const LINUX_EILSEQ: i32 = 84;
+    match e.raw_os_error() {
+        Some(EIO) => cfg!(unix),
+        Some(LINUX_ENODATA | LINUX_EILSEQ) => cfg!(target_os = "linux"),
+        _ => false,
+    }
+}
+
+/// How often a page of a range that failed is read alone before it counts as
+/// unreadable.
+const PAGE_TRIES: u32 = 3;
+
+/// The pages [`SpotFile::other_reads`] tries, spread over the file.
+const OTHER_PAGES: u64 = 9;
+
+/// A table file whose unreadable pages read as zeros, which verify as nothing
+/// (see "Unreadable spots" at the top). Any other error is returned.
+#[derive(Debug)]
+struct SpotFile {
+    file: Arc<dyn ReadableFile>,
+    /// Where a read last succeeded; `u64::MAX` before the first.
+    good: AtomicU64,
+}
+
+impl SpotFile {
+    fn new(file: Arc<dyn ReadableFile>) -> SpotFile {
+        SpotFile {
+            file,
+            good: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// Fills `buf` (one page at most) from `at`, in up to [`PAGE_TRIES`] reads.
+    /// A page that does not read is an error here ([`is_spot`]).
+    fn read_spot(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut tries = 1;
+        loop {
+            match self.file.read_exact_at(at, buf) {
+                Ok(()) => {
+                    self.good.store(at, Atomic::Relaxed);
+                    return Ok(());
+                }
+                Err(e) if is_spot(&e) && tries < PAGE_TRIES => tries += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Fills `buf` from `at` page by page, zeros for each page that does not
+    /// read.
+    #[cold]
+    fn read_around(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut bad = None;
+        for (i, page) in buf.chunks_mut(PAGE_SIZE).enumerate() {
+            match self.read_spot(at + (i * PAGE_SIZE) as u64, page) {
+                Ok(()) => {}
+                Err(e) if is_spot(&e) => {
+                    page.fill(0);
+                    bad = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Last, so that a device lost during these reads is seen.
+        bad.map_or(Ok(()), |e| self.other_reads(&e))
+    }
+
+    /// After a page failed with `e`: `Ok` if another page of the file reads,
+    /// so that the page is a bad spot; else an error that is none.
+    #[cold]
+    fn other_reads(&self, e: &io::Error) -> io::Result<()> {
+        let last = (self.file.len() / PAGE_SIZE as u64).saturating_sub(1);
+        let spread = (0..OTHER_PAGES).map(|i| last * i / (OTHER_PAGES - 1) * PAGE_SIZE as u64);
+        let good = Some(self.good.load(Atomic::Relaxed)).filter(|&g| g != u64::MAX);
+        let mut b = [0u8; PAGE_SIZE];
+        for at in good.into_iter().chain(spread) {
+            match self.file.read_exact_at(at, &mut b) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_spot(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            e.kind(),
+            format!("no page of the file reads, so the device or the file may be gone: {e}"),
+        ))
+    }
+}
+
+impl ReadableFile for SpotFile {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self.file.read_exact_at(offset, buf) {
+            Ok(()) => {
+                self.good.store(offset, Atomic::Relaxed);
+                Ok(())
+            }
+            Err(e) if is_spot(&e) => self.read_around(offset, buf),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read_block(&self, offset: u64, len: usize, spare: Option<BlockBuf>) -> io::Result<BlockBuf> {
+        match self.file.read_block(offset, len, spare) {
+            Ok(b) => {
+                self.good.store(offset, Atomic::Relaxed);
+                Ok(b)
+            }
+            Err(e) if is_spot(&e) => {
+                let mut b = AlignedBuf::zeroed(len, PAGE_SIZE)?;
+                self.read_around(offset, &mut b)?;
+                BlockBuf::new(b, 0, len)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+}
+
 // ───────────────────────────── salvage cursors ─────────────────────────────
 
 /// Pages of one table read at once: one reused buffer of at most `cap`
@@ -3596,14 +3763,15 @@ impl Window {
     }
 
     /// Makes pages `start..start + need` resident, reading from `start` up
-    /// to `end` (at most `cap` pages, or `need`).
-    fn ensure(&mut self, f: &dyn ReadableFile, start: u32, need: u32, end: u32) -> Result<()> {
+    /// to `end` (at most `cap` pages, or `need`). Whether it read: then what
+    /// was checked of the pages it held before is to be checked again.
+    fn ensure(&mut self, f: &dyn ReadableFile, start: u32, need: u32, end: u32) -> Result<bool> {
         let (s, e) = (u64::from(start), u64::from(start) + u64::from(need));
         if self.buf.is_some()
             && s >= u64::from(self.first)
             && e <= u64::from(self.first) + u64::from(self.n)
         {
-            return Ok(());
+            return Ok(false);
         }
         let n = end.saturating_sub(start).min(self.cap).max(need);
         let spare = self.buf.take();
@@ -3615,7 +3783,7 @@ impl Window {
         self.buf = Some(b);
         self.first = start;
         self.n = n;
-        Ok(())
+        Ok(true)
     }
 
     /// Resident page `p`.
@@ -3701,7 +3869,7 @@ struct TableReader {
     /// The table's file number (the merge's tie on equal `(key, seq)` goes to
     /// the higher number).
     number: u64,
-    file: Arc<dyn ReadableFile>,
+    file: SpotFile,
     win: Window,
     k: &'static Kernels,
     /// The parse context: `group_pages` is the walk's bound.
@@ -3775,7 +3943,7 @@ impl TableReader {
         dir: &Path,
         k: &'static Kernels,
     ) -> Result<TableReader> {
-        let file = fs.open(&dir.join(&t.name))?;
+        let file = SpotFile::new(fs.open(&dir.join(&t.name))?);
         let cutoffs = t
             .cutoffs
             .first()
@@ -3793,7 +3961,7 @@ impl TableReader {
         // packed values are still decoded (from verified bytes, as with a
         // footer); slots 1 and up are lost.
         let dicts = match &t.footer {
-            Some(f) if f.codec.codec_mask != 0 => load_dicts(&*file, f, k)?,
+            Some(f) if f.codec.codec_mask != 0 => load_dicts(&file, f, k)?,
             Some(_) => Vec::new(),
             None => vec![Some(crate::compress::TableDict::none())],
         };
@@ -4079,9 +4247,11 @@ impl TableReader {
             // key page's carried page may lie.
             let back = if self.ilv { p.min(ILV_BACK) } else { 0 };
             self.win
-                .ensure(&*self.file, p - back, back + 1, self.bound)?;
-            if let Some(run) = self.parse_at(p) {
-                let range = if self.ilv {
+                .ensure(&self.file, p - back, back + 1, self.bound)?;
+            let mut parsed = self.parse_at(p);
+            let mut range = None;
+            if let Some(run) = parsed {
+                range = if self.ilv {
                     let page = self
                         .win
                         .page(p)
@@ -4090,14 +4260,20 @@ impl TableReader {
                 } else {
                     None
                 };
-                match range {
-                    Some(r) if r.head > 0 => {
-                        let from = r.base.min(p);
-                        self.win
-                            .ensure(&*self.file, from, p - from + 1 + run, self.bound)?
-                    }
-                    _ => self.win.ensure(&*self.file, p, 1 + run, self.bound)?,
+                let from = match range {
+                    Some(r) if r.head > 0 => r.base.min(p),
+                    _ => p,
+                };
+                let read = self
+                    .win
+                    .ensure(&self.file, from, p - from + 1 + run, self.bound)?;
+                // The key page came in again with its group, and this time it
+                // may not have read.
+                if read && self.parse_at(p) != Some(run) {
+                    parsed = None;
                 }
+            }
+            if let Some(run) = parsed {
                 let page = self
                     .win
                     .page(p)
@@ -4199,7 +4375,7 @@ impl TableReader {
     /// given. `false` when it does not verify; an I/O error is `Err`.
     fn large(&self, r: &LargeRef, out: Option<&mut Vec<u8>>) -> Result<bool> {
         let mut src = FileLarge {
-            file: &*self.file,
+            file: &self.file,
             base: self.large_ctx.group_pages,
             end: self.large_end,
             buf: Vec::new(),
@@ -4339,8 +4515,9 @@ impl Src {
             }
             Src::Tables { list, at, cur } => loop {
                 if let Some(r) = cur {
-                    let rep = &mut inputs[r.input].rep;
-                    if r.next(rep)? {
+                    let t = &mut inputs[r.input];
+                    let more = r.next(&mut t.rep);
+                    if more.map_err(|e| in_file(e, &dir.join(&t.name)))? {
                         return Ok(true);
                     }
                     *cur = None;
@@ -4352,7 +4529,9 @@ impl Src {
                 // A footer-less table whose key pages disagree on `FLAG_ILV`
                 // is never read (one lost range).
                 if !inputs[i].missing && !inputs[i].unsupported {
-                    *cur = Some(Box::new(TableReader::open(i, &inputs[i], fs, dir, k)?));
+                    let r = TableReader::open(i, &inputs[i], fs, dir, k)
+                        .map_err(|e| in_file(e, &dir.join(&inputs[i].name)))?;
+                    *cur = Some(Box::new(r));
                 }
             },
         }
@@ -4694,7 +4873,12 @@ fn merge(
             Class::Large(r) => {
                 large.clear();
                 let want = !covered && first;
-                let ok = s.large(&r, want.then_some(&mut large))?;
+                let ok = s
+                    .large(&r, want.then_some(&mut large))
+                    .map_err(|e| match s.input() {
+                        Some(i) => in_file(e, &dir.join(&plan.inputs[i].name)),
+                        None => e,
+                    })?;
                 if ok {
                     (Kind::Value, true)
                 } else {
