@@ -924,40 +924,6 @@ const _: () = assert!(
 );
 
 impl Options {
-    /// Checks every option against the limits of the code it reaches, so a
-    /// bad option is `InvalidArgument` here and never an error on the
-    /// write, flush or compaction path, which would poison the store.
-    ///
-    /// - `block_bytes` at most the table builder's limit (1 GiB);
-    /// - `memtable_bytes` and `table_bytes` at most 1 GiB (see
-    ///   [`MAX_MEMTABLE_BYTES`]);
-    /// - `max_batch_bytes` at most 256 MiB, so that one batch can neither
-    ///   fail its WAL append (`u32` body length) nor push a flushed table's
-    ///   index block past its `u32` length (see [`MAX_BATCH_BYTES`]);
-    /// - `l0_compaction_trigger`, `level_base_bytes` and `level_multiplier`
-    ///   at least 1: with 0, every level's target is 0 (or L0 always
-    ///   triggers), and every compaction call pushes all data to the
-    ///   deepest level.
-    /// - `max_imms` and `l0_stop_trigger` at least 1: with 0, a write would
-    ///   wait for a stall that can never clear.
-    /// - `max_open_files`, if set, at least 4.
-    /// - `max_manifest_bytes` at least 64 KiB, read-only opens included.
-    /// - `inline_value_max` at most 2,048, `old_version_inline_max` at most
-    ///   it, `tie_min_fill` at most 100 ([`BuilderConfig`]).
-    /// - `key_page_share` at most 100, `meta_page_share` at most 100.
-    /// - `read_gap_pages` at most 63.
-    ///
-    /// [`BuilderConfig`]: crate::page::BuilderConfig
-    /// - `memory_budget` at least 256 MiB, and the shares within it
-    ///   ([`Limits::of`]); returns the shares.
-    ///
-    /// - `wal_segment_bytes` at most `u32::MAX`: a WAL v2 record header names
-    ///   segment offsets as a u32 (`synced_end`). The WAL rolls before a write
-    ///   once the segment is at least that long, so every record starts below
-    ///   `u32::MAX`; any smaller value works (0 rolls before every write).
-    ///
-    /// The size comparisons and the level targets saturate, so no value
-    /// overflows.
     /// The table v2 writer numbers these options give: `S` keeps its default,
     /// and `R` is `min(g + 1, 64)` at the reader gap `g`, 2 by default.
     pub(crate) fn builder_config(&self) -> crate::page::BuilderConfig {
@@ -982,6 +948,39 @@ impl Options {
         }
     }
 
+    /// Checks every option against the limits of the code it reaches, so a
+    /// bad option is `InvalidArgument` here and never an error on the
+    /// write, flush or compaction path, which would poison the store.
+    ///
+    /// - `block_bytes` at most the table builder's limit (1 GiB);
+    /// - `memtable_bytes` and `table_bytes` at most 1 GiB (see
+    ///   [`MAX_MEMTABLE_BYTES`]);
+    /// - `max_batch_bytes` at most 256 MiB, so that one batch can neither
+    ///   fail its WAL append (`u32` body length) nor push a flushed table's
+    ///   index block past its `u32` length (see [`MAX_BATCH_BYTES`]);
+    /// - `l0_compaction_trigger`, `level_base_bytes` and `level_multiplier`
+    ///   at least 1: with 0, every level's target is 0 (or L0 always
+    ///   triggers), and every compaction call pushes all data to the
+    ///   deepest level.
+    /// - `max_imms` and `l0_stop_trigger` at least 1: with 0, a write would
+    ///   wait for a stall that can never clear.
+    /// - `max_open_files`, if set, at least 4.
+    /// - `max_manifest_bytes` at least 64 KiB, read-only opens included.
+    /// - `inline_value_max` at most 2,048, `old_version_inline_max` at most
+    ///   it, `tie_min_fill` at most 100 ([`BuilderConfig`]).
+    /// - `key_page_share` at most 100, `meta_page_share` at most 100.
+    /// - `read_gap_pages` at most 63.
+    /// - `memory_budget` at least 256 MiB, and the shares within it
+    ///   ([`Limits::of`]); returns the shares.
+    /// - `wal_segment_bytes` at most `u32::MAX`: a WAL v2 record header names
+    ///   segment offsets as a u32 (`synced_end`). The WAL rolls before a write
+    ///   once the segment is at least that long, so every record starts below
+    ///   `u32::MAX`; any smaller value works (0 rolls before every write).
+    ///
+    /// The size comparisons and the level targets saturate, so no value
+    /// overflows.
+    ///
+    /// [`BuilderConfig`]: crate::page::BuilderConfig
     pub(crate) fn check(&self) -> Result<Limits> {
         let bad = |m: String| Err(Error::InvalidArgument(m));
         if self.block_bytes > table::MAX_BLOCK_BYTES {
@@ -2966,8 +2965,6 @@ fn missing_is_corruption(e: Error, what: &Path) -> Error {
     }
 }
 
-/// Checks the shape of a recovered version: key ranges are ordered within
-/// each table, and L1+ tables are sorted and do not overlap.
 /// The newest sequence table `t` holds, of its point entries (`max_seq`) and
 /// of its range tombstones (`rd_max_seq`): a tombstone-only table can hold the
 /// store's last sequence.
@@ -3001,6 +2998,8 @@ fn deletion_groups(tables: &[(u8, TableMeta)]) -> Vec<Vec<u64>> {
         .collect()
 }
 
+/// Checks the shape of a recovered version: key ranges are ordered within
+/// each table, and L1+ tables are sorted and do not overlap.
 fn check_version(levels: &[Vec<TableMeta>]) -> Result<()> {
     for (l, tables) in levels.iter().enumerate() {
         for t in tables {
