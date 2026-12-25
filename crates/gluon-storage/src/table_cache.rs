@@ -33,8 +33,8 @@
 // table v2, `Table2`: its filter and index pages, index level 0 and the
 // fence), loaded on first use through [`Fs`] (the footer page, then the
 // filter and index pages: 2 reads) and dropped when the cache evicts it.
-// A table has one handle for the life of the store session: versions
-// share it by `Arc`.
+// A table has one handle for the life of the store session (an L0 table
+// two, below): versions share it by `Arc`.
 //
 // A loaded table reads its pages through the block cache (4 KiB pages
 // keyed by table, logical page and class; `cache.rs`), and only on a
@@ -125,9 +125,9 @@
 // The metadata of those file bytes is estimated at the new table's metadata per
 // file byte.
 //
-// A pinned table stays loaded until its handle drops (a compaction
-// removed it) and is read through a `OnceLock` with no reference count
-// and no reference bit. Pinned bytes are part of `live` at every pin, so
+// A pinned table stays loaded until its handle drops (for an L0 table: a
+// compaction removed it from the current version) and is read through a
+// `OnceLock` with no reference count and no reference bit. Pinned bytes are part of `live` at every pin, so
 // non-L0 pinned tables never take the reserve or, when the reserve is
 // larger, more than a quarter of the share: the rest stays for L0,
 // builders and evictable tables. L0's tables must stay and pins are never undone,
@@ -140,6 +140,24 @@
 // cached get's time, `tests/table_cache_pin_bench.rs`. A reserve without the
 // compaction's outputs let `live` pass the share in `table_cache_metadata`'s
 // `Threads` run.)
+//
+// # Two handles for an L0 table
+//
+// An iterator names its version's tables until it drops, long after a
+// compaction replaced them. If it kept them pinned, a few idle iterators would
+// fill the share. A pin cannot be taken back while a get may be reading through
+// it, so an L0 table has two handles:
+// - the **pinning** one, in the versions gets and compactions read. It pins the
+//   table as it loads. A table keeps it when it moves down a level;
+// - the **unpinned** one ([`TableHandle::unpinned`]), in the versions iterators
+//   read (`Version::for_iters`). It has the slot, and the pinning one holds it,
+//   so it is always the last to go: a deletion waits for it.
+// When the last super version with the table goes, the pinning handle drops and
+// the table enters the ring, to be demoted or evicted as any other
+// (`TableCache::unpin`). An iterator that comes back to it loads it again, never
+// pinned; one that stands in it holds what it loaded, as in any table.
+// The tables pinned below L0 have one handle, and an old iterator keeps them
+// pinned: the room rules above bound them.
 //
 // Eviction is CLOCK (second chance): an access sets the table's (or the
 // file's) reference bit with a relaxed store, only if clear; the hand
@@ -494,6 +512,18 @@ struct Held<'a> {
     _mark: Mark,
 }
 
+impl Held<'_> {
+    /// Puts `h` in the metadata ring, unless it is there.
+    fn push_meta(&mut self, h: &Arc<TableHandle>) {
+        if !h.own().in_ring.swap(true, Ordering::Relaxed) {
+            let Rings {
+                meta, meta_swept, ..
+            } = &mut *self.rings;
+            push_ring(meta, meta_swept, Arc::downgrade(h));
+        }
+    }
+}
+
 /// The eviction orders, under the cache lock.
 #[derive(Debug, Default)]
 struct Rings {
@@ -731,8 +761,9 @@ impl TableCache {
     /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
     /// "Pinned tables" in the notes at the top).
     fn pins(&self, h: &TableHandle, t: &LoadedTable) -> bool {
-        if h.l0 {
-            return true;
+        let own = h.own();
+        if own.paired {
+            return own.current.load(Ordering::Relaxed);
         }
         // F4: a pinned table is Full.
         if t.table.is_shell() {
@@ -828,19 +859,42 @@ impl TableCache {
         self.cv.notify_all();
     }
 
-    /// A handle for table `meta.number`, not loaded.
+    /// A handle for table `meta.number`, not loaded: for an L0 table its
+    /// pinning one.
     pub(crate) fn handle(self: &Arc<Self>, meta: TableMeta, l0: bool) -> Arc<TableHandle> {
         self.unloaded.fetch_add(1, Ordering::Relaxed);
-        Arc::new(TableHandle {
+        let pinning = l0.then(|| meta.clone());
+        let h = Arc::new(TableHandle {
             meta,
-            l0,
             pin: OnceLock::new(),
             slot: ArcSwapOption::empty(),
-            cache: Some(Arc::clone(self)),
-            loading: AtomicBool::new(false),
-            in_ring: AtomicBool::new(false),
-            unloaded: AtomicBool::new(true),
-        })
+            home: Home::Own(Flags::new(true, l0), Some(Arc::clone(self))),
+        });
+        match pinning {
+            None => h,
+            Some(meta) => Arc::new(TableHandle {
+                meta,
+                pin: OnceLock::new(),
+                slot: ArcSwapOption::empty(),
+                home: Home::Pinning(h),
+            }),
+        }
+    }
+
+    /// The pinning handle of `h`'s table dropped: no version for new reads
+    /// names the table any more. If an older reader still does, the table is
+    /// evictable from now on.
+    fn unpin(&self, h: &Arc<TableHandle>) {
+        let own = h.own();
+        let mut held = self.lock();
+        own.current.store(false, Ordering::Relaxed);
+        if own.kept.swap(false, Ordering::Relaxed) {
+            self.pinned_tables.fetch_sub(1, Ordering::Relaxed);
+            // The caller's reference is the last: the table goes with it.
+            if Arc::strong_count(h) > 1 {
+                held.push_meta(h);
+            }
+        }
     }
 
     /// A handle for a table just written (a flush's in L0, a compaction's
@@ -855,7 +909,9 @@ impl TableCache {
         l0: bool,
     ) -> Result<Arc<TableHandle>> {
         let h = self.handle(meta, l0);
-        self.load_as(&h, true)?;
+        self.load_as(h.unpinned(), true)?;
+        // Sets the pin of a pinning handle.
+        h.table()?;
         Ok(h)
     }
 
@@ -885,21 +941,23 @@ impl TableCache {
     /// [`TableCache::load`]; `whole`: the region is read and verified even
     /// if the table is then held as a shell ([`LoadedTable::load`]).
     fn load_as(self: &Arc<Self>, h: &Arc<TableHandle>, whole: bool) -> Result<Arc<LoadedTable>> {
+        let own = h.own();
         let mut held = self.lock();
         loop {
             if let Some(t) = h.slot.load_full() {
                 return Ok(t);
             }
-            if !h.loading.load(Ordering::Relaxed) {
-                h.loading.store(true, Ordering::Relaxed);
+            if !own.loading.load(Ordering::Relaxed) {
+                own.loading.store(true, Ordering::Relaxed);
                 break;
             }
             held = self.wait(held);
         }
+        let l0 = own.current.load(Ordering::Relaxed);
         drop(held);
-        let r = LoadedTable::load(self, &h.meta, h.l0, whole);
+        let r = LoadedTable::load(self, &h.meta, l0, whole);
         let mut held = self.lock();
-        h.loading.store(false, Ordering::Relaxed);
+        own.loading.store(false, Ordering::Relaxed);
         let r = r.map(|t| {
             let t = Arc::new(t);
             h.slot.store(Some(Arc::clone(&t)));
@@ -917,21 +975,23 @@ impl TableCache {
             // (see "Pinned tables" in the notes at the top). The charge for `t`
             // is already in `live`.
             if self.pins(h, &t) {
-                // Set once: a handle loads once while pinned.
-                if h.pin.set(Arc::clone(&t)).is_ok() {
+                // Once: a handle loads once while pinned.
+                let first = if own.paired {
+                    !own.kept.swap(true, Ordering::Relaxed)
+                } else {
+                    h.pin.set(Arc::clone(&t)).is_ok()
+                };
+                if first {
                     self.pinned_tables.fetch_add(1, Ordering::Relaxed);
                 }
-            } else if !h.in_ring.swap(true, Ordering::Relaxed) {
-                let Rings {
-                    meta, meta_swept, ..
-                } = &mut *held.rings;
-                push_ring(meta, meta_swept, Arc::downgrade(h));
+            } else {
+                held.push_meta(h);
             }
             t
         });
         // L0's estimate, charged first, may have passed the limit by itself and
         // so kept the shells. Its exact charge may not: then they make room now.
-        if h.l0 && r.is_ok() {
+        if l0 && r.is_ok() {
             self.make_room(&mut held, 0);
         }
         drop(held);
@@ -1090,8 +1150,8 @@ impl TableCache {
             let Some(h) = w.upgrade() else {
                 continue;
             };
-            let Some(t) = h.slot.load_full().filter(|_| h.pin.get().is_none()) else {
-                h.in_ring.store(false, Ordering::Relaxed);
+            let Some(t) = h.slot.load_full().filter(|_| !h.is_pinned()) else {
+                h.own().in_ring.store(false, Ordering::Relaxed);
                 continue;
             };
             if t.table.is_shell() {
@@ -1148,7 +1208,7 @@ impl TableCache {
                 h.slot.store(Some(s));
             }
             Err(_) => {
-                h.in_ring.store(false, Ordering::Relaxed);
+                h.own().in_ring.store(false, Ordering::Relaxed);
                 self.evicted.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1171,8 +1231,8 @@ impl TableCache {
             };
             // A pinned table (reloaded while the share was roomy) leaves
             // the ring: it is never evicted.
-            let Some(t) = h.slot.load_full().filter(|_| h.pin.get().is_none()) else {
-                h.in_ring.store(false, Ordering::Relaxed);
+            let Some(t) = h.slot.load_full().filter(|_| !h.is_pinned()) else {
+                h.own().in_ring.store(false, Ordering::Relaxed);
                 continue;
             };
             if !t.table.is_shell() {
@@ -1189,7 +1249,7 @@ impl TableCache {
                 t.mark_pending();
             }
             drop(t);
-            h.in_ring.store(false, Ordering::Relaxed);
+            h.own().in_ring.store(false, Ordering::Relaxed);
             // Dropped here if nothing else holds it: its charge is
             // released, and its file closed.
             if let Some(old) = h.slot.swap(None) {
@@ -1320,7 +1380,7 @@ impl TableCache {
             let Some(h) = w.upgrade() else {
                 continue;
             };
-            if h.pin.get().is_some() {
+            if h.is_pinned() {
                 continue;
             }
             let Some(t) = h.slot.load_full() else {
@@ -1502,7 +1562,7 @@ impl TableCache {
     /// not pinned. Returns whether it did. No I/O.
     pub(crate) fn demote(self: &Arc<Self>, h: &TableHandle) -> bool {
         let _held = self.lock();
-        if h.pin.get().is_some() {
+        if h.is_pinned() {
             return false;
         }
         match h.slot.load_full() {
@@ -1519,8 +1579,9 @@ impl TableCache {
     /// (its charge released, its file closed), with no I/O. Returns whether it
     /// did.
     pub(crate) fn unload(self: &Arc<Self>, h: &TableHandle) -> bool {
+        let h = h.home();
         let _held = self.lock();
-        if h.pin.get().is_some() {
+        if h.is_pinned() {
             return false;
         }
         let Some(t) = h.slot.load_full() else {
@@ -1531,7 +1592,7 @@ impl TableCache {
             return false;
         }
         drop(t);
-        h.in_ring.store(false, Ordering::Relaxed);
+        h.own().in_ring.store(false, Ordering::Relaxed);
         if let Some(old) = h.slot.swap(None) {
             self.count_out(&old);
         }
@@ -1593,9 +1654,10 @@ struct Deferred {
     numbers: Vec<Vec<u64>>,
     /// The size of their files.
     bytes: u64,
-    /// The metadata of the pinned ones, when deferred.
+    /// The sum of the bytes in `handles`.
     pinned: u64,
-    handles: Vec<Weak<TableHandle>>,
+    /// Each with its [`TableHandle::replaced_bytes`] when deferred.
+    handles: Vec<(Weak<TableHandle>, u64)>,
 }
 
 /// The store's deferred deletions (see "Deleting tables" in the module
@@ -1616,7 +1678,14 @@ impl DeferredTables {
     /// deleted in, the size of their files and their handles.
     pub(crate) fn push(&self, numbers: Vec<Vec<u64>>, bytes: u64, handles: Vec<Weak<TableHandle>>) {
         // Before the lock: a handle may drop here.
-        let pinned = pinned_bytes(&handles);
+        let handles: Vec<_> = handles
+            .into_iter()
+            .map(|w| {
+                let bytes = w.upgrade().map_or(0, |h| h.replaced_bytes());
+                (w, bytes)
+            })
+            .collect();
+        let pinned = handles.iter().map(|(_, n)| n).sum();
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         l.push(Deferred {
             numbers,
@@ -1637,18 +1706,23 @@ impl DeferredTables {
     /// The handles of every deferred table.
     pub(crate) fn handles(&self) -> Vec<Weak<TableHandle>> {
         let l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        l.iter().flat_map(|d| d.handles.iter().cloned()).collect()
+        let handles = l.iter().flat_map(|d| &d.handles);
+        handles.map(|(w, _)| w.clone()).collect()
     }
 
-    /// The metadata bytes long-lived readers keep pinned: those of the
-    /// deferred tables whose handles still live. If an upper bound, read
-    /// without the lock, is below `enough`, that.
+    /// The metadata of the replaced tables long-lived readers name, as it was
+    /// when they were replaced, evicted since or not: what the readers hold if
+    /// all of them read on. If an upper bound, read without the lock, is below
+    /// `enough`, that.
     pub(crate) fn pinned(&self, enough: u64) -> u64 {
         let most = self.pinned.load(Ordering::Relaxed);
         if most < enough {
             return most;
         }
-        pinned_bytes(&self.handles())
+        let l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let handles = l.iter().flat_map(|d| &d.handles);
+        let live = handles.filter(|(w, _)| w.strong_count() > 0);
+        live.map(|(_, n)| n).sum()
     }
 
     /// The size of the files whose deletion is deferred.
@@ -1667,7 +1741,7 @@ impl DeferredTables {
         let mut l = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
         l.retain_mut(|d| {
-            let gone = ignore_weak || d.handles.iter().all(|w| w.strong_count() == 0);
+            let gone = ignore_weak || d.handles.iter().all(|(w, _)| w.strong_count() == 0);
             if gone {
                 out.append(&mut d.numbers);
                 self.pinned.fetch_sub(d.pinned, Ordering::Relaxed);
@@ -1677,11 +1751,6 @@ impl DeferredTables {
         self.len.store(l.len() as u64, Ordering::Release);
         out
     }
-}
-
-fn pinned_bytes(handles: &[Weak<TableHandle>]) -> u64 {
-    let live = handles.iter().filter_map(Weak::upgrade);
-    live.map(|h| h.pinned_bytes()).sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -2928,40 +2997,81 @@ impl ReadableFile for SlotFile {
 /// contents load into (see the notes at the top).
 pub(crate) struct TableHandle {
     pub meta: TableMeta,
-    /// An L0 table: pinned when it loads.
-    l0: bool,
     /// The table, pinned: set once, never evicted while the handle lives
     /// (L0's, and tables loaded while the metadata share was roomy). The
     /// hot path reads it with one load.
     pin: OnceLock<Arc<LoadedTable>>,
-    /// The table while it is loaded (pinned ones included).
+    /// The table while it is loaded (pinned ones included). Empty in a pinning
+    /// handle.
     slot: ArcSwapOption<LoadedTable>,
-    /// `None` for a handle made around a table opened outside a store
-    /// (tests), which stays loaded.
-    cache: Option<Arc<TableCache>>,
+    home: Home,
+}
+
+/// Where a handle's table is loaded (see "Two handles for an L0 table" in the
+/// notes at the top).
+///
+/// The flags fill the bytes beside the tag: every handle's size is part of
+/// [`TABLE_OVERHEAD`].
+enum Home {
+    /// In the handle's own slot. No cache: a handle made around a table opened
+    /// outside a store (tests), which stays loaded.
+    Own(Flags, Option<Arc<TableCache>>),
+    /// In the slot of the table's other handle: this one pins it.
+    Pinning(Arc<TableHandle>),
+}
+
+/// What the cache keeps for a handle with a slot of its own.
+struct Flags {
     /// A load is in progress (cache lock).
     loading: AtomicBool,
     /// In the cache's metadata ring (cache lock).
     in_ring: AtomicBool,
     /// Counted in `TableCache::unloaded`: the table has never loaded.
     unloaded: AtomicBool,
+    /// Has, or had, a pinning handle: only that one pins the table.
+    paired: bool,
+    /// Its pinning handle lives (changed under the cache lock).
+    current: AtomicBool,
+    /// Loaded while `current`: not evicted until the pinning handle drops
+    /// (cache lock).
+    kept: AtomicBool,
+}
+
+impl Flags {
+    fn new(unloaded: bool, paired: bool) -> Flags {
+        Flags {
+            loading: AtomicBool::new(false),
+            in_ring: AtomicBool::new(false),
+            unloaded: AtomicBool::new(unloaded),
+            paired,
+            current: AtomicBool::new(paired),
+            kept: AtomicBool::new(false),
+        }
+    }
 }
 
 impl fmt::Debug for TableHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableHandle")
             .field("meta", &self.meta)
-            .field("l0", &self.l0)
-            .field("pinned", &self.pin.get().is_some())
-            .field("loaded", &self.slot.load().is_some())
+            .field("pinned", &self.is_pinned())
+            .field("loaded", &self.home().slot.load().is_some())
             .finish()
     }
 }
 
 impl Drop for TableHandle {
     fn drop(&mut self) {
+        if let Home::Pinning(h) = &self.home {
+            // Before the table may be evicted: the pin counts as a holder.
+            drop(self.pin.take());
+            if let Some(c) = h.cache() {
+                c.unpin(h);
+            }
+            return;
+        }
         // `TableCache::wait_unreferenced` waits for this.
-        if let Some(c) = &self.cache {
+        if let Some(c) = self.cache() {
             if self.pin.get().is_some() {
                 c.pinned_tables.fetch_sub(1, Ordering::Relaxed);
             }
@@ -2981,19 +3091,58 @@ impl TableHandle {
     pub(crate) fn fixed(meta: TableMeta, table: Arc<LoadedTable>) -> Arc<TableHandle> {
         Arc::new(TableHandle {
             meta,
-            l0: false,
             pin: OnceLock::from(Arc::clone(&table)),
             slot: ArcSwapOption::new(Some(table)),
-            cache: None,
-            loading: AtomicBool::new(false),
-            in_ring: AtomicBool::new(false),
-            unloaded: AtomicBool::new(false),
+            home: Home::Own(Flags::new(false, false), None),
         })
+    }
+
+    /// The handle whose slot the table loads into.
+    fn home(&self) -> &TableHandle {
+        match &self.home {
+            Home::Own(..) => self,
+            Home::Pinning(h) => h,
+        }
+    }
+
+    fn own(&self) -> &Flags {
+        match &self.home {
+            Home::Own(flags, _) => flags,
+            Home::Pinning(h) => h.own(),
+        }
+    }
+
+    fn cache(&self) -> Option<&Arc<TableCache>> {
+        match &self.home {
+            Home::Own(_, cache) => cache.as_ref(),
+            Home::Pinning(h) => h.cache(),
+        }
+    }
+
+    /// Whether this handle pins its table for as long as it lives, and
+    /// [`TableHandle::unpinned`] is another.
+    pub(crate) fn is_pinning(&self) -> bool {
+        matches!(self.home, Home::Pinning(_))
+    }
+
+    /// The table's handle for a reader that lives across calls: it keeps the
+    /// file, but the metadata only while the table is in the current version.
+    /// It outlives the pinning handle, so it is also what a deletion waits for.
+    pub(crate) fn unpinned(self: &Arc<Self>) -> &Arc<TableHandle> {
+        match &self.home {
+            Home::Own(..) => self,
+            Home::Pinning(h) => h,
+        }
+    }
+
+    /// Whether the table may not be evicted now.
+    fn is_pinned(&self) -> bool {
+        self.pin.get().is_some() || self.own().kept.load(Ordering::Relaxed)
     }
 
     /// Takes the handle out of `cache`'s count of tables never loaded, once.
     fn loaded_once(&self, cache: &TableCache) {
-        if self.unloaded.swap(false, Ordering::Relaxed) {
+        if self.own().unloaded.swap(false, Ordering::Relaxed) {
             cache.unloaded.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -3004,11 +3153,15 @@ impl TableHandle {
         if let Some(t) = self.pin.get() {
             return Ok(Arc::clone(t));
         }
+        if let Home::Pinning(h) = &self.home {
+            let t = h.table()?;
+            return Ok(Arc::clone(self.pin.get_or_init(|| t)));
+        }
         if let Some(t) = self.slot.load_full() {
             t.touch();
             return Ok(t);
         }
-        match &self.cache {
+        match self.cache() {
             Some(c) => c.load(self),
             None => Err(Error::corruption(format!(
                 "table {} has no contents and no cache",
@@ -3044,7 +3197,7 @@ impl TableHandle {
         if let Some(t) = g.as_ref() {
             t.touch();
             if t.table.is_shell()
-                && let Some(c) = &self.cache
+                && let Some(c) = self.cache()
                 && c.may_promote(t)
             {
                 let shell = Arc::clone(t);
@@ -3068,7 +3221,7 @@ impl TableHandle {
         if let Some(t) = self.pin.get() {
             return Some(Arc::clone(t));
         }
-        self.slot.load_full()
+        self.home().slot.load_full()
     }
 
     /// [`LoadedTable::prefetch_filter`] if the table is loaded; nothing (no
@@ -3084,7 +3237,7 @@ impl TableHandle {
 
     /// The table's form and charges, if it is loaded (tests).
     pub(crate) fn charge_info(&self) -> Option<TableCharge> {
-        let t = self.slot.load_full()?;
+        let t = self.home().slot.load_full()?;
         Some(TableCharge {
             number: self.meta.number,
             form: if t.table.is_shell() {
@@ -3095,29 +3248,30 @@ impl TableHandle {
             // Its dictionaries' charge too.
             charge: t.charged().saturating_add(t.dict_charged()),
             wanted: t.wanted(),
-            pinned: self.pin.get().is_some(),
+            pinned: self.is_pinned(),
         })
     }
 
     /// The Full charge of the table, if it is loaded
     /// (`MemoryUsage::metadata_wanted`).
     pub(crate) fn wanted(&self) -> Option<u64> {
-        self.slot.load().as_ref().map(|t| t.wanted())
+        self.home().slot.load().as_ref().map(|t| t.wanted())
     }
 
     /// Test hook: demotes the table if it is loaded Full and not pinned. No
     /// I/O.
     pub(crate) fn demote(&self) -> bool {
-        self.cache.as_ref().is_some_and(|c| c.demote(self))
+        self.cache().is_some_and(|c| c.demote(self.home()))
     }
 
     /// Test hook: promotes the table if it is a shell and F2 allows it, on
     /// this thread.
     pub(crate) fn promote(&self) -> bool {
-        let (Some(c), Some(t)) = (&self.cache, self.slot.load_full()) else {
+        let h = self.home();
+        let (Some(c), Some(t)) = (h.cache(), h.slot.load_full()) else {
             return false;
         };
-        t.table.is_shell() && c.promote(self, &t).is_some()
+        t.table.is_shell() && c.promote(h, &t).is_some()
     }
 
     /// The table's range-tombstone list, loading the table if it is not
@@ -3146,7 +3300,18 @@ impl TableHandle {
     /// The metadata bytes the table holds while its handle lives: its charge
     /// if it is pinned, else 0 (it can be evicted).
     pub(crate) fn pinned_bytes(&self) -> u64 {
-        self.pin.get().map_or(0, |t| t.charged())
+        let t = self.is_pinned().then(|| self.loaded()).flatten();
+        t.map_or(0, |t| t.charged())
+    }
+
+    /// What a replaced table's readers bring back when they read it again: its
+    /// Full charge if it was pinned until then, else 0.
+    fn replaced_bytes(&self) -> u64 {
+        if self.own().paired || self.is_pinned() {
+            self.wanted().unwrap_or(0)
+        } else {
+            0
+        }
     }
 
     /// [`LoadedTable::get`] through [`TableHandle::with`].
@@ -3791,6 +3956,48 @@ mod tests {
         drop(held);
         assert_eq!(cache.pending.load(Ordering::SeqCst), 0, "nothing pending");
         drop(h);
+    }
+
+    /// The pin of an L0 table goes with its pinning handle, though an old
+    /// reader still names the table: a growth then demotes it, the charge stays
+    /// exact, and the reader's next read loads it, never pinned again.
+    #[test]
+    fn a_replaced_table_is_evicted_under_an_old_reader() {
+        let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let (meta, _, _) = write_table(&fs, 21, 5_000);
+        // Roomy: a table below L0 would be pinned as it loads.
+        let limit = 64 << 20;
+        let (ledger, cache) = cache_on(fs, limit);
+        let h = cache.handle(meta, true);
+        let old = Arc::clone(h.unpinned());
+        // The old reader loads it first; it is pinned all the same.
+        let full = old.table().unwrap().charged();
+        h.table().unwrap();
+        assert!(!cache.demote(&old) && cache.stats().pinned == 1);
+        assert_eq!((h.pinned_bytes(), ledger.live().2), (full, full));
+
+        let waits = [Arc::downgrade(h.unpinned())];
+        drop(h);
+        assert_eq!((cache.stats().pinned, old.pinned_bytes()), (0, 0));
+        assert_eq!(cache.idle_bytes(u64::MAX), full, "loaded, and evictable");
+        assert!(!cache.wait_unreferenced(&waits, || true), "still named");
+
+        let mut grow = MetaCharge::in_cache(&cache);
+        grow.set(limit - full + 1);
+        let shell = old.loaded().unwrap();
+        assert!(shell.table.is_shell(), "demoted");
+        assert_eq!(ledger.live().2, limit - full + 1 + shell.charged());
+        drop(shell);
+        assert!(cache.evict_shell(&mut cache.lock(), false));
+        assert_eq!(ledger.live().2, limit - full + 1);
+        drop(grow);
+
+        assert_eq!(old.table().unwrap().charged(), full, "loaded again");
+        assert_eq!((cache.stats().pinned, ledger.live().2), (0, full));
+        drop(old);
+        assert!(cache.wait_unreferenced(&waits, || false));
+        assert_eq!((cache.stats().full, ledger.live().2), (0, 0));
     }
 
     /// With the share over its limit by bytes no eviction frees, a growth keeps

@@ -1190,6 +1190,9 @@ pub(crate) struct Version {
     /// [`Version::indexed`] before the version is shared; empty levels at
     /// the end are left out.
     pub rd_tables: Vec<Vec<usize>>,
+    /// The version iterators read, if it is another: with the unpinned handles
+    /// of the tables ([`TableHandle::unpinned`]). Set as `rd_tables` is.
+    for_iters: Option<Arc<Version>>,
 }
 
 impl Version {
@@ -1211,6 +1214,15 @@ impl Version {
             rd.pop();
         }
         self.rd_tables = rd;
+        let pins = self.levels.iter().flatten().any(|t| t.is_pinning());
+        self.for_iters = pins.then(|| {
+            let unpinned = |l: &Vec<_>| l.iter().map(TableHandle::unpinned).cloned().collect();
+            Arc::new(Version {
+                levels: self.levels.iter().map(unpinned).collect(),
+                rd_tables: self.rd_tables.clone(),
+                for_iters: None,
+            })
+        });
         self
     }
 
@@ -1275,7 +1287,7 @@ impl SuperVersion {
             mem,
             imms,
             view: Arc::new(View {
-                version: Arc::clone(&version),
+                version: Arc::clone(version.for_iters.as_ref().unwrap_or(&version)),
                 cells,
             }),
             version,
@@ -7159,7 +7171,7 @@ impl Core {
             // Not a wait: a refill in progress keeps what it loaded.
             let handed = self.kept_for_iters(&keep);
             if handed {
-                job.cell.hand_over(&handle);
+                job.cell.hand_over(handle.unpinned());
             }
             // The installed version no longer holds the memtable; readers that
             // still do hold it as reader-held bytes, and writers no longer
@@ -8526,8 +8538,10 @@ impl Core {
         // What the deletion waits for, or a deferral keeps: the inputs'
         // handles. This step held them through the pick: let go first (the
         // version still holds them until the install).
-        let inputs: Vec<std::sync::Weak<TableHandle>> =
-            pick.inputs().map(|(_, t)| Arc::downgrade(t)).collect();
+        let inputs: Vec<std::sync::Weak<TableHandle>> = pick
+            .inputs()
+            .map(|(_, t)| Arc::downgrade(t.unpinned()))
+            .collect();
         drop(pick);
         let compacted = |cur: &SuperVersion| {
             let mut version = (*cur.version).clone();

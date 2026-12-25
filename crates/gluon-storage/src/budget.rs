@@ -72,14 +72,16 @@
 //   bytes count as pending (freed when the last call lets go), because the
 //   tables evicted for them would be loaded again at once, by the very reads
 //   that run meanwhile;
-// - **replaced tables:** a table a compaction replaced stays pinned while a
-//   long-lived reader's version names it. It is charged as any table is;
+// - **replaced tables:** once a compaction replaced an L0 table, it is evicted
+//   as any other, though a long-lived reader's version still names it. One the
+//   reader stands in stays loaded. It is charged as any table is;
 // - **buffers:** a `DbIter`'s read-ahead, entry and memtable-cursor
 //   buffers, a `MetaCharge` updated when their capacity changes.
 //
 // `Db::iter` refuses (`OverBudget`) once the retired memtables readers hold
-// and the pinned metadata of the replaced tables together reach the memtables
-// share's limit (`Core::reader_held`).
+// and the metadata of the replaced tables they name together reach the memtables
+// share's limit (`Core::reader_held`). An evicted one counts too: a reader that
+// comes back to it loads it again.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
