@@ -402,7 +402,7 @@ impl GroupBuilder {
                 })) as u64
     }
 
-    /// Test hook: the dictionary slot that the packed values added from now on
+    /// Sets the dictionary slot that the packed values added from now on
     /// were encoded with (0: none; `1..=8`: the footer's directory entry), and
     /// that slot's `dict_id`. A key page holding a packed value gets trailer
     /// codec 4, trailer `dict` = `slot` and header `aux` = the low 32 bits of
@@ -428,7 +428,7 @@ impl GroupBuilder {
         Ok(())
     }
 
-    /// Test hook: appends one packed value, `stored` being its stored bytes
+    /// Appends one packed value, `stored` being its stored bytes
     /// (`varint raw_len`, then one simdlz block), in internal order as
     /// [`GroupBuilder::add`]. Placed by `stored.len()` against the entry's
     /// cutoff (`C`, or `O` for an older version of the previous key): at or

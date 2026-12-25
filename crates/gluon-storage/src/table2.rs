@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! [ group region: group 0 ... group G-1 ][ large region ][ window pages: none ]
-//! [ filter pages, plane by plane ][ index pages: level 0, level 1, ..., root ][ footer page ]
+//! [ dictionaries ][ filter pages, plane by plane ][ range tombstones ][ get map ]
+//! [ index pages: level 0, level 1, ..., root ][ footer page ]
 //! ```
 //!
 //! Every section is whole 4 KiB pages; logical page *p* is file bytes
@@ -16,7 +17,9 @@
 //!   for the same entries, writer numbers and identity.
 //! - **Window pages (`GW1`):** reserved, never written. The footer's
 //!   `window_first`, `window_pages` and `window_keys` are 0, and the filter
-//!   section starts at `large_first + large_pages`.
+//!   section starts at `large_first + large_pages + dict_pages`.
+//! - **Dictionaries, range tombstones, get map:** each only in a table that
+//!   needs it; else it has no pages.
 //! - **Filter pages (`GF2`, FORMAT.md §5.8, `page_type` 3):** the writer emits
 //!   one plane. `n_blocks = max(1, ceil(distinct_keys × millibits_per_key /
 //!   256,000))` and every bit equals `GF1`'s for the same keys (`key_hash`,
@@ -316,14 +319,14 @@ fn check_trailer(
 /// The decoded footer page. Offsets:
 ///
 /// ```text
-/// 0x00 [8] magic "GLUONTB2"   0x08 u32 version = 2   0x0C u32 flags = 0
+/// 0x00 [8] magic "GLUONTB2"   0x08 u32 version = 3   0x0C u32 flags
 /// 0x10 u64 object_id          0x18 u64 nonce          0x20 [16] store_uuid
 /// 0x30 u32 origin_shard       0x34 u32 key_pages      0x38 u32 group_pages
 /// 0x3C u32 large_first        0x40 u32 large_pages    0x44 u32 window_first = 0
 /// 0x48 u32 window_pages = 0   0x4C u32 window_keys = 0
 /// 0x50 u32 filter_first       0x54 u32 filter_pages_per_plane
 /// 0x58 u32 filter_blocks      0x5C u32 filter_millibits_per_key
-/// 0x60 u8 filter_planes   0x61 u8 filter_hash = 1   0x62 u8 index_levels   0x63 u8 0
+/// 0x60 u8 filter_planes   0x61 u8 filter_hash     0x62 u8 index_levels   0x63 u8 0
 /// 0x64 u32 index_first        0x68 u32 index_pages    0x6C u32 index_root
 /// 0x70 u64 entries            0x78 u64 distinct_keys  0x80 u64 tombstones
 /// 0x88 u64 min_seq            0x90 u64 max_seq
@@ -331,16 +334,29 @@ fn check_trailer(
 /// 0xA8 u16 smallest_len       0xAA u16 largest_len    0xAC u16 tcp_len    0xAE u16 0
 /// 0xB0 u64 run_value_bytes    0xB8 u64 large_value_bytes
 /// 0xC0 u16 inline_max (C)     0xC2 u16 old_inline_max (O)
-/// 0x100 smallest key, 0x500 largest key; every other byte up to 0xFE8 zero
+/// 0xC4 u32 rd_pages           0xC8 u32 rd_fragments   0xCC u32 rd_seqs
+/// 0xD0 u64 rd_min_seq         0xD8 u64 rd_max_seq     0xE0 u64 rd_key_bytes
+/// 0xE8 u32 dict_first         0xEC u32 dict_pages
+/// 0xF0 u8 dict_count          0xF1 u8 codec_mask      0xF2 u16 0
+/// 0xF4 u32 ilv_map_pages      0xF8 u64 packed_raw_bytes
+/// 0x100 smallest key          0x500 largest key
+/// 0x900 8 x { u64 dict_id, u32 first, u32 len }       0x980 u64 form id
+/// every other byte up to 0xFE8 zero
 /// trailer: page_type 6, page_no = the object's last page
 /// ```
+///
+/// `flags`: bit 0 `HAS_RANGE_DELS` ([`Footer::rd`], whose fields are 0 without
+/// it), bit 1 `ILV_TABLE` ([`Footer::ilv_map_pages`]), bits 2 `FORM` and 3
+/// `SETTLED` ([`Footer::form`]). `filter_hash` is 1, or 0 in a table with no
+/// entries, which has no filter.
 ///
 /// Values the writer gives: `entries`, `tombstones`, `raw_key_bytes` (the
 /// sum of every entry's key length) and `raw_value_bytes` (the sum of every
 /// value's length) count entries; `distinct_keys` counts user keys;
 /// `smallest` and `largest` are the first and last user keys; `tcp_len` is
 /// their common prefix length; `run_value_bytes` and `large_value_bytes`
-/// sum the lengths of the `RunValue`s and `LargeValue`s.
+/// sum the lengths of the values out of line and of the `LargeValue`s. A packed
+/// value counts with its stored length.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Footer {
     pub object_id: u64,
@@ -1332,7 +1348,7 @@ const F_LARGE_BYTES: usize = 0xB8;
 const F_INLINE_MAX: usize = 0xC0;
 const F_OLD_INLINE_MAX: usize = 0xC2;
 const F_RESERVED_C4: usize = 0xC4;
-/// The range-tombstone fields (flag bit 0 set), then reserved `0xE8..0x100`.
+/// The range-tombstone fields, all 0 unless flag bit 0 is set.
 const F_RD_PAGES: usize = 0xC4;
 const F_RD_FRAGMENTS: usize = 0xC8;
 const F_RD_SEQS: usize = 0xCC;
@@ -1464,13 +1480,14 @@ fn encode_footer(f: &Footer, page_no: u32, seed: u64, k: &Kernels) -> PageBuf {
 /// Parses and verifies the footer page of an object of `pages` pages whose
 /// manifest entry names `identity`: the checksum under `identity.seed()`,
 /// the trailer (`page_type` 6, `page_no = pages − 1`), magic, version,
-/// flags and every reserved byte zero, the identity fields equal to
+/// no unknown flag, every reserved byte zero, the identity fields equal to
 /// `identity`, the tiling of every section up to `pages` (window fields
 /// zero), and every rule of FORMAT.md §5.2 (filter planes in {1, 2, 4} with
 /// `filter_pages_per_plane = ceil(filter_blocks / (126 × planes))` and
 /// `filter_blocks ≥ 1`; `index_root = index_first + index_pages − 1`;
-/// `index_levels ≥ 1`; key lengths, `tcp_len`, seqs). `Corruption` on any
-/// failure, never a panic.
+/// `index_levels ≥ 1`; key lengths, `tcp_len`, seqs). `UnsupportedVersion` for
+/// a sound footer of another version, `Corruption` on any other failure, never
+/// a panic.
 pub fn parse_footer(page: &PageBuf, pages: u32, identity: &ObjectIdentity) -> Result<Footer> {
     parse_footer_with(page, pages, identity, gluon_simd::kernels())
 }
@@ -4564,9 +4581,9 @@ impl Table2 {
     /// The `Dict` loader: reads the dictionary of directory slot `slot`
     /// (`1..=dict_count`) from the dictionary region and checks F14: the bytes
     /// from its `len` to its page boundary are zero and XXH3-64(its `len`
-    /// bytes, `SEED_FILE`) is its `dict_id`. `Corruption` when F14 fails or
-    /// the read does; `InvalidArgument` for slot 0 or a slot past
-    /// `dict_count`. One read of the slot's pages; nothing is sized from an
+    /// bytes, `SEED_FILE`) is its `dict_id`. `Corruption` when F14 fails, the
+    /// read's own error when it fails; `InvalidArgument` for slot 0 or a slot
+    /// past `dict_count`. One read of the slot's pages; nothing is sized from an
     /// unchecked field (`parse_footer` bounded the directory, F13).
     pub fn load_dict(&self, slot: u16) -> Result<crate::compress::TableDict> {
         let c = &self.footer.codec;
