@@ -61,6 +61,8 @@ pub(crate) enum Point {
     /// After each compaction of `Core::compact_sync`, no lock held but, except
     /// in `Threads` mode, the writer mutex.
     CompactStep,
+    /// In the compaction worker, after a purge it was asked for, no lock held.
+    WorkerPurged,
 }
 
 /// Runs the step a unit test armed at `point`. Nothing outside unit tests.

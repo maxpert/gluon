@@ -227,6 +227,8 @@ pub(crate) mod seam;
 mod seam_tests;
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+mod worker_tests;
 
 pub use crate::compress::{Codec, CompressionOptions, WriteMode};
 pub use db_iter::DbIter;
@@ -6117,7 +6119,14 @@ fn compaction_loop(core: &Core) {
             if let Err(e) = core.guard(core.purge_released()) {
                 core.record(e);
             }
-            continue;
+            seam::seam(seam::Point::WorkerPurged);
+            // Then the look for a compaction, in the same round: iterators
+            // that keep dropping ask for a purge each time, and would keep
+            // the worker from compacting.
+            st = core.state();
+            if st.shutdown || core.is_poisoned() {
+                return;
+            }
         }
         let job = core.begin_compaction(&mut st, Want::Triggered);
         drop(st);
