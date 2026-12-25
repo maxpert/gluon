@@ -677,7 +677,7 @@ impl BuildCharge for Background {
     }
 }
 
-/// The name a flush or a compaction writes table `number` under:
+/// The name a flush, a compaction or a repair writes table `number` under:
 /// `build-{number:016x}.gtb`. No manifest ever names such a file, so an open
 /// for writing deletes the ones a crash left.
 pub(crate) fn build_path(dir: &Path, number: u64) -> PathBuf {
@@ -718,8 +718,9 @@ pub(crate) struct Output {
 
 impl Output {
     /// Creates table `number` in `dir` under its final name (the file must
-    /// not exist): a repair's, which writes no `build-` file. Its values are
-    /// encoded as `encode` says (`None`: codec 0).
+    /// not exist), for tests. Its values are encoded as `encode` says (`None`:
+    /// codec 0).
+    #[cfg(test)]
     pub(crate) fn create(
         fs: &Arc<dyn Fs>,
         dir: &Path,
@@ -733,9 +734,9 @@ impl Output {
         Output::create_at(fs, &path, number, origin, opts, ledger, encode)
     }
 
-    /// [`Output::create`] of a flush's or a compaction's table, written under
-    /// [`build_path`]: the caller must rename it ([`place_tables`]) before an
-    /// edit lists it.
+    /// Creates table `number` in `dir` under [`build_path`] (the file must not
+    /// exist): the caller must rename it ([`place_tables`]) before a manifest
+    /// lists it. Its values are encoded as `encode` says (`None`: codec 0).
     pub(crate) fn create_build(
         fs: &Arc<dyn Fs>,
         dir: &Path,

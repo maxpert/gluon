@@ -103,6 +103,13 @@
 //
 // # Order of the steps
 //
+// - **The outputs get their table names last,** right before the manifest that
+//   lists them, all of them finished and synced. Until then they are `build-`
+//   files, which open and the next repair delete. A run killed in the merge so
+//   leaves no output that a manifest-lost repair would read: it skips the log's
+//   records at or below the highest seq of any table, and an output that holds
+//   high seqs would hide records whose own output was never written. Left open:
+//   a crash that keeps only some of these renames.
 // - **Segments open would refuse are moved before the commit.** Every old
 //   segment is off the new chain and below the new floor segment, so
 //   `Db::open` with `paranoid_checks` refuses the repaired store while one of
@@ -969,11 +976,12 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 ///    region, salvaged page by page, and the WAL, writing the newest
 ///    visible version of each key into output tables of one level (in a
 ///    dry run, only counting them).
-/// 5. The install: outputs synced, `sync_dir`; `lost/` created and
-///    its entry synced, every file to be moved synced, and the old
+/// 5. The install: outputs synced under their `build-` names, `sync_dir`;
+///    `lost/` created and its entry synced, every file to be moved synced, and the old
 ///    manifests and every WAL segment that lost bytes copied into `lost/`;
 ///    the old WAL tail sealed; the new WAL floor
-///    segment and the new manifest synced, `sync_dir`; `CURRENT` switched,
+///    segment synced; the outputs renamed to their final names, `sync_dir`;
+///    the new manifest synced, `sync_dir`; `CURRENT` switched,
 ///    `sync_dir` (the commit); then every input table, the old WAL segments
 ///    and the old manifests are moved to `lost/` (those copied there are
 ///    removed instead). Nothing after the commit fails the repair: a file
@@ -1139,6 +1147,15 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         )
         .checked_add(1)
         .ok_or_else(|| Error::corruption("repair: file number counter overflow"))?;
+
+    // The tables a killed flush, compaction or repair was writing: no manifest
+    // names one, and open deletes them too. Before the merge, which may need
+    // their space. Best effort.
+    if !dry {
+        for n in top.iter().filter(|n| is_build_name(n)) {
+            let _ = fs.remove(&dir.join(n));
+        }
+    }
 
     // 4. The merge.
     let mut sink = Sink {
@@ -1394,7 +1411,16 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
             last_seq,
             identity,
         };
-        match ManifestWriter::create(&fs, dir, m, &snapshot) {
+        // The outputs get their names only now, all of them finished: a run
+        // killed in the merge leaves none that a later manifest-lost repair
+        // would take for a table of the store. Such a table's seqs would hide
+        // the log's records that only the missing outputs held.
+        let placed = compaction::place_tables(&*fs, dir, output_tables.iter().copied())
+            .and_then(|()| fs.sync_dir(dir).map_err(Error::from));
+        if placed.is_err() {
+            discard_outputs(&*fs, dir, &output_tables);
+        }
+        match placed.and_then(|()| ManifestWriter::create(&fs, dir, m, &snapshot)) {
             Ok(mw) => drop(mw),
             Err(e) => {
                 // A marker of a repair that did not commit would keep a later
@@ -2279,6 +2305,12 @@ fn plan_from_footers(
     }
     plan.cursors = levels;
     Ok(plan)
+}
+
+/// Whether `name` is a table being written ([`compaction::build_path`]).
+fn is_build_name(name: &str) -> bool {
+    name.strip_prefix("build-")
+        .is_some_and(|t| db::parse_table_name(t).is_some())
 }
 
 fn table_name(number: u64) -> String {
@@ -4499,7 +4531,7 @@ impl Sink<'_> {
             let out = if self.dry {
                 None
             } else {
-                Some(Output::create(
+                Some(Output::create_build(
                     self.fs,
                     self.dir,
                     number,
@@ -4540,16 +4572,24 @@ impl Sink<'_> {
     }
 
     /// A failed merge: every output it created is removed (best effort:
-    /// no manifest names them, and open moves any left to `lost/`).
+    /// no manifest names them, and open deletes any left).
     fn discard(&mut self) {
         self.cur = None;
-        if self.dry || self.numbers.is_empty() {
-            return;
+        if !self.dry {
+            discard_outputs(&**self.fs, self.dir, &self.numbers);
         }
-        for &n in &self.numbers {
-            let _ = self.fs.remove(&table_path(self.dir, n));
-        }
-        let _ = self.fs.sync_dir(self.dir);
+    }
+}
+
+/// Removes the outputs `numbers`, which no manifest names, under either of
+/// their names. Best effort.
+fn discard_outputs(fs: &dyn Fs, dir: &Path, numbers: &[u64]) {
+    for &n in numbers {
+        let _ = fs.remove(&compaction::build_path(dir, n));
+        let _ = fs.remove(&table_path(dir, n));
+    }
+    if !numbers.is_empty() {
+        let _ = fs.sync_dir(dir);
     }
 }
 
