@@ -2385,7 +2385,8 @@ fn probe(
 ) -> Result<Input> {
     let seed = id.seed();
     let (meta_lo, meta_hi) = match &meta {
-        Some(m) => (Some(m.smallest.clone()), Some(m.largest.clone())),
+        // `None` when a range tombstone makes the table unbounded above.
+        Some(m) => (Some(m.smallest.clone()), meta_span(m).upper),
         None => (None, None),
     };
     let mut input = Input {

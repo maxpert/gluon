@@ -1,5 +1,5 @@
 //! The report of a repair names every key it could not recover when a table's
-//! file is cut short.
+//! file is cut short, or is gone and had no upper bound.
 
 mod audit_util;
 mod bg_util;
@@ -77,4 +77,22 @@ fn a_table_cut_between_key_pages_is_reported_and_salvaged_to_its_last_page() {
             "{ctx}: only {read} keys read"
         );
     }
+}
+
+/// A lost table with a range delete that has no end hid keys above its own
+/// largest key: the lost range has no end either.
+#[test]
+fn a_lost_table_with_an_unbounded_range_delete_loses_an_unbounded_range() {
+    let (fs, t) = store(Some(100));
+    fs.remove(&t.path).unwrap();
+    fs.sync_dir(dir()).unwrap();
+    let r = run_repair(&fs, &ropts(), "table gone");
+    let above = key(KEYS + 1);
+    assert!(
+        r.tables
+            .iter()
+            .any(|x| x.lost_ranges.iter().any(|l| l.contains(&above))),
+        "no lost range holds a key above the table's points: {:?}",
+        r.tables
+    );
 }
