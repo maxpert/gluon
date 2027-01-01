@@ -68,6 +68,7 @@ Older tests, with JSON rows and a program that is not public, showed more:
 - RocksDB wrote fewer bytes in every load.
 - BlobDB (big values in separate files) merged 250,000 rows of mixed sizes on one thread in 0.431 s with LZ4, Gluon in 0.836 s. With 4 threads it used 118 MB for that, Gluon 179 MB.
 - One big value from memory, on one thread and from one level, took 0.20 µs, in Gluon 0.26 µs.
+- The keys alone of 1,000 rows of mixed sizes, from memory, on one thread and from several levels, took 115 µs with LZ4 and 92 µs with ZSTD, in Gluon 123 µs.
 
 ## Limits of this comparison
 
