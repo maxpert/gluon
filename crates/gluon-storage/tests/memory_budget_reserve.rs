@@ -117,11 +117,22 @@ fn peak_of<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (r, peak)
 }
 
-/// Merges all of L0, and returns the most the merge held of its own at once: the peak of
-/// the heap, less what is there when it is done, and less the metadata of its inputs,
-/// which the metadata share has and which stays until the end. The heap before the merge
-/// is no base: the last memtable may still be in it, and is freed while the merge runs.
-fn merge_held(db: &Db) -> u64 {
+/// Merges all of L0, and returns the store and the most the merge held of its own at once:
+/// the peak of the heap, less what is there when it is done, and less the metadata of its
+/// inputs, which the metadata share has and which stays until the end.
+///
+/// The store is closed and opened again before. A flush is reported done when its table is
+/// in use; the flush worker then still deletes the old log, and only after that frees the
+/// memtable, which the memtables share has until then. On a slow disk that memtable would
+/// still be in the heap while the merge runs, and count as the merge's. The close waits for
+/// the worker.
+fn merge_held(db: Db, dir: &Path, o: &Options) -> (Db, u64) {
+    let l0 = |db: &Db| db.shape().tables.first().copied();
+    let flushed = l0(&db);
+    db.close().expect("close before the merge");
+    let fs: Arc<dyn Fs> = Arc::new(StdFs);
+    let db = Db::open(fs, dir, o.clone()).expect("open for the merge");
+    assert_eq!(l0(&db), flushed, "fixture: the merge has the same inputs");
     let inputs = db.memory_usage().metadata.live as i64;
     let before = LIVE.load(Ordering::Relaxed);
     let (r, peak) = peak_of(|| db.compact());
@@ -132,7 +143,8 @@ fn merge_held(db: &Db) -> u64 {
     let u = db.memory_usage();
     assert_eq!(u.background.live, 0, "no job runs now: {u:?}");
     let rest = after - u.metadata.live as i64;
-    (before + peak as i64 - rest - inputs).max(0) as u64
+    let held = (before + peak as i64 - rest - inputs).max(0) as u64;
+    (db, held)
 }
 
 struct Scratch(PathBuf);
@@ -649,6 +661,9 @@ fn dictionary_jobs_with_encode_workers_fit_their_reserve_terms() {
     // No merge but the one asked for, and few inputs in its term.
     o.l0_compaction_trigger = 8;
     o.l0_stop_trigger = 8;
+    // The term is that of a merge in one part, not in one for each core of the machine
+    // (`tests/compaction_parts.rs` has those).
+    o.compaction_threads = 1;
     o.compression.codec = gluon_storage::compress::Codec::Simdlz;
     o.compression.threads = 4;
     let (flush_term, compaction_term) = reserve_terms(&o);
@@ -681,7 +696,7 @@ fn dictionary_jobs_with_encode_workers_fit_their_reserve_terms() {
         assert!(working <= flush_term, "flush {i}: {working} > {flush_term}");
     }
     assert_packed(&dir, true, "after the flushes");
-    let working = merge_held(&db);
+    let (db, working) = merge_held(db, &dir, &o);
     eprintln!("workers: compaction: working {working} B; compaction term {compaction_term} B");
     assert!(
         working <= compaction_term,
@@ -737,7 +752,7 @@ fn a_merge_of_many_inputs_fits_its_reserve_term() {
         let scratch = Scratch::new(&format!("many-{threads}-{mode:?}"));
         let dir = scratch.0.join("db");
         let fs: Arc<dyn Fs> = Arc::new(StdFs);
-        let db = Db::open(fs, &dir, o).expect("open");
+        let db = Db::open(fs, &dir, o.clone()).expect("open");
         assert_eq!(db.compression_mode(), mode, "fixture: {what}");
         for i in 0..INPUTS {
             let mut b = WriteBatch::new();
@@ -752,7 +767,7 @@ fn a_merge_of_many_inputs_fits_its_reserve_term() {
         }
         let shape = db.shape();
         assert_eq!(shape.tables.first().copied(), Some(INPUTS as usize));
-        let held = merge_held(&db);
+        let (db, held) = merge_held(db, &dir, &o);
         db.close().expect("close");
         eprintln!("merge of {INPUTS}, {what}: {held} B of {term} B");
         assert!(
@@ -777,6 +792,9 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
     // No merge but the one asked for, and few inputs in its term.
     o.l0_compaction_trigger = 8;
     o.l0_stop_trigger = 8;
+    // The term is that of a merge in one part, not in one for each core of the machine
+    // (`tests/compaction_parts.rs` has those).
+    o.compaction_threads = 1;
     o.compression.codec = gluon_storage::compress::Codec::Simdlz;
     o.compression.threads = threads;
     if mode == Background::Threads {
@@ -826,7 +844,7 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
         }
         assert_packed(&dir, true, &format!("{name}: after the flushes"));
     }
-    let working = merge_held(&db);
+    let (db, working) = merge_held(db, &dir, &o);
     eprintln!(
         "{name}: compaction: working {working} B ({:.2} MiB); compaction term \
          {compaction_term} B ({:.2} MiB)",
