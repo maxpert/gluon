@@ -1,12 +1,11 @@
-//! Shared helpers for `tests/g3c_*.rs` (the engine on table v2).
+//! Shared helpers for `tests/g3c_*.rs`.
 //!
-//! - **Is the store on table v2?** [`assert_store_v2`] recovers the
+//! - **Does the store hold whole tables?** [`assert_store`] recovers the
 //!   manifest (`manifest::recover`, read-only), and for every live table
-//!   checks that its file is whole 4 KiB pages, that its last page starts
-//!   with the v2 footer magic `GLUONTB2`, and that `Table2::open` accepts
-//!   it under the identity the manifest records for it (the
-//!   file number, the store uuid and shard, and the table's nonce). A v1
-//!   table fails the first or second check, with a message that says so.
+//!   checks that its file is whole 4 KiB pages, that a decoder of its own reads
+//!   every frame and row, and that `Table::open` accepts it under the identity
+//!   the manifest records for it (the file number, the store uuid and shard, and
+//!   the table's nonce).
 //! - [`IoFs`]: a wrapper `Fs` that counts every read (`read_exact_at` and
 //!   `read_block`) of every file opened through it, for "a warm cached
 //!   `get` reads nothing".
@@ -24,8 +23,14 @@ use std::sync::{Arc, Mutex};
 
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, WritableFile};
 use gluon_storage::manifest::{TableMeta, recover};
-use gluon_storage::table2::{FOOTER_MAGIC, ObjectIdentity, PAGE_SIZE, Table2};
+use gluon_storage::table::Table;
+use gluon_storage::table_base::pages::{ObjectIdentity, PAGE_SIZE};
 use gluon_storage::{Db, Snapshot};
+
+#[path = "../frame_util/mod.rs"]
+pub mod format;
+
+pub use format::TableFile;
 
 /// The store directory of every g3c test.
 pub const DIR: &str = "/db";
@@ -36,9 +41,8 @@ pub fn dir() -> &'static Path {
     Path::new(DIR)
 }
 
-/// The value lengths the tests use: empty, inline at every `C` but 0
-/// (100), inline only at `C = 2048` (600), a run value at every `C`
-/// (5,000) and a large value (70,000 > `RUN_VALUE_MAX`).
+/// The value lengths the tests use: empty, short, longer, more than a
+/// page, and one that is cut into pieces.
 pub const VALUE_LENS: [usize; 5] = [0, 100, 600, 5_000, 70_000];
 
 // ---------------------------------------------------------------------------
@@ -125,7 +129,7 @@ pub fn universe(n: usize) -> Vec<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// Table v2 checks
+// Table checks
 
 /// Every live table of the store at `DIR` on `fs`, with its level, as the
 /// manifest records it.
@@ -153,7 +157,7 @@ pub fn table_path_in(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("{number:016x}.gtb"))
 }
 
-/// The identity a table v2 of the store is bound to (the file number, the store
+/// The identity a table of the store is bound to (the file number, the store
 /// uuid and shard, and the table's nonce).
 pub fn identity(m: &TableMeta) -> ObjectIdentity {
     ObjectIdentity {
@@ -177,95 +181,58 @@ pub fn footer_page(fs: &Arc<dyn Fs>, path: &Path) -> Result<[u8; PAGE_SIZE], Str
     Ok(p)
 }
 
-/// Opens table `m` as a table v2, after checking that its file is whole
-/// pages, as many as the manifest records, and that its last page carries
-/// the v2 footer magic.
-pub fn open_v2(fs: &Arc<dyn Fs>, m: &TableMeta) -> Result<Table2, String> {
-    open_v2_in(fs, dir(), m)
-}
-
-/// [`open_v2`] of a table of the store at `dir`.
-pub fn open_v2_in(fs: &Arc<dyn Fs>, dir: &Path, m: &TableMeta) -> Result<Table2, String> {
-    let path = table_path_in(dir, m.number);
-    let len = fs
-        .open(&path)
-        .map_err(|e| format!("table {}: open: {e}", m.number))?
-        .len();
-    let page =
-        footer_page(fs, &path).map_err(|e| format!("table {} is not table v2: {e}", m.number))?;
-    if page[..8] != FOOTER_MAGIC {
-        return Err(format!(
-            "table {} ({len} B) is not table v2: its last page starts {:02x?}, not the \
-             footer magic {:?}",
-            m.number,
-            &page[..8],
-            String::from_utf8_lossy(&FOOTER_MAGIC)
-        ));
-    }
-    if len % PAGE_SIZE as u64 != 0 {
-        return Err(format!(
-            "table {}: {len} bytes is not whole 4 KiB pages",
-            m.number
-        ));
-    }
-    if m.size != len {
-        return Err(format!(
-            "table {}: the manifest records {} bytes, the file holds {len}",
-            m.number, m.size
-        ));
-    }
-    let pages = u32::try_from(len / PAGE_SIZE as u64)
-        .map_err(|_| format!("table {}: more than 2^32 pages", m.number))?;
-    Table2::open(fs, &path, pages, identity(m))
-        .map_err(|e| format!("table {}: Table2::open: {e}", m.number))
-}
-
-/// One live table, open as a table v2.
+/// One live table: what its file says, and open.
 pub struct LiveTable {
     pub level: usize,
     pub meta: TableMeta,
-    pub table: Table2,
+    pub table: TableFile,
+    pub open: Table,
 }
 
-/// Every live table of the store is a table v2 (see the module docs);
-/// returns them, L0 newest first, then by level. Panics naming `ctx` and
-/// the first table that is not.
-pub fn assert_store_v2(fs: &Arc<dyn Fs>, ctx: &str) -> Vec<LiveTable> {
-    assert_store_v2_in(fs, dir(), ctx)
+/// Reads and opens table `m`, which must be as long as the manifest records.
+pub fn open_table(
+    fs: &Arc<dyn Fs>,
+    dir: &Path,
+    level: usize,
+    meta: TableMeta,
+) -> Result<LiveTable, String> {
+    let named = |e: String| format!("table {}: {e}", meta.number);
+    let path = table_path_in(dir, meta.number);
+    let bytes = fs.read_all(&path).map_err(|e| named(e.to_string()))?;
+    if meta.size != bytes.len() as u64 {
+        return Err(named(format!(
+            "the manifest records {} bytes, the file holds {}",
+            meta.size,
+            bytes.len()
+        )));
+    }
+    let id = identity(&meta);
+    let table = TableFile::read(&bytes, &id).map_err(named)?;
+    let file = fs.open(&path).map_err(|e| named(e.to_string()))?;
+    let open = Table::open(file, table.pages, &id).map_err(|e| named(e.to_string()))?;
+    Ok(LiveTable {
+        level,
+        meta,
+        table,
+        open,
+    })
 }
 
-/// [`assert_store_v2`] of the store at `dir`.
-pub fn assert_store_v2_in(fs: &Arc<dyn Fs>, dir: &Path, ctx: &str) -> Vec<LiveTable> {
+/// Every live table of the store holds frames (see the module docs); returns
+/// them, L0 newest first, then by level. Panics naming `ctx` and the first table
+/// that does not.
+pub fn assert_store(fs: &Arc<dyn Fs>, ctx: &str) -> Vec<LiveTable> {
+    assert_store_in(fs, dir(), ctx)
+}
+
+/// [`assert_store`] of the store at `dir`.
+pub fn assert_store_in(fs: &Arc<dyn Fs>, dir: &Path, ctx: &str) -> Vec<LiveTable> {
     let live = live_tables_in(fs, dir).unwrap_or_else(|e| panic!("{ctx}: {e}"));
     live.into_iter()
         .map(|(level, meta)| {
-            let table =
-                open_v2_in(fs, dir, &meta).unwrap_or_else(|e| panic!("{ctx}: L{level}: {e}"));
-            LiveTable { level, meta, table }
+            open_table(fs, dir, level, meta).unwrap_or_else(|e| panic!("{ctx}: L{level}: {e}"))
         })
         .collect()
-}
-
-/// Every live table is a table v2 whose footer records `C = c` (and
-/// `O = o` when given).
-pub fn assert_store_v2_at(fs: &Arc<dyn Fs>, c: u16, o: Option<u16>, ctx: &str) -> Vec<LiveTable> {
-    let ts = assert_store_v2(fs, ctx);
-    for t in &ts {
-        let f = t.table.footer();
-        assert_eq!(
-            f.inline_max, c,
-            "{ctx}: table {} (L{}) was written at C {}, not {c}",
-            t.meta.number, t.level, f.inline_max
-        );
-        if let Some(o) = o {
-            assert_eq!(
-                f.old_inline_max, o,
-                "{ctx}: table {} (L{}) was written at O {}, not {o}",
-                t.meta.number, t.level, f.old_inline_max
-            );
-        }
-    }
-    ts
 }
 
 // ---------------------------------------------------------------------------

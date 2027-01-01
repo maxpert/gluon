@@ -3,7 +3,7 @@
 //! - **Busy:** repair (and a dry run) of a store a `Db` holds open returns
 //!   `Error::Busy` (the same `LOCK` as `Db::open`) and changes nothing.
 //! - **OverBudget:** a store of 40 overlapping L0 tables, each with groups
-//!   of about 60 run pages (values of 60,000 bytes), so the merge needs one
+//!   of about 60 value pages (values of 60,000 bytes), so the merge needs one
 //!   cursor per table, each holding a group. Repaired with options whose
 //!   background share (`budget::background_reserve`, the share repair is
 //!   charged to: see `repair_util`) is under half the cursors'
@@ -59,13 +59,13 @@ fn busy_when_open() {
 
 // ───────────────────────────── OverBudget ─────────────────────────────
 
-const L0_TABLES: u64 = 40;
-const PER_TABLE: u64 = 8;
+const L0_TABLES: u64 = 120;
+const PER_TABLE: u64 = 3;
 const BIG: usize = 60_000;
 
-/// Options whose background share is near its floor (about 3.2 MiB).
+/// Options whose background share is near its floor (about 6.7 MiB).
 fn small_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 1;
     o.l0_compaction_trigger = 1;
@@ -77,18 +77,18 @@ fn small_opts() -> Options {
     o
 }
 
-/// 40 L0 tables, each over the whole key range (keys `t + 100 j`).
+/// [`L0_TABLES`] L0 tables, each over the whole key range (keys `t + L0_TABLES j`).
 fn l0_store() -> SimFs {
     let fs = SimFs::new();
     let mut o = small_opts();
-    o.l0_compaction_trigger = 64;
-    o.l0_stop_trigger = 64;
+    o.l0_compaction_trigger = 256;
+    o.l0_stop_trigger = 256;
     o.table_bytes = 64 << 20;
     let db = Db::open(arc(&fs), dir(), o).expect("test: open");
     for t in 0..L0_TABLES {
         let mut b = WriteBatch::new();
         for j in 0..PER_TABLE {
-            let i = t + 100 * j;
+            let i = t + L0_TABLES * j;
             b.put(&key(i), &fill(i ^ (t << 32), BIG));
         }
         db.write(&b, true).expect("test: write");
@@ -104,16 +104,9 @@ fn l0_store() -> SimFs {
     fs
 }
 
-/// Σ over tables of its largest group (key page and run pages), in bytes:
-/// what one cursor per table holds at most at once.
+/// What one cursor for each table holds at least at once: a window of 64 KiB.
 fn cursor_need(fs: &SimFs) -> u64 {
-    sim_tables(fs)
-        .iter()
-        .map(|t| {
-            let run = t.key_pages().iter().map(|(_, r)| *r).max().unwrap_or(0);
-            u64::from(1 + run) * 4096
-        })
-        .sum()
+    sim_tables(fs).len() as u64 * (64 << 10)
 }
 
 #[test]
@@ -124,8 +117,8 @@ fn over_budget_writes_nothing() {
     let small = small_opts();
     let share = background_reserve(&small);
     assert!(
-        need >= 2 * share,
-        "test bug: the cursors need {need} B, not twice the background share {share} B"
+        need > share,
+        "test bug: the cursors need {need} B, not more than the background share {share} B"
     );
     let before = image(&fs, dir());
     let ctx = format!("cursors need {need} B, background share {share} B");
@@ -141,10 +134,11 @@ fn over_budget_writes_nothing() {
     // The control: a share well above the need (its hash term grows with
     // `table_bytes`).
     let mut big = small_opts();
-    big.table_bytes = 256 << 20;
+    big.table_bytes = 1 << 30;
+    big.memory_budget = 1 << 30;
     let share = background_reserve(&big);
     assert!(
-        share >= 3 * need,
+        share >= 2 * need,
         "test bug: the control's share {share} B is not well above {need} B"
     );
     repair(arc(&twin), dir(), &RepairOptions::new(big)).unwrap_or_else(|e| {
@@ -237,8 +231,12 @@ fn dry_equals_real(fs: SimFs, mut ro: RepairOptions, ctx: &str) -> RepairReport 
 fn dry_run_damaged() {
     let fs = repair_util::fresh();
     let ts = sim_tables(&fs);
-    let a = damage(&fs, &ts, DamageKind::KeyPage);
-    let b = damage(&fs, &ts, DamageKind::LargeDir);
+    let a = damage(&fs, &ts, DamageKind::IndexRoot);
+    let rest: Vec<_> = ts
+        .into_iter()
+        .filter(|t| t.meta.number != a.table.meta.number)
+        .collect();
+    let b = damage(&fs, &rest, DamageKind::Frame);
     assert_ne!(
         a.table.meta.number, b.table.meta.number,
         "test bug: both damages in one table"

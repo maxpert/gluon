@@ -14,21 +14,16 @@ pub(crate) static KERNELS: Kernels = Kernels {
     match16_u8,
     mismatch,
     xxh3_4088: crate::page::neon::xxh3_4088,
-    xxh3_4096: crate::page::neon::xxh3_4096,
     validate_groups: crate::page::neon::validate_groups,
     heads16: crate::page::neon::heads16,
     prefix_sum_u16: crate::page::neon::prefix_sum_u16,
-    prefix_sum_u32: crate::page::neon::prefix_sum_u32,
-    leaf_position_sum: crate::page::neon::leaf_position_sum,
     seq_column: crate::page::neon::seq_column,
     copy_slack: crate::page::neon::copy_slack,
-    wanted_pages: crate::page::neon::wanted_pages,
     order_heads: crate::page::neon::order_heads,
     value_rules: crate::page::neon::value_rules,
-    value_rules_plain: crate::page::neon::value_rules_plain,
-    value_rules_packed: crate::page::neon::value_rules_packed,
     rank16_u64,
     first_le_u64,
+    rank_planes,
 };
 
 /// Bit weights 1, 2, 4, ... 128 for each half of a 16-byte mask.
@@ -85,24 +80,19 @@ unsafe fn mismatch(a: &[u8], b: &[u8]) -> usize {
 /// Below this many lanes, [`rank16_u64`] compares them one by one: a
 /// shorter dependency chain than 16 lanes of vectors (no moves between
 /// general and vector registers), which `MemFrags` leaves (16 to 32
-/// fragments, so 0 to 16 in their second half) need. Measured: 8 keeps NEON at
-/// or below scalar on `mem_cover`, 4 did not.
+/// fragments, so 0 to 16 in their second half) need. With 4, NEON is slower
+/// than scalar on `mem_cover`.
 const RANK_SCALAR_BELOW: usize = 8;
 
 /// Unsigned `(lt, le)` over `heads[..n]`. AArch64 has unsigned 64-bit
-/// compares, so no bias is needed. Three paths, by measurement:
+/// compares, so no bias is needed. Three paths:
 ///
 /// - A full node (16 lanes) takes the portable loop
 ///   ([`crate::scalar::rank16_u64`] with a constant count), which LLVM unrolls
-///   into eight 2-lane `cmhi`/`cmhs` per side, `add` trees and one `addp`
-///   (checked by disassembly). It measured within noise of the hand-written
-///   16-lane path (`uzp1`-narrowed masks, one `addv`), and up to 2% faster on
-///   `cover` at 4,096 fragments.
+///   into 2-lane compares and `add` trees, as fast as such code by hand.
 /// - 8 to 15 lanes: the first 8 as four 2-lane compares per side, summed
 ///   as a tree with one `addv`, then the rest one by one. No lane past `n`
-///   is read: the earlier path loaded and masked all 16, whose extra
-///   cache line in a `MemFrags` leaf's second half put NEON at 1.03 x
-///   scalar on `mem_cover` at 4,096 (0.98 this way).
+///   is read: it may lie in a cache line of its own.
 /// - Below 8 lanes, a scalar loop ([`RANK_SCALAR_BELOW`]).
 #[target_feature(enable = "neon")]
 unsafe fn rank16_u64(heads: &[u64; 16], n: usize, needle: u64) -> (u32, u32) {
@@ -165,4 +155,34 @@ unsafe fn first_le_u64(seqs: &[u64], snapshot: u64) -> usize {
         count += usize::from(x > snapshot);
     }
     count
+}
+
+/// 16 keys at once, plane by plane, until none of them is equal so far. Lanes
+/// behind the last key hold bytes of the next plane, or zeros; they start as
+/// not equal, so they count nowhere.
+#[target_feature(enable = "neon")]
+unsafe fn rank_planes(planes: &[u8], n: usize, needle: &[u8]) -> (usize, usize) {
+    const NO: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    // SAFETY: the array is 16 bytes.
+    let no = unsafe { vld1q_u8(NO.as_ptr()) };
+    let one = vdupq_n_u8(1);
+    let (mut below, mut equal) = (0, 0);
+    for i in (0..n).step_by(16) {
+        let mut eq = vcltq_u8(no, vdupq_n_u8((n - i).min(16) as u8));
+        let mut lt = vdupq_n_u8(0);
+        for (b, &c) in needle.iter().enumerate() {
+            let lanes: [u8; 16] = crate::scalar::lanes_at(planes, b * n + i);
+            // SAFETY: the array is 16 bytes.
+            let v = unsafe { vld1q_u8(lanes.as_ptr()) };
+            let c = vdupq_n_u8(c);
+            lt = vorrq_u8(lt, vandq_u8(eq, vcltq_u8(v, c)));
+            eq = vandq_u8(eq, vceqq_u8(v, c));
+            if vmaxvq_u8(eq) == 0 {
+                break;
+            }
+        }
+        below += usize::from(vaddvq_u8(vandq_u8(lt, one)));
+        equal += usize::from(vaddvq_u8(vandq_u8(eq, one)));
+    }
+    (below, equal)
 }

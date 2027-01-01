@@ -16,7 +16,6 @@
 #![allow(dead_code)]
 
 pub mod des;
-pub mod gclimb;
 pub mod named;
 
 use std::collections::BTreeMap;
@@ -602,8 +601,8 @@ pub fn a_key(i: usize) -> Vec<u8> {
     format!("a{i:08}").into_bytes()
 }
 
-/// Its value: mostly 100 B to 1.5 KB, every 37th 3,000 B (a run value,
-/// past the 2,048 B inline maximum), every 151st 20,000 B.
+/// Its value: mostly 100 B to 1.5 KB, every 37th 3,000 B (a long
+/// value), every 151st 20,000 B.
 pub fn a_val(i: usize) -> Vec<u8> {
     let len = if i % 151 == 7 {
         20_000
@@ -651,7 +650,7 @@ pub fn parse_b(v: &[u8]) -> Option<(usize, u64)> {
 /// Options for the engine tests: small memtables and tables so flushes
 /// and compactions happen, and no block cache so reads reach the tables.
 pub fn small_opts(background: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 96 << 10;
     o.table_bytes = 192 << 10;
     o.l0_compaction_trigger = 2;

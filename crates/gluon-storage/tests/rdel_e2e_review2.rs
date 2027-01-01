@@ -57,13 +57,11 @@
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_review2`.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_e2e_util;
 mod rdel_fmt_util;
 mod rdel_util;
+mod table_util;
 
 use std::io;
 use std::path::Path;
@@ -527,7 +525,7 @@ const HOLD: Duration = Duration::from_millis(500);
 /// 1 MiB memtables, `max_imms` 2 (a 3 MiB share), a 128 KiB list cap; no
 /// compaction.
 fn g1_opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = mode;
     o.reserve_bytes = Some(0);
     o.memtable_bytes = MIB as usize;
@@ -803,7 +801,7 @@ fn carry_borrow_seen_during_inline_carries() {
         let ctx = name;
         const N: u64 = 50_000;
         const SEED: u64 = 49_042;
-        let o = Options::legacy_runs();
+        let o = Options::plain();
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);
@@ -883,7 +881,7 @@ fn carry_borrow_seen_during_inline_carries() {
 /// `Manual`, default sizes otherwise; no triggered compaction (L0 holds up
 /// to 64 tables), so `compact()` is the only compaction.
 fn held_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Manual;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -1052,13 +1050,12 @@ fn carry_leaves_flush_and_compaction_terms_free() {
 /// growth past what was admitted went to the share unchecked. After the job
 /// every fragment is carried and the charge is gone.
 ///
-/// The list's `memory_bytes()` is more than its columns with their fence
-/// (`with_fence`) from about 105,000 such fragments, where the fence grows
-/// a step: at 110,000, 8,278,912 B against 7,986,141 B. An admission of the
-/// columns alone would add the difference to the background share
-/// unchecked. 110,000 is small enough that the carry is not refused (with
-/// `l0_stop_trigger` 64 the background share is 15.2 MB, and so is the
-/// borrow cap).
+/// The list's `memory_bytes()` is more than its columns with their fence from
+/// about 105,000 such fragments, where the fence grows a step: at 110,000,
+/// 8,278,912 B against 7,986,141 B. An admission of the columns alone would add
+/// the difference to the background share unchecked. 110,000 is small enough
+/// that the carry is not refused (with `l0_stop_trigger` 64 the background
+/// share is 37.3 MB, and so is the borrow cap).
 #[test]
 fn carry_admission_is_an_upper_bound_110k() {
     let name = "carry admission, 110,000 fragments (Manual)";
@@ -1185,7 +1182,7 @@ fn m_a_case(mode: Background) {
         let ctx = name.as_str();
         const N: u64 = 150_000;
         const SEED: u64 = 49_045;
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = mode;
         let fs = SimFs::new();
         let db = open_ok(&fs, &o, ctx);
@@ -1257,7 +1254,7 @@ fn l0_refusal_without_snapshot_names_its_cause() {
     let name = "message: L0 refusal with no snapshot held (Manual)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
-        const N: u64 = 1_200;
+        const N: u64 = 1_500;
         const BOUND: usize = 1_000;
         const SEED: u64 = 49_046;
         let bounds = |i: u64| {

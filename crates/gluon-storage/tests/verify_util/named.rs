@@ -12,31 +12,29 @@ use std::ops::Range;
 
 use gluon_storage::WriteBatch;
 use gluon_storage::fs::Fs;
-use gluon_storage::page::{PAGE_SIZE, PAGE_TYPE_LARGE_DIR};
+use gluon_storage::page::PAGE_SIZE;
 use gluon_storage::verify::ProblemKind;
 
 use super::{
-    PAGE, TableInfo, arc, assert_detected, dir, fresh, in_page, key, key_page_near, live_segments,
-    of, open_rw, rewrite, rot_in, show, sim_tables, table_where, val, verify, wal_records,
+    PAGE, TableInfo, arc, assert_detected, dir, frame_near, fresh, in_page, key, live_segments, of,
+    open_rw, rewrite, rot_in, show, sim_tables, table_where, val, verify, wal_records,
 };
 
-/// A sealed page's trailer `page_type`.
-const T_PAGE_TYPE: usize = 0xFF4;
 /// A v2 WAL record's header and link lengths.
 const WAL_RECORD_HEADER_LEN: usize = 32;
 const WAL_LINK_LEN: usize = 8;
 
-/// A region of a table v2 (see the module docs of `verify_util` for the
-/// names the format does not have).
+/// A region of a table (see the module docs of `verify_util` for
+/// the names).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Region {
-    /// A key page near 40% of an L1+ table (no run pages).
-    KeyPage,
-    /// The first 512 bytes of the first run page of a group.
-    RunPage,
-    /// The first 512 bytes of the first data page of a large extent (the
-    /// large region: "value pages").
+    /// A page that one frame fills, near 40% of an L1+ table.
+    Frame,
+    /// The first 512 bytes behind the first page of a frame, which hold the rest
+    /// of its last value.
     ValuePage,
+    /// The first 512 bytes of a page inside a value cut into pieces.
+    CutValue,
     /// The root index page of a table with two index levels or more.
     IndexRun,
     /// Index level 0's first page, from which the fence is built.
@@ -52,9 +50,9 @@ pub enum Region {
 }
 
 pub const REGIONS: [Region; 9] = [
-    Region::KeyPage,
-    Region::RunPage,
+    Region::Frame,
     Region::ValuePage,
+    Region::CutValue,
     Region::IndexRun,
     Region::Fence,
     Region::FilterRun,
@@ -67,30 +65,25 @@ pub const REGIONS: [Region; 9] = [
 pub fn locate(ts: &[TableInfo], region: Region) -> (TableInfo, Range<u64>) {
     let deep = |t: &TableInfo| t.level > 0;
     match region {
-        Region::KeyPage => {
+        Region::Frame => {
             let t = table_where(ts, "L1+", deep);
-            let p = key_page_near(&t, 0.4);
+            let p = frame_near(&t, 0.4);
             (t, in_page(p, 0, PAGE))
         }
-        Region::RunPage => {
-            let t = table_where(ts, "run pages", TableInfo::has_runs);
+        Region::ValuePage => {
+            let t = table_where(ts, "values that pass a page", TableInfo::has_value_pages);
             let (p, _) = t
-                .key_pages()
+                .frame_list()
                 .into_iter()
                 .find(|&(_, run)| run >= 1)
-                .unwrap_or_else(|| panic!("test bug: {} has no group with run pages", t.name));
+                .unwrap_or_else(|| panic!("test bug: no value of {} passes a page", t.name));
             (t, in_page(p + 1, 0, 512))
         }
-        Region::ValuePage => {
-            let t = table_where(ts, "a large region", |t| t.footer.large_pages >= 2);
-            let first = t.large_pages().start;
-            assert_eq!(
-                t.page(first)[T_PAGE_TYPE],
-                PAGE_TYPE_LARGE_DIR,
-                "test bug: {}'s large region does not start with a directory page",
-                t.name
-            );
-            (t, in_page(first + 1, 0, 512))
+        Region::CutValue => {
+            let t = table_where(ts, "a cut value", |t| t.cut_value_pages().is_some());
+            let p = t.cut_value_pages().unwrap();
+            assert!(p.len() >= 10, "test bug: a cut value of {} pages", p.len());
+            (t, in_page(p.start, 0, 512))
         }
         Region::IndexRun => {
             let t = table_where(ts, "two index levels", |t| t.footer.index_levels >= 2);
@@ -143,16 +136,16 @@ pub fn flip_region(region: Region) {
     );
 }
 
-pub fn key_page_flip() {
-    flip_region(Region::KeyPage);
-}
-
-pub fn run_page_flip() {
-    flip_region(Region::RunPage);
+pub fn frame_flip() {
+    flip_region(Region::Frame);
 }
 
 pub fn value_page_flip() {
     flip_region(Region::ValuePage);
+}
+
+pub fn cut_value_flip() {
+    flip_region(Region::CutValue);
 }
 
 pub fn index_flip() {
@@ -246,7 +239,7 @@ pub fn truncated_table() {
     );
 }
 
-/// One key page of every table rots (before open, which reads no key
+/// One frame of every table rots (before open, which reads no key
 /// page): every one is reported, with its table and an offset in its page,
 /// and `problems_total` counts them all.
 pub fn every_table_flip_reported() {
@@ -254,7 +247,7 @@ pub fn every_table_flip_reported() {
     let ts = sim_tables(&fs);
     let mut flipped = Vec::new();
     for (i, t) in ts.iter().enumerate() {
-        let p = key_page_near(t, 0.2 + 0.6 * i as f64 / ts.len() as f64);
+        let p = frame_near(t, 0.2 + 0.6 * i as f64 / ts.len() as f64);
         let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
         flipped.push((t.name.clone(), p, rot));
     }
@@ -266,7 +259,7 @@ pub fn every_table_flip_reported() {
             of(&r, name).iter().any(|x| {
                 x.kind == ProblemKind::Checksum && x.offset.is_some_and(|o| page.contains(&o))
             }),
-            "{rot:?} (key page {p} of {name}) not reported as Checksum in its page; {}",
+            "{rot:?} (frame {p} of {name}) not reported as Checksum in its page; {}",
             show(&r)
         );
     }

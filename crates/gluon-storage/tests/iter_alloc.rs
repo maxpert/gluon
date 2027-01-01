@@ -2,7 +2,7 @@
 //! forwards to `System`.
 //!
 //! - **`next` allocates nothing after warm-up** over hidden versions,
-//!   tombstones, and visible inline and run values, from tables (a warm
+//!   tombstones, and visible short and long values, from tables (a warm
 //!   cache that holds them all) and from the memtable.
 //! - **Creation** allocates at most [`CREATE_FIXED`] plus one per source
 //!   (the memtable, each sealed memtable, each L0 table, each non-empty
@@ -126,7 +126,7 @@ const CREATE_FIXED: u64 = 16;
 /// Allocations opening an iterator and one seek may make besides those of each
 /// table read: the sources, the merge and its selection state.
 const OPEN_FIXED: u64 = 6;
-/// Per table read: two key buffers, the value, the group's page list and the
+/// Per table read: two key buffers, the value, the frame's page list and the
 /// layout's state.
 const OPEN_PER_TABLE: u64 = 5;
 /// Bytes held per table read after the seek (short keys, 100 B values): no
@@ -208,7 +208,7 @@ fn next_allocates_nothing_after_warm_up() {
         assert_eq!(
             n, 0,
             "{source}: {n} allocations over {steps} warm `next` calls (hidden versions, \
-             tombstones, inline and run values)"
+             tombstones, short and long values)"
         );
         drop(it);
         drop(snap);
@@ -262,14 +262,13 @@ fn creation_allocates_a_constant_plus_one_per_source() {
 #[test]
 fn open_seek_and_drop_allocate_little_per_table() {
     let _s = serial();
-    for (layout, mut o) in [
-        ("default", Options::default()),
-        ("runs", Options::legacy_runs()),
-    ] {
+    for (layout, mut o) in [("default", Options::default()), ("runs", Options::plain())] {
         o.block_cache_bytes = 16 << 20;
         o.background = Background::Inline;
         o.l0_compaction_trigger = 64;
         o.l0_stop_trigger = 64;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 272 << 20;
         let db = open_on(Arc::new(SimFs::new()), &o, "open");
         let key = |i: u32| format!("key{i:013}");
         for i in 0..20_000 {

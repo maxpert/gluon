@@ -19,7 +19,7 @@ fn open(entry_cache_share: u8) -> Arc<Db> {
         memtable_bytes: 2048,
         background: Background::Manual,
         entry_cache_share,
-        ..Options::legacy_runs()
+        ..Options::plain()
     };
     Arc::new(Db::open(Arc::new(SimFs::new()), Path::new("/db"), opts).unwrap())
 }
@@ -147,7 +147,7 @@ fn retire_past_the_share(
     let opts = Options {
         memtable_bytes: 4 << 20,
         background: Background::Manual,
-        ..Options::legacy_runs()
+        ..Options::plain()
     };
     let db = Arc::new(Db::open(Arc::new(SimFs::new()), Path::new("/db"), opts).unwrap());
     // Another holder of the share, so that the tables are not pinned.
@@ -226,7 +226,7 @@ fn check_publish(db: &Arc<Db>, batch: &WriteBatch, want: &'static [Want], sealed
             assert_eq!(d.core.visible.load(), old, "visible before the publish");
             let sv = d.core.current();
             for (&(key, value, op), before) in want.iter().zip(before) {
-                let (got, seq) = get_one(&sv, last, key, None, None).unwrap();
+                let (got, seq) = get_one::<Vec<u8>>(&sv, last, key, None, None).unwrap();
                 assert_eq!(
                     (got.as_deref(), seq),
                     (value, old + 1 + op),
@@ -314,7 +314,7 @@ fn store_of_parts(n: u64) -> (Arc<Db>, Snapshot) {
         metadata_limit: Some(1),
         reserve_bytes: Some(0),
         background: Background::Threads,
-        ..Options::legacy_runs()
+        ..Options::plain()
     };
     let db = Arc::new(Db::open(Arc::new(SimFs::new()), Path::new("/db"), opts).unwrap());
     let snap = db.snapshot();

@@ -1,30 +1,21 @@
-//! The block cache: verified data blocks shared by every table of a `Db`,
-//! keyed by (table file number, block index) and charged by bytes.
+//! The block cache: verified blocks shared by every table of a `Db`, keyed by
+//! (table file number, place in the table) and charged by bytes.
 //!
-//! **Unit.** The engine's unit is one verified 4 KiB page of a table v2, a
-//! `table2::CachedPage`, keyed by (table file number, logical page, class):
-//! the second key word is `page << 2 | class`, class 0 a key page, 1 a run
-//! page, and 2 an index page and 3 a filter page ([`Pages`], `CacheRef`). Each
-//! entry is charged [`PAGE_CHARGE`] (the page's one allocation: its bytes, the
-//! layout its verification derived and the `Arc` counts) plus
-//! [`ENTRY_OVERHEAD`]; charging, S3-FIFO and sharding are as below. A hit
-//! verifies nothing (the table verified the page before inserting it), and the
-//! cache's locks are never held across I/O: `Table2` takes a page with `get`
-//! (read lock), reads and verifies on a miss with no lock, then `insert`s
-//! (write lock). The v1 `CachedBlock` handle below stays for v1 tables, test
-//! oracles opened outside a store.
+//! **Unit.** The engine's unit is a `crate::table_base::cached::CachedPage`: an
+//! unpacked value block with the keys of its rows, or a page of a table held as
+//! a shell ([`Pages`], `CacheRef`). Each entry is charged [`PAGE_CHARGE`] or, if
+//! it is longer, its own length, plus [`ENTRY_OVERHEAD`]; charging, S3-FIFO and
+//! sharding are as below. A hit verifies nothing (the table verified the block
+//! before inserting it), and the cache's locks are never held across I/O: a
+//! table takes a block with `get` (read lock), reads and verifies on a miss with
+//! no lock, then `insert`s (write lock).
 //!
-//! - **Key.** `(file, index)`: the table's file number and the block's
-//!   position in the table's index, so a point read probes the cache with the
-//!   position the fence search returns and reads the block's handle (its
-//!   offset and length) only on a miss. File numbers are never reused, so a
-//!   deleted table's entries are never wrong; they age out.
+//! - **Key.** `(file, index)`: the table's file number and the block's place.
+//!   File numbers are never reused, so a deleted table's entries are never
+//!   wrong; they age out.
 //! - **Value.** A shared handle to the verified block, `H`: an `Arc<V>` by
-//!   default, and for the engine a `table::CachedBlock`, whose one
-//!   allocation holds the block's bytes and its reference count. A hit returns
-//!   a clone of the handle: no copy, no checksum, no `Fs` call, and no parse
-//!   (the layout was checked when the block was cached and is read back from
-//!   the block's header).
+//!   default. A hit returns a clone of the handle: no copy, no checksum, no
+//!   `Fs` call.
 //! - **Charge.** `len + ENTRY_OVERHEAD` per entry, where `len` is the
 //!   block's byte length as the caller passes it. The total charge never
 //!   exceeds the capacity, except transiently by one entry per shard on
@@ -102,55 +93,37 @@
 //! | Class | Where it is held | How it leaves |
 //! |---|---|---|
 //! | `Meta` | its own FIFO, outside S3-FIFO | demoted to main past `meta_page_share` |
-//! | `Protected` | its own FIFO, outside S3-FIFO | demoted to main past `key_page_share` |
 //! | `Normal` | S3-FIFO: small, main, ghost | S3-FIFO's evictions |
 //! | `Low` | its own FIFO, outside S3-FIFO | evicted before any S3-FIFO entry |
-//! | demoted `Protected` or `Meta` | main's tail, frequency 0 | main's evictions |
+//! | demoted `Meta` | main's tail, frequency 0 | main's evictions |
 //!
-//! The `Protected`, `Meta` and `Low` FIFOs pick their victim with second
+//! The `Meta` and `Low` FIFOs pick their victim with second
 //! chances by frequency, as main does: an entry with frequency > 0 at the
 //! head goes back to the tail with it less 1, and the first with 0 is the
 //! victim (so the oldest goes first among entries not hit).
 //!
-//! - **`Protected`** (a key page with runs a point read loaded): admitted while the shard's
-//!   protected charge plus the entry stays within `protect`
-//!   (`key_page_share` percent of the shard). Past it, the protected
-//!   victim is demoted to `Normal`, at main's tail (S3-FIFO's newest
-//!   main entry, as SLRU demotes to the most recent end of probation, so
-//!   the insert that demoted it does not evict it at once), until the new
-//!   one fits: protected entries evict each other from protection, and
-//!   above the share key pages compete as `Normal`. An entry larger than
-//!   `protect` (a share of 0, or a shard smaller than a page at its share)
-//!   is admitted `Normal` (S3-FIFO's small queue, or main from the ghost).
-//!   Protected entries are never evicted: room for any insert is made from
-//!   `Low` and S3-FIFO entries (and the ghost's keys) only, so a protected
-//!   entry leaves the cache only after it is demoted. Unused protection is
-//!   ordinary room.
-//! - **`Normal`** (a run page a `get` needed, a key page with no run, a
-//!   key page a scan read): S3-FIFO as above. Its targets are of the shard's
-//!   room for it, the capacity less the `Protected` and `Meta` charges: small
-//!   is a tenth of that room, main the rest.
-//! - **`Low`** (a run page a scan read): evicted before any S3-FIFO entry
+//! - **`Normal`** (a block that a point read unpacked): S3-FIFO as above. Its
+//!   targets are of the shard's room for it, the capacity less the `Meta` charge:
+//!   small is a tenth of that room, main the rest.
+//! - **`Low`** (a block that a scan unpacked): evicted before any S3-FIFO entry
 //!   (`Low` entries go before `Normal` entries read once). A hit raises its
 //!   frequency (a second chance within `Low`) but does not move it to
-//!   `Normal`. Its key does not go to the ghost: a scan's pages say nothing of
+//!   `Normal`. Its key does not go to the ghost: a scan's blocks say nothing of
 //!   what point reads reuse.
 //! - **Bypass:** a `Normal` or `Low` entry that would fit only by evicting
-//!   protected or `Meta` entries (the shard's capacity less their charge is
-//!   below the entry's charge) is not kept; the caller still has its page.
-//!   So a shard full of protected entries serves every read, admitting
-//!   nothing but key pages, and no insert loops: every pass of the
-//!   eviction loop evicts an entry, demotes one or drops a ghost key, or
-//!   the loop stops (and the insert bypasses).
-//! - **`Meta`** (an index or filter page of a table held as a shell): above
-//!   `Protected`. Admitted while the shard's `Meta` charge plus the entry
-//!   stays within `meta_page_share` percent of the shard; past it, the `Meta`
-//!   victim is demoted to main's tail, as a protected one is. `Protected`,
-//!   `Normal` and `Low` inserts never evict a `Meta` entry: the bypass counts
-//!   it as protected, and a `Protected` insert's share is capped at the shard
-//!   less its `Meta` charge. A `Meta` insert that finds nothing else to evict
-//!   demotes protected ones to make room. An entry larger than the `Meta`
-//!   share (a share of 0 included) is admitted `Normal`.
+//!   `Meta` entries (the shard's capacity less their charge is below the
+//!   entry's charge) is not kept; the caller still has its block. No insert
+//!   loops: every pass of the eviction loop evicts an entry or drops a ghost
+//!   key, or the loop stops (and the insert bypasses).
+//! - **`Meta`** (an index or filter page of a table held as a shell):
+//!   admitted while the shard's `Meta` charge plus the entry stays within
+//!   `meta_page_share` percent of the shard. Past it, the `Meta` victim is
+//!   demoted to `Normal`, at main's tail (S3-FIFO's newest main entry, as SLRU
+//!   demotes to the most recent end of probation, so the insert that demoted it
+//!   does not evict it at once), until the new one fits. `Normal` and `Low`
+//!   inserts never evict a `Meta` entry: it leaves the cache only after it is
+//!   demoted. An unused share is ordinary room. An entry larger than the share
+//!   (a share of 0 included) is admitted `Normal`.
 //! - **Deleted tables** ([`BlockCache::erase_files`]): once a compaction's
 //!   synced edit has dropped its inputs and no reader holds them, their
 //!   pages are erased and their charges released. Their keys left in the
@@ -159,15 +132,14 @@
 //!   its ghost's bytes (a sized cache's ghost is allocated at creation, so
 //!   that is fixed).
 //!
-//! The charge stays exact (`len + ENTRY_OVERHEAD` per entry, the slot's
-//! size unchanged at 32 bytes: the frequency took CLOCK's reference bit's
-//! byte), and an insert into a sized cache still allocates nothing beyond
+//! The charge is exact (`len + ENTRY_OVERHEAD` per entry, whose slot has 32
+//! bytes), and an insert into a sized cache allocates nothing beyond
 //! the page: the lists live in the preallocated ring, the ghost in its
 //! preallocated slab and index.
 //!
 //! No crate: `quick_cache` and `moka` fit the interface, but neither states
-//! that a hit takes no lock in which it allocates, which requirement 2
-//! needs on the writer's path. S3-FIFO over std is a few hundred lines and
+//! that a hit takes no lock in which it allocates, and a writer must never
+//! wait for one. S3-FIFO over std is a few hundred lines and
 //! the property is visible in `get`.
 //!
 //! The map's hasher is a fixed mix of the two key words, not
@@ -183,46 +155,39 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::pipeline::point::FrameArena;
-use crate::table::CachedBlock;
-use crate::table2::{CachedPage, MetaClass, PAGE_SIZE, PageClass, Table2Cache};
+use crate::table_base::cached::{BlockId, CachedPage, MetaClass, ReadCache};
+use crate::table_base::pages::PAGE_SIZE;
 
 /// Bytes charged per entry on top of the block's length: the cache's own
 /// per-entry memory, so that `usage()` is the memory the cache holds.
-/// A cached block is one allocation holding its bytes and its reference count,
-/// so the overhead is the cache's ring slot and map bucket only. On a 64-bit
+/// It is the cache's ring slot and map bucket only. On a 64-bit
 /// target it is 64 + 94 = 158 bytes:
 ///
 /// - **Ring slot**, `2 × size_of::<Slot>()` = 2 × 32: key, charge (a
-///   `u32`), its list's two links, frequency (CLOCK's reference bit before)
-///   and list; doubled because the ring `Vec` grows by doubling, so up to half
+///   `u32`), its list's two links, frequency and list; doubled because the ring `Vec` grows by doubling, so up to half
 ///   its slots can be spare at the high-water mark.
 /// - **Map bucket**, `ceil((b + 1) × 16/7)` = ceil(41 × 16/7) = 94, where
-///   `b = size_of::<((u64, u64), MapEntry<CachedBlock>)>()` = 40: a key,
-///   the slot index and the block's handle (pointer, length and the two
-///   bytes that rebuild its layout), plus the map's one control byte, at
-///   the lowest load the map has right after it doubles (7/16 of its
+///   `b = size_of::<((u64, u64), MapEntry<Handle>)>()` = 40: a key,
+///   the slot index and a handle of two words, plus the map's one control
+///   byte, at the lowest load the map has right after it doubles (7/16 of its
 ///   buckets in use).
 ///
 /// The derivation is computed below from `size_of`, so it follows the
-/// types; a unit test pins the 64-bit figure so a change is noticed. Caches
-/// of other handle types (tests use `Arc<V>`) are charged the same
-/// constant.
+/// types; a unit test pins the 64-bit figure so a change is noticed. Every
+/// handle type is charged the same constant; the engine's, an `Arc`, has one
+/// word.
 ///
-/// The block's own allocation is the `len` the engine passes (see
-/// `table::CachedBlock`):
-///
-/// - read into a buffer of exactly its framed length, the block keeps that
-///   buffer, its count in the trailer's place, and `len` is the whole
-///   allocation (the framed length);
-/// - copied out of a larger buffer (the aligned range of an uncached
-///   `StdFs` read), `len` is the copy's whole allocation: the payload, its
-///   padding to the count's alignment and the count, 8 to 15 bytes past
-///   the payload.
+/// A sized cache makes its tables at once, for the pages that fit in it. An entry
+/// longer than a page is charged this for each page's length it has
+/// (`CachedPage::charge`), so a full cache counts its tables whatever its entries.
 pub const ENTRY_OVERHEAD: u64 = {
     let slot = 2 * size_of::<Slot>();
-    let bucket = ((size_of::<((u64, u64), MapEntry<CachedBlock>)>() + 1) * 16).div_ceil(7);
+    let bucket = ((size_of::<((u64, u64), MapEntry<Handle>)>() + 1) * 16).div_ceil(7);
     (slot + bucket) as u64
 };
+
+/// The longest handle [`ENTRY_OVERHEAD`] counts.
+type Handle = [usize; 2];
 
 /// Each shard gets at least this much capacity (RocksDB's rule).
 const MIN_SHARD_BYTES: u64 = 512 << 10;
@@ -297,9 +262,9 @@ type Map<H> = HashMap<(u64, u64), MapEntry<H>, BuildHasherDefault<KeyHasher>>;
 
 /// A held entry, as the map stores it: the value, its ring slot (below
 /// `NIL`), and a prefetch hint ([`NO_HINT`] for none): for a page of
-/// [`Pages`], where its frame lies from its `CachedPage`, in 4 KiB pages. The
-/// hint takes half of the slot's former word, so the entry does not grow and
-/// [`ENTRY_OVERHEAD`] does not change.
+/// [`Pages`], where its frame lies from its `CachedPage`, in [`HINT_UNIT`]s. The
+/// slot and the hint share one word, so the hint does not make the
+/// entry larger.
 struct MapEntry<H> {
     value: H,
     slot: u32,
@@ -308,25 +273,24 @@ struct MapEntry<H> {
 
 /// No prefetch hint.
 const NO_HINT: i32 = i32::MIN;
+/// What a hint counts: a frame starts at a multiple of it, or, one of any length
+/// ([`gluon_sys::PageFrame::long`]), mostly one line after.
+const HINT_UNIT: usize = 1024;
 
 /// How an insert is admitted; see the module documentation, "Classes
 /// on the queues".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Priority {
-    /// Kept against `Normal` and `Low` inserts while the protected entries
-    /// hold at most the cache's `key_page_share`: a key page with runs a
-    /// point read loaded.
-    Protected,
-    /// S3-FIFO: a run page a `get` needed, a key page with no run, a key page
-    /// a scan read, and every entry of [`BlockCache::insert`].
+    /// S3-FIFO: a block that a point read unpacked, and every entry of
+    /// [`BlockCache::insert`].
     Normal,
-    /// The first to go: a run page a scan read.
+    /// The first to go: a block that a scan unpacked.
     Low,
-    /// An index or filter page of a table held as a shell, above `Protected`:
+    /// An index or filter page of a table held as a shell:
     /// admitted while the shard's `Meta` charge plus the entry stays within
     /// `meta_page_share` percent of the shard; past it, the oldest `Meta`
     /// entry not hit is demoted to `Normal` (main's tail). Never evicted by
-    /// `Protected`, `Normal` or `Low` inserts. An entry larger than the whole
+    /// `Normal` or `Low` inserts. An entry larger than the whole
     /// `Meta` share is admitted `Normal`.
     Meta,
 }
@@ -334,18 +298,17 @@ pub enum Priority {
 /// No slot: the end of a list.
 const NIL: u32 = u32::MAX;
 
-/// The list a slot is on: `PROTECTED`, `LOW` and `META` (one per
+/// The list a slot is on: `LOW` and `META` (one per
 /// [`Priority`] but `Normal`), S3-FIFO's `SMALL` and `MAIN` (`Normal`), and
 /// `FREE`.
-const PROTECTED: u8 = 0;
-const SMALL: u8 = 1;
-const LOW: u8 = 2;
-const META: u8 = 3;
-const MAIN: u8 = 4;
-const FREE: u8 = 5;
+const SMALL: u8 = 0;
+const LOW: u8 = 1;
+const META: u8 = 2;
+const MAIN: u8 = 3;
+const FREE: u8 = 4;
 
 /// The lists, `FREE` aside.
-const LISTS: usize = 5;
+const LISTS: usize = 4;
 
 /// The highest frequency (2 bits).
 const MAX_FREQ: u8 = 3;
@@ -360,7 +323,6 @@ impl Priority {
     #[inline]
     fn list(self) -> u8 {
         match self {
-            Priority::Protected => PROTECTED,
             Priority::Normal => SMALL,
             Priority::Low => LOW,
             Priority::Meta => META,
@@ -373,7 +335,6 @@ impl Priority {
 #[inline]
 fn list_priority(l: u8) -> Priority {
     match l {
-        PROTECTED => Priority::Protected,
         LOW => Priority::Low,
         META => Priority::Meta,
         _ => Priority::Normal,
@@ -414,12 +375,12 @@ pub enum TraceKind {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertOutcome {
-    /// Kept, on the list of the given priority (a `Protected` or `Meta`
+    /// Kept, on the list of the given priority (a `Meta`
     /// insert larger than its share is kept `Normal`).
     Admitted(Priority),
     /// The key was already held with that charge: it got a hit.
     Held,
-    /// Not kept: only protected or `Meta` entries could have made room.
+    /// Not kept: only `Meta` entries could have made room.
     Bypassed,
     /// Not kept: larger than a shard (or `u32::MAX`).
     TooLarge,
@@ -457,7 +418,7 @@ pub struct S3fifoStats {
 }
 
 /// One shard's charge by the class each entry is held as now (a diagnostic,
-/// [`BlockCache::shard_charges`]). An entry demoted from `Protected` or `Meta`
+/// [`BlockCache::shard_charges`]). An entry demoted from `Meta`
 /// counts as `Normal`; a `Low` entry hit is still `Low`.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -467,9 +428,7 @@ pub struct ShardCharges {
     /// Their charge (`len + ENTRY_OVERHEAD` each): the shard's part of
     /// `usage()`.
     pub usage: u64,
-    /// The charge of the entries held `Protected`.
-    pub protected: u64,
-    /// Held `Normal`.
+    /// The charge of the entries held `Normal`.
     pub normal: u64,
     /// Held `Low`.
     pub low: u64,
@@ -504,7 +463,7 @@ struct Slot {
     /// read lock), lowered when the slot reaches its list's head and is
     /// passed over (under the write lock).
     freq: AtomicU8,
-    /// The list the slot is on: `PROTECTED`, `SMALL`, `LOW`, `META`,
+    /// The list the slot is on: `SMALL`, `LOW`, `META`,
     /// `MAIN`, or `FREE`.
     list: u8,
 }
@@ -817,7 +776,7 @@ struct ShardInner<H> {
     ring: Vec<Slot>,
     /// Ring slots that are free.
     free: Vec<usize>,
-    /// The `PROTECTED`, `SMALL`, `LOW`, `META` and `MAIN` lists, oldest
+    /// The `SMALL`, `LOW`, `META` and `MAIN` lists, oldest
     /// first.
     lists: [List; LISTS],
     /// S3-FIFO's ghost.
@@ -838,9 +797,6 @@ struct Shard<H> {
     write_locks: AtomicU64,
     /// This shard's share of the capacity.
     capacity: u64,
-    /// The most charge `Protected` entries hold: `key_page_share` percent
-    /// of `capacity`, rounded down.
-    protect: u64,
     /// The most charge `Meta` entries hold: `meta_page_share` percent of
     /// `capacity`, rounded down.
     meta_cap: u64,
@@ -859,7 +815,7 @@ impl<H> Shard<H> {
         g
     }
 
-    /// S3-FIFO's targets with `kept` bytes held `Protected` or `Meta`.
+    /// S3-FIFO's targets with `kept` bytes held `Meta`.
     #[inline]
     fn targets(&self, kept: u64) -> Targets {
         let room = self.capacity.saturating_sub(kept);
@@ -1046,13 +1002,12 @@ impl<H> ShardInner<H> {
         }
     }
 
-    /// Moves the victim of list `l` (`PROTECTED` or `META`) to main's tail,
-    /// frequency 0: from now on it competes as `Normal`, entering as main's
-    /// newest (SLRU's demotion to the most recent end of probation), so
-    /// the insert that demoted it does not evict it at once. `false` when
-    /// `l` is empty.
-    fn demote(&mut self, l: u8) -> bool {
-        match self.victim(l) {
+    /// Moves the `Meta` victim to main's tail, frequency 0: from now on it
+    /// competes as `Normal`, entering as main's newest (SLRU's demotion to the
+    /// most recent end of probation), so the insert that demoted it does not
+    /// evict it at once. `false` when `Meta` is empty.
+    fn demote(&mut self) -> bool {
+        match self.victim(META) {
             Some(i) => {
                 self.move_tail(i, MAIN);
                 true
@@ -1061,11 +1016,11 @@ impl<H> ShardInner<H> {
         }
     }
 
-    /// The charge that `Normal` and `Low` inserts never evict: the
-    /// `Protected` and `Meta` entries (the bypass counts `Meta` as protected).
+    /// The charge that `Normal` and `Low` inserts never evict: the `Meta`
+    /// entries.
     #[inline]
     fn kept(&self) -> u64 {
-        self.lists[PROTECTED as usize].bytes + self.lists[META as usize].bytes
+        self.lists[META as usize].bytes
     }
 }
 
@@ -1097,8 +1052,6 @@ impl<V: ?Sized, H> fmt::Debug for BlockCache<V, H> {
 impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// A cache of `capacity` bytes, with [`shard_count`] of the machine's
     /// available parallelism and `capacity` as its shard count.
-    /// Its `key_page_share` is 100; the engine's default is 50, set via
-    /// `Options::key_page_share`.
     pub fn new(capacity: u64) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self::with_shards(capacity, shard_count(cores, capacity))
@@ -1110,45 +1063,24 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     /// Another count is rounded up to a power of two. Each shard holds
     /// `capacity / shards` bytes, so the shares never add up to more than
     /// `capacity`.
-    ///
-    /// Its `key_page_share` is 100; the engine's default is 50, set via
-    /// `Options::key_page_share`.
     pub fn with_shards(capacity: u64, shards: usize) -> Self {
-        Self::sized(capacity, shards, 0, 100, DEFAULT_META_PAGE_SHARE)
+        Self::sized(capacity, shards, 0, DEFAULT_META_PAGE_SHARE)
     }
 
-    /// As [`BlockCache::with_shards`], with `Protected` entries (see
-    /// [`BlockCache::insert_with`]) kept within `key_page_share` percent
-    /// (at most 100) of each shard's capacity.
-    pub fn with_key_page_share(capacity: u64, shards: usize, key_page_share: u8) -> Self {
-        Self::sized(capacity, shards, 0, key_page_share, DEFAULT_META_PAGE_SHARE)
-    }
-
-    /// As [`BlockCache::with_key_page_share`], with `Meta` entries kept within
+    /// As [`BlockCache::with_shards`], with `Meta` entries kept within
     /// `meta_page_share` percent (at most 100) of each shard's capacity.
-    pub fn with_shares(
-        capacity: u64,
-        shards: usize,
-        key_page_share: u8,
-        meta_page_share: u8,
-    ) -> Self {
-        Self::sized(capacity, shards, 0, key_page_share, meta_page_share)
+    pub fn with_meta_page_share(capacity: u64, shards: usize, meta_page_share: u8) -> Self {
+        Self::sized(capacity, shards, 0, meta_page_share)
     }
 
-    /// As [`BlockCache::with_shares`], sized at creation for entries of
+    /// As [`BlockCache::with_meta_page_share`], sized at creation for entries of
     /// `entry_len` bytes as the engine's page cache is
     /// ([`BlockCache::for_pages`]: map, ring and S3-FIFO ghost), over
     /// `shards` shards. A diagnostic: the page-cache policy replay makes
     /// the engine's cache with it, ghost and all, without its pages.
     #[doc(hidden)]
-    pub fn sized_for(
-        capacity: u64,
-        shards: usize,
-        entry_len: u64,
-        key_page_share: u8,
-        meta_page_share: u8,
-    ) -> Self {
-        Self::sized(capacity, shards, entry_len, key_page_share, meta_page_share)
+    pub fn sized_for(capacity: u64, shards: usize, entry_len: u64, meta_page_share: u8) -> Self {
+        Self::sized(capacity, shards, entry_len, meta_page_share)
     }
 
     /// The charge of the `Meta` entries held, per shard. A diagnostic: takes
@@ -1178,33 +1110,25 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     ///
     /// The map gets room for twice that many: an evicted entry can leave a
     /// tombstone, and a map that runs out of empty buckets rehashes in
-    /// place only while it is at most half full, else it grows. Without
-    /// this the maps grew while the cache churned, long after it filled,
-    /// under the shard's write lock (and a scan that inserts a few pages
-    /// paid for it). The memory is the map's size under churn anyway; it
-    /// is now taken at creation instead of while the cache runs.
+    /// place only while it is at most half full, else it grows. With
+    /// less room the maps would grow while the cache churns, long after it
+    /// filled, under the shard's write lock. It gets this size under churn
+    /// anyway.
     ///
-    /// `key_page_share` (percent, above 100 read as 100) bounds each
-    /// shard's `Protected` charge, and `meta_page_share` its `Meta` charge.
-    fn sized(
-        capacity: u64,
-        shards: usize,
-        entry_len: u64,
-        key_page_share: u8,
-        meta_page_share: u8,
-    ) -> Self {
+    /// `meta_page_share` (percent, above 100 read as 100) bounds each
+    /// shard's `Meta` charge.
+    fn sized(capacity: u64, shards: usize, entry_len: u64, meta_page_share: u8) -> Self {
         let shards = shards.max(1).next_power_of_two();
         let share = capacity / shards as u64;
-        let pct = |p: u8| (u128::from(share) * u128::from(p.min(100)) / 100) as u64;
-        let protect = pct(key_page_share);
-        let meta_cap = pct(meta_page_share);
+        let percent = u128::from(meta_page_share.min(100));
+        let meta_cap = (u128::from(share) * percent / 100) as u64;
         let (most, ghost) = if entry_len == 0 {
             (0, 0)
         } else {
             let charge = entry_len.saturating_add(ENTRY_OVERHEAD);
             let n = share / charge;
             // The most keys the ghost holds: main's largest target (no
-            // `Protected` or `Meta` entry) over the entry's charge.
+            // `Meta` entry) over the entry's charge.
             let g = (share - share / 10) / charge;
             (
                 usize::try_from(n).unwrap_or(usize::MAX),
@@ -1227,7 +1151,6 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                 usage: AtomicU64::new(0),
                 write_locks: AtomicU64::new(0),
                 capacity: share,
-                protect,
                 meta_cap,
             })
             .collect();
@@ -1357,7 +1280,7 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         };
         self.traced(file, index, TraceKind::Hit);
         // The value is cloned from the map's bucket; the slot's line is
-        // touched only for its reference bit, which nothing waits on.
+        // touched only for its frequency, which nothing waits on.
         before(&e.value, e.hint);
         let value = e.value.clone();
         if let Some(slot) = g.ring.get(e.slot as usize) {
@@ -1371,6 +1294,20 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             }
         }
         Some(value)
+    }
+
+    /// [`BlockCache::get`] for a reader that only plans a read: the block
+    /// gets no hit, and nothing is traced.
+    pub(crate) fn peek(&self, file: u64, index: u64) -> Option<H> {
+        let shard = self.shard(file, index);
+        if shard.capacity == 0 {
+            return None;
+        }
+        shard
+            .read()
+            .map
+            .get(&(file, index))
+            .map(|e| e.value.clone())
     }
 
     /// Caches `value`, a block of `len` bytes, at `(file, index)`,
@@ -1387,31 +1324,19 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
 
     /// As [`BlockCache::insert`], admitted as `priority` (the module
     /// documentation, "Classes"). A `Normal` or `Low` entry that only evicting
-    /// protected entries would make room for is not kept (bypassed); a
-    /// `Protected` one past the share is admitted after the oldest protected
-    /// entry not hit is demoted to `Normal`, or as `Normal` when it alone is
-    /// larger than the share.
+    /// `Meta` entries would make room for is not kept (bypassed); a `Meta` one
+    /// past the share is admitted after the oldest `Meta` entry not hit is
+    /// demoted to `Normal`, or as `Normal` when it alone is larger than the
+    /// share.
     pub fn insert_with(&self, file: u64, index: u64, value: H, len: u64, priority: Priority) {
-        drop(self.insert_evicting(file, index, value, len, priority));
+        drop(self.insert_hinted(file, index, value, len, priority, NO_HINT));
     }
 
-    /// As [`BlockCache::insert_with`], returning the first value the
-    /// insert evicted instead of dropping it (the reader reuses its frame when
-    /// no one else holds it), or else the value itself when it was not kept
+    /// As [`BlockCache::insert_with`], the entry keeping `hint`. Returns the first
+    /// value the insert evicted instead of dropping it (the reader reuses its frame
+    /// when no one else holds it), or else the value itself when it was not kept
     /// (bypassed, or larger than the shard). Other evicted values are dropped
-    /// under the lock, as `insert_with` drops them; a replaced one after it.
-    pub fn insert_evicting(
-        &self,
-        file: u64,
-        index: u64,
-        value: H,
-        len: u64,
-        priority: Priority,
-    ) -> Option<H> {
-        self.insert_hinted(file, index, value, len, priority, NO_HINT)
-    }
-
-    /// [`BlockCache::insert_evicting`], the entry keeping `hint`.
+    /// under the lock; a replaced one after it.
     fn insert_hinted(
         &self,
         file: u64,
@@ -1470,11 +1395,8 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             // ghost has allocated (the ghost is charged).
             let room = shard.capacity.saturating_sub(g.ghost.bytes());
             let mut list = priority.list();
-            if list == PROTECTED && charge > shard.protect {
-                list = SMALL;
-            }
             // A `Meta` entry larger than the whole `Meta` share (a share of 0
-            // included) is admitted `Normal`, as such a `Protected` one is.
+            // included) is admitted `Normal`.
             if list == META && charge > shard.meta_cap {
                 list = SMALL;
             }
@@ -1489,29 +1411,13 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     // at the latest.
                     let bound = shard.meta_cap.min(room);
                     while g.lists[META as usize].bytes + charge > bound {
-                        if !g.demote(META) {
+                        if !g.demote() {
                             break;
                         }
                     }
                     true
                 }
-                PROTECTED => {
-                    // Room within the share, and beside the `Meta` entries
-                    // (which a `Protected` insert never evicts): protected
-                    // entries demoted, oldest not hit first. Ends: the list
-                    // empties at the latest.
-                    let bound = shard
-                        .protect
-                        .min(room.saturating_sub(g.lists[META as usize].bytes));
-                    while g.lists[PROTECTED as usize].bytes + charge > bound {
-                        if !g.demote(PROTECTED) {
-                            break;
-                        }
-                    }
-                    true
-                }
-                // Bypass when only protected or `Meta` entries could make
-                // room.
+                // Bypass when only `Meta` entries could make room.
                 _ => room.saturating_sub(g.kept()) >= charge,
             };
             // S3-FIFO: a key the ghost holds goes straight to main. It
@@ -1522,13 +1428,11 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
             }
             if admit {
                 // Room in the shard for the entry beside the ghost: `Low`
-                // entries first, then S3-FIFO's; then (a `Meta` insert, above
-                // `Protected`) protected entries demoted to main, where the
-                // next pass evicts them. Each pass evicts or demotes an
-                // entry, or the loop stops, so this ends; the kept charge
-                // plus `charge` fits the room (above), so it ends with room,
-                // unless an unsized cache's ghost grew meanwhile (then the
-                // insert bypasses).
+                // entries first, then S3-FIFO's. Each pass evicts an entry, or
+                // the loop stops, so this ends; the kept charge plus `charge`
+                // fits the room (above), so it ends with room, unless an
+                // unsized cache's ghost grew meanwhile (then the insert
+                // bypasses).
                 loop {
                     if g.usage + g.ghost.bytes() + charge <= shard.capacity {
                         break;
@@ -1538,9 +1442,6 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
                     }
                     let t = shard.targets(g.kept());
                     if g.evict_s3fifo(t, charge, never_promote, &mut evicted) {
-                        continue;
-                    }
-                    if list == META && g.demote(PROTECTED) {
                         continue;
                     }
                     break;
@@ -1601,6 +1502,33 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         evicted.first.or(bypassed)
     }
 
+    /// Whether a long value, whose entry is charged `charge`, gets a place, asked before its entry is
+    /// made. It does if there is free room, or if it was asked for before and the
+    /// ghost still knows it; else the ghost learns its key. So a value that is read
+    /// once pushes out nothing. A scan's value may only push out what scans left.
+    pub(crate) fn earns(&self, file: u64, index: u64, charge: u64, priority: Priority) -> bool {
+        let shard = self.shard(file, index);
+        let charge = charge.saturating_add(ENTRY_OVERHEAD);
+        if charge > shard.capacity {
+            return false;
+        }
+        let mut g = shard.write();
+        let used = g.usage + g.ghost.bytes();
+        if used + charge <= shard.capacity {
+            return true;
+        }
+        if priority == Priority::Low {
+            return used + charge <= shard.capacity + g.lists[LOW as usize].bytes;
+        }
+        let fp = ghost_fp(file, index);
+        if g.ghost.contains(fp) {
+            return true;
+        }
+        let most = g.ghost.keys.max(g.ghost.len as usize) as u64;
+        g.ghost.push(fp, most);
+        false
+    }
+
     /// Removes every entry whose first key word is one of `files` (the pages
     /// of tables just deleted), releasing their charges, and returns how many
     /// it removed.
@@ -1648,36 +1576,16 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         n
     }
 
-    /// The entries held whose first key word is `file`, and the charge of
-    /// those of them that are protected. A diagnostic: walks every slot
-    /// under each shard's read lock in turn.
-    pub fn file_usage(&self, file: u64) -> (u64, u64) {
-        let (mut entries, mut protected) = (0, 0);
-        for shard in self.shards.iter() {
-            if shard.capacity == 0 {
-                continue;
-            }
-            let g = shard.read();
-            for s in g.ring.iter() {
-                if s.list != FREE && s.key.0 == file {
-                    entries += 1;
-                    if s.list == PROTECTED {
-                        protected += u64::from(s.charge);
-                    }
-                }
-            }
-        }
-        (entries, protected)
-    }
-
-    /// The charge of the protected entries held. Takes each shard's read
-    /// lock in turn: a diagnostic.
-    pub fn protected_usage(&self) -> u64 {
-        self.shards
-            .iter()
-            .filter(|s| s.capacity > 0)
-            .map(|s| s.read().lists[PROTECTED as usize].bytes)
-            .sum()
+    /// The number of entries held whose first key word is `file`. A diagnostic:
+    /// walks every slot under each shard's read lock in turn.
+    pub fn entries_of_file(&self, file: u64) -> u64 {
+        let of = |s: &Shard<H>| {
+            let g = s.read();
+            let held = |s: &&Slot| s.list != FREE && s.key.0 == file;
+            g.ring.iter().filter(held).count() as u64
+        };
+        let shards = self.shards.iter().filter(|s| s.capacity > 0);
+        shards.map(of).sum()
     }
 
     /// The number of entries held. Takes each shard's read lock in turn,
@@ -1765,7 +1673,6 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
         ShardCharges {
             entries: g.map.len() as u64,
             usage: g.usage,
-            protected: bytes(PROTECTED),
             normal: bytes(SMALL) + bytes(MAIN),
             low: bytes(LOW),
             meta: bytes(META),
@@ -1783,8 +1690,9 @@ impl<V: ?Sized, H: Clone + Send + Sync> BlockCache<V, H> {
     }
 }
 
-/// The engine's block cache: verified table v2 pages, each a shared
-/// `CachedPage`, keyed by (table file number, `page << 2 | class`).
+/// The engine's block cache: verified metadata pages and unpacked blocks, each a
+/// shared `CachedPage`. The key is the table's file number and, for a page,
+/// `page << 2 | class`; for a block, its `BlockId`.
 pub type Pages = BlockCache<CachedPage, Arc<CachedPage>>;
 
 /// A store's [`Pages`], shared by its tables and readers.
@@ -1794,17 +1702,13 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
     /// The engine's page cache of `capacity` bytes, sharded as
     /// [`BlockCache::new`], with each shard's map and ring sized at
     /// creation for the most pages its share holds: inserting a page never
-    /// allocates beyond the page itself. Its `key_page_share` is 100; the
-    /// engine's default is 50, set via `Options::key_page_share`.
-    pub fn for_pages(capacity: u64) -> Pages {
-        Self::for_pages_with_share(capacity, 100)
-    }
-
-    /// As [`BlockCache::for_pages`], with `Protected` pages (key pages with
-    /// runs) kept within `key_page_share` percent of each shard
-    /// (`Options::key_page_share`).
-    pub fn for_pages_with_share(capacity: u64, key_page_share: u8) -> Pages {
-        Self::for_pages_with_shares(capacity, key_page_share, DEFAULT_META_PAGE_SHARE)
+    /// allocates beyond the page itself. `Meta` pages (a shell's index and
+    /// filter pages) are kept within `meta_page_share` percent of each shard
+    /// (`Options::meta_page_share`).
+    pub fn for_pages(capacity: u64, meta_page_share: u8) -> Pages {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let shards = shard_count(cores, capacity);
+        BlockCache::sized(capacity, shards, PAGE_CHARGE, meta_page_share)
     }
 
     /// This page cache with its frames from a frame arena sized to its
@@ -1821,28 +1725,12 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
         self.frames.as_ref()
     }
 
-    /// As [`BlockCache::for_pages_with_share`], with `Meta` pages (a
-    /// shell's index and filter pages) kept within `meta_page_share`
-    /// percent of each shard (`Options::meta_page_share`).
-    pub fn for_pages_with_shares(capacity: u64, key_page_share: u8, meta_page_share: u8) -> Pages {
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        BlockCache::sized(
-            capacity,
-            shard_count(cores, capacity),
-            PAGE_CHARGE,
-            key_page_share,
-            meta_page_share,
-        )
-    }
-
     /// [`BlockCache::get`] of a page that, on a hit and when the read path
     /// prefetches, first hints the CPU to fetch the frame's bytes `[from,
     /// from + len)` (clamped to the page). The frame's address comes from the
     /// entry's hint and the handle's address, both in the map's bucket, so its
     /// lines are fetched alongside the `CachedPage`'s rather than after it
-    /// (the handle's frame pointer is not waited for, as a page inline in its
-    /// handle was not). Not counted: the hints for the key page's front and
-    /// for the value stay where they are.
+    /// (the handle's frame pointer is not waited for). Not counted.
     #[inline]
     pub(crate) fn get_page(
         &self,
@@ -1851,7 +1739,7 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
         from: usize,
         len: usize,
     ) -> Option<Arc<CachedPage>> {
-        if len == 0 || !crate::table::prefetch_on() {
+        if len == 0 || !crate::table_base::prefetch_on() {
             return self.get(file, index);
         }
         self.get_then(file, index, |p, hint| {
@@ -1866,7 +1754,8 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
         })
     }
 
-    /// [`BlockCache::insert_evicting`] of a page at [`PAGE_CHARGE`], the
+    /// [`BlockCache::insert_hinted`] of a page at the bytes it holds
+    /// ([`PAGE_CHARGE`], or more for a long entry), the
     /// entry keeping the frame's prefetch hint ([`BlockCache::get_page`]).
     #[inline]
     pub(crate) fn insert_page_evicting(
@@ -1877,22 +1766,23 @@ impl BlockCache<CachedPage, Arc<CachedPage>> {
         priority: Priority,
     ) -> Option<Arc<CachedPage>> {
         let hint = frame_hint(&value);
-        self.insert_hinted(file, index, value, PAGE_CHARGE, priority, hint)
+        let charge = value.charge();
+        self.insert_hinted(file, index, value, charge, priority, hint)
     }
 }
 
-/// Where `p`'s frame lies from its `CachedPage`: the 4 KiB page of the
-/// frame (4,096-aligned) less the page of the handle, or [`NO_HINT`] when
-/// that does not fit an `i32` (more than 8 TiB apart). The allocator may
-/// put the two far apart (macOS: hundreds of GiB), so the hint counts
-/// pages. Only addresses are compared; nothing is read through them.
+/// Where `p`'s frame lies from its `CachedPage`: the [`HINT_UNIT`] of the
+/// frame less the unit of the handle, or [`NO_HINT`] when that does not fit an
+/// `i32` (more than 2 TiB apart). The allocator may put the two far apart
+/// (macOS: hundreds of GiB), so the hint counts no smaller unit. Only
+/// addresses are compared; nothing is read through them.
 fn frame_hint(p: &Arc<CachedPage>) -> i32 {
-    let frame = p.bytes().as_ptr() as usize;
+    let frame = p.all().as_ptr() as usize;
     let handle = Arc::as_ptr(p) as usize;
-    if !frame.is_multiple_of(PAGE_SIZE) {
+    if !matches!(frame % HINT_UNIT, 0 | 64) {
         return NO_HINT;
     }
-    let d = ((frame / PAGE_SIZE) as i64).wrapping_sub((handle / PAGE_SIZE) as i64);
+    let d = ((frame / HINT_UNIT) as i64).wrapping_sub((handle / HINT_UNIT) as i64);
     i32::try_from(d)
         .ok()
         .filter(|&h| h != NO_HINT)
@@ -1900,12 +1790,12 @@ fn frame_hint(p: &Arc<CachedPage>) -> i32 {
 }
 
 /// The frame address `hint` ([`frame_hint`]) gives for the handle at
-/// `handle`.
+/// `handle`; a long frame starts there or one line after it.
 #[inline]
 fn frame_at(handle: usize, hint: i32) -> usize {
-    (handle / PAGE_SIZE)
+    (handle / HINT_UNIT)
         .wrapping_add_signed(hint as isize)
-        .wrapping_mul(PAGE_SIZE)
+        .wrapping_mul(HINT_UNIT)
 }
 
 /// Hints the CPU to fetch bytes `[from, from + len)` of the 4 KiB frame at
@@ -1923,16 +1813,9 @@ fn prefetch_frame(frame: *const u8, from: usize, len: usize) {
 
 /// The bytes one cached page holds: its 4,096-byte frame, and its `CachedPage`
 /// handle (the derived layout and the frame's box) in one `Arc` allocation
-/// with its two counts. Every entry is charged this plus [`ENTRY_OVERHEAD`]:
-/// key and run pages alike.
+/// with its two counts. Every entry is charged this plus [`ENTRY_OVERHEAD`].
+/// Only an entry that does not fit a page takes more, and is charged what it takes (`CachedPage::charge`).
 pub const PAGE_CHARGE: u64 = (PAGE_SIZE + size_of::<CachedPage>() + 2 * size_of::<usize>()) as u64;
-
-/// The second key word of page `page` of class `class` (`page << 2 | class`,
-/// in memory only).
-#[inline]
-fn page_key(page: u32, class: PageClass) -> u64 {
-    u64::from(page) << 2 | class.code()
-}
 
 /// The second key word of metadata page `page` of class `class`: `page << 2 |
 /// 2` (index) or `| 3` (filter).
@@ -1941,80 +1824,44 @@ fn meta_key(page: u32, class: MetaClass) -> u64 {
     u64::from(page) << 2 | class.code()
 }
 
-/// A table v2's view of the store's block cache for one read: `get` and
+/// A table's view of the store's block cache for one read: `get` and
 /// `insert` go straight to [`Pages`] (each takes a shard lock for the call
 /// only); with no cache, nothing is found and nothing kept. Made per call on
 /// the stack.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CacheRef<'a> {
     pages: Option<&'a Pages>,
+    /// How unpacked blocks are admitted.
+    blocks: Priority,
 }
 
 impl<'a> CacheRef<'a> {
     #[inline]
     pub(crate) fn new(pages: Option<&'a Pages>) -> CacheRef<'a> {
-        CacheRef { pages }
-    }
-}
-
-impl Table2Cache for CacheRef<'_> {
-    #[inline]
-    fn frames(&self) -> Option<&FrameArena> {
-        self.pages?.frame_arena()
-    }
-
-    #[inline]
-    fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
-        self.pages?.get(object_id, page_key(page, class))
-    }
-
-    /// The frame's `[from, from + len)` hinted from the entry
-    /// ([`BlockCache::get_page`]).
-    #[inline]
-    fn get_at(
-        &mut self,
-        object_id: u64,
-        page: u32,
-        class: PageClass,
-        from: usize,
-        len: usize,
-    ) -> Option<Arc<CachedPage>> {
-        self.pages?
-            .get_page(object_id, page_key(page, class), from, len)
-    }
-
-    #[inline]
-    fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
-        self.insert_with(object_id, page, class, value, Priority::Normal);
-    }
-
-    #[inline]
-    fn insert_with(
-        &mut self,
-        object_id: u64,
-        page: u32,
-        class: PageClass,
-        value: Arc<CachedPage>,
-        priority: Priority,
-    ) {
-        if let Some(p) = self.pages {
-            drop(p.insert_page_evicting(object_id, page_key(page, class), value, priority));
+        CacheRef {
+            pages,
+            blocks: Priority::Normal,
         }
     }
 
-    /// The page the insert evicted (or did not keep), for the reader to reuse
-    /// its frame when no one else holds it.
+    /// The view of a scan. The unpacked blocks it admits are the first to go.
+    pub(crate) fn scan(pages: Option<&'a Pages>) -> CacheRef<'a> {
+        CacheRef {
+            pages,
+            blocks: Priority::Low,
+        }
+    }
+
+    /// Whether there is a cache.
+    pub(crate) fn is_some(&self) -> bool {
+        self.pages.is_some()
+    }
+}
+
+impl ReadCache for CacheRef<'_> {
     #[inline]
-    fn insert_recycling(
-        &mut self,
-        object_id: u64,
-        page: u32,
-        class: PageClass,
-        value: Arc<CachedPage>,
-        priority: Priority,
-    ) -> Option<Arc<CachedPage>> {
-        self.pages?
-            .insert_page_evicting(object_id, page_key(page, class), value, priority)
+    fn frames(&self) -> Option<&FrameArena> {
+        self.pages?.frame_arena()
     }
 
     #[inline]
@@ -2036,126 +1883,47 @@ impl Table2Cache for CacheRef<'_> {
             None => Some(value),
         }
     }
-}
 
-/// Pages a [`BatchCache`] keeps for its call.
-const BATCH_PAGES: usize = 4;
-
-/// A `multi_get`'s view of the block cache (the keys of one page are read with
-/// one page read). It is [`CacheRef`] plus the last [`BATCH_PAGES`] pages the
-/// call got or read, so a batch whose keys are visited in key order reads each
-/// page once even with the cache off, and takes no shard lock for a page it
-/// already holds. The pages are held (by `Arc`) only for the call, in a fixed
-/// array: no allocation. With no cache they are not charged: at most four
-/// pages, for one call, like the page a single `get` reads.
-#[derive(Debug)]
-pub(crate) struct BatchCache<'a> {
-    shared: CacheRef<'a>,
-    memo: [Option<(u64, u64, Arc<CachedPage>)>; BATCH_PAGES],
-    next: usize,
-}
-
-impl<'a> BatchCache<'a> {
-    pub(crate) fn new(pages: Option<&'a Pages>) -> BatchCache<'a> {
-        BatchCache {
-            shared: CacheRef::new(pages),
-            memo: Default::default(),
-            next: 0,
-        }
-    }
-
-    fn keep(&mut self, object_id: u64, key: u64, value: &Arc<CachedPage>) {
-        self.memo[self.next] = Some((object_id, key, Arc::clone(value)));
-        self.next = (self.next + 1) % BATCH_PAGES;
-    }
-}
-
-impl Table2Cache for BatchCache<'_> {
     #[inline]
-    fn frames(&self) -> Option<&FrameArena> {
-        self.shared.frames()
+    fn keeps_blocks(&self) -> bool {
+        self.pages.is_some()
     }
 
     #[inline]
-    fn get(&mut self, object_id: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
-        self.get_at(object_id, page, class, 0, 0)
-    }
-
-    /// A held page as it is; else [`CacheRef::get_at`].
-    #[inline]
-    fn get_at(
+    fn get_block_at(
         &mut self,
         object_id: u64,
-        page: u32,
-        class: PageClass,
+        id: BlockId,
         from: usize,
         len: usize,
     ) -> Option<Arc<CachedPage>> {
-        let key = page_key(page, class);
-        let held = self
-            .memo
-            .iter()
-            .flatten()
-            .find(|(o, k, _)| *o == object_id && *k == key)
-            .map(|(_, _, v)| Arc::clone(v));
-        if held.is_some() {
-            return held;
+        self.pages?.get_page(object_id, id.key(), from, len)
+    }
+
+    #[inline]
+    fn peek_block(&mut self, object_id: u64, id: BlockId) -> Option<Arc<CachedPage>> {
+        self.pages?.peek(object_id, id.key())
+    }
+
+    #[inline]
+    fn earns(&mut self, object_id: u64, id: BlockId, len: usize) -> bool {
+        let p = self.pages;
+        // The allocator may round up by less than a page.
+        let charge = CachedPage::charge_of(len.saturating_add(PAGE_SIZE));
+        p.is_some_and(|p| p.earns(object_id, id.key(), charge, self.blocks))
+    }
+
+    #[inline]
+    fn insert_block(
+        &mut self,
+        object_id: u64,
+        id: BlockId,
+        value: Arc<CachedPage>,
+    ) -> Option<Arc<CachedPage>> {
+        match self.pages {
+            Some(p) => p.insert_page_evicting(object_id, id.key(), value, self.blocks),
+            None => Some(value),
         }
-        let v = self.shared.get_at(object_id, page, class, from, len)?;
-        self.keep(object_id, key, &v);
-        Some(v)
-    }
-
-    #[inline]
-    fn insert(&mut self, object_id: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
-        self.insert_with(object_id, page, class, value, Priority::Normal);
-    }
-
-    #[inline]
-    fn insert_with(
-        &mut self,
-        object_id: u64,
-        page: u32,
-        class: PageClass,
-        value: Arc<CachedPage>,
-        priority: Priority,
-    ) {
-        self.keep(object_id, page_key(page, class), &value);
-        self.shared
-            .insert_with(object_id, page, class, value, priority);
-    }
-
-    #[inline]
-    fn insert_recycling(
-        &mut self,
-        object_id: u64,
-        page: u32,
-        class: PageClass,
-        value: Arc<CachedPage>,
-        priority: Priority,
-    ) -> Option<Arc<CachedPage>> {
-        self.keep(object_id, page_key(page, class), &value);
-        self.shared
-            .insert_recycling(object_id, page, class, value, priority)
-    }
-
-    /// The shared cache's (a batch's memo holds key and run pages only).
-    #[inline]
-    fn get_meta(&mut self, object_id: u64, page: u32, class: MetaClass) -> Option<Arc<CachedPage>> {
-        self.shared.get_meta(object_id, page, class)
-    }
-
-    #[inline]
-    fn insert_meta(
-        &mut self,
-        object_id: u64,
-        page: u32,
-        class: MetaClass,
-        value: Arc<CachedPage>,
-        priority: Priority,
-    ) -> Option<Arc<CachedPage>> {
-        self.shared
-            .insert_meta(object_id, page, class, value, priority)
     }
 }
 
@@ -2191,7 +1959,7 @@ mod tests {
         if size_of::<usize>() == 8 {
             assert_eq!(size_of::<MapEntry<Arc<CachedPage>>>(), 16);
         }
-        let pages = BlockCache::for_pages(1 << 20);
+        let pages = BlockCache::for_pages(1 << 20, DEFAULT_META_PAGE_SHARE);
         let p = CachedPage::blank();
         let at = p.bytes().as_ptr() as usize;
         assert!(
@@ -2205,10 +1973,10 @@ mod tests {
         });
         assert!(got.is_some_and(|g| Arc::ptr_eq(&g, &p)));
         let (handle, hint) = seen.expect("a hit");
-        // Linux can place the frame and the handle more than 8 TiB apart (the
+        // Linux can place the frame and the handle more than 2 TiB apart (the
         // heap and an mmap), which no hint can express.
-        let pages_apart = (at / PAGE_SIZE) as i64 - (handle / PAGE_SIZE) as i64;
-        if i32::try_from(pages_apart).is_ok_and(|d| d != NO_HINT) {
+        let units_apart = (at / HINT_UNIT) as i64 - (handle / HINT_UNIT) as i64;
+        if i32::try_from(units_apart).is_ok_and(|d| d != NO_HINT) {
             assert_eq!(frame_at(handle, hint), at);
         } else {
             assert_eq!(hint, NO_HINT);
@@ -2222,15 +1990,28 @@ mod tests {
             );
             assert!(pages.get_page(7, 4, from, len).is_none());
         }
-        // `insert_evicting` keeps no hint.
-        assert!(
-            pages
-                .insert_evicting(8, 3, Arc::clone(&p), PAGE_CHARGE, Priority::Normal)
-                .is_none()
-        );
+        // `insert_with` keeps no hint.
+        pages.insert_with(8, 3, Arc::clone(&p), PAGE_CHARGE, Priority::Normal);
         let mut hint = 0;
         assert!(pages.get_then(8, 3, |_, h| hint = h).is_some());
         assert_eq!(hint, NO_HINT);
+    }
+
+    /// A frame longer than a page has a hint too, which names the line before it,
+    /// where its length is, or the frame if its length needs no place.
+    #[test]
+    fn a_long_frame_has_a_hint() {
+        use gluon_sys::PageFrame;
+        for len in [4_096, 9_000, 16_384, 17_000, 40_000] {
+            let p = CachedPage::in_frame(PageFrame::long(&vec![7; len]));
+            let at = p.bytes().as_ptr() as usize;
+            let handle = Arc::as_ptr(&p) as usize;
+            let units_apart = (at / HINT_UNIT) as i64 - (handle / HINT_UNIT) as i64;
+            if i32::try_from(units_apart).is_ok_and(|d| d != NO_HINT) {
+                let head = if len == 16_384 { 0 } else { 64 };
+                assert_eq!(frame_at(handle, frame_hint(&p)) + head, at, "{len} bytes");
+            }
+        }
     }
 
     /// [`ENTRY_OVERHEAD`] is derived: twice the ring slot, and the map
@@ -2238,11 +2019,11 @@ mod tests {
     /// is.
     #[test]
     fn entry_overhead_matches_its_derivation_on_64_bit() {
-        let bucket = ((size_of::<((u64, u64), MapEntry<CachedBlock>)>() + 1) * 16).div_ceil(7);
+        let bucket = ((size_of::<((u64, u64), MapEntry<Handle>)>() + 1) * 16).div_ceil(7);
         assert_eq!(ENTRY_OVERHEAD, (2 * size_of::<Slot>() + bucket) as u64);
         if size_of::<usize>() == 8 {
-            assert_eq!(size_of::<CachedBlock>(), 16);
-            assert_eq!(size_of::<((u64, u64), MapEntry<CachedBlock>)>(), 40);
+            assert_eq!(size_of::<Handle>(), 16);
+            assert_eq!(size_of::<((u64, u64), MapEntry<Handle>)>(), 40);
             assert_eq!(bucket, 94, "update the derivation comment");
             assert_eq!(
                 ENTRY_OVERHEAD,
@@ -2250,7 +2031,7 @@ mod tests {
                 "update the derivation comment"
             );
         }
-        assert!(ENTRY_OVERHEAD >= (size_of::<Slot>() + size_of::<MapEntry<CachedBlock>>()) as u64);
+        assert!(ENTRY_OVERHEAD >= (size_of::<Slot>() + size_of::<MapEntry<Handle>>()) as u64);
     }
 
     /// The hand skips free slots and evicts only what is needed: one big
@@ -2299,7 +2080,7 @@ mod tests {
     fn a_sized_cache_does_not_grow_while_it_churns() {
         let len = PAGE_CHARGE;
         for (cap, shards) in [(2u64 << 20, 4usize), (512 << 10, 1), (8 << 20, 16)] {
-            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 100, 50);
+            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 50);
             let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
                 c.shards
                     .iter()
@@ -2332,52 +2113,39 @@ mod tests {
         }
     }
 
-    fn check_charges<V: ?Sized, H: Clone + Send + Sync>(c: &BlockCache<V, H>, share: u8) {
-        let (mut entries, mut usage, mut protected) = (0, 0, 0);
+    fn check_charges<V: ?Sized, H: Clone + Send + Sync>(c: &BlockCache<V, H>) {
+        let (mut entries, mut usage) = (0, 0);
         let meta = c.meta_usage();
         for (s, &m) in meta.iter().enumerate() {
-            let ch = check_shard(c, s, share, true);
+            let ch = check_shard(c, s, true);
             assert_eq!(ch.meta, m, "shard {s}: Meta charge: {ch:?}");
             entries += ch.entries;
             usage += ch.usage;
-            protected += ch.protected;
         }
         assert_eq!(entries, c.entries(), "the shards' entries");
         assert_eq!(usage, c.usage(), "the shards' charges");
-        assert_eq!(
-            protected,
-            c.protected_usage(),
-            "the shards' protected charges"
-        );
     }
 
     /// Shard `s`'s contract, from one snapshot of each diagnostic: its
     /// classes' charges add up to its charge, which is within its
-    /// capacity; the protected charge is within `share` percent of the
-    /// shard, the `Meta` charge within its cap; the S3-FIFO queues and the
+    /// capacity; the `Meta` charge is within its cap; the S3-FIFO queues and the
     /// ghost fit the shard. With `quiet` (no concurrent insert, so the two
     /// snapshots agree), also: the queues hold at most the shard's entries
     /// and charge, and the entries plus the ghost's charge fit the shard.
     fn check_shard<V: ?Sized, H: Clone + Send + Sync>(
         c: &BlockCache<V, H>,
         s: usize,
-        share: u8,
         quiet: bool,
     ) -> ShardCharges {
         let cap = c.shard_capacity();
-        let protect = (u128::from(cap) * u128::from(share.min(100)) / 100) as u64;
         let ch = c.shard_charges(s);
         let st = c.s3fifo_stats(s);
         assert_eq!(
             ch.usage,
-            ch.protected + ch.normal + ch.low + ch.meta,
+            ch.normal + ch.low + ch.meta,
             "shard {s}: the classes' charges: {ch:?}"
         );
         assert!(ch.usage <= cap, "shard {s}: past its {cap} B: {ch:?}");
-        assert!(
-            ch.protected <= protect,
-            "shard {s}: protected past {protect} B: {ch:?}"
-        );
         assert!(
             ch.meta <= c.meta_caps()[s],
             "shard {s}: Meta past its cap: {ch:?}"
@@ -2409,7 +2177,7 @@ mod tests {
     /// Whether `(file, 0)`, the one entry of `file`, is held, read without
     /// counting as a hit.
     fn holds<V: ?Sized, H: Clone + Send + Sync>(c: &BlockCache<V, H>, file: u64) -> bool {
-        let (n, _) = c.file_usage(file);
+        let n = c.entries_of_file(file);
         assert!(n <= 1, "file {file} holds {n} entries");
         n == 1
     }
@@ -2417,15 +2185,15 @@ mod tests {
     const E: u64 = 100;
     const C: u64 = E + ENTRY_OVERHEAD;
 
-    /// Protected entries are never evicted by a stream of `Normal` and `Low`
-    /// entries while they fit the share; unused protection is ordinary room.
+    /// `Meta` entries are never evicted by a stream of `Normal` and `Low`
+    /// entries while they fit the share; an unused share is ordinary room.
     /// The ghost's charge takes room, so once the cache is full it holds its
     /// capacity less the ghost's charge, in whole entries.
     #[test]
-    fn protected_entries_outlive_a_stream_of_other_entries() {
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * C, 1, 100);
+    fn meta_entries_outlive_a_stream_of_other_entries() {
+        let c: BlockCache<u64> = BlockCache::with_meta_page_share(10 * C, 1, 100);
         for f in 10..13 {
-            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
+            c.insert_with(f, 0, Arc::new(f), E, Priority::Meta);
         }
         for i in 0..1_000 {
             let p = if i % 3 == 0 {
@@ -2434,7 +2202,7 @@ mod tests {
                 Priority::Normal
             };
             c.insert_with(2, i, Arc::new(i), E, p);
-            check_charges(&c, 100);
+            check_charges(&c);
             let ghost = c.s3fifo_stats(0).ghost_bytes;
             let room = (10 * C - ghost) / C;
             assert_eq!(
@@ -2445,18 +2213,20 @@ mod tests {
             assert_eq!(c.usage(), c.entries() * C);
         }
         for f in 10..13 {
-            assert_eq!(c.file_usage(f), (1, C), "protected entry {f}");
+            assert!(holds(&c, f), "Meta entry {f}");
         }
+        assert_eq!(c.meta_usage(), vec![3 * C]);
     }
 
-    /// At a share of 0 a `Protected` insert is `Normal`. It is a new entry on
+    /// At a share of 0 a `Meta` insert is `Normal`. It is a new entry on
     /// S3-FIFO's small queue, and, never hit, the first to go, its key to the
     /// ghost.
     #[test]
-    fn share_zero_protects_nothing() {
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(4 * C, 1, 0);
-        c.insert_with(1, 0, Arc::new(0), E, Priority::Protected);
-        assert_eq!(c.file_usage(1), (1, 0), "held, and not protected");
+    fn a_meta_share_of_zero_keeps_nothing() {
+        let c: BlockCache<u64> = BlockCache::with_meta_page_share(4 * C, 1, 0);
+        c.insert_with(1, 0, Arc::new(0), E, Priority::Meta);
+        assert!(holds(&c, 1));
+        assert_eq!(c.meta_usage(), vec![0], "held, and not as `Meta`");
         assert_eq!(
             c.s3fifo_place(1, 0),
             Some((S3Queue::Small, 0)),
@@ -2470,52 +2240,7 @@ mod tests {
             "the oldest entry on the small queue, never hit, goes first, its key to the ghost"
         );
         assert!(c.get(1, 0).is_none());
-        check_charges(&c, 0);
-    }
-
-    /// Past the share, a protected entry is demoted to `Normal`, and then
-    /// competes as `Normal`. "the share demotes the oldest first" (none was
-    /// hit; a second chance for a hit one is not pinned). Each entry has a
-    /// file of its own, so `file_usage` tells whether it is held and protected
-    /// without counting as a hit.
-    #[test]
-    fn past_the_share_the_oldest_protected_entry_is_demoted() {
-        // 10 entries, 4 of them protected at most (40%).
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * C, 1, 40);
-        for f in 10..14 {
-            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
-        }
-        c.insert_with(14, 0, Arc::new(14), E, Priority::Protected);
-        check_charges(&c, 40);
-        assert_eq!(c.file_usage(10), (1, 0), "the oldest demoted, still held");
-        for f in 11..15 {
-            assert_eq!(c.file_usage(f), (1, C), "entry {f} protected");
-        }
-        assert_eq!(c.entries(), 5, "a demotion evicts nothing");
-        c.insert_with(15, 0, Arc::new(15), E, Priority::Protected);
-        check_charges(&c, 40);
-        assert_eq!(c.file_usage(11), (1, 0), "the next oldest demoted");
-        for f in 12..16 {
-            assert_eq!(c.file_usage(f), (1, C), "entry {f} protected");
-        }
-        assert_eq!(c.entries(), 6, "a demotion evicts nothing");
-        // The demoted entries compete as `Normal`: a stream of `Normal`
-        // entries, each hit twice (so they reach S3-FIFO's main queue and
-        // churn it), evicts them, and never a protected one.
-        for i in 0..200 {
-            c.insert_with(2, i, Arc::new(i), E, Priority::Normal);
-            for _ in 0..2 {
-                let _ = c.get(2, i);
-            }
-            check_charges(&c, 40);
-            for f in 12..16 {
-                assert_eq!(c.file_usage(f), (1, C), "after Normal {i}: entry {f}");
-            }
-        }
-        assert!(
-            !holds(&c, 10) && !holds(&c, 11),
-            "a demoted entry outlived 200 Normal entries, each hit twice"
-        );
+        check_charges(&c);
     }
 
     /// `Low` entries go before `Normal` entries read once, and a hit does not
@@ -2527,7 +2252,7 @@ mod tests {
     fn low_entries_go_before_normal_ones() {
         const BIG: u64 = 4_000;
         const CB: u64 = BIG + ENTRY_OVERHEAD;
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(10 * CB, 1, 100);
+        let c: BlockCache<u64> = BlockCache::with_meta_page_share(10 * CB, 1, 100);
         let low: Vec<u64> = (200..206).collect();
         let mut normal: Vec<u64> = (100..104).collect();
         for &f in &normal {
@@ -2539,11 +2264,11 @@ mod tests {
         for _ in 0..2 {
             assert!(c.get(200, 0).is_some(), "a Low entry hit");
         }
-        check_charges(&c, 100);
+        check_charges(&c);
         for f in 300..312u64 {
             c.insert_with(f, 0, Arc::new(f), BIG, Priority::Normal);
             normal.push(f);
-            check_charges(&c, 100);
+            check_charges(&c);
             assert!(holds(&c, f), "Normal entry {f} was not admitted");
             let lows = low.iter().filter(|&&l| holds(&c, l)).count();
             let kept = normal.iter().filter(|&&n| holds(&c, n)).count();
@@ -2561,35 +2286,35 @@ mod tests {
         assert_eq!(c.usage(), c.entries() * CB);
     }
 
-    /// A shard full of protected entries bypasses `Normal` and `Low` inserts
-    /// (no hang, nothing past the capacity), and a new protected entry demotes
+    /// A shard full of `Meta` entries bypasses `Normal` and `Low` inserts
+    /// (no hang, nothing past the capacity), and a new `Meta` entry demotes
     /// one, the oldest.
     #[test]
-    fn a_shard_full_of_protected_entries_bypasses_others() {
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(3 * C + C / 2, 1, 100);
+    fn a_shard_full_of_meta_entries_bypasses_others() {
+        let c: BlockCache<u64> = BlockCache::with_meta_page_share(3 * C + C / 2, 1, 100);
         for f in 10..13 {
-            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
+            c.insert_with(f, 0, Arc::new(f), E, Priority::Meta);
         }
         for p in [Priority::Normal, Priority::Low] {
             c.insert_with(2, 0, Arc::new(0), E, p);
             assert!(c.get(2, 0).is_none(), "{p:?} bypassed");
-            check_charges(&c, 100);
+            check_charges(&c);
         }
-        c.insert_with(13, 0, Arc::new(13), E, Priority::Protected);
+        c.insert_with(13, 0, Arc::new(13), E, Priority::Meta);
         assert_eq!(c.entries(), 3);
-        assert_eq!(c.file_usage(13), (1, C), "the new entry protected");
-        assert_eq!(c.file_usage(10), (0, 0), "the oldest demoted, then evicted");
-        for f in 11..13 {
-            assert_eq!(c.file_usage(f), (1, C), "entry {f} protected");
+        assert!(!holds(&c, 10), "the oldest demoted, then evicted");
+        for f in 11..14 {
+            assert!(holds(&c, f), "Meta entry {f}");
         }
-        check_charges(&c, 100);
+        assert_eq!(c.meta_usage(), vec![3 * C]);
+        check_charges(&c);
     }
 
     /// Random inserts and hits of every priority, several shares, shard counts
     /// and entry sizes; the charge stays exact after every step. Checked
     /// against a model of what each held entry is charged (its last insert's
-    /// length plus `ENTRY_OVERHEAD`) instead of CLOCK's lists. Each key is the
-    /// one entry of its file, so `file_usage` reads it without a hit.
+    /// length plus `ENTRY_OVERHEAD`). Each key is the
+    /// one entry of its file, so `entries_of_file` reads it without a hit.
     #[test]
     fn the_charge_stays_exact_under_random_priorities() {
         let mut x = 0x0043_0043_u64;
@@ -2607,7 +2332,7 @@ mod tests {
             (73, 1, 3 * C),
         ] {
             let ctx = format!("share {share}, {shards} shards, {cap} B");
-            let c: BlockCache<u64> = BlockCache::with_key_page_share(cap, shards, share);
+            let c: BlockCache<u64> = BlockCache::with_meta_page_share(cap, shards, share);
             // The last length each file was inserted with, by file.
             let mut len_of = [0u64; 181];
             for step in 0..5_000 {
@@ -2618,24 +2343,20 @@ mod tests {
                         let _ = c.get(file, 0);
                     }
                     k => {
-                        let p = [Priority::Protected, Priority::Normal, Priority::Low]
-                            [(k - 1) as usize % 3];
+                        let p =
+                            [Priority::Meta, Priority::Normal, Priority::Low][(k - 1) as usize % 3];
                         let len = if (r >> 30) % 8 == 0 { 3 * E } else { E };
                         c.insert_with(file, 0, Arc::new(file), len, p);
                         len_of[file as usize] = len;
                     }
                 }
-                check_charges(&c, share);
+                check_charges(&c);
                 if step % 10 == 0 || step == 4_999 {
                     let (mut entries, mut usage) = (0, 0);
                     for (f, &len) in len_of.iter().enumerate().skip(1) {
-                        let (n, protected) = c.file_usage(f as u64);
+                        let n = c.entries_of_file(f as u64);
                         let charge = len + ENTRY_OVERHEAD;
                         assert!(n <= 1, "{ctx}: step {step}: file {f} holds {n}");
-                        assert!(
-                            protected == 0 || (n == 1 && protected == charge),
-                            "{ctx}: step {step}: file {f}: protected {protected} B"
-                        );
                         if n == 1 {
                             entries += 1;
                             usage += charge;
@@ -2652,25 +2373,22 @@ mod tests {
     /// priority, and releases their charges.
     #[test]
     fn erase_files_removes_only_those_files() {
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(40 * C, 1, 50);
-        let prios = [Priority::Protected, Priority::Normal, Priority::Low];
+        let c: BlockCache<u64> = BlockCache::with_meta_page_share(40 * C, 1, 50);
+        let prios = [Priority::Meta, Priority::Normal, Priority::Low];
         for f in 1..=3u64 {
             for i in 0..10u64 {
                 c.insert_with(f, i, Arc::new(i), E, prios[(i % 3) as usize]);
             }
         }
-        check_charges(&c, 50);
-        let (e2, _) = c.file_usage(2);
+        check_charges(&c);
+        let e2 = c.entries_of_file(2);
         assert_eq!(c.erase_files(&[2, 9]), e2);
-        assert_eq!(c.file_usage(2), (0, 0));
+        assert_eq!(c.entries_of_file(2), 0);
         assert_eq!(c.erase_files(&[2]), 0);
         assert_eq!(c.erase_files(&[]), 0);
-        check_charges(&c, 50);
-        let (e1, p1) = c.file_usage(1);
-        let (e3, p3) = c.file_usage(3);
-        assert_eq!(c.entries(), e1 + e3);
+        check_charges(&c);
+        assert_eq!(c.entries(), c.entries_of_file(1) + c.entries_of_file(3));
         assert_eq!(c.usage(), c.entries() * C);
-        assert_eq!(c.protected_usage(), p1 + p3);
         // The freed slots are reused.
         let ring =
             |c: &BlockCache<u64>| -> usize { c.shards.iter().map(|s| s.read().ring.len()).sum() };
@@ -2679,7 +2397,7 @@ mod tests {
             c.insert_with(4, i, Arc::new(i), E, Priority::Normal);
         }
         assert_eq!(ring(&c), before);
-        check_charges(&c, 50);
+        check_charges(&c);
     }
 
     /// An erase racing inserts and hits of the same file (a reader that read a
@@ -2697,7 +2415,7 @@ mod tests {
                 self.0.store(true, Ordering::Relaxed);
             }
         }
-        let c: BlockCache<u64> = BlockCache::with_key_page_share(30 * C, 2, 60);
+        let c: BlockCache<u64> = BlockCache::with_meta_page_share(30 * C, 2, 60);
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
             for t in 0..4u64 {
@@ -2712,7 +2430,7 @@ mod tests {
                         if (x >> 20) % 3 == 0 {
                             let _ = c.get(f, i);
                         } else {
-                            let p = [Priority::Protected, Priority::Normal, Priority::Low]
+                            let p = [Priority::Meta, Priority::Normal, Priority::Low]
                                 [((x >> 24) % 3) as usize];
                             c.insert_with(f, i, Arc::new(i), E, p);
                         }
@@ -2724,16 +2442,16 @@ mod tests {
                 c.erase_files(&[round % 4, (round + 1) % 4]);
                 if round % 100 == 0 {
                     for sh in 0..c.shards() {
-                        check_shard(&c, sh, 60, false);
+                        check_shard(&c, sh, false);
                     }
                 }
             }
         });
-        check_charges(&c, 60);
+        check_charges(&c);
         assert_eq!(c.usage(), c.entries() * C);
         c.erase_files(&[0, 1, 2, 3]);
-        assert_eq!((c.entries(), c.usage(), c.protected_usage()), (0, 0, 0));
-        check_charges(&c, 60);
+        assert_eq!((c.entries(), c.usage()), (0, 0));
+        check_charges(&c);
     }
 
     /// A sized cache does not grow while it churns with every priority (an
@@ -2741,7 +2459,7 @@ mod tests {
     #[test]
     fn a_sized_cache_does_not_grow_under_priorities() {
         let len = PAGE_CHARGE;
-        let c: BlockCache<u64> = BlockCache::sized(2 << 20, 4, len, 50, DEFAULT_META_PAGE_SHARE);
+        let c: BlockCache<u64> = BlockCache::sized(2 << 20, 4, len, DEFAULT_META_PAGE_SHARE);
         let caps = |c: &BlockCache<u64>| -> Vec<(usize, usize, usize)> {
             c.shards
                 .iter()
@@ -2753,13 +2471,13 @@ mod tests {
         };
         let before = caps(&c);
         for i in 0..20_000u64 {
-            let p = [Priority::Protected, Priority::Normal, Priority::Low][(i % 3) as usize];
+            let p = [Priority::Meta, Priority::Normal, Priority::Low][(i % 3) as usize];
             c.insert_with(i / 977, i % 977, Arc::new(i), len, p);
             if i % 5 == 0 {
                 let _ = c.get(i / 977, (i * 7) % 977);
             }
         }
-        check_charges(&c, 50);
+        check_charges(&c);
         for (now, was) in caps(&c).iter().zip(&before) {
             assert!(now.0 <= was.0 && now.1 == was.1 && now.2 == was.2);
         }
@@ -2797,7 +2515,7 @@ mod tests {
         let shards = shard_count(cores, CAP);
         let fill = |c: &BlockCache<[u8; 4096]>| {
             for i in 0..PAGES {
-                // Two tables, key pages and run pages, as `page_key` makes.
+                // Two tables, blocks of two kinds.
                 c.insert(
                     5 + i % 2,
                     (i / 2) << 1 | u64::from(i.is_multiple_of(3)),
@@ -2809,7 +2527,7 @@ mod tests {
         let grown: BlockCache<[u8; 4096]> = BlockCache::with_shards(CAP, shards);
         fill(&grown);
         let sized: BlockCache<[u8; 4096]> =
-            BlockCache::sized(CAP, shards, PAGE_CHARGE, 100, DEFAULT_META_PAGE_SHARE);
+            BlockCache::sized(CAP, shards, PAGE_CHARGE, DEFAULT_META_PAGE_SHARE);
         fill(&sized);
         assert_eq!(grown.entries(), PAGES);
         assert_eq!(sized.entries(), PAGES);
@@ -2945,7 +2663,7 @@ mod tests {
     fn a_sized_cache_ghost_does_not_grow_while_it_churns() {
         let len = PAGE_CHARGE;
         for (cap, shards) in [(8u64 << 20, 16usize), (512 << 10, 1), (2 << 20, 4)] {
-            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 100, 50);
+            let c: BlockCache<u64> = BlockCache::sized(cap, shards, len, 50);
             let sizes = |c: &BlockCache<u64>| -> Vec<(usize, usize)> {
                 c.shards
                     .iter()
@@ -2995,22 +2713,18 @@ mod tests {
         }
     }
 
-    /// The class mapping: a demoted `Protected` or `Meta` entry goes to main's
+    /// The class mapping: a demoted `Meta` entry goes to main's
     /// tail with frequency 0; a `Low` entry is on no S3-FIFO queue and its key
     /// never goes to the ghost; an entry the small queue evicts does.
     #[test]
     fn demoted_entries_go_to_main_and_low_keys_skip_the_ghost() {
-        let c: BlockCache<u64> = BlockCache::with_shares(10 * C, 1, 20, 20);
-        // Protected share 2C: a third protected insert demotes the oldest.
-        for f in 10..13 {
-            c.insert_with(f, 0, Arc::new(f), E, Priority::Protected);
-        }
-        assert_eq!(c.s3fifo_place(10, 0), Some((S3Queue::Main, 0)));
-        assert_eq!(c.s3fifo_place(11, 0), None, "protected: on no queue");
+        let c: BlockCache<u64> = BlockCache::with_meta_page_share(10 * C, 1, 20);
+        // A share of 2C: a third `Meta` insert demotes the oldest.
         for f in 20..23 {
             c.insert_with(f, 0, Arc::new(f), E, Priority::Meta);
         }
         assert_eq!(c.s3fifo_place(20, 0), Some((S3Queue::Main, 0)));
+        assert_eq!(c.s3fifo_place(21, 0), None, "Meta: on no queue");
         assert_eq!(c.meta_usage(), vec![2 * C]);
         c.insert_with(30, 0, Arc::new(30), E, Priority::Low);
         assert_eq!(c.s3fifo_place(30, 0), None, "Low: on no queue");
@@ -3019,7 +2733,7 @@ mod tests {
         let mut first_gone = false;
         for i in 0..40 {
             c.insert_with(2, i, Arc::new(i), E, Priority::Normal);
-            check_charges(&c, 20);
+            check_charges(&c);
             if !first_gone && c.s3fifo_place(2, 0).is_none() {
                 first_gone = true;
                 assert!(!holds(&c, 30), "Normal (2, 0) evicted before the Low entry");
@@ -3031,7 +2745,6 @@ mod tests {
         }
         assert!(first_gone, "(2, 0) outlived 40 Normal inserts");
         assert!(!c.s3fifo_ghost_holds(30, 0), "a Low key went to the ghost");
-        assert_eq!(c.protected_usage(), 2 * C);
         assert_eq!(c.meta_usage(), vec![2 * C]);
     }
 
@@ -3040,7 +2753,7 @@ mod tests {
     /// the record turns it off.
     #[test]
     fn the_trace_records_gets_inserts_and_marks_in_order() {
-        let c: BlockCache<(), Arc<()>> = BlockCache::with_shares(1 << 20, 2, 100, 50);
+        let c: BlockCache<(), Arc<()>> = BlockCache::with_shards(1 << 20, 2);
         let v = Arc::new(());
         assert!(c.get(1, 4).is_none());
         c.insert(1, 4, Arc::clone(&v), 4000);

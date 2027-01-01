@@ -61,7 +61,7 @@
 //! `MemFrags::to_list` and `merge` return [`FragError::TooLarge`]. `prune`,
 //! `clip` and `canonical` are bounded by their input.
 //!
-//! # Memory (rule 8)
+//! # Memory
 //!
 //! [`FragList::memory_bytes`] is the exact heap a list holds: its block
 //! capacities plus its fence (none in a `MemFrags` leaf, whose
@@ -70,7 +70,7 @@
 //! block (counters plus the `FragList` struct) and the leaf's
 //! `memory_bytes`. A leaf shared by two values is counted by each.
 //!
-//! # SIMD (rule 8)
+//! # SIMD
 //!
 //! `cover`'s fragment search is one compare of the key with the starts' prefix
 //! (below it: before every start; above it: at or after the last), then one
@@ -537,9 +537,6 @@ impl FenceKeys for Suffixes<'_> {
     }
     fn key(&self, i: usize) -> &[u8] {
         self.0.start(i).get(self.0.cp..).unwrap_or_default()
-    }
-    fn seq(&self, _: usize) -> Seq {
-        0
     }
 }
 

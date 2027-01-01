@@ -266,7 +266,8 @@ pub fn snapshot_across_range_delete() {
         }
         Ok(())
     };
-    let seen = run_seeds(&case, &seeds(DEFAULT_SEEDS), &step, &no_after);
+    // Few cuts land in this case, and a debug build runs a fifth of the seeds.
+    let seen = run_seeds(&case, &seeds(3 * DEFAULT_SEEDS), &step, &no_after);
     assert!(
         seen.landed > 0,
         "{}: no aimed cut landed: {seen:?}",

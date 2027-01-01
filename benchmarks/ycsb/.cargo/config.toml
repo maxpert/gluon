@@ -1,0 +1,8 @@
+# RocksDB is compiled for the processor that Rust compiles for. The default of
+# x86 leaves out SSE4.2, which RocksDB needs for fast checksums; Gluon looks for
+# such instructions at run time. On a Mac this is the default of both compilers.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))']
+rustflags = ["-Ctarget-cpu=apple-m1"]
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))']
+rustflags = ["-Ctarget-cpu=native"]

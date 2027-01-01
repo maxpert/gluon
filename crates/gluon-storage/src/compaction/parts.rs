@@ -1,8 +1,8 @@
 //! One merge split by key range into parts that run at the same time.
 //!
 //! [`plan`] cuts the key range of a large pick into ranges of about equal
-//! bytes. [`run`] merges each range on its own ([`super::merge`]) and joins
-//! the outputs in key order. The engine then syncs the directory and commits
+//! work ([`work`]). [`run`] merges each range on its own ([`super::merge`]) and
+//! joins the outputs in key order. The engine then syncs the directory and commits
 //! one manifest edit, as for a merge in one part.
 //!
 //! - **A user key never spans two parts.** A cut is a user key: every version
@@ -12,17 +12,25 @@
 //!   timing. How many parts run does not change them either; it only moves
 //!   the boundaries between tables, and leaves at most one small table more
 //!   for each part.
-//! - **One part** remains for a merge below `Options::compaction_split_bytes`
-//!   (32 MiB) or of less than two tables, for a table rewritten in its own
-//!   level (a full one is a bit larger than `table_bytes`, and would become two
-//!   halves), and for a pick whose inputs have range tombstones: the carry is
-//!   one list, charged and refused as a whole before the first output, and a
-//!   tombstone may span every part.
+//! - **The work of a merge** is what its inputs hold unpacked: a table
+//!   counts for the keys and values in it, since each row is unpacked and packed
+//!   again, however small the file is.
+//!   A part has at least `table_bytes` of work, so where rows pack well its last
+//!   table may be smaller than that by as much as they pack.
+//! - **One part** remains for a merge of less work than
+//!   `Options::compaction_split_bytes` (32 MiB) or than two tables, for a table
+//!   rewritten in its own level (a full one is a bit larger than `table_bytes`,
+//!   and would become two halves), and for a pick whose inputs have range
+//!   tombstones: the carry is one list, charged and refused as a whole before the
+//!   first output, and a tombstone may span every part.
 //! - **Memory.** The parts together must fit the compaction's term of the
 //!   background reserve plus a limited loan of what the metadata share has
 //!   unused, which evicts no table that a reader loaded
 //!   (`budget::parts_need`, `budget::parts_loan`); if they do not, there are
-//!   fewer. Parts that run at the same time share one merge's read-ahead.
+//!   fewer. Parts that run at the same time share one merge's read-ahead. Those of
+//!   a merge of frames take turns only if there is no room for the most in each: one
+//!   at a time trains a dictionary, and if that is not enough, one at a time ends its
+//!   output (`budget::Waits`, `encode::Shared::turn`).
 //! - **Threads.** With `Background::Threads` on real files, the step's own
 //!   thread runs the first part and starts one thread for each other. They
 //!   are joined before the step goes on, so none outlives it. In the other
@@ -37,6 +45,7 @@ use std::panic::resume_unwind;
 use std::thread;
 
 use super::*;
+use crate::budget::Waits;
 use crate::db::Options;
 use crate::fs::gate::{current_class, with_class};
 
@@ -44,6 +53,8 @@ use crate::fs::gate::{current_class, with_class};
 thread_local! {
     /// The parts of the last split merge a step on this thread ran.
     pub(crate) static LAST_PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// In place of [`Plan::waits`], if set.
+    pub(crate) static WAITS: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
 }
 
 /// Into how many parts a job may be split, and what bounds their memory.
@@ -63,6 +74,8 @@ pub(super) struct Plan {
     cuts: Vec<Vec<u8>>,
     /// The most distinct keys of one output.
     most_keys: u64,
+    /// What a part of a merge of frames waits for its turn for.
+    waits: Waits,
     /// The pages each part reads ahead.
     read_pages: u64,
     /// The loan from the metadata share, held until the job ends.
@@ -72,12 +85,14 @@ pub(super) struct Plan {
 /// The parts of `pick`; `None`: one merge.
 pub(super) fn plan(job: &Job<'_>, pick: &Pick) -> std::result::Result<Option<Plan>, Fail> {
     let inputs = || pick.inputs().map(|(_, t)| t);
-    let bytes = inputs().fold(0u64, |n, t| n.saturating_add(t.meta.size));
-    if job.split.most < 2
-        || bytes < job.split.opts.compaction_split_bytes
-        || pick.in_place()
-        || inputs().any(|t| t.meta.rd.is_some())
-    {
+    if job.split.most < 2 || pick.in_place() || inputs().any(|t| t.meta.rd.is_some()) {
+        return Ok(None);
+    }
+    let work: Vec<u64> = inputs()
+        .map(|t| work(pick, t))
+        .collect::<std::result::Result<_, _>>()?;
+    let bytes = work.iter().fold(0u64, |n, w| n.saturating_add(*w));
+    if bytes < job.split.opts.compaction_split_bytes {
         return Ok(None);
     }
     // No part smaller than a table: more would only cut tables short.
@@ -99,21 +114,34 @@ pub(super) fn plan(job: &Job<'_>, pick: &Pick) -> std::result::Result<Option<Pla
     if keys < limit && most > 1 && job.encode.is_some() && any_raw(pick)? {
         keys = limit;
     }
-    let (parts, most_keys, loan) = fit(job, most, heads, keys);
+    let fit = fit(job, most, heads, keys);
+    let parts = fit.parts;
     if parts < 2 {
         return Ok(None);
     }
-    let cuts = cut_keys(pick, bytes, parts)?;
+    let cuts = cut_keys(pick, &work, bytes, parts)?;
     Ok((!cuts.is_empty()).then_some(Plan {
         cuts,
-        most_keys,
+        most_keys: fit.most_keys,
+        waits: fit.waits,
         read_pages: if job.split.threads {
             budget::part_read_pages(job.read_pages, parts)
         } else {
             job.read_pages
         },
-        _loan: loan,
+        _loan: fit.loan,
     }))
+}
+
+/// The bytes that `t` counts for when a merge is split: its file, and at
+/// least the keys and values in it. Its footer has them (loaded: the
+/// merge reads it anyway).
+fn work(pick: &Pick, t: &Arc<TableHandle>) -> std::result::Result<u64, Fail> {
+    let loaded = t.table();
+    let loaded = loaded.map_err(|e| input_error(pick, e, Some(t.meta.number)))?;
+    let f = loaded.table().footer();
+    let rows = f.raw_key_bytes.saturating_add(f.raw_value_bytes);
+    Ok(rows.max(t.meta.size))
 }
 
 /// The keys of a full output that is as dense as the densest input, and an
@@ -127,7 +155,7 @@ fn dense_keys<'t>(job: &Job<'_>, inputs: impl Iterator<Item = &'t Arc<TableHandl
         .max()
         .unwrap_or(0);
     let keys = u64::try_from(keys + keys / 8).unwrap_or(u64::MAX);
-    keys.max(crate::filter::HASH_CHUNK as u64)
+    keys.max(crate::table_base::sink::HASH_CHUNK as u64)
 }
 
 /// Whether some input has no packed value. Outputs that are encoded may then
@@ -144,67 +172,106 @@ fn any_raw(pick: &Pick) -> std::result::Result<bool, Fail> {
     Ok(false)
 }
 
-/// The most parts, at most `most`, whose buffers fit, with the most distinct
-/// keys an output of theirs may hold, at least `keys`, and the loan they need.
-fn fit(job: &Job<'_>, most: u64, heads: u64, keys: u64) -> (u64, u64, Option<CarryCharge>) {
+/// The parts whose buffers fit.
+struct Fit {
+    parts: u64,
+    /// The most distinct keys an output of theirs may hold.
+    most_keys: u64,
+    /// [`Plan::waits`].
+    waits: Waits,
+    loan: Option<CarryCharge>,
+}
+
+/// The most parts, at most `most`, that fit with outputs of at least `keys` distinct
+/// keys. As many parts that take turns come before fewer that do not, and for the same
+/// number those that wait for each other the least.
+fn fit(job: &Job<'_>, most: u64, heads: u64, keys: u64) -> Fit {
     let limit = budget::output_key_limit(job.table_bytes);
+    // One part at a time: what the reserve is for.
+    let alone = |parts| Fit {
+        parts,
+        most_keys: limit,
+        waits: Waits::Never,
+        loan: None,
+    };
     if !job.split.threads {
-        // One part at a time: what the reserve is for.
-        return (most, limit, None);
+        return alone(most);
     }
     let encode = job.encode.as_ref();
-    let need = |parts: u64, keys: u64| {
-        budget::parts_need(
-            job.split.opts,
-            encode.map(|e| (e.dictionaries, e.pool.as_ref().map_or(0, |p| p.threads()))),
-            parts,
-            heads,
-            job.read_pages,
-            keys,
-        )
+    let encode = encode.map(|e| (e.dictionaries, e.pool.as_ref().map_or(0, |p| p.threads())));
+    let need = |parts: u64, keys: u64, waits: Waits| {
+        budget::parts_need(encode, parts, heads, job.read_pages, keys, waits)
     };
     let ledger = job.tables.ledger();
     let loan_cap = budget::parts_loan(ledger.limits.metadata);
-    let mut parts = most;
-    while parts > 1 {
-        let want = need(parts, keys).saturating_sub(job.builder_reserve);
-        if want == 0 {
-            // What is left goes to denser outputs than the inputs promise.
-            let mut most_keys = keys;
-            while most_keys < limit && need(parts, most_keys + keys) <= job.builder_reserve {
-                most_keys += keys;
+    // `Some`: the bytes past the reserve are borrowed.
+    let borrow = |need: u64| {
+        let want = need.saturating_sub(job.builder_reserve);
+        let mut loan = CarryCharge::new(ledger, None, 0, loan_cap);
+        (want <= loan_cap && loan.borrow(want) == want).then_some(loan)
+    };
+    for parts in (2..=most).rev() {
+        let turns = [
+            Waits::Never,
+            Waits::Train,
+            Waits::Hashes(budget::turn_keys(keys, parts)),
+        ];
+        for waits in turns {
+            let bytes = need(parts, keys, waits);
+            if bytes <= job.builder_reserve {
+                // What is left goes to denser outputs than the inputs promise.
+                let mut most_keys = keys;
+                while most_keys < limit
+                    && need(parts, most_keys + keys, waits) <= job.builder_reserve
+                {
+                    most_keys += keys;
+                }
+                budget::note_parts_need(need(parts, most_keys, waits));
+                return Fit {
+                    parts,
+                    most_keys: most_keys.min(limit),
+                    waits,
+                    loan: None,
+                };
             }
-            return (parts, most_keys.min(limit), None);
-        }
-        if want <= loan_cap {
-            let mut loan = CarryCharge::new(ledger, None, 0, loan_cap);
-            if loan.borrow(want) == want {
-                return (parts, keys, Some(loan));
+            if let Some(loan) = borrow(bytes) {
+                budget::note_parts_need(bytes);
+                return Fit {
+                    parts,
+                    most_keys: keys,
+                    waits,
+                    loan: Some(loan),
+                };
             }
         }
-        parts -= 1;
     }
-    (1, limit, None)
+    alone(1)
 }
 
-/// At most `parts - 1` keys, ascending, that cut the inputs' `bytes` into
-/// ranges of about equal size. Each has inputs' keys on both sides.
+/// At most `parts - 1` keys, ascending, that cut the inputs into ranges of about
+/// equal [`work`]: `work` has that of each input, `bytes` the sum. Each has inputs'
+/// keys on both sides.
 ///
-/// Each point is a key and the bytes of one input up to it. Where the inputs
+/// Each point is a key and the work of one input up to it. Where the inputs
 /// below L0 are many, their ends are points enough. Else every input's root
 /// index page gives its own (loaded: the merge reads it anyway).
-fn cut_keys(pick: &Pick, bytes: u64, parts: u64) -> std::result::Result<Vec<Vec<u8>>, Fail> {
+fn cut_keys(
+    pick: &Pick,
+    work: &[u64],
+    bytes: u64,
+    parts: u64,
+) -> std::result::Result<Vec<Vec<u8>>, Fail> {
     let deep = pick.inputs().filter(|(level, _)| *level > 0).count();
     let by_ends = deep as u64 >= 8 * parts;
     let mut points: Vec<(Vec<u8>, u64)> = Vec::new();
-    for (_, t) in pick.inputs() {
+    for ((_, t), &work) in pick.inputs().zip(work) {
         if by_ends {
-            points.push((t.meta.largest.clone(), t.meta.size));
+            points.push((t.meta.largest.clone(), work));
             continue;
         }
         let keys = t.table().and_then(|l| l.table().root_keys());
         let keys = keys.map_err(|e| input_error(pick, e, Some(t.meta.number)))?;
-        let share = t.meta.size / keys.len().max(1) as u64;
+        let share = work / keys.len().max(1) as u64;
         points.extend(keys.into_iter().map(|k| (k, share)));
     }
     points.sort_unstable();
@@ -247,7 +314,10 @@ pub(super) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64, plan: &Plan
     #[cfg(test)]
     LAST_PARTS.with(|p| p.set(plan.cuts.len() + 1));
     let stop = AtomicBool::new(false);
-    let encoders = pack::Shared::new(plan.cuts.len() + 1);
+    let waits = plan.waits;
+    #[cfg(test)]
+    let waits = WAITS.get().unwrap_or(waits);
+    let encoders = encode::Shared::new(plan.cuts.len() + 1, waits);
     let part = |i: usize| -> Done {
         let _guard = StopOnPanic(&stop);
         let keys = Part {
@@ -287,7 +357,7 @@ pub(super) fn run(job: &Job<'_>, pick: &Pick, next_file: &AtomicU64, plan: &Plan
 fn at_once(n: usize, part: &(impl Fn(usize) -> Done + Sync)) -> Vec<Done> {
     let class = current_class();
     #[cfg(gluon_canary)]
-    let canary = crate::page::canary::planted();
+    let canary = crate::planted::canary::planted();
     thread::scope(|s| {
         let others: Vec<_> = (1..n)
             .map(|i| {
@@ -295,7 +365,7 @@ fn at_once(n: usize, part: &(impl Fn(usize) -> Done + Sync)) -> Vec<Done> {
                     .name("gluon-compact-part".to_owned())
                     .spawn_scoped(s, move || {
                         #[cfg(gluon_canary)]
-                        crate::page::canary::plant(canary);
+                        crate::planted::canary::plant(canary);
                         with_class(class, || part(i))
                     })
             })
@@ -316,7 +386,10 @@ fn at_once(n: usize, part: &(impl Fn(usize) -> Done + Sync)) -> Vec<Done> {
 /// input.
 fn join(job: &Job<'_>, done: Vec<Done>) -> Result<Ran> {
     let mut outputs = Vec::new();
-    let mut dropped = GcDropped::default();
+    let mut dropped = GcDropped {
+        parts: done.len() as u64,
+        ..GcDropped::default()
+    };
     let mut created = Vec::new();
     let mut ended: Option<Ran> = None;
     let mut failed: Option<Error> = None;

@@ -9,7 +9,7 @@
 //! - **Open at 2×:** `full + shells` = tables; `full_loads` = logged
 //!   region reads, `region_bytes` = their bytes; `shell_loads` = `shells`;
 //!   `opened` = `full_loads + shell_loads` = logged tail reads. (The share
-//!   is the 2x share raised to give the hooks' promotion its `limit / 16`
+//!   is the 2x share, raised if the hooks' promotion lacks its `limit / 16`
 //!   margin, staging slots included; the open takes the 2x share's forms:
 //!   `two_x_with_promotion_room`.)
 //! - **Gets** of present keys (8 MiB cache): `meta_page_reads` = logged
@@ -47,6 +47,15 @@ fn gauges_balance(st: &TableCacheStats, ctx: &str) {
     );
 }
 
+/// The reads of tables that are loaded Full, and their bytes: a filter or an index of
+/// one page is logged as a metadata page. For a time without a get on a shell.
+fn full_reads(log: &ReadClasses) -> (u64, u64) {
+    (
+        log.regions + log.meta_pages,
+        log.region_bytes + log.meta_pages * PS,
+    )
+}
+
 #[test]
 fn open_unlimited_counts_full_loads() {
     let s = small();
@@ -58,8 +67,11 @@ fn open_unlimited_counts_full_loads() {
     assert_eq!(st.full, n, "{st:?}");
     assert_eq!(st.shells, 0, "{st:?}");
     assert_eq!(st.full_loads, n, "{st:?}");
-    assert_eq!(st.full_loads, log.regions, "{st:?}; logged {log:?}");
-    assert_eq!(st.region_bytes, log.region_bytes, "{st:?}; logged {log:?}");
+    assert_eq!(
+        full_reads(&log),
+        (2 * n, st.region_bytes),
+        "{st:?}; {log:?}"
+    );
     assert_eq!(st.shell_loads, 0, "{st:?}");
     assert_eq!(st.opened, log.tails, "{st:?}; logged {log:?}");
     assert_eq!(st.meta_page_reads + st.meta_page_hits, 0, "{st:?}");
@@ -68,29 +80,28 @@ fn open_unlimited_counts_full_loads() {
 
 /// The share of [`scripted_scenario_at_two_x`], and the forms the tables
 /// take at the 2x share (`M / 2` plus the staging slots `S`): the 2x
-/// share, raised if need be to the smallest limit `L` that leaves the
-/// promotion of a demoted Full table its margin.
+/// share, raised if need be to the smallest limit `L` that leaves a promotion
+/// its margin when every table is a shell.
 ///
 /// A shell is promoted when `live + wanted <= L - L/16 + shell`, the
-/// shell's charge counted as free. After the scenario's demotion `live` is
-/// `S`, plus `P` (the tables' charges at the open), less the victim's Full
-/// charge plus its shell charge, and `wanted` is the victim's Full charge:
-/// so the promotion fits when `L - L/16 >= S + P`, which `L = ceil(16 (S +
-/// P) / 15)` meets. The margin is of the whole share, the staging slots
-/// included, so at the plain 2x share it includes `S / 16` (16 KiB) for
-/// the slots and the promotion does not fit. (Raising the share by only
-/// `ceil(S / 15)` gives the open that much more room too, and another
-/// table loads Full there.) The scenario asserts that its open takes these
-/// forms.
+/// shell's charge counted as free. Once the scenario has demoted its Full tables,
+/// `live` is `S` plus the shells of all `n` tables, and `wanted` is the victim's Full
+/// charge `F`: so the promotion fits when `L - L/16 >= S + (n - 1) shell + F`, which
+/// `L = ceil(16 (S + (n - 1) shell + F) / 15)` meets. The margin is of the whole
+/// share, the staging slots included. With several Full tables the 2x share has that
+/// room and is not raised, which would let another table load Full; with one it may be
+/// raised. The scenario asserts that its open takes these forms.
 fn two_x_with_promotion_room(s: &Store) -> (u64, Vec<(u64, TableForm)>) {
     let (db, _fs) = s.open(Share::TwoX, Cache::Warm);
     db.check_table_cache().unwrap();
     let cs = db.table_charges();
     db.close().unwrap();
-    let p: u64 = cs.iter().map(|c| c.charge).sum();
-    let staging = Cache::Warm.staging();
+    let most = |form| cs.iter().filter(|c| c.form == form).map(|c| c.charge).max();
+    let full = most(TableForm::Full).expect("fixture: no Full table at 2x");
+    let shell = most(TableForm::Shell).expect("fixture: no shell at 2x");
+    let live = Cache::Warm.staging() + (cs.len() as u64 - 1) * shell + full;
     let two_x = s.limit(Share::TwoX, Cache::Warm).unwrap();
-    let limit = two_x.max((16 * (staging + p)).div_ceil(15));
+    let limit = two_x.max((16 * live).div_ceil(15));
     (limit, cs.iter().map(|c| (c.number, c.form)).collect())
 }
 
@@ -116,9 +127,10 @@ fn scripted_scenario_at_two_x() {
     let log = classify(&s.tables, &fs.since(0));
     assert_eq!(st.full + st.shells, n, "open: {st:?}");
     assert!(st.full > 0 && st.shells > 0, "fixture: open at 2x: {st:?}");
-    assert_eq!(st.full_loads, log.regions, "open: {st:?}; logged {log:?}");
+    // Two reads each: the filter and the index.
     assert_eq!(
-        st.region_bytes, log.region_bytes,
+        full_reads(&log),
+        (2 * st.full_loads, st.region_bytes),
         "open: {st:?}; logged {log:?}"
     );
     assert_eq!(st.shell_loads, st.shells, "open: {st:?}");
@@ -170,25 +182,29 @@ fn scripted_scenario_at_two_x() {
         }
     }
 
-    // Demote one Full table: no I/O.
-    let victim = unpinned_full(&db)[0];
+    // Demote the Full tables: no I/O.
+    let victims = unpinned_full(&db);
+    let n = victims.len() as u64;
     let a = db.table_cache_stats();
     let m = fs.mark();
-    assert!(db.demote_table(victim).unwrap());
+    for &v in &victims {
+        assert!(db.demote_table(v).unwrap());
+    }
     let d = delta(&a, &db.table_cache_stats());
     assert_eq!(fs.since(m).len(), 0, "a demotion read the file");
     assert_eq!(
         (d.demotions, d.promotions, d.full_loads),
-        (1, 0, 0),
+        (n, 0, 0),
         "demote: {d:?}"
     );
     assert_eq!(
         (d.full, d.shells),
-        (a.full - 1, a.shells + 1),
+        (a.full - n, a.shells + n),
         "demote: {d:?}"
     );
 
-    // Promote it back: one region read.
+    // Promote one back: a read of its filter and one of its index.
+    let victim = victims[0];
     let a = db.table_cache_stats();
     let m = fs.mark();
     assert!(
@@ -202,8 +218,11 @@ fn scripted_scenario_at_two_x() {
         (1, 0, 1),
         "promote: {d:?}"
     );
-    assert_eq!(log.regions, 1, "promote: {log:?}");
-    assert_eq!(d.region_bytes, log.region_bytes, "promote: {d:?}; {log:?}");
+    assert_eq!(
+        full_reads(&log),
+        (2, d.region_bytes),
+        "promote: {d:?}; {log:?}"
+    );
     assert_eq!(
         (d.full, d.shells),
         (a.full + 1, a.shells - 1),

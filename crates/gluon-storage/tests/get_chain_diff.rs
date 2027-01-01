@@ -117,13 +117,12 @@ fn value(rng: &mut SimRng) -> Vec<u8> {
 }
 
 fn options(rng: &mut SimRng) -> Options {
-    let block_bytes = [256usize, 1024, 4096][rng.below(3) as usize];
+    let _ = rng.below(3); // keeps the draws after it
     let cache = [16u64 << 10, 64 << 10, 1 << 20][rng.below(3) as usize];
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 4096 + rng.below(12_288) as usize;
         o.wal_segment_bytes = 64 << 10;
-        o.block_bytes = block_bytes;
         o.table_bytes = 16 << 10;
         o.l0_compaction_trigger = 3 + rng.below(3) as usize;
         o.level_base_bytes = 48 << 10;
@@ -190,9 +189,8 @@ fn run_seed(seed: u64, ops: usize) {
     let ks = key_space(&mut rng);
     let opts = options(&mut rng);
     let ctx0 = format!(
-        "seed {seed} ({}; block {} B, cache {} B)",
+        "seed {seed} ({}; cache {} B)",
         mode(),
-        opts.block_bytes,
         opts.block_cache_bytes
     );
     let db = Db::open(Arc::new(SimFs::new()), Path::new(DIR), opts).unwrap();

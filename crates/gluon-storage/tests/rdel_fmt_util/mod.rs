@@ -1,27 +1,26 @@
 //! Shared helpers for `tests/rdel_fmt_*.rs`.
 //!
 //! - [`section`]: the reference encoder of the range-tombstone section, the
-//!   footer's `rd_*` fields and entry-free tables, over `g3a_util`'s reference
-//!   table writer (layout `[filter][section][index][footer]`).
+//!   footer's `rd_*` fields and entry-free tables, in tables
+//!   (layout `[filter][section][note][index][footer]`).
 //! - [`tag8`]: the reference encoder of manifest tag 8 (self-contained).
 //! - [`op3`]: the reference encoder of batch op 3 (self-contained).
 //! - [`store`]: engine stores holding hand-built tables, added by a
 //!   hand-written manifest edit.
 //! - [`named`]: the named tests the canaries must fail.
 //!
-//! Every binary that includes this module also includes `g1_util`, `g2_util`,
-//! `g3a_util`, `g3b_util` and `rdel_util`, whose generators it uses.
+//! Every binary that includes this module also includes `table_util`,
+//! `g3b_util` and `rdel_util`, whose generators it uses.
 //!
 //! # The interface under test
 //!
 //! ```text
 //! batch:    WriteBatch::delete_range(start, Option<end>) -> &mut Self
-//! table2:   Footer { .., rd: Option<FooterRd> }, FooterRd { pages, fragments, seqs,
+//! footer:   Footer { .., rd: Option<FooterRd> }, FooterRd { pages, fragments, seqs,
 //!           min_seq, max_seq, key_bytes }, PAGE_TYPE_RANGE_DEL = 9,
-//!           Table2Builder::range_dels(Arc<FragList>) -> Result<()>,
-//!           Table2Meta { .., range_dels: Option<Arc<FragList>> },
-//!           Table2::range_dels() -> Option<&Arc<FragList>>,
 //!           extended_bounds(&Footer, Option<&FragList>) -> (Vec<u8>, Vec<u8>, u8)
+//! table:    TableBuilder::range_dels(Arc<FragList>) -> Result<()>,
+//!           Table::range_dels() -> Option<&Arc<FragList>>
 //! manifest: TableMeta { .., rd: Option<TableRd> }, TableRd { bound_flags, fragments,
 //!           min_seq, max_seq, covered }
 //! page:     canary::Canary::{RdSkipsManifestMatch, RdAcceptsEqualTouching,
@@ -33,7 +32,7 @@
 //!
 //! **Reads of covered keys.** No engine-level read here asserts on a key a
 //! fragment covers: engine fixtures place fragments in the gaps between point
-//! keys ([`uncovering`]). Table-level reads (`Table2::get`, `Table2Iter`) are
+//! keys ([`uncovering`]). Table-level reads (`Table::get`) are
 //! raw entry reads (the engine consults a table's fragments, not the point
 //! lookup), so they assert on every entry.
 
@@ -52,7 +51,7 @@ use gluon_storage::range_del::FragList;
 pub use crate::rdel_util::oracle::{Frag, canon};
 pub use crate::rdel_util::{for_each_seed, frags_of, seeds_or};
 
-use crate::g1_util::{Kind, Model, SHAPES, random_model};
+use crate::table_util::{Kind, Model, SHAPES, random_model};
 
 /// The seeds of the seeded tests: default 50 (10 in debug builds).
 pub fn seeds() -> Vec<u64> {
@@ -204,13 +203,13 @@ pub fn uncovering(frags: &[Frag], model: &Model) -> Vec<Frag> {
     v
 }
 
-/// A random point model of `keys` keys (0: empty), `g1_util`'s shapes.
+/// A random point model of `keys` keys (0: empty), `table_util`'s shapes.
 pub fn rand_model(seed: u64, keys: u64) -> Model {
     if keys == 0 {
         return Model::default();
     }
     let shape = SHAPES[(seed % SHAPES.len() as u64) as usize];
-    random_model(seed, shape, keys, 0, 0, false)
+    random_model(seed, shape, keys)
 }
 
 /// The golden entries `E200`: keys `k0000` to `k0199`, 16-byte values,

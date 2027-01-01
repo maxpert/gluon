@@ -7,20 +7,16 @@
 //!     --test g2_bench -- --ignored --nocapture
 //! ```
 //!
-//! Typical sizes: one page for K1, K4 and K10 to K13; one group for K15. A
-//! page here is a key page of 150 entries (a usual density at 100 to 512 B
-//! values) with 12-byte suffixes and seq width 2:
+//! Typical sizes: one page for K1, K4 and K10 to K13. A
+//! page here has 150 entries with 12-byte suffixes and seq width 2:
 //!
-//! - K1: one 4,088-byte checksum; one 4,096-byte `rhash`.
+//! - K1: one 4,088-byte checksum.
 //! - K4: `validate_groups` over the 150 entries.
 //! - K10: 10 calls of `heads16` (150 entries).
-//! - K11: `kend` and `vend` (`u16`, 150 each) and `rend` (`u32`, 150); the
-//!   leaf position sum per call.
+//! - K11: `kend` and `vend` (`u16`, 150 each).
 //! - K12: the seq column of 150 seqs at width 2.
 //! - K13: a stitch of 150 keys (a 4-byte head piece and a 12-byte suffix
 //!   each) and one 2,048-byte value copy.
-//! - K15: one group of 150 entries, a contiguous slice and an alternating
-//!   mask.
 //!
 //! Rounds (`GLUON_G2_BENCH_ROUNDS`, default 9, the first a warm-up)
 //! interleave the levels, scalar first in each round; the report is the
@@ -84,34 +80,14 @@ fn kernel_ns_per_call_per_level_against_scalar() {
         .collect();
     let valid = [4u8; 16];
     let l16: Vec<u16> = (0..ENTRIES).map(|_| 12).collect();
-    let l32: Vec<u32> = (0..ENTRIES).map(|_| rng.range(64, 1536) as u32).collect();
-    let run = [3u8; 16];
     let seqs: Vec<u64> = (0..ENTRIES).map(|i| 1_000_000 + i as u64).collect();
     let suffixes: Vec<Vec<u8>> = (0..ENTRIES).map(|_| rng.bytes(12)).collect();
     let value = rng.bytes(2048);
-    let rend = rend_bytes(&{
-        let mut acc = 0u32;
-        (0..ENTRIES)
-            .map(|_| {
-                acc += 1000;
-                acc
-            })
-            .collect::<Vec<u32>>()
-    });
-    let slice_mask = [u64::MAX << 10, u64::MAX, (1 << 22) - 1, 0];
-    let alt_mask = [0x5555_5555_5555_5555; 4];
-
     let benches: Vec<Bench> = vec![
         (
             "K1 xxh3_4088 (one page)",
             Box::new(|k| {
                 black_box(k.xxh3_4088(black_box(&p88), 7));
-            }),
-        ),
-        (
-            "K1 xxh3_4096 (one page)",
-            Box::new(|k| {
-                black_box(k.xxh3_4096(black_box(&page), 7));
             }),
         ),
         (
@@ -129,22 +105,13 @@ fn kernel_ns_per_call_per_level_against_scalar() {
             }),
         ),
         (
-            "K11 kend+vend+rend (150 entries)",
+            "K11 kend+vend (150 entries)",
             Box::new(|k| {
                 let mut o16 = [0u16; ENTRIES];
-                let mut o32 = [0u32; ENTRIES];
                 k.prefix_sum_u16(black_box(&l16), 7, &mut o16);
                 black_box(&o16);
                 k.prefix_sum_u16(black_box(&l16), 0, &mut o16);
                 black_box(&o16);
-                k.prefix_sum_u32(black_box(&l32), 0, &mut o32);
-                black_box(&o32);
-            }),
-        ),
-        (
-            "K11 leaf_position_sum (one call)",
-            Box::new(|k| {
-                black_box(k.leaf_position_sum(black_box(&run), 11));
             }),
         ),
         (
@@ -168,18 +135,6 @@ fn kernel_ns_per_call_per_level_against_scalar() {
                 }
                 k.copy_slack(&mut dst, 1024, &value);
                 black_box(&dst);
-            }),
-        ),
-        (
-            "K15 wanted_pages (one group, slice)",
-            Box::new(|k| {
-                black_box(k.wanted_pages(black_box(&slice_mask), &rend));
-            }),
-        ),
-        (
-            "K15 wanted_pages (one group, alternating)",
-            Box::new(|k| {
-                black_box(k.wanted_pages(black_box(&alt_mask), &rend));
             }),
         ),
     ];

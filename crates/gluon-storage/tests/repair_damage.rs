@@ -1,12 +1,12 @@
 //! Repair with the manifest intact.
 //!
 //! - **Each damage case** (`repair_util::named::damage_case`): one
-//!   flipped byte in a key page, a run page, the index root, an index page,
-//!   the footer, a filter page, a range-delete page, a large directory page
-//!   or a large segment page of one table of the fixture (`repair_util`),
+//!   flipped byte in a frame, a value behind one, the index root, an index
+//!   page, the footer, a filter page, a range-delete page, or a piece or the
+//!   list of a cut value of one table of the fixture (`repair_util`),
 //!   at rest; repair; `Db::open`. Every key outside the damaged part reads
 //!   the model, a lost value with a known key reads `None` (unless a newer
-//!   version exists), the lost key page's keys lie in a reported range
+//!   version exists), the lost frame's keys lie in a reported range
 //!   bounded by its neighbours, `verify()` is clean, `compact_all`
 //!   succeeds, every original (the damaged one included) is in `lost/`
 //!   byte for byte, and the report's counts match what the test reads from
@@ -31,13 +31,13 @@ use repair_util::{
 };
 
 #[test]
-fn key_page() {
-    damage_case(DamageKind::KeyPage);
+fn frame() {
+    damage_case(DamageKind::Frame);
 }
 
 #[test]
-fn run_page() {
-    damage_case(DamageKind::RunPage);
+fn value_page() {
+    damage_case(DamageKind::ValuePage);
 }
 
 #[test]
@@ -66,13 +66,13 @@ fn range_delete_page() {
 }
 
 #[test]
-fn large_directory_page() {
-    damage_case(DamageKind::LargeDir);
+fn list_of_a_cut_value() {
+    damage_case(DamageKind::LengthList);
 }
 
 #[test]
-fn large_segment_page() {
-    damage_case(DamageKind::LargeSegment);
+fn piece_of_a_cut_value() {
+    damage_case(DamageKind::Piece);
 }
 
 /// Repair of a store with nothing wrong.

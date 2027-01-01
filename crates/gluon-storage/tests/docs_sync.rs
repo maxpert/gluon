@@ -1,17 +1,15 @@
 //! The user documents stay in step with the code.
 //!
 //! The two documents are `COMPRESSION.md` at the repository root and the
-//! "Settings" section of `README.md`. Three checks, each a test on the real
-//! files and each backed by a checker that has its own self-tests on
+//! "Settings" section of `README.md`. Four checks, each a test on the real
+//! files, the first three backed by a checker that has its own self-tests on
 //! synthetic markdown. The checkers are plain functions in this file.
 //!
 //! Run: `cargo test -p gluon-storage --release --test docs_sync`.
 //!
 //! # 1. The defaults table
 //!
-//! `COMPRESSION.md` (anywhere) and the README's Settings section (a heading
-//! line `## Settings`, or any level, up to the next heading of the same or
-//! a higher level) each hold **exactly one** markdown table whose header
+//! `COMPRESSION.md` holds **exactly one** markdown table whose header
 //! row has the columns `Option`, `Default` and `Range` (case-insensitive,
 //! in any order, other columns allowed, e.g. "Changes bytes").
 //! A cell never contains `|`.
@@ -21,8 +19,7 @@
 //!
 //! | Option | Kind |
 //! |---|---|
-//! | `value_layout` | layout |
-//! | `interleave_get_pages`, `inline_value_max`, `old_version_inline_max`, `key_page_share`, `compression.min_value_bytes`, `compression.threads` | integer |
+//! | `compression.min_value_bytes`, `compression.threads` | integer |
 //! | `lean_pages` | bool |
 //! | `compression.codec` | codec |
 //! | `compression.bottommost_codec` | optional codec |
@@ -35,8 +32,6 @@
 //!
 //! - integer: the number, with `,` or `_` digit grouping allowed (`1,024`);
 //! - bool: `true` or `false`;
-//! - `value_layout`: `Runs` or `Interleaved { max_back: 4 }` (spacing is
-//!   ignored);
 //! - codec: `None` or `Simdlz`;
 //! - optional codec: `None` or `Some(Simdlz)` / `Some(None)`.
 //!
@@ -49,24 +44,19 @@
 //! field's type maximum). A bound outside the field's type is a documented
 //! mismatch. Per option:
 //!
-//! - integers: `lo..=hi`; `old_version_inline_max` is `0..=inline_value_max`
-//!   (the symbolic upper bound, written exactly so; the test probes it with
-//!   the default `inline_value_max`);
+//! - integers: `lo..=hi`;
 //! - `lean_pages`: the word `bool`;
-//! - `value_layout`: the word `Runs` and the `max_back` range `1..=16`;
 //! - `compression.codec`: the words `None` and `Simdlz`;
 //! - `compression.bottommost_codec`: the words `None` and `Some`.
 //!
 //! # 2. Every option appears
 //!
-//! In `COMPRESSION.md` (whole file) and in the README's Settings section,
-//! each of these appears as written: `value_layout`, `max_back`,
-//! `inline_value_max`, `old_version_inline_max`, `lean_pages`,
-//! `interleave_get_pages`, `key_page_share`, `compression.codec`,
+//! In `COMPRESSION.md` (whole file) each of these appears as written: `lean_pages`, `compression.codec`,
 //! `compression.bottommost_codec`, `compression.min_value_bytes`,
 //! `compression.threads` (the dotted names
-//! in full). The Settings section also links `COMPRESSION.md`, as
-//! `[..](COMPRESSION.md)` (an anchor after it is fine).
+//! in full). The README's Settings section (a heading line `## Settings`, or
+//! any level, up to the next heading of the same or a higher level) links
+//! `COMPRESSION.md`, as `[..](COMPRESSION.md)` (an anchor after it is fine).
 //!
 //! # 3. Doc examples compile and run
 //!
@@ -98,11 +88,20 @@
 //! - A region without a doc block, two regions of one name, and a doc
 //!   block without a region are errors.
 //! - `COMPRESSION.md` has at least one `rust` block (the settings example).
+//!
+//! # 4. The size of the memory budget
+//!
+//! Both documents give the rule for `memory_budget`, with the numbers that the
+//! code has. The `rust` block of the README's Settings section is in
+//! `readme_settings_example_opens_a_store_with_dictionaries`, verbatim, and
+//! opens a store with those options.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gluon_storage::budget::{MIN_METADATA_BYTES, background_reserve};
-use gluon_storage::db::{Background, ValueLayout};
+use gluon_storage::compress::{Codec, WriteMode};
+use gluon_storage::db::Background;
 use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Error, Options};
 
@@ -112,34 +111,22 @@ use gluon_storage::{Db, Error, Options};
 enum Kind {
     Int,
     Bool,
-    Layout,
     Codec,
     OptCodec,
 }
 
 /// The options of the defaults tables, with their kind.
-const OPTIONS: [(&str, Kind); 10] = [
-    ("value_layout", Kind::Layout),
-    ("interleave_get_pages", Kind::Int),
-    ("inline_value_max", Kind::Int),
-    ("old_version_inline_max", Kind::Int),
+const OPTIONS: [(&str, Kind); 5] = [
     ("lean_pages", Kind::Bool),
-    ("key_page_share", Kind::Int),
     ("compression.codec", Kind::Codec),
     ("compression.bottommost_codec", Kind::OptCodec),
     ("compression.min_value_bytes", Kind::Int),
     ("compression.threads", Kind::Int),
 ];
 
-/// Every name each document must mention (section 2).
-const MENTIONS: [&str; 11] = [
-    "value_layout",
-    "max_back",
-    "inline_value_max",
-    "old_version_inline_max",
+/// Every name `COMPRESSION.md` must mention (section 2).
+const MENTIONS: [&str; 5] = [
     "lean_pages",
-    "interleave_get_pages",
-    "key_page_share",
     "compression.codec",
     "compression.bottommost_codec",
     "compression.min_value_bytes",
@@ -160,12 +147,7 @@ fn expected_default(name: &str) -> String {
     let o = Options::default();
     let c = &o.compression;
     match name {
-        "value_layout" => squash(&format!("{:?}", o.value_layout)),
-        "interleave_get_pages" => o.interleave_get_pages.to_string(),
-        "inline_value_max" => o.inline_value_max.to_string(),
-        "old_version_inline_max" => o.old_version_inline_max.to_string(),
         "lean_pages" => o.lean_pages.to_string(),
-        "key_page_share" => o.key_page_share.to_string(),
         "compression.codec" => format!("{:?}", c.codec),
         "compression.bottommost_codec" => format!("{:?}", c.bottommost_codec),
         "compression.min_value_bytes" => c.min_value_bytes.to_string(),
@@ -436,7 +418,6 @@ struct Row {
 enum Range {
     Ints(i128, Hi),
     Bool,
-    Layout(i128, Hi),
     Codec,
     OptCodec,
 }
@@ -468,12 +449,6 @@ fn parse_row(name: &str, default_cell: &str, range_cell: &str) -> Row {
                 Err(format!("range `{range_cell}` must say `bool`"))
             }
         }
-        Kind::Layout => match find_range(range_cell) {
-            Some((lo, hi)) if has("Runs") => Ok(Range::Layout(lo, hi)),
-            _ => Err(format!(
-                "range `{range_cell}` must say `Runs` and the max_back range `1..=16`"
-            )),
-        },
         Kind::Codec => {
             if has("None") && has("Simdlz") {
                 Ok(Range::Codec)
@@ -554,7 +529,7 @@ fn check_defaults(md: &str) -> Vec<String> {
 
 // ───────────────────────────── validation probes ─────────────────────────────
 
-/// A small store's options, as `options_ilv`'s: the budget raised so the
+/// A small store's options, as `options_writer`'s: the budget raised so the
 /// shares fit whatever the probe sets.
 fn base() -> Options {
     let mut o = Options::default();
@@ -577,7 +552,7 @@ fn open(o: &Options) -> gluon_storage::Result<Db> {
         + MIN_METADATA_BYTES;
     o.memory_budget = o.memory_budget.max(need);
     let fs = SimFs::new();
-    Db::open(std::sync::Arc::new(fs), Path::new("/db"), o)
+    Db::open(Arc::new(fs), Path::new("/db"), o)
 }
 
 /// Sets integer option `name` to `v` on `o`; `None` when `v` does not fit
@@ -590,18 +565,8 @@ fn set_int(o: &mut Options, name: &str, v: i128) -> Option<()> {
         u32::try_from(v).ok()
     }
     match name {
-        "interleave_get_pages" => o.interleave_get_pages = u8_of(v)?,
-        "inline_value_max" => o.inline_value_max = u32_of(v)?,
-        "old_version_inline_max" => o.old_version_inline_max = u32_of(v)?,
-        "key_page_share" => o.key_page_share = u8_of(v)?,
         "compression.min_value_bytes" => o.compression.min_value_bytes = u32_of(v)?,
         "compression.threads" => o.compression.threads = u8_of(v)?,
-        // `value_layout`'s integer is `max_back`.
-        "value_layout" => {
-            o.value_layout = ValueLayout::Interleaved {
-                max_back: u8_of(v)?,
-            }
-        }
         _ => panic!("{name} is not an integer option"),
     }
     Some(())
@@ -675,38 +640,10 @@ fn check_ranges(md: &str) -> Vec<String> {
             problems.extend(ps.into_iter().map(|p| format!("line {line}: {p}")));
         };
         match (name, range) {
-            ("old_version_inline_max", Range::Ints(lo, hi)) => {
-                if lo != 0 || hi != Hi::Sym("inline_value_max".into()) {
-                    problems.push(format!(
-                        "line {line}, `{name}`: the range must be `0..=inline_value_max`, got \
-                         {lo}..={hi:?}"
-                    ));
-                } else {
-                    // 0 and inline_value_max open; inline_value_max + 1 does not.
-                    let inline = i128::from(Options::default().inline_value_max);
-                    let mut ps = Vec::new();
-                    for (v, ok) in [(0, true), (inline, true), (inline + 1, false)] {
-                        match opens_with(name, v, |_| {}) {
-                            Ok(Some(got)) if got == ok => {}
-                            Ok(got) => ps.push(format!(
-                                "`{name}` = {v} (inline_value_max {inline}): want opens={ok}, \
-                                 got {got:?}"
-                            )),
-                            Err(e) => ps.push(e),
-                        }
-                    }
-                    found(ps);
-                }
-            }
             (_, Range::Ints(lo, Hi::Num(hi))) => found(probe_ints(name, lo, hi, |_| {})),
             (_, Range::Ints(_, Hi::Sym(s))) => problems.push(format!(
-                "line {line}, `{name}`: a symbolic upper bound `{s}` is only allowed for \
-                 old_version_inline_max"
+                "line {line}, `{name}`: the upper bound `{s}` is not a number"
             )),
-            (_, Range::Layout(lo, Hi::Num(hi))) => found(probe_ints(name, lo, hi, |_| {})),
-            (_, Range::Layout(..)) => {
-                problems.push(format!("line {line}, `{name}`: max_back needs `lo..=hi`"))
-            }
             // Bool, codec ranges have nothing to probe: every value is valid.
             (_, Range::Bool | Range::Codec | Range::OptCodec) => {}
         }
@@ -931,26 +868,10 @@ fn compression_md_defaults_table_equals_options_default() {
 }
 
 #[test]
-fn readme_settings_defaults_table_equals_options_default() {
-    assert_clean(
-        "README.md Settings defaults table",
-        check_defaults(&doc(readme_settings())),
-    );
-}
-
-#[test]
 fn compression_md_ranges_equal_the_validated_ranges() {
     assert_clean(
         "COMPRESSION.md ranges",
         check_ranges(&doc(compression_md())),
-    );
-}
-
-#[test]
-fn readme_settings_ranges_equal_the_validated_ranges() {
-    assert_clean(
-        "README.md Settings ranges",
-        check_ranges(&doc(readme_settings())),
     );
 }
 
@@ -963,13 +884,83 @@ fn compression_md_mentions_every_option() {
 }
 
 #[test]
-fn readme_settings_mentions_every_option_and_links_the_guide() {
-    let s = doc(readme_settings());
-    let mut p = check_mentions(&s);
-    if !s.contains("](COMPRESSION.md") {
-        p.push("the Settings section does not link `[..](COMPRESSION.md)`".to_string());
+fn readme_settings_links_the_guide() {
+    assert!(
+        doc(readme_settings()).contains("](COMPRESSION.md)"),
+        "the Settings section does not link `[..](COMPRESSION.md)`"
+    );
+}
+
+/// The write mode of a store opened with `o` as it is.
+#[track_caller]
+fn mode(o: Options) -> WriteMode {
+    let db = Db::open(Arc::new(SimFs::new()), Path::new("/db"), o).expect("open");
+    let mode = db.compression_mode();
+    db.close().expect("close");
+    mode
+}
+
+/// Section 4: the README's example, as it is there.
+#[test]
+fn readme_settings_example_opens_a_store_with_dictionaries() {
+    // BEGIN README SETTINGS
+    let mut options = Options::default();
+    options.block_cache_bytes = 1 << 30;
+    options.memory_budget = 1280 << 20;
+    // END README SETTINGS
+    let (begin, end) = (
+        "    // BEGIN README SETTINGS\n",
+        "    // END README SETTINGS\n",
+    );
+    let src = include_str!("docs_sync.rs");
+    let copy = src.split_once(begin).expect("BEGIN").1;
+    let copy = copy.split_once(end).expect("END").0;
+    let copy: Vec<String> = copy.lines().map(str::to_string).collect();
+    let blocks = fenced_blocks(&doc(readme_settings()));
+    let blocks: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| b.info.starts_with("rust"))
+        .collect();
+    assert_eq!(blocks.len(), 1, "rust blocks in the Settings section");
+    assert_eq!(blocks[0].info, "rust");
+    assert_eq!(dedent(&blocks[0].body), dedent(&copy));
+
+    assert_eq!(options.block_cache_bytes, 1 << 30, "the 1 GiB of the text");
+    let text = "For a 1 GiB cache, set it to 1,280 MiB.";
+    assert!(doc(compression_md()).contains(text), "{text}");
+    assert_eq!(options.memory_budget, 1_280 << 20);
+    assert_eq!(mode(options), WriteMode::Dictionaries);
+}
+
+/// Section 4: "3 × `memtable_bytes`, `block_cache_bytes` and about N MiB".
+#[test]
+fn the_documented_budget_rule_is_the_codes() {
+    let mut o = Options::default();
+    let rest = (background_reserve(&o) + MIN_METADATA_BYTES).div_ceil(1 << 20);
+    let memtables = o.max_imms as u64 + 1;
+    let rule = format!("must hold {memtables} × `memtable_bytes`, `block_cache_bytes` and ");
+    for (name, text) in [
+        ("COMPRESSION.md", doc(compression_md())),
+        ("README.md", doc(readme_settings())),
+    ] {
+        let at = text.find(&rule);
+        let at = at.unwrap_or_else(|| panic!("{name} does not say {rule:?}"));
+        let after = &text[at + rule.len()..];
+        let want = format!("about {rest} MiB");
+        assert!(
+            after.starts_with(&want),
+            "{name}: not {want:?} after {rule:?}"
+        );
     }
-    assert_clean("README.md Settings mentions", p);
+    // Other shares than the default ones: what the rule gives is enough, and
+    // 1 MiB less is not.
+    o.memtable_bytes = 100 << 20;
+    o.block_cache_bytes = 300 << 20;
+    let sum = memtables * o.memtable_bytes as u64 + o.block_cache_bytes;
+    o.memory_budget = sum + (rest << 20);
+    assert_eq!(mode(o.clone()), WriteMode::Dictionaries);
+    o.memory_budget -= 1 << 20;
+    assert_eq!(mode(o), WriteMode::NoDictionary);
 }
 
 #[test]
@@ -994,17 +985,7 @@ fn good_table() -> String {
         "|---|---|---|---|".to_string(),
     ];
     for (name, kind) in OPTIONS {
-        let (def, range) = match (name, kind) {
-            ("value_layout", _) => (
-                format!("`{:?}`", Options::default().value_layout),
-                "`Runs`, or `max_back` 1..=16".to_string(),
-            ),
-            ("interleave_get_pages", _) => (expected_default(name), "1..=64".into()),
-            ("inline_value_max", _) => (expected_default(name), "0..=2,048".into()),
-            ("old_version_inline_max", _) => {
-                (expected_default(name), "0..=inline_value_max".into())
-            }
-            ("key_page_share", _) => (expected_default(name), "0..=100".into()),
+        let (def, range): (String, String) = match (name, kind) {
             ("compression.min_value_bytes", _) => (expected_default(name), "64..=65,536".into()),
             ("compression.threads", _) => (expected_default(name), "1..=16".into()),
             (_, Kind::Bool) => (expected_default(name), "bool".into()),
@@ -1036,14 +1017,14 @@ fn selftest_defaults_table_errors_are_found() {
     // A wrong default, a missing row, a duplicate row, no table, two tables.
     let wrong = good.replace(
         &format!(
-            "| `key_page_share` | {} |",
-            expected_default("key_page_share")
+            "| `compression.threads` | {} |",
+            expected_default("compression.threads")
         ),
-        "| `key_page_share` | 51 |",
+        "| `compression.threads` | 51 |",
     );
     assert_ne!(wrong, good);
     let p = check_defaults(&wrong);
-    assert!(p.iter().any(|m| m.contains("key_page_share")), "{p:?}");
+    assert!(p.iter().any(|m| m.contains("compression.threads")), "{p:?}");
     let missing: String = good
         .lines()
         .filter(|l| !l.contains("`lean_pages`"))
@@ -1100,18 +1081,10 @@ fn selftest_wrong_ranges_are_found_by_the_open_time_validation() {
     let good = good_table();
     // Each wrong range: one of the documented bounds is not the validated one.
     for (field, wrong) in [
-        ("interleave_get_pages", "1..=65"),
-        ("interleave_get_pages", "0..=64"),
-        ("key_page_share", "0..=99"),
-        ("inline_value_max", "0..=2,049"),
         ("compression.min_value_bytes", "63..=65,536"),
         ("compression.min_value_bytes", "64..=65,535"),
         ("compression.threads", "1..=17"),
         ("compression.threads", "2..=16"),
-        ("value_layout", "`Runs`, or `max_back` 1..=17"),
-        ("value_layout", "`Runs`, or `max_back` 2..=16"),
-        ("old_version_inline_max", "0..=2,048"),
-        ("old_version_inline_max", "1..=inline_value_max"),
     ] {
         let t = with_range(&good, field, wrong);
         let p = check_ranges(&t);
@@ -1121,7 +1094,7 @@ fn selftest_wrong_ranges_are_found_by_the_open_time_validation() {
         );
     }
     // A bound past the type: 256 does not fit a u8 field.
-    let wide = with_range(&good, "key_page_share", "0..=256");
+    let wide = with_range(&good, "compression.threads", "0..=256");
     assert!(check_ranges(&wide).iter().any(|m| m.contains("type")));
     // Missing words.
     let p = check_ranges(&with_range(&good, "lean_pages", "flag"));
@@ -1136,8 +1109,8 @@ fn selftest_find_range_and_parse_num() {
         Some((1, Hi::Num(64)))
     );
     assert_eq!(
-        find_range("0..=inline_value_max"),
-        Some((0, Hi::Sym("inline_value_max".into())))
+        find_range("0..=memtable_bytes"),
+        Some((0, Hi::Sym("memtable_bytes".into())))
     );
     assert_eq!(
         find_range("`Runs`, or `max_back` 1..=16"),
@@ -1259,31 +1232,15 @@ example! { macro_self_test {
     assert_eq!(1 + 1, 2);
 } }
 
-// The doc examples of COMPRESSION.md go below this line, each between its
-// BEGIN and END marker comments (see section 3 of the module docs).
-
-// BEGIN EXAMPLE settings
-example! { settings {
-    use std::path::Path;
-    use std::sync::Arc;
-
-    use gluon_storage::Codec;
-    use gluon_storage::db::ValueLayout;
-    use gluon_storage::fs::SimFs;
-    use gluon_storage::{Db, Options};
-
+/// What `COMPRESSION.md` says under "Changing settings on a store": existing tables
+/// stay readable, and one write and `compact_all` convert the whole store.
+#[test]
+fn a_write_and_compact_all_convert_a_store() {
     let fs = Arc::new(SimFs::new());
     let dir = Path::new("/db");
-
     let mut options = Options::default();
-    options.value_layout = ValueLayout::Interleaved { max_back: 4 };
-    options.inline_value_max = 1024;
-    options.lean_pages = true;
-    options.compression.codec = Codec::Simdlz;
-    // No reserve file, since this store lives in memory.
     options.reserve_bytes = Some(0);
 
-    // Values that are long enough to be candidates, and repetitive.
     let key = |i: u32| format!("event{i:06}").into_bytes();
     let value = |i: u32| format!("{{\"id\":{i},\"type\":\"PushEvent\"}}").repeat(30);
     // How many values the store holds compressed.
@@ -1302,17 +1259,33 @@ example! { settings {
     assert!(db.stats().levels.iter().any(|l| l.packed_raw_bytes > 0));
     db.close().unwrap();
 
-    // Turn compression off. The compressed tables stay readable.
     options.compression.codec = Codec::None;
-    options.compression.bottommost_codec = None;
-    let db = Db::open(fs.clone(), dir, options).unwrap();
+    let db = Db::open(fs, dir, options).unwrap();
     assert_eq!(db.get(&key(7)).unwrap(), Some(value(7).into_bytes()));
 
-    // Convert: one write, here a delete of an unused key, then compact_all.
     db.delete(b"unused-key").unwrap();
     db.compact_all().unwrap();
     assert_eq!(compressed(&db), 0);
     assert_eq!(db.get(&key(7)).unwrap(), Some(value(7).into_bytes()));
+    db.close().unwrap();
+}
+
+// The doc examples of COMPRESSION.md go below this line, each between its
+// BEGIN and END marker comments (see section 3 of the module docs).
+
+// BEGIN EXAMPLE settings
+example! { settings {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gluon_storage::fs::SimFs;
+    use gluon_storage::{Codec, Db, Options};
+
+    let mut options = Options::default();
+    options.compression.codec = Codec::None;
+    let db = Db::open(Arc::new(SimFs::new()), Path::new("/db"), options).unwrap();
+    db.put(b"key", b"value").unwrap();
+    db.compact_all().unwrap();
     db.close().unwrap();
 } }
 // END EXAMPLE settings

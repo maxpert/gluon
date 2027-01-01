@@ -54,6 +54,8 @@ fn opts(rng: &mut SimRng, mode: Background, lean: bool) -> Options {
     o.table_bytes = 4 << 10;
     o.l0_compaction_trigger = 2;
     o.l0_stop_trigger = 1000;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 512 << 20;
     o.level_base_bytes = [6 << 10, 16 << 10, 40 << 10][rng.below(3) as usize];
     o.level_multiplier = 2 + rng.below(3);
     o.lean_pages = lean;

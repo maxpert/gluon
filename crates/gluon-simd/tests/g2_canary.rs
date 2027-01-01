@@ -1,6 +1,5 @@
-//! One planted bug per kernel, each caught by a named test. These are the
-//! kernels of `gluon_simd::page`; the K2 and K3 canaries are page-level and
-//! live in `gluon-storage/tests/g2_canary.rs`.
+//! One planted bug per kernel of `gluon_simd::page`, each caught by a named
+//! test.
 //!
 //! Compiled only with the cfg `gluon_canary`, wired into
 //! `gluon_simd::page::canary::{Canary, plant}`; a planted bug applies to the
@@ -20,10 +19,8 @@
 //! | K1 differs at one level only (the last input byte read as zero) | `k1_every_level_equals_scalar` |
 //! | K4 skips the hint check | `k4_matches_oracle` |
 //! | K10 writes a wrong lane (lane 15 gets lane 14's head) | `k10_matches_oracle` |
-//! | K11's `rend` prefix sum is off by one (exclusive) | `k11_prefix_sums_match_oracle` |
 //! | K12 leaves the last seq unrebased | `k12_matches_oracle` |
 //! | K13 drops the last byte of a long copy | `k13_matches_oracle` |
-//! | K15 drops a stretch (the last) | `k15_matches_oracle` |
 
 #![cfg(gluon_canary)]
 
@@ -118,15 +115,6 @@ fn canary_k10_wrong_lane_fails_the_k10_differential() {
 }
 
 #[test]
-fn canary_k11_rend_off_by_one_fails_the_k11_differential() {
-    canary(
-        Canary::K11RendOffByOne,
-        "k11_prefix_sums_match_oracle",
-        &named::k11_prefix_sums_match_oracle,
-    );
-}
-
-#[test]
 fn canary_k12_last_not_rebased_fails_the_k12_differential() {
     canary(
         Canary::K12LastNotRebased,
@@ -141,14 +129,5 @@ fn canary_k13_short_long_copy_fails_the_k13_differential() {
         Canary::K13ShortLongCopy,
         "k13_matches_oracle",
         &named::k13_matches_oracle,
-    );
-}
-
-#[test]
-fn canary_k15_drop_stretch_fails_the_k15_differential() {
-    canary(
-        Canary::K15DropStretch,
-        "k15_matches_oracle",
-        &named::k15_matches_oracle,
     );
 }

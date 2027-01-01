@@ -6,7 +6,7 @@
 //!   `open` is `InvalidArgument`.
 //! - Four shares, fixed at open: memtables `memtable_bytes × (max_imms +
 //!   1)`, block cache `block_cache_bytes`, background (a fixed formula over
-//!   `block_bytes`, `table_bytes` and the number of concurrent jobs), and
+//!   `table_bytes`, `l0_stop_trigger` and the number of concurrent jobs), and
 //!   metadata, the rest of the budget and at least 16 MiB. Shares that do
 //!   not fit are `InvalidArgument`, and the message names every share and
 //!   its size.
@@ -202,11 +202,10 @@ pub fn assert_names_shares(msg: &str, sizes: &[(&str, &[u64])], ctx: &str) {
 /// Small shares: a 64 KiB memtable and one sealed one, no block cache,
 /// 4 KiB blocks and 64 KiB tables. Far inside any budget.
 pub fn tiny(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 10;
     o.max_imms = 1;
     o.block_cache_bytes = 0;
-    o.block_bytes = 4096;
     o.table_bytes = 64 << 10;
     o.background = mode;
     o

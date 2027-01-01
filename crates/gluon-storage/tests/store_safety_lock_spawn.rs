@@ -34,7 +34,7 @@ const SPAWNERS: usize = 2;
 fn opts() -> Options {
     {
         // `Options` is `#[non_exhaustive]`.
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = Background::Inline;
         o
     }

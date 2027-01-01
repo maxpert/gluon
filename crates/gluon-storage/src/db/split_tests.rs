@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
-use crate::compaction::LAST_PARTS;
+use crate::budget::Waits;
+use crate::compaction::{LAST_PARTS, TRAINERS, TURNS, Trainers, WAITS};
 use crate::fs::{CrashKind, SimFs, SimOp, SimRng};
-use crate::page::ValueKind;
+use crate::key::Kind;
 
 type Model = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
@@ -75,13 +76,9 @@ fn versions(db: &Db, l: usize) -> Vec<Vec<(Vec<u8>, Seq, bool)>> {
     let v = Arc::clone(&db.core.current().version);
     let tables = v.levels.get(l).cloned().unwrap_or_default();
     let read = |t: &Arc<TableHandle>| {
-        let t = t.table().unwrap();
-        let mut it = t.table().iter();
-        let mut out = Vec::new();
-        while let Some(e) = it.next().unwrap() {
-            out.push((e.key.to_vec(), e.seq, e.kind == ValueKind::Tombstone));
-        }
-        out
+        let rows = frame_merge_tests::rows(t).into_iter();
+        rows.map(|(k, seq, kind)| (k, seq, kind == Kind::Tombstone))
+            .collect()
     };
     tables.iter().map(read).collect()
 }
@@ -439,6 +436,169 @@ fn a_triggered_merge_is_split_only_when_writes_may_wait() {
     }
 }
 
+/// An output of a part of a merge of frames takes the turn before it holds the hashes of
+/// more keys than are free, and gives it back at its end. That changes no table.
+#[test]
+fn an_output_past_the_free_keys_takes_the_turn() {
+    let mut shapes = Vec::new();
+    // A full output has about 70 keys.
+    for (free, turns) in [(None, false), (Some(1_000), false), (Some(20), true)] {
+        let mut o = opts(4);
+        o.compression = crate::compress::CompressionOptions::off();
+        let db = open(&SimFs::new(), o);
+        for i in 0..2_000u64 {
+            db.put(&key(i * 7 % 2_000), &[i as u8; 100]).unwrap();
+        }
+        WAITS.set(free.map(Waits::Hashes));
+        TURNS.set(0);
+        LAST_PARTS.set(0);
+        db.compact_all().unwrap();
+        WAITS.set(None);
+        assert_eq!(LAST_PARTS.get(), 4);
+        let tables = versions(&db, 1);
+        let past = tables.iter().filter(|t| t.len() > 20).count();
+        assert!(past > 10, "fixture: {} tables", tables.len());
+        assert_eq!(TURNS.get(), if turns { past } else { 0 }, "{free:?}");
+        shapes.push((db.shape(), tables));
+    }
+    assert!(shapes.iter().all(|s| *s == shapes[0]));
+}
+
+/// It is split too if flushes went on during the last merge so fast that L0 will be at
+/// half its stop trigger before this one ends in one part.
+#[test]
+fn a_triggered_merge_is_split_when_the_last_one_let_many_tables_in() {
+    let last = |bytes, flushes, parts| LastMerge {
+        bytes,
+        flushes,
+        parts,
+    };
+    // Three times the bytes, three times the flushes; in one part, four times that.
+    assert_eq!(last(100, 2, 1).expect(300), 6);
+    assert_eq!(last(100, 2, 4).expect(300), 24);
+    assert_eq!(last(0, u64::MAX, 4).expect(u64::MAX), u64::MAX);
+    for (flushes, split) in [(0, false), (5, false), (6, true)] {
+        let fs = SimFs::new();
+        let mut o = opts(4);
+        let db = open(&fs, o.clone());
+        for t in 0..4 {
+            for i in 0..300u64 {
+                db.put(&key(i * 10 + t), &[i as u8; 100]).unwrap();
+            }
+            db.flush().unwrap();
+        }
+        drop(db);
+        o.l0_compaction_trigger = 4;
+        o.l0_stop_trigger = 20;
+        let db = open(&fs, o);
+        let bytes = db.shape().bytes[0];
+        db.core.state().last_merge = Some(last(bytes, flushes, 1));
+        LAST_PARTS.set(0);
+        assert!(db.run_background_once().unwrap());
+        assert_eq!(LAST_PARTS.get() > 1, split, "{flushes} flushes");
+        let last = db.core.state().last_merge.unwrap();
+        assert_eq!((last.bytes, last.flushes), (bytes, 0));
+        assert_eq!(last.parts > 1, split);
+    }
+}
+
+/// Parts whose memory was counted for it train their dictionaries at the same time. If
+/// they have to wait, one does at a time, and the tables are the same.
+#[test]
+fn parts_train_at_the_same_time_when_there_is_room() {
+    let mut tables = Vec::new();
+    for (waits, want) in [(None, 2), (Some(Waits::Train), 1)] {
+        let dir = std::env::temp_dir().join(format!("gluon-train-{want}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut o = opts(2);
+        o.background = Background::Threads;
+        o.memory_budget = 1 << 30;
+        o.memtable_bytes = 16 << 20;
+        o.table_bytes = 1 << 20;
+        let db = Db::open(Arc::new(crate::fs::StdFs), &dir, o).unwrap();
+        let mut rng = SimRng::new(1);
+        let texts: Vec<u8> = (0..20_000).map(|_| rng.below(256) as u8).collect();
+        for i in 0..20_000u64 {
+            let i = i * 7 % 20_000;
+            let at = i as usize * 31 % (texts.len() - 200);
+            db.put(&key(i), &texts[at..at + 200]).unwrap();
+        }
+        let trainers = Trainers::new(want);
+        TRAINERS.set(Some(Arc::clone(&trainers)));
+        WAITS.set(waits);
+        TURNS.set(0);
+        LAST_PARTS.set(0);
+        db.compact_all().unwrap();
+        TRAINERS.set(None);
+        WAITS.set(None);
+        assert_eq!(LAST_PARTS.get(), 2);
+        assert_eq!(trainers.most(), want, "{waits:?}");
+        assert_eq!(TURNS.get() > 0, waits.is_some());
+        tables.push((db.shape(), versions(&db, db.shape().tables.len() - 1)));
+        db.close().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(tables[0] == tables[1]);
+}
+
+/// A part fails while it has the turn and another waits for it. The merge ends with that
+/// error, and the store is as after any merge that failed: poisoned, with every row, and
+/// whole when it is opened again.
+#[test]
+fn a_part_that_fails_with_the_turn_lets_the_others_go() {
+    let dir = std::env::temp_dir().join(format!("gluon-turn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut o = opts(2);
+    o.background = Background::Threads;
+    o.memory_budget = 1 << 30;
+    o.memtable_bytes = 16 << 20;
+    o.table_bytes = 1 << 20;
+    let mut m = Vec::new();
+    for i in 0..20_000 {
+        m.push((key(i), vec![i as u8; 200]));
+    }
+    let open = {
+        let dir = dir.clone();
+        move || Db::open(Arc::new(crate::fs::StdFs), &dir, o.clone()).unwrap()
+    };
+    let db = Arc::new(open());
+    for (k, v) in &m {
+        db.put(k, v).unwrap();
+    }
+    db.flush().unwrap();
+    let trainers = Trainers::that_fail();
+    let (to, from) = std::sync::mpsc::channel();
+    let merge = {
+        let (db, trainers) = (Arc::clone(&db), Arc::clone(&trainers));
+        thread::spawn(move || {
+            TRAINERS.set(Some(trainers));
+            WAITS.set(Some(Waits::Train));
+            LAST_PARTS.set(0);
+            let r = db.compact_all();
+            to.send((r, LAST_PARTS.get())).unwrap();
+        })
+    };
+    let end = from.recv_timeout(std::time::Duration::from_secs(60));
+    let (r, parts) = end.expect("the merge does not end");
+    merge.join().unwrap();
+    let e = r.unwrap_err();
+    assert!(e.to_string().contains("a part fails"), "{e}");
+    assert_eq!((parts, trainers.waited()), (2, 1));
+    assert!(matches!(db.put(b"k", b"v"), Err(Error::Poisoned)));
+    assert!(db.scan(b"", None, usize::MAX).unwrap() == m);
+    let _ = Arc::into_inner(db).unwrap().close();
+
+    let db = open();
+    assert_eq!(db.shape().tables, [1], "no edit was written");
+    let names = std::fs::read_dir(&dir).unwrap();
+    let mut names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+    assert!(names.all(|n| !n.starts_with("build-")));
+    db.compact_all().unwrap();
+    assert!(db.scan(b"", None, usize::MAX).unwrap() == m);
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The parts borrow only what the metadata share has unused: with none, tables
 /// that readers loaded stay loaded, and there is one part.
 #[test]
@@ -450,7 +610,8 @@ fn the_loan_evicts_no_table() {
     o.compression = crate::compress::CompressionOptions::off();
     o.table_bytes = 1 << 20;
     // A reserve that two parts pass by less than the idle tables hold.
-    o.l0_stop_trigger = 175;
+    o.l0_compaction_trigger = 10;
+    o.l0_stop_trigger = 10;
     let db = Db::open(Arc::new(crate::fs::StdFs), &dir, o).unwrap();
     let ledger = &db.core.ledger;
     // Past what the share pins, so that the tables loaded below L0 can go.
@@ -479,7 +640,7 @@ fn the_loan_evicts_no_table() {
             other.set(half + ledger.limits.metadata - ledger.live().2);
         }
         let idle = db.core.tables.idle_bytes(u64::MAX);
-        let need = budget::parts_need(&db.core.opts, None, 2, 4, 64, 9_000);
+        let need = budget::parts_need(None, 2, 4, 64, 9_000, Waits::Never);
         let want = need.saturating_sub(db.core.compaction_term());
         assert!(want > 0 && want < idle, "fixture: {want} of {idle} B");
         LAST_PARTS.set(0);

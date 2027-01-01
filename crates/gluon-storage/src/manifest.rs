@@ -26,15 +26,13 @@
 //! 0x18 u64 pcheck = XXH3-64(payload, seed = hcheck)
 //! 0x20 payload: (u8 tag, fields)* until the payload ends
 //!      1 LogNumber u64 | 2 NextFile u64 | 3 LastSeq u64
-//!      4 AddTable u8 level, u64 number, u64 size, bytes smallest,
-//!        bytes largest, u64 min_seq, u64 max_seq, u64 entries
 //!      5 RemoveTable u8 level, u64 number
 //!      6 Identity (32 bytes) 16 B store_uuid,
 //!        u32 origin_shard, u32 0, u64 writer_epoch
-//!      7 AddTable2 u8 level, u64 number, u32 pages, u64 nonce,
+//!      7 AddTable u8 level, u64 number, u32 pages, u64 nonce,
 //!        16 B store_uuid, u32 origin_shard, bytes smallest, bytes largest,
 //!        u64 min_seq, u64 max_seq, u64 entries
-//!      8 AddTable3 tag 7's fields, then
+//!      8 AddTableRd tag 7's fields, then
 //!        u8 bound_flags, u32 rd_fragments, u64 rd_min_seq, u64 rd_max_seq,
 //!        u64 rd_covered
 //!      (u64 little-endian; bytes = canonical LEB128 length, then the bytes)
@@ -46,11 +44,8 @@
 //! is 0 (`largest` inclusive), 1 (exclusive) or 2 (unbounded, `largest`
 //! empty). See [`check_rd`] for its rules.
 //!
-//! `Identity` is the first tag of
-//! record 0 and appears nowhere else; a manifest without one
-//! is refused; tag 4 in a manifest with an `Identity` is `Corruption`, so
-//! tag 4 is read only to name it in that error and is never written; tables
-//! are added with tag 7; `NextFile` never decreases. `pages` is
+//! `Identity` is the first tag of record 0 and appears nowhere else; a
+//! manifest without one is refused. `NextFile` never decreases. `pages` is
 //! `ceil(size / 4096)`, so a recovered `size` is the written one rounded up
 //! to whole pages; a size above `u32::MAX` pages is `InvalidArgument` and
 //! nothing is written. Tag 6's `u32` at 0x14 must be zero.
@@ -60,12 +55,12 @@
 //! ```
 //!
 //! A new manifest holds one record, the snapshot: `Identity`, `LogNumber`,
-//! `NextFile`, `LastSeq`, then one `AddTable2` per table sorted by (level,
+//! `NextFile`, `LastSeq`, then one `AddTable` per table sorted by (level,
 //! number).
 //! Later records are the edits, in append order. The manifest an open installs
 //! may hold one more record, written with the snapshot, that carries the proof
 //! of tables still on disk that an edit of the previous manifest removed: per
-//! table, `AddTable2` then `RemoveTable` (see
+//! table, `AddTable` then `RemoveTable` (see
 //! [`ManifestWriter::create_carrying`]).
 //!
 //! # Rolling while open
@@ -86,8 +81,7 @@
 //! # Newer versions
 //!
 //! What a newer build wrote, in bytes whose checksums verify, is
-//! [`Error::UnsupportedVersion`]: another header version (also version 1, of
-//! pre-release builds, which has no migration), a bit of 0x0C, a
+//! [`Error::UnsupportedVersion`]: another header version, a bit of 0x0C, a
 //! record type other than 1, a tag above 8, and a `CURRENT` of another form
 //! whose last line is still the hash of everything before it. A bit of 0x20 is
 //! no error; `recover_all` reports it. The version is judged first, then the
@@ -131,8 +125,8 @@
 //! - Replay starts from `VersionState::default()`; each edit is validated
 //!   against the current state, then applied in place (see `validate`).
 //!   Record 0 must start with `Identity`; a second `Identity` (the same, or
-//!   with another uuid or shard), tag 4, and a `NextFile` below the one before
-//!   it are `Corruption` naming the rule.
+//!   with another uuid or shard) and a `NextFile` below the one before it are
+//!   `Corruption` naming the rule.
 //!
 //! Recovery reads only; it never deletes, renames or writes anything.
 
@@ -179,12 +173,11 @@ const RECORD_EDIT: u8 = 1;
 const TAG_LOG_NUMBER: u8 = 1;
 const TAG_NEXT_FILE: u8 = 2;
 const TAG_LAST_SEQ: u8 = 3;
-const TAG_ADD_TABLE: u8 = 4;
 const TAG_REMOVE_TABLE: u8 = 5;
 const TAG_IDENTITY: u8 = 6;
-const TAG_ADD_TABLE2: u8 = 7;
-/// `AddTable3`, a table with range tombstones.
-const TAG_ADD_TABLE3: u8 = 8;
+const TAG_ADD_TABLE: u8 = 7;
+/// `AddTableRd`, a table with range tombstones.
+const TAG_ADD_TABLE_RD: u8 = 8;
 
 /// Tag 7 records a table's size in pages of this many bytes.
 pub const PAGE_BYTES: u64 = 4096;
@@ -247,7 +240,7 @@ impl Identity {
 ///
 /// `smallest` and `largest` are user keys.
 ///
-/// Tag 7 `AddTable2`: `size` is recorded as whole 4 KiB pages (`u32`); the
+/// Tag 7 `AddTable`: `size` is recorded as whole 4 KiB pages (`u32`); the
 /// engine's `size` is always the file's length rounded up to whole pages
 /// (`page_rounded`), for a new table as for a recovered one. The table carries
 /// its `nonce` (from `Fs::nonce` when the table was created) and the
@@ -269,7 +262,7 @@ pub struct TableMeta {
     /// The shard of the store that wrote the table.
     pub origin_shard: u32,
     /// `Some` exactly when the table has range tombstones and is recorded with
-    /// tag 8 `AddTable3`; then `smallest` and `largest` are the extended
+    /// tag 8 `AddTableRd`; then `smallest` and `largest` are the extended
     /// bounds.
     pub rd: Option<TableRd>,
 }
@@ -320,14 +313,11 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Written as tag 7 `AddTable2`.
+    /// Tag 7 `AddTable`, or tag 8 `AddTableRd` with range tombstones.
     AddTable(u8, TableMeta),
     RemoveTable(u8, u64),
     /// Tag 6.
     Identity(Identity),
-    /// Tag 4, a reserved `AddTable`, as read: its level and table number.
-    /// Always refused and never written.
-    AddTableM0(u8, u64),
 }
 
 /// One manifest edit: a tagged list, encoded in the order the builder
@@ -361,8 +351,8 @@ impl VersionEdit {
         self
     }
 
-    /// Adds a table: tag 7 `AddTable2`, with its size in whole pages and its
-    /// nonce, uuid and shard.
+    /// Adds a table: tag 7 `AddTable`, or tag 8 `AddTableRd` if it has range
+    /// tombstones, with its size in whole pages and its nonce, uuid and shard.
     pub fn add_table(&mut self, level: u8, meta: TableMeta) -> &mut Self {
         self.tags.push(Tag::AddTable(level, meta));
         self
@@ -380,8 +370,7 @@ impl VersionEdit {
 // ---------------------------------------------------------------------------
 
 /// Encodes `tags`. A table whose size does not fit `u32` pages is
-/// `InvalidArgument` ([`validate`] refuses it first), and so is tag 4,
-/// which is never written.
+/// `InvalidArgument` ([`validate`] refuses it first).
 fn encode_payload(tags: &[Tag]) -> Result<Vec<u8>> {
     let mut p = Vec::new();
     for t in tags {
@@ -401,14 +390,14 @@ fn encode_payload(tags: &[Tag]) -> Result<Vec<u8>> {
             Tag::AddTable(level, m) => {
                 let pages = size_pages(m.size).ok_or_else(|| {
                     Error::InvalidArgument(format!(
-                        "AddTable2 of table {}: size {} is above u32::MAX pages",
+                        "AddTable of table {}: size {} is above u32::MAX pages",
                         m.number, m.size
                     ))
                 })?;
                 p.push(if m.rd.is_some() {
-                    TAG_ADD_TABLE3
+                    TAG_ADD_TABLE_RD
                 } else {
-                    TAG_ADD_TABLE2
+                    TAG_ADD_TABLE
                 });
                 p.push(*level);
                 put_u64(&mut p, m.number);
@@ -441,11 +430,6 @@ fn encode_payload(tags: &[Tag]) -> Result<Vec<u8>> {
                 put_u32(&mut p, 0);
                 put_u64(&mut p, id.writer_epoch);
             }
-            Tag::AddTableM0(_, n) => {
-                return Err(Error::InvalidArgument(format!(
-                    "tag 4 (AddTable) of table {n}: reserved, never written"
-                )));
-            }
         }
     }
     Ok(p)
@@ -464,16 +448,6 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
         TAG_LOG_NUMBER => Tag::LogNumber(r.u64()?),
         TAG_NEXT_FILE => Tag::NextFile(r.u64()?),
         TAG_LAST_SEQ => Tag::LastSeq(r.u64()?),
-        TAG_ADD_TABLE => {
-            // Read whole, bounds-checked, only to be refused by name.
-            let level = r.u8()?;
-            let number = r.u64()?;
-            r.u64()?; // size
-            r.bytes()?; // smallest
-            r.bytes()?; // largest
-            r.take(24)?; // min_seq, max_seq, entries
-            Tag::AddTableM0(level, number)
-        }
         TAG_REMOVE_TABLE => {
             let level = r.u8()?;
             Tag::RemoveTable(level, r.u64()?)
@@ -494,7 +468,7 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
                 writer_epoch,
             })
         }
-        TAG_ADD_TABLE2 | TAG_ADD_TABLE3 => {
+        TAG_ADD_TABLE | TAG_ADD_TABLE_RD => {
             let level = r.u8()?;
             let number = r.u64()?;
             let pages = r.u32()?;
@@ -506,7 +480,7 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
             let min_seq = r.u64()?;
             let max_seq = r.u64()?;
             let entries = r.u64()?;
-            let rd = if tag == TAG_ADD_TABLE3 {
+            let rd = if tag == TAG_ADD_TABLE_RD {
                 Some(TableRd {
                     bound_flags: r.u8()?,
                     fragments: r.u32()?,
@@ -539,7 +513,7 @@ fn decode_tag(r: &mut Reader<'_>, tag: u8) -> Result<Tag> {
             return Err(Unknown {
                 what: "manifest edit tag",
                 found: u64::from(other),
-                supported: u64::from(TAG_ADD_TABLE3),
+                supported: u64::from(TAG_ADD_TABLE_RD),
             }
             .error());
         }
@@ -552,11 +526,10 @@ fn tag_name(tag: u8) -> Option<&'static str> {
         TAG_LOG_NUMBER => "LogNumber (tag 1)",
         TAG_NEXT_FILE => "NextFile (tag 2)",
         TAG_LAST_SEQ => "LastSeq (tag 3)",
-        TAG_ADD_TABLE => "AddTable (tag 4)",
         TAG_REMOVE_TABLE => "RemoveTable (tag 5)",
         TAG_IDENTITY => "Identity (tag 6)",
-        TAG_ADD_TABLE2 => "AddTable2 (tag 7)",
-        TAG_ADD_TABLE3 => "AddTable3 (tag 8)",
+        TAG_ADD_TABLE => "AddTable (tag 7)",
+        TAG_ADD_TABLE_RD => "AddTableRd (tag 8)",
         _ => return None,
     })
 }
@@ -694,7 +667,6 @@ fn parse_current_v1(b: &[u8]) -> Result<u64> {
 /// - the first record (`marks.identity` is `None`) starts with `Identity`,
 ///   and `Identity` appears nowhere else: a second one, the same or with
 ///   another uuid or shard, is refused;
-/// - tag 4 is refused (a manifest with an `Identity` has no tag 4);
 /// - each `NextFile` is at least the one before it, across records and
 ///   within an edit (equal is valid);
 /// - each table's size fits `u32` pages.
@@ -714,11 +686,7 @@ fn validate(
 ) -> std::result::Result<(), String> {
     let last_seq = marks.last_seq;
     if marks.identity.is_none() && !matches!(tags.first(), Some(Tag::Identity(_))) {
-        return Err(
-            "no Identity as the first tag of the snapshot record: an early manifest (no \
-             Identity) or a misplaced Identity, refused"
-                .to_owned(),
-        );
+        return Err("no Identity as the first tag of the snapshot record".to_owned());
     }
     let mut identity = marks.identity;
     let mut next_file = marks.next_file;
@@ -735,7 +703,7 @@ fn validate(
                     return Err("table number 0".to_owned());
                 }
             }
-            Tag::LastSeq(_) | Tag::Identity(_) | Tag::AddTableM0(..) => {}
+            Tag::LastSeq(_) | Tag::Identity(_) => {}
         }
         match t {
             Tag::LogNumber(_) => {}
@@ -767,12 +735,6 @@ fn validate(
                     );
                 }
             },
-            Tag::AddTableM0(level, n) => {
-                return Err(format!(
-                    "tag 4 (AddTable) of table {n} to L{level} in a manifest with an Identity: \
-                     tables are added with tag 7 (AddTable2)"
-                ));
-            }
             Tag::LastSeq(v) => {
                 if *v > MAX_SEQ {
                     return Err(format!("LastSeq {v} is above MAX_SEQ"));
@@ -782,7 +744,7 @@ fn validate(
             Tag::AddTable(level, m) => {
                 if size_pages(m.size).is_none() {
                     return Err(format!(
-                        "AddTable2 of table {}: size {} is above u32::MAX pages of {PAGE_BYTES} \
+                        "AddTable of table {}: size {} is above u32::MAX pages of {PAGE_BYTES} \
                          bytes",
                         m.number, m.size
                     ));
@@ -848,7 +810,7 @@ fn validate(
 /// or `bound_flags` 0. `rd_covered` is a hint: any value is accepted.
 fn check_rd(m: &TableMeta, rd: &TableRd) -> std::result::Result<(), String> {
     let n = m.number;
-    let bad = |what: String| Err(format!("AddTable3 (tag 8) of table {n}: {what}"));
+    let bad = |what: String| Err(format!("AddTableRd (tag 8) of table {n}: {what}"));
     match rd.bound_flags {
         0 if m.smallest > m.largest => bad("bound_flags 0 with smallest above largest".into()),
         1 if m.smallest >= m.largest => {
@@ -926,8 +888,6 @@ impl Replay {
                     }
                 }
                 Tag::Identity(id) => self.identity = Some(id),
-                // `validate` refused it.
-                Tag::AddTableM0(..) => {}
             }
         }
         Ok(())
@@ -964,7 +924,7 @@ impl Replay {
 }
 
 /// The snapshot tags of a [`VersionState`], in the pinned order: `Identity`,
-/// `LogNumber`, `NextFile`, `LastSeq`, then `AddTable2` by (level, number).
+/// `LogNumber`, `NextFile`, `LastSeq`, then `AddTable` by (level, number).
 /// Empty levels are skipped, however deep.
 fn snapshot_tags(v: &VersionState) -> Result<Vec<Tag>> {
     let mut tables = Vec::new();
@@ -1170,9 +1130,9 @@ impl ManifestWriter {
                 Tag::RemoveTable(_, n) => {
                     self.tables.remove(n);
                 }
-                // A `VersionEdit` cannot hold them, and `validate` refuses
-                // both after the snapshot.
-                Tag::Identity(_) | Tag::AddTableM0(..) => {}
+                // A `VersionEdit` cannot hold one, and `validate` refuses it
+                // after the snapshot.
+                Tag::Identity(_) => {}
             }
         }
         Ok(())

@@ -6,17 +6,16 @@
 //! - **Above the share:** the oldest `Meta` entry is demoted to `Normal`,
 //!   evicting nothing, and then competes as `Normal`. Where the demoted
 //!   entry goes on the S3-FIFO queues is not pinned.
-//! - **Protection:** `Protected`, `Normal` and `Low` inserts never evict
+//! - **Protection:** `Normal` and `Low` inserts never evict
 //!   `Meta` entries.
 //! - **Accounting:** charges are `len + ENTRY_OVERHEAD`; `erase_files`
-//!   removes a table's `Meta` entries; the bypass of a full protected class
-//!   counts `Meta` as protected; `meta_usage` reports each shard's `Meta`
+//!   removes a table's `Meta` entries; the bypass counts `Meta` entries as
+//!   not to be evicted; `meta_usage` reports each shard's `Meta`
 //!   charge.
 //!
-//! One shard (`with_shares(_, 1, ..)`) makes the order observable.
+//! One shard (`with_meta_page_share(_, 1, ..)`) makes the order observable.
 //!
-//! Not pinned: what a `Meta` insert larger than the whole `Meta` share does
-//! (such a `Protected` entry is admitted as `Normal`); here only that the
+//! Not pinned: what a `Meta` insert larger than the whole `Meta` share does; here only that the
 //! share holds.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_cache`.
@@ -31,10 +30,9 @@ fn len(charge: u64) -> u64 {
     charge - ENTRY_OVERHEAD
 }
 
-/// A one-shard cache of 4C: `Protected` share 50 (2C), `Meta` share 50
-/// (2C).
+/// A one-shard cache of 4C, with a `Meta` share of 50 (2C).
 fn cache() -> BlockCache<u32> {
-    let c: BlockCache<u32> = BlockCache::with_shares(4 * C, 1, 50, 50);
+    let c: BlockCache<u32> = BlockCache::with_meta_page_share(4 * C, 1, 50);
     assert_eq!(c.shards(), 1);
     c
 }
@@ -68,7 +66,7 @@ fn meta_is_admitted_within_its_share_and_charged_exactly() {
 /// Above the share, the oldest `Meta` entry is demoted (where it goes on
 /// the S3-FIFO queues is not pinned). Each entry has a file of its own and
 /// a charge of its own, so `meta_usage` names the entry demoted and
-/// `file_usage` tells whether an entry is held without counting as a hit:
+/// `entries_of_file` tells whether an entry is held without counting as a hit:
 ///
 /// - past the share, the oldest `Meta` entry (none was hit) is demoted,
 ///   and a demotion evicts nothing;
@@ -83,7 +81,7 @@ fn above_the_share_the_oldest_meta_is_demoted() {
     const M2: u64 = 13;
     const M3: u64 = 14;
     let held = |c: &BlockCache<u32>, f: u64| -> bool {
-        let (n, _) = c.file_usage(f);
+        let n = c.entries_of_file(f);
         assert!(n <= 1, "file {f} holds {n} entries");
         n == 1
     };
@@ -137,7 +135,7 @@ fn other_priorities_never_evict_meta() {
     put(&c, 1, 0, C, Priority::Meta);
     put(&c, 1, 1, C, Priority::Meta);
     let mut f = 10;
-    for p in [Priority::Protected, Priority::Normal, Priority::Low] {
+    for p in [Priority::Normal, Priority::Low] {
         for _ in 0..20 {
             put(&c, f, 0, C / 2, p);
             put(&c, f, 1, C, p);
@@ -152,11 +150,10 @@ fn other_priorities_never_evict_meta() {
     }
 }
 
-/// The bypass of a full protected class, with `Meta` counted as protected:
-/// a `Normal` insert that only evicting `Meta` entries would make room for
+/// The bypass: a `Normal` insert that only evicting `Meta` entries would make room for
 /// is not kept, and evicts nothing.
 #[test]
-fn bypass_counts_meta_as_protected() {
+fn the_bypass_keeps_meta() {
     let c = cache();
     put(&c, 1, 0, C, Priority::Meta);
     put(&c, 1, 1, C, Priority::Meta);
@@ -192,7 +189,7 @@ fn erase_files_removes_meta_entries() {
 fn meta_usage_is_per_shard_and_within_each_cap() {
     let shards = 4;
     let cap = 64 * C;
-    let c: BlockCache<u32> = BlockCache::with_shares(cap, shards, 25, 50);
+    let c: BlockCache<u32> = BlockCache::with_meta_page_share(cap, shards, 50);
     assert_eq!(c.shards(), shards);
     let per = cap / shards as u64;
     let mut inserted = 0;
@@ -218,7 +215,7 @@ fn meta_usage_is_per_shard_and_within_each_cap() {
 
 #[test]
 fn a_zero_share_holds_no_meta() {
-    let c: BlockCache<u32> = BlockCache::with_shares(4 * C, 1, 50, 0);
+    let c: BlockCache<u32> = BlockCache::with_meta_page_share(4 * C, 1, 0);
     for i in 0..10 {
         put(&c, 1, i, C, Priority::Meta);
         assert_eq!(c.meta_usage(), vec![0]);

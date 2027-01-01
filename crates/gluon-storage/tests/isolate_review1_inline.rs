@@ -5,7 +5,7 @@
 //! stays bounded.
 //!
 //! The store (`isolate_review1_util`): [`KEYS`] keys in several L1 tables;
-//! the middle L1 table rots one key page at rest. Every batch the tests
+//! the middle L1 table rots one frame at rest. Every batch the tests
 //! write spans the whole key range, so every L0 table overlaps the bad
 //! table and every L0 pick includes it. The first L0 compaction (at the
 //! compaction trigger, 2) reads the bad page and isolates the table; every
@@ -34,7 +34,7 @@ use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Error, Options};
 
 use isolate_review1_util::{
-    KEYS, STOP, fresh, index_range, l0, l1_tables, opts, rot_key_page, round_value,
+    KEYS, STOP, fresh, index_range, l0, l1_tables, opts, rot_frame, round_value,
 };
 use isolate_util::{assert_bad, guarded, is_corruption, names_table, open_with, write_synced};
 use verify_util::{TableInfo, key};
@@ -64,16 +64,16 @@ fn write_batch(db: &Db, pairs: &[(u64, Vec<u8>)]) -> gluon_storage::Result<u64> 
     write_synced(db, &kv)
 }
 
-/// The bad table: the middle L1 table, a key page near its middle rotted
+/// The bad table: the middle L1 table, a frame near its middle rotted
 /// at rest. Returns the table and the failure context.
 fn setup(fs: &SimFs) -> (TableInfo, String) {
     let ts = l1_tables(fs);
     assert!(ts.len() >= 5, "test bug: {} L1 tables", ts.len());
     let t = ts[ts.len() / 2].clone();
-    let (p, rot) = rot_key_page(fs, &t, 0.5);
+    let (p, rot) = rot_frame(fs, &t, 0.5);
     let (lo, hi) = index_range(&t);
     let ctx = format!(
-        "Inline: {rot:?}: key page {p} of L1 table {} (keys {lo}..={hi}), stop trigger \
+        "Inline: {rot:?}: frame {p} of L1 table {} (keys {lo}..={hi}), stop trigger \
          {STOP}",
         t.name
     );

@@ -12,13 +12,13 @@
 //!
 //! | Canary | Planted bug | Named test |
 //! |---|---|---|
-//! | `SkipsRunPages` | the checker skips every run page | `run_page_flip` |
-//! | `SkipsValuePages` | the checker skips the large region | `value_page_flip` |
-//! | `SkipsFilterPages` | the checker skips the filter pages | `filter_flip` |
-//! | `SkipsIndexPages` | the checker skips index pages above level 0 | `index_flip` |
-//! | `SkipsRangeDelPages` | the checker skips the range-delete section | `range_del_flip` |
 //! | `SkipsWal` | the checker skips the WAL | `wal_flip` |
 //! | `StopsAtFirst` | the checker stops at the first problem | `every_table_flip_reported` |
+//!
+//! `SkipsDictCheck` is planted in `frame_verify`, beside the test that finds it.
+//!
+//! That no part of a table is left out needs no planted bug: `frame_verify` flips every
+//! byte that it says is covered (`no_byte_is_left_out`).
 
 #![cfg(gluon_canary)]
 
@@ -58,43 +58,6 @@ fn canary(c: Canary, name: &str, f: &dyn Fn()) {
         Err(e) => eprintln!("{c:?} caught by {name}: {e}"),
         Ok(()) => panic!("{c:?}: {name} passed with the bug planted"),
     }
-}
-
-#[test]
-fn skips_run_pages() {
-    canary(
-        Canary::SkipsRunPages,
-        "run_page_flip",
-        &named::run_page_flip,
-    );
-}
-
-#[test]
-fn skips_value_pages() {
-    canary(
-        Canary::SkipsValuePages,
-        "value_page_flip",
-        &named::value_page_flip,
-    );
-}
-
-#[test]
-fn skips_filter_pages() {
-    canary(Canary::SkipsFilterPages, "filter_flip", &named::filter_flip);
-}
-
-#[test]
-fn skips_index_pages() {
-    canary(Canary::SkipsIndexPages, "index_flip", &named::index_flip);
-}
-
-#[test]
-fn skips_range_del_pages() {
-    canary(
-        Canary::SkipsRangeDelPages,
-        "range_del_flip",
-        &named::range_del_flip,
-    );
 }
 
 #[test]

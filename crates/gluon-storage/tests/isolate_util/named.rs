@@ -15,12 +15,12 @@ use super::{
     wal_image, write_synced,
 };
 use crate::verify_util::{
-    PAGE, fill, fresh, in_page, key, key_page_near, open_rw, opts, rot_in, sim_tables, table_where,
+    PAGE, fill, frame_near, fresh, in_page, key, open_rw, opts, rot_in, sim_tables, table_where,
 };
 
 // ───────────────────────────── a corrupt table is isolated ─────────────────────────────
 
-/// One flipped key-page byte in an L1 table (at rest, before open).
+/// One flipped frame byte in an L1 table (at rest, before open).
 /// `compact_all` returns `Err(Corruption)` naming the table; the store is
 /// not poisoned (`put`, a `get` of an unaffected key, `flush` and `close`
 /// succeed); `bad_tables()` lists the table; a reopen starts with an empty
@@ -32,12 +32,12 @@ pub fn poc_compact_all_isolates() {
     let other = table_where(&ts, "a second L1+ table", |x| {
         x.level > 0 && x.meta.number != t.meta.number
     });
-    let p = key_page_near(&t, 0.4);
+    let p = frame_near(&t, 0.4);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: frame {p} of {} (L{})", t.name, t.level);
     // A key of another L1 table, and keys on other pages of the same one.
-    let kp = t.key_pages();
-    let unaffected: Vec<u64> = page_live_indices(&other, other.key_pages()[1].0)
+    let kp = t.frame_list();
+    let unaffected: Vec<u64> = page_live_indices(&other, other.frame_list()[1].0)
         .into_iter()
         .take(2)
         .chain(page_live_indices(&t, kp[0].0).into_iter().take(1))
@@ -180,9 +180,9 @@ fn threads_stop_body() {
     assert_eq!(ts.len(), 1, "test bug: one table");
     let t0 = ts[0].clone();
     assert_eq!(t0.level, 0, "test bug: the table is in L0");
-    let p = key_page_near(&t0, 0.5);
+    let p = frame_near(&t0, 0.5);
     let rot = rot_in(&fs, &t0.path, in_page(p, 0, PAGE));
-    let ctx = format!("{rot:?}: key page {p} of L0 table {}", t0.name);
+    let ctx = format!("{rot:?}: frame {p} of L0 table {}", t0.name);
 
     let db =
         open_with(&fs, t2_opts(Background::Threads)).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
@@ -295,7 +295,7 @@ fn threads_stop_body() {
 
 // ───────────────────────────── a failed job leaves no output ─────────────────────────────
 
-/// A corrupt key page near 80% of the last L1 table, so `compact_all`'s
+/// A corrupt frame near 80% of the last L1 table, so `compact_all`'s
 /// step has created outputs (each about `table_bytes`) before it reads the
 /// page. After the failed job: none of its outputs remains (each removed,
 /// and the directory lists only tables the manifest names), the WAL chain
@@ -309,9 +309,9 @@ pub fn failed_job_leaves_no_output() {
         .rfind(|t| t.level > 0)
         .cloned()
         .expect("test bug: no L1+ table");
-    let p = key_page_near(&t, 0.8);
+    let p = frame_near(&t, 0.8);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: frame {p} of {} (L{})", t.name, t.level);
 
     let rec = Recorder::over(&fs);
     let db = rec

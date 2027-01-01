@@ -1,25 +1,15 @@
 //! A counting `GlobalAlloc` (per thread, forwarding to `System`) and the
-//! allocation tests that need it, among them the named test
-//! `charge_before_section_allocation` of the `RdChargeAfterDecode` canary.
-//! Included with `#[path]` by `rdel_fmt_alloc.rs` and `rdel_fmt_canary.rs`
-//! only, since it installs the binary's global allocator.
+//! allocation test of a hostile section that needs it. Included with `#[path]`,
+//! since it installs the binary's global allocator.
 
 #![allow(dead_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::AtomicUsize;
 
-use gluon_storage::range_del::FragList;
-use gluon_storage::table2::{Footer, FooterRd, Table2};
-
-use crate::g1_util::{ID, Model};
-use crate::g3a_util::fs_with;
-use crate::rdel_fmt_util::named::{m50, o};
-use crate::rdel_fmt_util::section::{
-    RdTable, footer_rd, pages_for, rd_table, rd_table_raw, stream,
-};
-use crate::rdel_fmt_util::{Frag, fr};
+use crate::rdel_fmt_util::fr;
+use crate::rdel_fmt_util::section::{footer_rd, pages_for, rd_table_raw, stream};
+use crate::table_util::{Error, FooterRd, ID, Model, Table, fs_with};
 
 struct Counting;
 
@@ -89,130 +79,6 @@ pub fn disarm() {
     ARMED.with(|a| a.set(false));
 }
 
-/// 1,500 disjoint fragments with 8-byte bounds: a list whose columns
-/// (`column_bytes`, about 80 KiB) dwarf what an open allocates before it
-/// reads the region.
-pub fn big_list() -> Vec<Frag> {
-    (0..1500u64)
-        .map(|i| {
-            let s = format!("r{i:06}a");
-            let e = format!("r{i:06}b");
-            fr(s.as_bytes(), Some(e.as_bytes()), &[10_000 + i])
-        })
-        .collect()
-}
-
-/// What one `Table2::open_charged` of `t` allocated on this thread:
-/// before `before_meta` was called, and after it returned; and the
-/// footer `before_meta` saw.
-pub struct OpenAllocs {
-    pub before: (u64, u64),
-    pub after: (u64, u64),
-    pub footer: Footer,
-    pub table: Table2,
-}
-
-pub fn open_counted(t: &RdTable) -> OpenAllocs {
-    let (fs, p) = fs_with(&t.pages, &t.id);
-    let mut before = (0, 0);
-    let mut seen: Option<Footer> = None;
-    arm();
-    let r = Table2::open_charged(&fs, &p, t.n_pages(), t.id, &mut |f: &Footer| {
-        before = take();
-        // Nothing this closure allocates is the open's.
-        disarm();
-        seen = Some(f.clone());
-        let _ = take();
-        ARMED.with(|a| a.set(true));
-        Ok(())
-    });
-    let after = take();
-    disarm();
-    let table = r.unwrap_or_else(|e| panic!("open_charged: {e}"));
-    OpenAllocs {
-        before,
-        after,
-        footer: seen.expect("before_meta was called"),
-        table,
-    }
-}
-
-/// Inside `open_charged`'s `before_meta`, `implied_bytes` already includes
-/// `column_bytes` of the footer's totals, and no byte of the list has been
-/// allocated (the open allocated less than the list's columns, and nothing as
-/// large as its key block); after `before_meta`, the open allocates at most
-/// the section's raw pages, `memory_bytes` (the columns and the fence), the
-/// list's `Arc` block and one transient as large as the fence more than the
-/// same table without a section. With entries and entry-free.
-pub fn charge_before_section_allocation() {
-    let frags = big_list();
-    for model in [m50(), Model::default()] {
-        let tag = if model.is_empty() {
-            "entry-free"
-        } else {
-            "entries"
-        };
-        let t = rd_table(&model, &o(), ID, &frags);
-        let rd = t.footer.rd.expect("flagged");
-        let col = FragList::column_bytes(u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes);
-        assert!(col > 64 << 10, "fixture: column bytes {col}");
-        let a = open_counted(&t);
-
-        // The charge first.
-        let implied = Table2::implied_bytes(&a.footer, t.n_pages());
-        let mut plain = a.footer.clone();
-        plain.rd = None;
-        let base = Table2::implied_bytes(&plain, t.n_pages());
-        assert_eq!(
-            implied,
-            base + col,
-            "{tag}: implied_bytes in before_meta includes column_bytes({}, {}, {})",
-            rd.fragments,
-            rd.seqs,
-            rd.key_bytes
-        );
-        let (bytes, largest) = a.before;
-        assert!(
-            bytes < col && largest < rd.key_bytes,
-            "{tag}: {bytes} bytes (largest {largest}) allocated before before_meta: the \
-             section's list ({col} column bytes, a key block of {}) is allocated before its \
-             charge",
-            rd.key_bytes
-        );
-
-        // Then the decode: at most the columns and the fence, besides the
-        // raw section pages the region read holds.
-        let decoded = a.table.range_dels().expect("the section decodes").clone();
-        let mem = decoded.memory_bytes();
-        assert!(
-            mem >= col,
-            "{tag}: memory_bytes {mem} below column_bytes {col}"
-        );
-        if !model.is_empty() {
-            let t0 = rd_table(&model, &o(), ID, &[]);
-            let a0 = open_counted(&t0);
-            let extra = a.after.0.saturating_sub(a0.after.0);
-            // The raw section pages the region read holds; the list's heap
-            // (`memory_bytes`: its columns and its fence); the one block
-            // `Arc::new` allocates for it (the list beside the strong and
-            // weak counts); and, while the fence is built, at most one
-            // transient as large as the fence it keeps (`memory_bytes` less
-            // the columns, `column_bytes` being exact).
-            let raw = u64::from(rd.pages) * 4096;
-            let arc = (size_of::<FragList>() + 2 * size_of::<AtomicUsize>()) as u64;
-            let fence = mem - col;
-            let allowed = raw + mem + arc + fence;
-            assert!(
-                extra <= allowed,
-                "{tag}: the open allocated {extra} bytes more after before_meta than the table \
-                 without a section; allowed {allowed} (raw pages {raw} + list {mem} + Arc block \
-                 {arc} + one fence-sized transient {fence}); {} over",
-                extra.saturating_sub(allowed)
-            );
-        }
-    }
-}
-
 /// A one-page section whose footer claims the largest totals its page allows
 /// (each field at its maximum in turn, the combined bound kept) fails with at
 /// most 64 KiB plus the section's bytes allocated during the open. The stream
@@ -243,14 +109,15 @@ pub fn hostile_totals_cannot_size_an_allocation() {
             key_bytes,
             ..good
         };
-        let t = rd_table_raw(&Model::default(), &o(), ID, &real, &s, Some(rd));
+        let t = rd_table_raw(&Model::default(), ID, &real, &s, Some(rd));
         let (fs, p) = fs_with(&t.pages, &t.id);
+        let file = fs.open(&p).unwrap();
         arm();
-        let r = Table2::open(&fs, &p, t.n_pages(), t.id);
+        let r = Table::open(file, t.n_pages(), &t.id);
         let (bytes, _) = take();
         disarm();
         assert!(
-            matches!(r, Err(gluon_storage::Error::Corruption(_))),
+            matches!(r, Err(Error::Corruption(_))),
             "{what}: expected Corruption, got {:?}",
             r.map(|_| "an open table")
         );

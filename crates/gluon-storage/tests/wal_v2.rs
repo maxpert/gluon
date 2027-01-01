@@ -9,10 +9,10 @@
 //!   from the layout and not from `src/wal.rs`; a test first checks the
 //!   encoder against the hex, then the engine against both, and parses the
 //!   fields at their offsets on their own.
-//! - **Refusals**: a v1 segment is refused with `InvalidArgument` naming the
-//!   WAL version; a record one past each limit (key, value, body, ops) is
-//!   refused at write and is a bad record at recovery. A v1 segment header is
-//!   refused anywhere, including newer than the v2 chain; a record whose
+//! - **Refusals**: a segment of another version is refused with
+//!   `UnsupportedVersion`, wherever it is; a record one past each limit (key,
+//!   value, body, ops) is refused at write and is a bad record at recovery. A
+//!   record whose
 //!   `synced_end` is past its own offset, or lower than the previous record's
 //!   in the segment, is a bad record.
 //! - **Forgery**: a value that embeds a valid v2 record image, with any
@@ -125,7 +125,7 @@ fn op_count(body: &[u8]) -> u64 {
     u64::from(u32::from_le_bytes(body[..4].try_into().unwrap()))
 }
 
-/// A segment header of `version` (2, or 1 for the refusal tests).
+/// A segment header of `version` (2, or another for the refusal test).
 fn seg_header(version: u32, number: u64, prev: u64, prev_end: u64, first_seq: Seq) -> Vec<u8> {
     let mut h = b"GLUONWAL".to_vec();
     h.extend_from_slice(&version.to_le_bytes());
@@ -222,21 +222,6 @@ fn record_seeded(
     (r, link)
 }
 
-/// A v1 record: 24-byte header, no `synced_end` or `head_check`.
-fn record_v1(seq: Seq, body: &[u8], prev_link: u64) -> (Vec<u8>, u64) {
-    let mut h = (body.len() as u32).to_le_bytes().to_vec();
-    h.extend_from_slice(&[1, 1, 0, 0]);
-    h.extend_from_slice(&seq.to_le_bytes());
-    let mut covered = h.clone();
-    covered.extend_from_slice(body);
-    let checksum = xxh3(&covered, SEED_WAL);
-    h.extend_from_slice(&checksum.to_le_bytes());
-    h.extend_from_slice(body);
-    let link = xxh3(&checksum.to_le_bytes(), prev_link);
-    h.extend_from_slice(&link.to_le_bytes());
-    (h, link)
-}
-
 /// A v2 segment of `recs` (`(seq, synced_end, body)`).
 fn segment_v2(
     number: u64,
@@ -249,24 +234,6 @@ fn segment_v2(
     let mut link = header_checksum(&seg);
     for (seq, se, body) in recs {
         link = push_record_v2(&mut seg, number, *seq, *se, body, link);
-    }
-    seg
-}
-
-/// A v1 segment of `recs` (`(seq, body)`).
-fn segment_v1(
-    number: u64,
-    prev: u64,
-    prev_end: u64,
-    first_seq: Seq,
-    recs: &[(Seq, Vec<u8>)],
-) -> Vec<u8> {
-    let mut seg = seg_header(1, number, prev, prev_end, first_seq);
-    let mut link = header_checksum(&seg);
-    for (seq, body) in recs {
-        let (r, l) = record_v1(*seq, body, link);
-        seg.extend_from_slice(&r);
-        link = l;
     }
     seg
 }
@@ -691,177 +658,51 @@ fn golden_v2_seal_recovered() {
 // Refusals.
 // ---------------------------------------------------------------------------
 
-/// Whether `m` names the WAL version.
-fn names_version(m: &str) -> bool {
-    m.to_lowercase().contains("version")
-}
-
-/// A v1 segment is refused with `InvalidArgument` naming the WAL version:
-/// alone with records, alone with none, and below a v2 segment on the chain.
-/// There is no migration.
+/// A segment whose header verifies with another version is refused wherever it is:
+/// alone, below a v2 segment, and newer than the v2 chain, on it, off it or past a gap.
+/// `unsupported_version.rs` has the same through `Db::open`.
 #[test]
-fn a_v1_segment_is_refused_with_invalid_argument() {
-    let a = (1, batch(&[put(b"k", b"v")]));
-    let b = (2, batch(&[del(b"k")]));
-    let v1 = segment_v1(1, 0, 0, 1, &[a.clone(), b.clone()]);
-    let v1_empty = segment_v1(1, 0, 0, 1, &[]);
-    let v2_after = segment_v2(
-        2,
-        1,
-        v1.len() as u64,
-        3,
-        &[(3, HDR as u64, batch(&[put(b"x", b"y")]))],
-    );
-    type Segs = Vec<(u64, Vec<u8>)>;
-    let cases: Vec<(&str, Segs, u64)> = vec![
-        ("a v1 segment with records", vec![(1, v1.clone())], 0),
-        (
-            "a v1 segment with records, floor 1",
-            vec![(1, v1.clone())],
-            1,
-        ),
-        ("a v1 segment without records", vec![(1, v1_empty)], 1),
-        (
-            "a v1 segment below a v2 one",
-            vec![(1, v1), (2, v2_after)],
-            1,
-        ),
-    ];
-    for (what, segs, floor) in cases {
-        let fs = build(&segs);
-        let m = invalid_argument(recover(&dynfs(&fs), store(), floor), what);
-        assert!(
-            names_version(&m),
-            "{what}: the error must name the WAL version: {m}"
-        );
-    }
-}
-
-/// Through `Db::open`: a store whose WAL segments are all v1 (each header
-/// rewritten as version 1, its records dropped) is refused with
-/// `InvalidArgument` naming the WAL version, with `paranoid_checks` on and
-/// off.
-#[test]
-fn a_store_with_a_v1_wal_is_refused_by_open() {
-    let fs = SimFs::new();
-    let db = Db::open(Arc::new(fs.clone()), store(), Options::legacy_runs()).unwrap();
-    let mut b = WriteBatch::new();
-    b.put(b"k", b"v");
-    db.write(&b, true).unwrap();
-    drop(db);
-    let logs: Vec<String> = names(&fs, &wal_dir())
-        .into_iter()
-        .filter(|n| n.ends_with(".log"))
-        .collect();
-    assert!(!logs.is_empty(), "fixture: WAL segments");
-    for name in &logs {
-        let p = wal_dir().join(name);
-        let h = fs.read_all(&p).unwrap();
-        let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
-        let v1 = seg_header(1, u64_at(0x10), u64_at(0x18), u64_at(0x20), u64_at(0x28));
-        rewrite(&fs, &p, &v1);
-    }
-    for paranoid in [true, false] {
-        let mut o = Options::legacy_runs();
-        o.paranoid_checks = paranoid;
-        let what = format!("paranoid {paranoid}");
-        let m = invalid_argument(Db::open(Arc::new(fs.fork()), store(), o), &what);
-        assert!(
-            names_version(&m),
-            "{what}: the error must name the WAL version: {m}"
-        );
-    }
-}
-
-/// A v1 segment header is refused with `InvalidArgument` wherever it is,
-/// including as a segment newer than the v2 chain that would otherwise be
-/// garbage: off the chain (`prev_end` does not match), past a gap, on the
-/// chain as the tail, with and without records, and with the floor at the v2
-/// segment.
-#[test]
-fn a_v1_segment_newer_than_the_v2_chain_is_refused() {
+fn a_segment_of_another_version_is_refused() {
     let v2 = segment_v2(1, 0, 0, 1, &[(1, HDR as u64, batch(&[put(b"k", b"v")]))]);
     let len = v2.len() as u64;
-    let rec = vec![(2, batch(&[put(b"x", b"y")]))];
-    type Segs = Vec<(u64, Vec<u8>)>;
-    let cases: Vec<(&str, Segs)> = vec![
-        (
-            "v1 segment 2 off the chain (prev_end 0), no records",
-            vec![(1, v2.clone()), (2, segment_v1(2, 1, 0, 2, &[]))],
-        ),
-        (
-            "v1 segment 2 off the chain (prev_end 0), with a record",
-            vec![(1, v2.clone()), (2, segment_v1(2, 1, 0, 2, &rec))],
-        ),
-        (
-            "v1 segment 3 past a gap",
-            vec![(1, v2.clone()), (3, segment_v1(3, 2, len, 2, &rec))],
-        ),
-        (
-            "v1 segment 2 on the chain as the tail",
-            vec![(1, v2.clone()), (2, segment_v1(2, 1, len, 2, &rec))],
-        ),
-    ];
-    for (what, segs) in cases {
-        for floor in [0, 1] {
-            let fs = build(&segs);
-            let ctx = format!("{what}, floor {floor}");
-            let m = invalid_argument(recover(&dynfs(&fs), store(), floor), &ctx);
-            assert!(
-                names_version(&m),
-                "{ctx}: the error must name the WAL version: {m}"
-            );
+    let next = segment_v2(2, 1, len, 2, &[(2, HDR as u64, batch(&[put(b"x", b"y")]))]);
+    for version in [1, 3] {
+        let head = |n, prev, prev_end, first| seg_header(version, n, prev, prev_end, first);
+        let mut with_record = head(1, 0, 0, 1);
+        with_record.extend_from_slice(&v2[HDR..]);
+        type Segs = Vec<(u64, Vec<u8>)>;
+        let cases: [(&str, u64, Segs); 6] = [
+            ("alone", 1, vec![(1, head(1, 0, 0, 1))]),
+            ("alone, with a record", 1, vec![(1, with_record.clone())]),
+            ("below", 1, vec![(1, with_record), (2, next.clone())]),
+            (
+                "the tail",
+                2,
+                vec![(1, v2.clone()), (2, head(2, 1, len, 2))],
+            ),
+            (
+                "off the chain",
+                2,
+                vec![(1, v2.clone()), (2, head(2, 1, 0, 2))],
+            ),
+            (
+                "past a gap",
+                3,
+                vec![(1, v2.clone()), (3, head(3, 2, len, 2))],
+            ),
+        ];
+        for (what, bad, segs) in cases {
+            for floor in [0, 1] {
+                match recover(&dynfs(&build(&segs)), store(), floor) {
+                    Err(Error::UnsupportedVersion { path, found, .. }) => assert_eq!(
+                        (path, found),
+                        (segment_path(store(), bad), u64::from(version)),
+                        "{what}, floor {floor}"
+                    ),
+                    other => panic!("version {version}, {what}, floor {floor}: {other:?}"),
+                }
+            }
         }
-    }
-}
-
-/// Through `Db::open`: a store with v2 segments and one more, newer segment
-/// with a v1 header (off the chain: `prev_end` 0) is refused with
-/// `InvalidArgument` naming the WAL version, with `paranoid_checks` on and
-/// off, and the open changes no file.
-#[test]
-fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
-    let fs = SimFs::new();
-    let db = Db::open(Arc::new(fs.clone()), store(), Options::legacy_runs()).unwrap();
-    let mut b = WriteBatch::new();
-    b.put(b"k", b"v");
-    db.write(&b, true).unwrap();
-    drop(db);
-    let newest = names(&fs, &wal_dir())
-        .into_iter()
-        .filter(|n| n.ends_with(".log"))
-        .map(|n| u64::from_str_radix(&n[..16], 16).unwrap())
-        .max()
-        .expect("fixture: WAL segments");
-    let n = newest + 1;
-    let p = segment_path(store(), n);
-    let mut f = fs.create(&p).unwrap();
-    f.append(&segment_v1(
-        n,
-        newest,
-        0,
-        2,
-        &[(2, batch(&[put(b"x", b"y")]))],
-    ))
-    .unwrap();
-    f.sync().unwrap();
-    drop(f);
-    fs.sync_dir(&wal_dir()).unwrap();
-    let before = tree(&fs, store());
-    for paranoid in [true, false] {
-        let mut o = Options::legacy_runs();
-        o.paranoid_checks = paranoid;
-        let what = format!("paranoid {paranoid}");
-        let probe = fs.fork();
-        let m = invalid_argument(Db::open(Arc::new(probe.clone()), store(), o), &what);
-        assert!(
-            names_version(&m),
-            "{what}: the error must name the WAL version: {m}"
-        );
-        assert!(
-            tree(&probe, store()) == before,
-            "{what}: a refused open changes no file"
-        );
     }
 }
 
@@ -873,7 +714,7 @@ fn a_store_with_a_newer_v1_segment_is_refused_by_open() {
 fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
     let over = [u64::from(u32::MAX) + 1, 1 << 33, u64::MAX];
     let with = |bytes: u64| {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.wal_segment_bytes = bytes;
         o
     };
@@ -887,7 +728,7 @@ fn wal_segment_bytes_above_u32_max_is_refused_at_open() {
         );
     }
     let fs = SimFs::new();
-    let db = Db::open(Arc::new(fs.clone()), store(), Options::legacy_runs()).unwrap();
+    let db = Db::open(Arc::new(fs.clone()), store(), Options::plain()).unwrap();
     db.put(b"k", b"v").unwrap();
     drop(db);
     let before = tree(&fs, store());
@@ -1156,9 +997,8 @@ fn a_body_past_the_limit_is_a_bad_record() {
 const DIR: &str = "/db";
 
 fn opts(paranoid: bool) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.block_cache_bytes = 0;
     o.paranoid_checks = paranoid;
     o

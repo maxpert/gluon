@@ -4,7 +4,7 @@
 //!
 //! The shape is a small cache: 8 MiB (`GLUON_CACHE_BENCH_MB`), sharded as the engine shards it
 //! (`shard_count` of the cores and the capacity), entries charged `PAGE_CHARGE` (the engine's
-//! page), filled to 98% of what it holds with no eviction, keys as `page_key` makes them (two
+//! page), filled to 98% of what it holds with no eviction, keys as those of pages (two
 //! tables, `page << 2`). Each thread then gets uniform random resident keys (its own sequence,
 //! precomputed), so every get is a hit: the map lookup, the handle's clone and the policy's touch
 //! (S3-FIFO's frequency count). The handle is an `Arc<u64>`; the engine's is an `Arc<CachedPage>`,
@@ -41,8 +41,7 @@ fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-/// Key `i` of the resident set, as `page_key` makes key pages of two
-/// tables.
+/// Key `i` of the resident set: a page of one of two tables.
 fn key(i: u64) -> (u64, u64) {
     (5 + i % 2, (i / 2) << 2)
 }

@@ -143,7 +143,7 @@ impl Cfg {
 }
 
 fn options(cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 20;
     o.wal_segment_bytes = 64 << 20;
     o.table_bytes = 64 << 20;

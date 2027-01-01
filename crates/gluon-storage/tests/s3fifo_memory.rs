@@ -98,7 +98,7 @@ fn check(c: &Cache, ctx: &str) {
 /// holds at most 9 entries.
 #[test]
 fn a_shard_of_exactly_10_entries_holds_9_beside_the_ghost() {
-    let c = Cache::with_shares(10 * C, 1, 100, 50);
+    let c = Cache::with_shards(10 * C, 1);
     for k in 0..10 {
         put(&c, 1, k);
         check(&c, &format!("insert {k}"));
@@ -123,14 +123,14 @@ fn a_shard_of_exactly_10_entries_holds_9_beside_the_ghost() {
     }
 }
 
-/// The recorded run's cache (8 MiB, 16 shards of 121 pages), churned by skewed
+/// A cache of 8 MiB (16 shards of 121 pages), churned by skewed
 /// gets and inserts on misses (some keys hit, most evicted): the invariants
 /// hold throughout, and each full shard uses the room the ghost leaves.
 #[test]
 fn the_h2h_cache_charges_its_ghosts_under_churn() {
     for seed in seeds() {
         let ctx = format!("seed {seed} (replay with GLUON_S3FIFO_SEED={seed})");
-        let c = Cache::with_shares(8 << 20, 16, 100, 50);
+        let c = Cache::with_shards(8 << 20, 16);
         let mut rng = SimRng::new(seed ^ 0x0055_6E05);
         let keys = 8 * 1_936u64;
         for op in 0..100_000u64 {
@@ -167,7 +167,7 @@ fn the_h2h_cache_charges_its_ghosts_under_churn() {
 #[test]
 fn caches_too_small_for_an_entry_hold_nothing() {
     for cap in [0, C - 1] {
-        let c = Cache::with_shares(cap, 1, 100, 50);
+        let c = Cache::with_shards(cap, 1);
         for k in 0..20 {
             put(&c, 1, k);
             assert_eq!(c.entries(), 0, "capacity {cap}: insert {k} was kept");

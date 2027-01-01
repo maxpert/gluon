@@ -25,27 +25,18 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use gluon_storage::budget::{background_reserve, repair_encode_term, reserve_terms};
-use gluon_storage::compress::WriteMode;
+use gluon_storage::budget::{
+    MIN_METADATA_BYTES, background_reserve, reserve_terms, reserve_terms_no_dictionary,
+};
+use gluon_storage::compress::{ENCODER_CONTEXT_BYTES, WriteMode};
 use gluon_storage::db::Background;
-use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{Fs, StdFs};
-use gluon_storage::key::Kind;
-use gluon_storage::page::{BuilderConfig, ObjectIdentity};
 use gluon_storage::repair::{RepairOptions, repair};
-use gluon_storage::table2::{BuildCharge, MemSink, Table2Builder, Table2Options};
-use gluon_storage::{Db, Options, WriteBatch};
+use gluon_storage::{Db, Error, Options, WriteBatch};
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
-/// Allocations of exactly `WATCH` bytes, and reallocations from or to that
-/// size, while `WATCH` is non-zero.
-static WATCH: AtomicUsize = AtomicUsize::new(0);
-static WATCH_ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static WATCH_REALLOCS: AtomicUsize = AtomicUsize::new(0);
-static WATCH_FREES: AtomicUsize = AtomicUsize::new(0);
-
 /// The tests of this file measure the process-wide heap: one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -53,10 +44,6 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn watched(size: usize) -> bool {
-    let w = WATCH.load(Ordering::Relaxed);
-    w != 0 && w == size
-}
 static PEAK: AtomicI64 = AtomicI64::new(0);
 static ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -82,9 +69,6 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             grew(layout.size());
-            if watched(layout.size()) {
-                WATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
-            }
         }
         p
     }
@@ -94,9 +78,6 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc_zeroed(layout) };
         if !p.is_null() {
             grew(layout.size());
-            if watched(layout.size()) {
-                WATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
-            }
         }
         p
     }
@@ -105,9 +86,6 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded unchanged; `ptr` came from this allocator,
         // which is `System`'s.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if watched(layout.size()) || watched(new_size) {
-            WATCH_REALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
         if !p.is_null() {
             if new_size >= layout.size() {
                 grew(new_size - layout.size());
@@ -122,9 +100,6 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: forwarded unchanged; `ptr` came from `System`.
         unsafe { System.dealloc(ptr, layout) };
         shrank(layout.size());
-        if watched(layout.size()) {
-            WATCH_FREES.fetch_add(1, Ordering::Relaxed);
-        }
     }
 }
 
@@ -140,6 +115,24 @@ fn peak_of<T>(f: impl FnOnce() -> T) -> (T, u64) {
     ARMED.store(false, Ordering::Relaxed);
     let peak = (PEAK.load(Ordering::Relaxed) - base).max(0) as u64;
     (r, peak)
+}
+
+/// Merges all of L0, and returns the most the merge held of its own at once: the peak of
+/// the heap, less what is there when it is done, and less the metadata of its inputs,
+/// which the metadata share has and which stays until the end. The heap before the merge
+/// is no base: the last memtable may still be in it, and is freed while the merge runs.
+fn merge_held(db: &Db) -> u64 {
+    let inputs = db.memory_usage().metadata.live as i64;
+    let before = LIVE.load(Ordering::Relaxed);
+    let (r, peak) = peak_of(|| db.compact());
+    r.expect("compact");
+    let after = LIVE.load(Ordering::Relaxed);
+    let shape = db.shape();
+    assert_eq!(shape.tables.first().copied(), Some(0), "{shape:?}");
+    let u = db.memory_usage();
+    assert_eq!(u.background.live, 0, "no job runs now: {u:?}");
+    let rest = after - u.metadata.live as i64;
+    (before + peak as i64 - rest - inputs).max(0) as u64
 }
 
 struct Scratch(PathBuf);
@@ -196,23 +189,10 @@ fn fill_one_memtable(db: &Db, next: &mut u64) {
 
 #[test]
 fn a_flush_and_a_compaction_of_tiny_entries_fit_their_reserve_terms() {
-    jobs_fit_their_terms("reserve", ValueLayout::Runs);
-}
-
-/// The same jobs under `Interleaved { max_back: 4 }`: three flushes that
-/// write ILV tables, then a compaction that reads them and writes ILV
-/// outputs, each within its term (which now holds `ilv_held`).
-#[test]
-fn ilv_jobs_of_tiny_entries_fit_their_reserve_terms() {
-    jobs_fit_their_terms("reserve-ilv", ValueLayout::Interleaved { max_back: 4 });
-}
-
-fn jobs_fit_their_terms(name: &str, layout: ValueLayout) {
     let _serial = serial();
-    let scratch = Scratch::new(name);
+    let scratch = Scratch::new("reserve");
     let s = scale();
-    let mut o = Options::legacy_runs();
-    o.value_layout = layout;
+    let mut o = Options::plain();
     o.background = Background::Manual;
     o.memtable_bytes /= s;
     o.table_bytes /= s as u64;
@@ -239,7 +219,6 @@ fn jobs_fit_their_terms(name: &str, layout: ValueLayout) {
         assert_eq!(u.background.live, 0, "no job runs now: {u:?}");
         flush_peaks.push(working);
     }
-    assert_layout(&scratch.0.join("db"), layout, "after the flushes");
     // The active memtable keeps the last batches; flush nothing more.
     let shape = db.shape();
     assert_eq!(shape.tables.first().copied(), Some(3), "{shape:?}");
@@ -282,32 +261,6 @@ fn jobs_fit_their_terms(name: &str, layout: ValueLayout) {
         "fixture: the compaction used {working} B of a {compaction_term} B term"
     );
     db.close().expect("close");
-    assert_layout(&scratch.0.join("db"), layout, "after the compaction");
-}
-
-/// Every table file in `dir` has `layout`'s footer flag (`ILV_TABLE`, bit
-/// 1 of the `u32` at `0x0C` of the last page) exactly when it is
-/// `Interleaved`: the jobs measured wrote the layout they were measured
-/// under.
-fn assert_layout(dir: &Path, layout: ValueLayout, when: &str) {
-    let mut n = 0;
-    for e in std::fs::read_dir(dir).expect("read_dir") {
-        let p = e.expect("entry").path();
-        if p.extension().is_none_or(|x| x != "gtb") {
-            continue;
-        }
-        let b = std::fs::read(&p).expect("read a table");
-        let f = &b[b.len() - 4096..];
-        let ilv = u32::from_le_bytes(f[0x0C..0x10].try_into().unwrap()) & 2 != 0;
-        assert_eq!(
-            ilv,
-            layout != ValueLayout::Runs,
-            "{when}: {} under {layout:?}",
-            p.display()
-        );
-        n += 1;
-    }
-    assert!(n > 0, "{when}: no table file in {}", dir.display());
 }
 
 /// The defaults open in every mode, and the reserve is the sum of the terms
@@ -316,7 +269,7 @@ fn assert_layout(dir: &Path, layout: ValueLayout, when: &str) {
 fn the_reserve_is_the_sum_of_the_terms() {
     let _serial = serial();
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = mode;
         let (f, c) = reserve_terms(&o);
         let want = f + c;
@@ -328,153 +281,11 @@ fn the_reserve_is_the_sum_of_the_terms() {
     }
 }
 
-// ───────────────────────────── the ilv_held term ─────────────────────────────
-
-/// `ilv_held(o) = (130 + max_back) × 4,096 B` is added to the flush term and
-/// to the compaction term with `Interleaved`; with `Runs` the terms are
-/// unchanged (13.9 MiB, 14,555,312 B, at the defaults).
-#[test]
-fn the_reserve_gains_ilv_held_under_interleaved() {
-    let runs = Options::legacy_runs();
-    assert_eq!(runs.value_layout, ValueLayout::Runs, "the default layout");
-    let (f, c) = reserve_terms(&runs);
-    assert_eq!(f + c, 14_555_312, "the reserve at the defaults (Runs)");
-    for (mb, held) in [(4u8, 548_864u64), (16, 598_016)] {
-        let mut o = Options::legacy_runs();
-        o.value_layout = ValueLayout::Interleaved { max_back: mb };
-        assert_eq!(
-            reserve_terms(&o),
-            (f + held, c + held),
-            "max_back {mb}: each term gains ilv_held = {held} B"
-        );
-        assert_eq!(
-            gluon_storage::budget::background_reserve(&o),
-            14_555_312 + 2 * held,
-            "max_back {mb}: the reserve"
-        );
-    }
-    let mut o = Options::legacy_runs();
-    o.value_layout = ValueLayout::Interleaved { max_back: 4 };
-    assert_eq!(gluon_storage::budget::background_reserve(&o), 15_653_040);
-}
-
-#[derive(Debug)]
-struct Recorder(Arc<Mutex<Vec<u64>>>);
-
-impl BuildCharge for Recorder {
-    fn set(&mut self, bytes: u64) {
-        self.0.lock().unwrap().push(bytes);
-    }
-}
-
-/// Entries that fill the page buffer (out-of-line values): 15 one-page
-/// groups, a key page with a 64-page range that ends in a partial page, `m`
-/// inline-only key pages, then a 65,536-byte value that closes the last of
-/// them. One group of 16 keys per key page, by `tie_min_fill` 0 (the keys'
-/// common prefix drops by more than 4 bytes at each group).
-fn held_list(m: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let big = 65_536usize;
-    let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 15];
-    groups.push(vec![
-        (0, big),
-        (1, big),
-        (2, big),
-        (3, 63 * 4096 + 1000 - 3 * big),
-    ]);
-    groups.extend(vec![Vec::new(); m as usize]);
-    groups.push(vec![(0, big)]);
-    let mut out = Vec::new();
-    for (g, runs) in groups.iter().enumerate() {
-        for i in 0..16 {
-            let len = runs.iter().find(|r| r.0 == i).map_or(1, |r| r.1);
-            let k = format!("g{g:04}/ilv3-fixture/e{i:02}").into_bytes();
-            out.push((k, vec![0xA5; len]));
-        }
-    }
-    out
-}
-
-/// The held-pages term apart. Out-of-line values laid out by [`held_list`],
-/// through a `Table2Builder` with a recording `BuildCharge`, at `max_back` 4
-/// and 16. No table is read. The page buffer is one allocation of exactly
-/// `(97 + max_back) × 4,096` B, never reallocated and not freed before
-/// `finish`; its length reaches its capacity; the builder charges it from its
-/// creation; and the peak it charges is at most `ilv_held(o)` plus the
-/// builder's other buffers (an allowance of 256 KiB on this list: the filter
-/// hashes, level 0, the open page's buffers, the staging page; no large
-/// region).
-#[test]
-fn the_page_buffer_is_one_exact_allocation_within_ilv_held() {
-    let _serial = serial();
-    let id = ObjectIdentity {
-        store_uuid: *b"gluon-il3-uuid-1",
-        origin_shard: 3,
-        object_id: 0x1103,
-        nonce: 0x33,
-    };
-    for m in [4u32, 16] {
-        let cap = 97 + m as usize;
-        let held = (130 + u64::from(m)) * 4096;
-        let o = Table2Options {
-            groups: BuilderConfig {
-                tie_min_fill: 0,
-                value_layout: ValueLayout::Interleaved { max_back: m as u8 },
-                ..BuilderConfig::default()
-            },
-            ..Table2Options::default()
-        };
-        let list = held_list(m);
-        let log = Arc::new(Mutex::new(Vec::new()));
-        WATCH_ALLOCS.store(0, Ordering::Relaxed);
-        WATCH_REALLOCS.store(0, Ordering::Relaxed);
-        WATCH_FREES.store(0, Ordering::Relaxed);
-        WATCH.store(cap * 4096, Ordering::Relaxed);
-        let mut b = Table2Builder::new(MemSink::default(), o, id)
-            .expect("new")
-            .charged(Box::new(Recorder(Arc::clone(&log))));
-        let first = log.lock().unwrap()[0];
-        for (seq, (k, v)) in (1..).zip(&list) {
-            b.add(k, seq, Kind::Value, v).expect("add");
-        }
-        let pb = b.page_buffer();
-        let (allocs, reallocs, frees) = (
-            WATCH_ALLOCS.load(Ordering::Relaxed),
-            WATCH_REALLOCS.load(Ordering::Relaxed),
-            WATCH_FREES.load(Ordering::Relaxed),
-        );
-        let r = b.finish();
-        WATCH.store(0, Ordering::Relaxed);
-        r.expect("finish");
-        assert_eq!(
-            (allocs, reallocs, frees),
-            (1, 0, 0),
-            "max_back {m}: one allocation of {} B, never reallocated or freed before finish",
-            cap * 4096
-        );
-        assert_eq!(
-            (pb.capacity, pb.peak),
-            (cap, cap),
-            "max_back {m}: the buffer's capacity, and its length reaches it"
-        );
-        assert!(
-            first >= cap as u64 * 4096,
-            "max_back {m}: the builder charges the buffer from its creation: {first} B"
-        );
-        let peak = log.lock().unwrap().iter().copied().max().unwrap();
-        assert!(
-            peak <= held + (256 << 10),
-            "max_back {m}: the peak charge {peak} B is over ilv_held {held} B + 256 KiB"
-        );
-    }
-}
-
-// ──────────── ILV inputs with out-of-line values ────────────
+// ───────────────────────────── inputs with long values ─────────────────────────────
 
 /// L0 tables the compaction below merges into L1.
 const OOL_INPUTS: usize = 32;
-/// The value size: above `inline_value_max` (512 B) and below 65,536 B,
-/// so every value is in the stream (ILV) or a run (runs); 13 of them fill
-/// a key page's 64-page range.
+/// The value size: each is an end value cut in two pieces.
 const OOL_VALUE: usize = 20_000;
 
 /// Writes 16-byte keys with distinct 20,000-byte values, `ids` in order,
@@ -505,64 +316,20 @@ fn fill_one_memtable_ool(db: &Db, next: &mut u64) {
     }
 }
 
-/// The largest `run_pages` (header `u16` at `0x16`) over the key pages of
-/// each table file in `dir`, walking `p + 1 + run_pages` from page 0 to
-/// the footer's `group_pages` (`u32` at `0x38`).
-fn max_run_pages(dir: &Path) -> Vec<u32> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).expect("read_dir") {
-        let p = e.expect("entry").path();
-        if p.extension().is_none_or(|x| x != "gtb") {
-            continue;
-        }
-        let b = std::fs::read(&p).expect("read a table");
-        let f = &b[b.len() - 4096..];
-        let group_pages = u32::from_le_bytes(f[0x38..0x3C].try_into().unwrap());
-        let (mut page, mut max) = (0u32, 0u32);
-        while page < group_pages {
-            let at = page as usize * 4096 + 0x16;
-            let run = u32::from(u16::from_le_bytes([b[at], b[at + 1]]));
-            max = max.max(run);
-            page += 1 + run;
-        }
-        out.push(max);
-    }
-    out
-}
-
-/// One measured compaction of [`OOL_INPUTS`] L0 tables of out-of-line
-/// values into L1.
-struct OolJob {
-    /// The peak live heap above the base while it ran.
-    peak: u64,
-    /// The outputs' metadata, which stays and is the metadata share's.
-    outputs_meta: u64,
-    /// `peak` less `outputs_meta`.
-    working: u64,
-    /// `reserve_terms(&o).1`.
-    term: u64,
-}
-
-/// The options of [`ool_compaction`]: the defaults, `Manual` mode, 4 MiB
-/// memtables (one L0 table each; `memtable_bytes` is not in the
-/// compaction term) and an L0 stop trigger above [`OOL_INPUTS`] (the
-/// term's merge heads grow with it).
-fn ool_options(layout: ValueLayout) -> Options {
-    let mut o = Options::legacy_runs();
-    o.value_layout = layout;
+/// A compaction of [`OOL_INPUTS`] L0 tables of long values into L1 fits its reserve term,
+/// with 4 MiB memtables (one table each; `memtable_bytes` is not in the term) and an L0
+/// stop trigger above the inputs (the term's merge heads grow with it).
+#[test]
+fn a_compaction_of_long_values_fits_its_reserve_term() {
+    let _serial = serial();
+    let scratch = Scratch::new("ool");
+    let mut o = Options::plain();
     o.background = Background::Manual;
     o.memtable_bytes = 4 << 20;
     o.l0_stop_trigger = OOL_INPUTS + 8;
-    o
-}
-
-fn ool_compaction(name: &str, layout: ValueLayout) -> OolJob {
-    let scratch = Scratch::new(name);
-    let o = ool_options(layout);
     let (_, term) = reserve_terms(&o);
-    let dir = scratch.0.join("db");
     let fs: Arc<dyn Fs> = Arc::new(StdFs);
-    let db = Db::open(fs, &dir, o).expect("open");
+    let db = Db::open(fs, &scratch.0.join("db"), o).expect("open");
     let mut next = 0;
     for _ in 0..OOL_INPUTS {
         fill_one_memtable_ool(&db, &mut next);
@@ -571,124 +338,43 @@ fn ool_compaction(name: &str, layout: ValueLayout) -> OolJob {
             "a memtable to flush"
         );
     }
-    let shape = db.shape();
-    assert_eq!(
-        shape.tables.first().copied(),
-        Some(OOL_INPUTS),
-        "{layout:?}: fixture: {OOL_INPUTS} L0 tables: {shape:?}"
-    );
-    assert_layout(&dir, layout, "after the flushes");
-    let runs = max_run_pages(&dir);
-    assert!(
-        runs.len() == OOL_INPUTS && runs.iter().all(|&r| r >= 63),
-        "{layout:?}: fixture: each input has a key page whose range reaches 64 pages \
-         (run_pages 63 or 64): {runs:?}"
-    );
+    let l0 = |db: &Db| db.shape().tables.first().copied();
+    assert_eq!(l0(&db), Some(OOL_INPUTS), "fixture: {:?}", db.shape());
     let (r, peak) = peak_of(|| db.compact());
     r.expect("compact");
-    let shape = db.shape();
-    assert_eq!(shape.tables.first().copied(), Some(0), "{shape:?}");
+    assert_eq!(l0(&db), Some(0), "{:?}", db.shape());
     let u = db.memory_usage();
     assert_eq!(u.background.live, 0, "no job runs now: {u:?}");
-    let outputs_meta = u.metadata.live;
+    let working = peak.saturating_sub(u.metadata.live);
     db.close().expect("close");
-    assert_layout(&dir, layout, "after the compaction");
-    let job = OolJob {
-        peak,
-        outputs_meta,
-        working: peak.saturating_sub(outputs_meta),
-        term,
-    };
-    eprintln!(
-        "{layout:?}: compaction of {OOL_INPUTS} inputs of {OOL_VALUE} B values: peak {} B \
-         above base, outputs' metadata {} B, working {} B ({:.2} MiB); compaction term {} B \
-         ({:.2} MiB)",
-        job.peak,
-        job.outputs_meta,
-        job.working,
-        job.working as f64 / MIB as f64,
-        job.term,
-        job.term as f64 / MIB as f64
-    );
-    job
-}
-
-/// A compaction whose inputs are ILV tables of out-of-line values, each with
-/// key pages whose ranges reach 64 pages, fits its reserve term. Its inputs
-/// hold the same span buffer as runs tables, under the same reserve. An ILV
-/// job adds only the builder's `ilv_held` and, per table iterator, the memo,
-/// hole mask, seek key and carried-page buffer (2 × 32 + 8 + 1,024 + 4,096
-/// B). So the same job over runs tables of the same entries is measured too:
-///
-/// 1. (fixture) the runs job fits the runs term;
-/// 2. the ILV job fits the ILV term (`compaction_reserve`, with
-///    `ilv_held`);
-/// 3. the ILV job holds at most what the runs job holds, plus `ilv_held`,
-///    plus the per-iterator allowance for each input.
-///
-/// The ILV iterator's copy of a group's covered pages (`Table2Iter::ilv`,
-/// up to 64 × 4,096 B per input, beside the span buffer) is in no term.
-#[test]
-fn an_ilv_compaction_of_out_of_line_values_fits_its_reserve_term() {
-    let _serial = serial();
-    let runs = ool_compaction("ool-runs", ValueLayout::Runs);
-    let ilv = ool_compaction("ool-ilv", ValueLayout::Interleaved { max_back: 4 });
-    let held = (130 + 4) * 4096u64;
-    let per_input = 2 * 32 + 8 + 1024 + 4096u64;
-    let allowance = held + OOL_INPUTS as u64 * per_input;
-    eprintln!(
-        "ILV working - runs working = {} B; ilv_held + {OOL_INPUTS} x {per_input} B = \
-         {allowance} B",
-        ilv.working as i64 - runs.working as i64
-    );
+    eprintln!("compaction of {OOL_INPUTS} inputs of {OOL_VALUE} B values: {working} B of {term} B");
     assert!(
-        runs.working <= runs.term,
-        "fixture: the runs compaction held {} B beyond its outputs' metadata, over its term \
-         {} B",
-        runs.working,
-        runs.term
-    );
-    assert!(
-        ilv.working <= ilv.term,
-        "an ILV compaction of {OOL_INPUTS} inputs of out-of-line values held {} B beyond its \
-         outputs' metadata, over the compaction term {} B",
-        ilv.working,
-        ilv.term
-    );
-    assert!(
-        ilv.working <= runs.working + allowance,
-        "the ILV inputs hold more than the runs inputs: ILV {} B, runs {} B, over ilv_held \
-         {held} B + {OOL_INPUTS} x {per_input} B",
-        ilv.working,
-        runs.working
+        working <= term,
+        "a compaction of long values held {working} B beyond its outputs' metadata, over \
+         its term {term} B"
     );
 }
 
 // ───────────────────────────── compressed jobs ─────────────────────────────
 
-/// Compressible JSON-ish text of `n` bytes, seeded by `id`.
+/// Compressible text of `n` bytes, seeded by `id`: records with one of 100 phrases of
+/// 48 letters. A block of 4 KiB holds a phrase once or twice, so a dictionary with all
+/// of them pays.
 fn text_value(id: u64, n: usize) -> Vec<u8> {
-    const WORDS: [&str; 8] = [
-        "gluon", "packed", "value", "stream", "budget", "reserve", "encode", "window",
-    ];
-    let mut x = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
+    let step = |x: &mut u64| {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
     };
+    let mut x = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut v = Vec::with_capacity(n + 96);
     while v.len() < n {
-        let r = next();
-        let rec = format!(
-            "{{\"id\":{},\"k\":\"{} {}\",\"ok\":{}}}\n",
-            r % 100_000,
-            WORDS[(r >> 20) as usize % 8],
-            WORDS[(r >> 30) as usize % 8],
-            (r >> 40) & 1 == 1
-        );
-        v.extend_from_slice(rec.as_bytes());
+        let r = step(&mut x);
+        v.extend_from_slice(format!("{{\"id\":{},\"k\":\"", r % 100_000).as_bytes());
+        let mut p = ((r >> 20) % 100 + 1).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        v.extend((0..48).map(|_| b'a' + (step(&mut p) >> 24) as u8 % 26));
+        v.extend_from_slice(b"\"}\n");
     }
     v.truncate(n);
     v
@@ -732,7 +418,7 @@ fn fill_one_memtable_text(db: &Db, next: &mut u64, memtable_bytes: usize, len_of
     }
 }
 
-/// Every table file in `dir` is packed (`codec_mask` bit 4, the `u8` at
+/// Every table file in `dir` is packed (`codec_mask` bit 5, the `u8` at
 /// `0xF1` of the footer page), and (`all_dict`) every one, or else at
 /// least one, keeps a dictionary (`dict_count`, the `u8` at `0xF0`): the
 /// jobs measured did encode and train.
@@ -746,7 +432,7 @@ fn assert_packed(dir: &Path, all_dict: bool, when: &str) {
         let b = std::fs::read(&p).expect("read a table");
         let f = &b[b.len() - 4096..];
         assert!(
-            f[0xF1] == 1 << 4 && (!all_dict || f[0xF0] == 1),
+            f[0xF1] == 1 << 5 && (!all_dict || f[0xF0] == 1),
             "{when}: {} has codec_mask {:#b} and dict_count {}: the job did not encode \
              (with a dictionary)",
             p.display(),
@@ -786,21 +472,24 @@ fn compressed_jobs_with_encode_workers_fit_their_reserve_terms() {
 }
 
 /// The same with one encode thread, the fewest the options allow: the
-/// trainer's copy of its samples still fits, in a job with one window.
+/// trainer's copy of its samples still fits.
 #[test]
 fn compressed_jobs_with_one_encode_thread_fit_their_reserve_terms() {
     compressed_jobs("reserve-codec-1", Background::Manual, 1, mid_values);
 }
 
-/// A repair that trains a dictionary per output stays inside its encode term
-/// (`budget::repair_encode_term`). The encoder's share of the peak is what the
+/// A repair that packs its outputs holds one encoder more than one that does not, as it
+/// counts (`repair::frames::writer_bytes`). The encoder's share of the peak is what the
 /// repair holds beyond a repair of the same store that writes its outputs
 /// uncompressed: the same cursors, decoders and table builder.
 #[test]
-fn a_repair_that_trains_fits_its_encode_term() {
+fn a_repair_that_packs_holds_one_encoder_more() {
     let _serial = serial();
-    let s = scale();
-    let mut on = Options::legacy_runs();
+    // A small table, in every build: until it is finished, a table keeps its index
+    // entries, and those of the uncompressed output are more. In a table of 64 MiB they
+    // outweigh the encoder.
+    let s = 16;
+    let mut on = Options::plain();
     on.background = Background::Manual;
     on.memtable_bytes /= s;
     on.table_bytes /= s as u64;
@@ -822,60 +511,53 @@ fn a_repair_that_trains_fits_its_encode_term() {
         let r = r.expect("repair");
         assert!(!r.lost(), "{name}: {}", r.to_json());
         if repaired.compression.is_on() {
-            assert_packed(&dir, false, &format!("{name}: after the repair"));
+            assert_packed_without_dictionaries(&dir, &format!("{name}: after the repair"));
         }
         peak
     };
     let plain = peak("repair-plain", &off);
-    let trained = peak("repair-trained", &on);
-    let term = repair_encode_term(&on, WriteMode::Dictionaries);
-    let held = trained.saturating_sub(plain);
+    let packed = peak("repair-packed", &on);
+    let held = packed.saturating_sub(plain);
     eprintln!(
-        "repair: peak {trained} B, uncompressed outputs {plain} B, encoder {held} B; encode \
-         term {term} B"
+        "repair: peak {packed} B, uncompressed outputs {plain} B, encoder {held} B, \
+         counted {ENCODER_CONTEXT_BYTES} B"
     );
+    assert!(held > 0, "fixture: an encoder holds memory");
     assert!(
-        held > 4 * MIB,
-        "fixture: the repair buffered a prefix: {held} B"
-    );
-    assert!(
-        held <= term,
-        "a repair's encoder held {held} B, over its encode term {term} B"
+        held <= ENCODER_CONTEXT_BYTES,
+        "a repair's encoder held {held} B, over the {ENCODER_CONTEXT_BYTES} B it counts"
     );
 }
 
-/// A repair whose cursors fit the background share beside the encoder without
-/// dictionaries, but not beside the one with them, writes its tables without
-/// dictionaries and stays inside the share. With a larger share the same store
-/// is repaired with dictionaries.
+/// A repair with as many cursors as its share has room for stays inside the share, and
+/// one with a little less room is refused; so does one with a larger share. Neither
+/// writes a dictionary: a later merge trains one.
 #[test]
-fn a_repair_without_room_for_dictionaries_writes_none() {
-    // A table with 64 value pages or more: its cursor holds a whole group.
-    const WINDOW: u64 = 65 * 4096;
+fn a_repair_with_little_room_stays_in_its_share() {
+    // What a repair counts for the cursor of a table that is not packed: a window of 16
+    // pages, and 128 KiB for the walk and a value (`repair::frames::READER_HELD`).
+    const CURSOR: u64 = (16 + 32) * 4096;
+    // More than the builder and the encoder of the output (`repair::frames::writer_bytes`).
+    const WRITER: u64 = 2 * MIB;
     const PER_TABLE: u64 = 160;
     let _serial = serial();
-    let mut tight = Options::legacy_runs();
+    let mut tight = Options::plain();
     tight.background = Background::Manual;
     tight.table_bytes = 16 * MIB;
     tight.memory_budget = 1 << 30;
     tight.compression.codec = gluon_storage::compress::Codec::Simdlz;
-    tight.compression.threads = 2;
-    // The threads raise the share, not the encoder of a repair.
+    tight.compression.threads = 3;
+    // The threads change the share, not what a repair holds.
     let mut roomy = tight.clone();
     roomy.compression.threads = 6;
+    let mut less = tight.clone();
+    less.compression.threads = 1;
 
     let share = background_reserve(&tight);
-    let with = repair_encode_term(&tight, WriteMode::Dictionaries);
-    let without = repair_encode_term(&tight, WriteMode::NoDictionary);
-    let n = (share - (with + without) / 2) / WINDOW;
-    let cursors = n * WINDOW;
+    let n = (share - WRITER) / CURSOR;
     assert!(
-        cursors + with > share && cursors + without <= share,
-        "fixture: {n} cursors, encoder {with} B or {without} B, share {share} B"
-    );
-    assert!(
-        cursors + with <= background_reserve(&roomy),
-        "fixture: the larger share"
+        n * CURSOR > background_reserve(&less) && background_reserve(&roomy) > share,
+        "fixture: {n} cursors, share {share} B"
     );
 
     let mut raw = tight.clone();
@@ -885,7 +567,7 @@ fn a_repair_without_room_for_dictionaries_writes_none() {
     let key = |id: u64| format!("c{id:015}");
     let value = |id: u64| text_value(id, 1_700 + (id % 800) as usize);
 
-    for (name, o, dictionaries) in [("tight", &tight, false), ("roomy", &roomy, true)] {
+    for (name, o) in [("tight", &tight), ("roomy", &roomy)] {
         let scratch = Scratch::new(&format!("repair-{name}"));
         let dir = scratch.0.join("db");
         let fs: Arc<dyn Fs> = Arc::new(StdFs);
@@ -902,6 +584,12 @@ fn a_repair_without_room_for_dictionaries_writes_none() {
         assert_eq!(shape.tables.first().copied(), Some(n as usize), "{shape:?}");
         db.close().expect("close");
 
+        let mut dry = RepairOptions::new(less.clone());
+        dry.dry_run = true;
+        match repair(Arc::clone(&fs), &dir, &dry) {
+            Err(Error::OverBudget(_)) => {}
+            r => panic!("{name}: with less room: {r:?}"),
+        }
         let (r, peak) = peak_of(|| repair(Arc::clone(&fs), &dir, &RepairOptions::new(o.clone())));
         let r = r.unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(!r.lost(), "{name}: {}", r.to_json());
@@ -911,11 +599,7 @@ fn a_repair_without_room_for_dictionaries_writes_none() {
             peak <= share,
             "{name}: a repair held {peak} B, over the background share {share} B"
         );
-        if dictionaries {
-            assert_packed(&dir, false, name);
-        } else {
-            assert_packed_without_dictionaries(&dir, name);
-        }
+        assert_packed_without_dictionaries(&dir, name);
 
         let db = Db::open(fs, &dir, o.clone()).expect("open the repaired store");
         for id in 0..n * PER_TABLE {
@@ -937,7 +621,7 @@ fn assert_packed_without_dictionaries(dir: &Path, when: &str) {
         }
         let b = std::fs::read(&p).expect("read a table");
         let f = &b[b.len() - 4096..];
-        assert_eq!((f[0xF1], f[0xF0]), (1 << 4, 0), "{when}: {}", p.display());
+        assert_eq!((f[0xF1], f[0xF0]), (1 << 5, 0), "{when}: {}", p.display());
         n += 1;
     }
     assert!(n > 0, "{when}: no table file in {}", dir.display());
@@ -951,20 +635,20 @@ fn compressed_jobs_of_700_byte_values_fit_their_reserve_terms() {
 
 /// A flush and a compaction with 4 encode workers that do keep a dictionary,
 /// each measured from its start: the workers' contexts and windows are live
-/// while the prefix is buffered and the trainer runs. The budget is raised
-/// with the L0 triggers, which take a merge head per table from it.
+/// while the prefix is buffered and the trainer runs.
 #[test]
 fn dictionary_jobs_with_encode_workers_fit_their_reserve_terms() {
     let _serial = serial();
     let scratch = Scratch::new("reserve-codec-workers");
     let s = scale();
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Threads;
     o.memory_budget *= 2;
     o.memtable_bytes /= s;
     o.table_bytes /= s as u64;
-    o.l0_compaction_trigger = 100;
-    o.l0_stop_trigger = 200;
+    // No merge but the one asked for, and few inputs in its term.
+    o.l0_compaction_trigger = 8;
+    o.l0_stop_trigger = 8;
     o.compression.codec = gluon_storage::compress::Codec::Simdlz;
     o.compression.threads = 4;
     let (flush_term, compaction_term) = reserve_terms(&o);
@@ -997,9 +681,7 @@ fn dictionary_jobs_with_encode_workers_fit_their_reserve_terms() {
         assert!(working <= flush_term, "flush {i}: {working} > {flush_term}");
     }
     assert_packed(&dir, true, "after the flushes");
-    let (r, peak) = peak_of(|| db.compact());
-    r.expect("compact");
-    let working = peak.saturating_sub(db.memory_usage().metadata.live);
+    let working = merge_held(&db);
     eprintln!("workers: compaction: working {working} B; compaction term {compaction_term} B");
     assert!(
         working <= compaction_term,
@@ -1009,20 +691,96 @@ fn dictionary_jobs_with_encode_workers_fit_their_reserve_terms() {
     assert_packed(&dir, true, "after the compaction");
 }
 
+/// A merge in one part of as many inputs as writes allow, each larger than what the merge
+/// reads ahead of it, fits its term: with any number of encode threads, with
+/// dictionaries and without, and without compression.
+#[test]
+fn a_merge_of_many_inputs_fits_its_reserve_term() {
+    let _serial = serial();
+    const INPUTS: u64 = 19;
+    const ROWS: u64 = 1_200;
+    let mut over = Vec::new();
+    for (threads, mode) in [
+        (1, WriteMode::Dictionaries),
+        (2, WriteMode::Dictionaries),
+        (4, WriteMode::Dictionaries),
+        (8, WriteMode::Dictionaries),
+        (1, WriteMode::NoDictionary),
+        (4, WriteMode::NoDictionary),
+        (1, WriteMode::Off),
+        (4, WriteMode::Off),
+    ] {
+        let what = format!("{threads} threads, {mode:?}");
+        let mut o = Options::plain();
+        o.background = Background::Threads;
+        o.memtable_bytes = 16 << 20;
+        o.block_cache_bytes = 256 * MIB;
+        o.table_bytes = 8 * MIB;
+        o.l0_compaction_trigger = INPUTS as usize + 1;
+        o.l0_stop_trigger = INPUTS as usize + 1;
+        o.compaction_threads = 1;
+        if mode != WriteMode::Off {
+            o.compression.codec = gluon_storage::compress::Codec::Simdlz;
+        }
+        o.compression.threads = threads;
+        // Room for the reserve with dictionaries, or for one byte less.
+        o.memory_budget = 3 * (o.memtable_bytes as u64)
+            + o.block_cache_bytes
+            + background_reserve(&o)
+            + MIN_METADATA_BYTES;
+        let (_, term) = if mode == WriteMode::NoDictionary {
+            o.memory_budget -= 1;
+            reserve_terms_no_dictionary(&o)
+        } else {
+            reserve_terms(&o)
+        };
+        let scratch = Scratch::new(&format!("many-{threads}-{mode:?}"));
+        let dir = scratch.0.join("db");
+        let fs: Arc<dyn Fs> = Arc::new(StdFs);
+        let db = Db::open(fs, &dir, o).expect("open");
+        assert_eq!(db.compression_mode(), mode, "fixture: {what}");
+        for i in 0..INPUTS {
+            let mut b = WriteBatch::new();
+            for id in (0..ROWS).map(|j| j * INPUTS + i) {
+                b.put(
+                    format!("c{id:015}").as_bytes(),
+                    &text_value(id, mid_values(id)),
+                );
+            }
+            db.write(&b, false).expect("write");
+            db.flush().expect("flush");
+        }
+        let shape = db.shape();
+        assert_eq!(shape.tables.first().copied(), Some(INPUTS as usize));
+        let held = merge_held(&db);
+        db.close().expect("close");
+        eprintln!("merge of {INPUTS}, {what}: {held} B of {term} B");
+        assert!(
+            held > INPUTS * 256 * 1024,
+            "fixture: {what}: {held} B is less than what the inputs read ahead"
+        );
+        if held > term {
+            over.push(format!("{what}: {held} B, over its term of {term} B"));
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
 fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
     let _serial = serial();
     let scratch = Scratch::new(name);
     let s = scale();
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = mode;
     o.memtable_bytes /= s;
     o.table_bytes /= s as u64;
-    o.l0_compaction_trigger = 100;
-    o.l0_stop_trigger = 200;
+    // No merge but the one asked for, and few inputs in its term.
+    o.l0_compaction_trigger = 8;
+    o.l0_stop_trigger = 8;
     o.compression.codec = gluon_storage::compress::Codec::Simdlz;
     o.compression.threads = threads;
     if mode == Background::Threads {
-        // Four threads and a merge head per L0 table pass the default budget.
+        // Four threads and the 8 MiB block cache of these options pass the default budget.
         o.memory_budget *= 2;
     }
     let (flush_term, compaction_term) = reserve_terms(&o);
@@ -1068,11 +826,7 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
         }
         assert_packed(&dir, true, &format!("{name}: after the flushes"));
     }
-    let (r, peak) = peak_of(|| db.compact());
-    r.expect("compact");
-    let u = db.memory_usage();
-    assert_eq!(u.background.live, 0, "{name}: no job runs now: {u:?}");
-    let working = peak.saturating_sub(u.metadata.live);
+    let working = merge_held(&db);
     eprintln!(
         "{name}: compaction: working {working} B ({:.2} MiB); compaction term \
          {compaction_term} B ({:.2} MiB)",
@@ -1081,8 +835,7 @@ fn compressed_jobs(name: &str, mode: Background, threads: u8, len_of: LenOf) {
     );
     assert!(
         working <= compaction_term,
-        "{name}: a compressed compaction held {working} B beyond its outputs' metadata, over \
-         the compaction term {compaction_term} B"
+        "{name}: a compressed compaction held {working} B beyond the metadata, over the compaction term {compaction_term} B"
     );
     db.close().expect("close");
     assert_packed(&dir, false, &format!("{name}: after the compaction"));

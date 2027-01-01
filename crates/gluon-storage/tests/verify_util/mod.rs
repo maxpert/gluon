@@ -8,9 +8,9 @@
 //! cleanly:
 //!
 //! - **L1+:** 6,000 keys of 44 bytes, compacted with `compact_all` into
-//!   tables of about 1 MiB (`table_bytes`): inline values (200 B), run
-//!   values (3,000 B, every 40th key) and large values (70,000 B, keys
-//!   `i % 997 == 13`: the large region, "value pages"). At least one table
+//!   tables of about 1 MiB (`table_bytes`): short values (200 B), long
+//!   values (3,000 B, every 40th key) and values cut into pieces (70,000 B,
+//!   keys `i % 997 == 13`). At least one table
 //!   has an index of two levels or more.
 //! - **L0:** a table with a range-delete section (keys 3,000..3,600
 //!   rewritten, `[3,100, 3,120)` deleted), and a table without one (keys
@@ -23,13 +23,13 @@
 //!
 //! # Region names
 //!
-//! The table v2 format (`table2.rs` module docs) has no on-disk fence and no
-//! "trailer" section: the fence is built in memory from index level 0, and
-//! the trailer is the common 24-byte trailer at `0xFE8..0x1000` of every
-//! sealed page. So "fence" is index level 0's first page
-//! ([`Region::Fence`]), "index run" an index page above level 0
-//! ([`Region::IndexRun`]), "value page" a page of the large region
-//! ([`Region::ValuePage`]), and "trailer" the footer page's trailer
+//! The tables hold frames (`FORMAT.md`, 5.3). [`Region::Frame`] is the
+//! page in which a frame starts, [`Region::ValuePage`] a page behind it that holds
+//! the rest of its last value, and [`Region::CutValue`] a page of a value cut into
+//! pieces. The format
+//! has no fence on disk: it is built in memory from index level 0, so "fence"
+//! is the first page of that level ([`Region::Fence`]), and "index run" an
+//! index page above it ([`Region::IndexRun`]). "Trailer" is the footer page's
 //! ([`Region::Trailer`]).
 //!
 //! # Rot
@@ -38,12 +38,14 @@
 //! (through `SimFs::rot`), so a store that holds the file open sees it, as
 //! with rot on a real disk. Damage to what open reads (the footer, filter,
 //! index and range-delete pages) must happen after open, or open fails; only
-//! the key, run and value pages can be damaged before it. The region tests rot
-//! every region after open; one test in `verify_clean.rs` rots a key page
+//! the frames can be damaged before it. The region tests rot
+//! every region after open; one test in `verify_clean.rs` rots a frame
 //! before it.
 
 #![allow(dead_code)]
 
+#[path = "../frame_util/mod.rs"]
+pub mod format;
 pub mod named;
 
 use std::collections::BTreeMap;
@@ -55,7 +57,8 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, Rot, SimFs, SimRng};
 use gluon_storage::manifest::{self, ManifestWriter, TableMeta, VersionState};
 use gluon_storage::page::{ObjectIdentity, PAGE_SIZE, PageBuf};
-use gluon_storage::table2::{Footer, PAGE_TYPE_FOOTER, parse_footer};
+use gluon_storage::table::{Footer, parse_footer};
+use gluon_storage::table_base::pages::PAGE_TYPE_FOOTER;
 use gluon_storage::verify::{Problem, ProblemKind, VerifyReport};
 use gluon_storage::{Db, Options, WriteBatch};
 
@@ -65,8 +68,6 @@ pub const DIR: &str = "/db";
 pub const PAGE: u64 = PAGE_SIZE as u64;
 /// The common trailer of a sealed page: `0xFE8..0x1000`.
 pub const TRAILER: Range<u64> = 0xFE8..0x1000;
-/// A key page header's `run_pages` (u16).
-const H_RUN_PAGES: usize = 0x16;
 /// A sealed page's trailer `page_type`.
 const T_PAGE_TYPE: usize = 0xFF4;
 
@@ -97,7 +98,7 @@ pub fn seeds(default: u64) -> Vec<u64> {
 /// The fixture's options: `Inline` background (deterministic), a 1 MiB
 /// block cache (the store is several times larger), no `RESERVE` file.
 pub fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 8 << 20;
     o.wal_segment_bytes = 4 << 20;
     o.table_bytes = 1 << 20;
@@ -122,8 +123,8 @@ pub fn key(i: u64) -> Vec<u8> {
 }
 
 /// The value of key `i` written in pass `round`: large (70,000 B) for
-/// `i % 997 == 13` in pass 0, run-sized (3,000 B) for every 40th key,
-/// else 200 B inline.
+/// `i % 997 == 13` in pass 0, long (3,000 B) for every 40th key,
+/// else 200 B.
 pub fn val(i: u64, round: u64) -> Vec<u8> {
     let len = if round == 0 && i % 997 == 13 {
         70_000
@@ -249,26 +250,44 @@ impl TableInfo {
         self.bytes[at..at + PAGE_SIZE].try_into().expect("a page")
     }
 
-    /// The key pages of the group region, with their `run_pages`, by
-    /// walking `p + 1 + run_pages` over the raw headers.
-    pub fn key_pages(&self) -> Vec<(u32, u32)> {
-        let mut out = Vec::new();
-        let mut p = 0u32;
-        while p < self.footer.group_pages {
-            let at = p as usize * PAGE_SIZE + H_RUN_PAGES;
-            let run = u32::from(u16::from_le_bytes([self.bytes[at], self.bytes[at + 1]]));
-            out.push((p, run));
-            p += 1 + run;
-        }
-        assert_eq!(
-            out.len() as u32,
-            self.footer.key_pages,
-            "test bug: walking {} found {} key pages, the footer says {}",
-            self.name,
-            out.len(),
-            self.footer.key_pages
-        );
-        out
+    /// The frames, read by a decoder of its own.
+    pub fn frames(&self) -> Vec<format::Frame> {
+        format::decode_pages(self.bytes.as_chunks().0, &self.footer)
+    }
+
+    /// Every row in internal order.
+    pub fn rows(&self) -> Vec<format::Row> {
+        self.frames().into_iter().flat_map(|f| f.rows).collect()
+    }
+
+    /// The pages in which a frame starts, each with the number of pages behind
+    /// it in which none does.
+    pub fn frame_list(&self) -> Vec<(u32, u32)> {
+        let mut pages: Vec<u32> = self.frames().iter().map(|f| f.page() as u32).collect();
+        assert_eq!(pages.len() as u32, self.footer.frames, "{}", self.name);
+        pages.push(self.footer.frame_pages);
+        pages.windows(2).map(|w| (w[0], w[1] - w[0] - 1)).collect()
+    }
+
+    /// The pages that one frame fills from its first byte to its last.
+    pub fn whole_pages(&self) -> Vec<u32> {
+        let whole =
+            |f: &&format::Frame| f.at.is_multiple_of(PAGE_SIZE) && f.end == f.at + PAGE_SIZE;
+        let frames = self.frames();
+        frames
+            .iter()
+            .filter(whole)
+            .map(|f| f.page() as u32)
+            .collect()
+    }
+
+    /// The pages inside a value that is cut into pieces: they hold nothing else.
+    /// The first pages of its frame and the one it ends in are left out.
+    pub fn cut_value_pages(&self) -> Option<Range<u32>> {
+        let frames = self.frames();
+        let cut = |f: &&format::Frame| f.value.as_ref().is_some_and(|v| v.raw > 16_384);
+        let f = frames.iter().find(cut)?;
+        Some(f.page() as u32 + 2..(f.end / PAGE_SIZE) as u32)
     }
 
     pub fn filter_pages(&self) -> Range<u32> {
@@ -287,17 +306,12 @@ impl TableInfo {
         f.index_first..f.index_first + f.index_pages
     }
 
-    pub fn large_pages(&self) -> Range<u32> {
-        let f = &self.footer;
-        f.large_first..f.large_first + f.large_pages
-    }
-
     pub fn footer_page(&self) -> u32 {
         self.pages() - 1
     }
 
-    pub fn has_runs(&self) -> bool {
-        self.footer.group_pages > self.footer.key_pages
+    pub fn has_value_pages(&self) -> bool {
+        self.footer.frame_pages > self.footer.frames
     }
 }
 
@@ -367,23 +381,21 @@ pub fn table_where(ts: &[TableInfo], what: &str, pred: impl Fn(&TableInfo) -> bo
         .unwrap_or_else(|| panic!("test bug: the fixture has no table with {what}"))
 }
 
-/// A key page of `t` near `frac` of its group region, with no run pages,
-/// not the first or last key page.
-pub fn key_page_near(t: &TableInfo, frac: f64) -> u32 {
-    let kp = t.key_pages();
+/// A page of `t` near `frac` of its frames that one frame fills, not the first
+/// or last such page.
+pub fn frame_near(t: &TableInfo, frac: f64) -> u32 {
+    let kp = t.whole_pages();
     assert!(
         kp.len() >= 3,
-        "test bug: {} has {} key pages",
+        "test bug: {} has {} pages of one frame",
         t.name,
         kp.len()
     );
-    let want = (f64::from(t.footer.group_pages) * frac) as u32;
-    kp[1..kp.len() - 1]
+    let want = (f64::from(t.footer.frame_pages) * frac) as u32;
+    *kp[1..kp.len() - 1]
         .iter()
-        .filter(|(_, run)| *run == 0)
-        .min_by_key(|(p, _)| p.abs_diff(want))
-        .map(|(p, _)| *p)
-        .unwrap_or_else(|| panic!("test bug: {} has no key page without runs", t.name))
+        .min_by_key(|p| p.abs_diff(want))
+        .unwrap()
 }
 
 // ───────────────────────────── WAL ─────────────────────────────
@@ -472,6 +484,14 @@ pub fn rewrite(fs: &dyn Fs, path: &Path, bytes: &[u8]) {
 pub fn reseal(b: &mut [u8], seed: u64) {
     let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&b[..0xFF8], seed);
     b[0xFF8..0x1000].copy_from_slice(&sum.to_le_bytes());
+}
+
+/// Rewrites the checksum of the frame that starts at byte `at` of a table.
+pub fn reseal_frame(b: &mut [u8], at: usize, seed: u64) {
+    let end = (at / PAGE_SIZE + 1) * PAGE_SIZE;
+    let seed = seed ^ (at / 16) as u64;
+    let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&b[at + 8..end], seed);
+    b[at..at + 8].copy_from_slice(&sum.to_le_bytes());
 }
 
 // ───────────────────────────── manifests ─────────────────────────────
@@ -587,12 +607,12 @@ pub fn fixture_report(fs: &SimFs, db: &Db) {
         "fixture: no L0 table without range deletes"
     );
     assert!(
-        ts.iter().any(|t| t.footer.large_pages > 0),
-        "fixture: no table with a large region"
+        ts.iter().any(|t| t.cut_value_pages().is_some()),
+        "fixture: no value cut into pieces"
     );
     assert!(
-        ts.iter().any(TableInfo::has_runs),
-        "fixture: no table with run pages"
+        ts.iter().any(TableInfo::has_value_pages),
+        "fixture: no value passes its page"
     );
     assert!(
         ts.iter().any(|t| t.footer.index_levels >= 2),
@@ -640,4 +660,19 @@ pub fn image(fs: &dyn Fs, root: &Path) -> (BTreeMap<PathBuf, u64>, Vec<PathBuf>)
     }
     dirs.sort();
     (files, dirs)
+}
+
+/// What a repair that was refused with [`Error::OverBudget`](gluon_storage::Error) says
+/// that it needs: for its `cursors` cursors together, and for its encoder.
+pub fn repair_needs(e: &gluon_storage::Error, cursors: u64) -> (u64, u64) {
+    let text = e.to_string();
+    let after = |what: &str| -> u64 {
+        let at = text
+            .find(what)
+            .unwrap_or_else(|| panic!("no {what:?}: {text}"));
+        let n = text[at + what.len()..].split(' ').next().unwrap();
+        n.parse().unwrap_or_else(|_| panic!("{what:?}: {text}"))
+    };
+    assert_eq!(after("repair: "), cursors, "{text}");
+    (after("cursors need "), after("the encoder "))
 }

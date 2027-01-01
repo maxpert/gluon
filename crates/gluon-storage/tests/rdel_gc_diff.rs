@@ -11,7 +11,7 @@
 //! **Space**, after each `compact_all` (everything in one level, the
 //! bottom; each follows a marker put, see `marker`, so it rewrites every
 //! table), with `oldest` the oldest live snapshot or the last sequence:
-//! - the tables' versions (read back with `Table2::iter`) equal the kept set
+//! - the tables' versions (read back) equal the kept set
 //!   at `oldest` (`rdel_gc_util::kept_set`), and their `entries` sum to
 //!   `kept_by_gc(oldest, true)`: no covered version remains that no reader
 //!   needs, and every version a snapshot needs remains;

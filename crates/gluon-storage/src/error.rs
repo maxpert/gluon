@@ -35,9 +35,8 @@ pub enum Error {
     OverBudget(String),
     /// A file holds a format version, feature bit, kind or op
     /// this build does not read, in bytes whose magic and checksums verify.
-    /// A newer build wrote it, or an older, pre-release one, whose formats
-    /// have no migration; the text says which. The store is not damaged, and
-    /// nothing on disk was changed: open it with the build that wrote it.
+    /// Another build wrote it. The store is not damaged, and nothing on disk
+    /// was changed: open it with the build that wrote it.
     #[non_exhaustive]
     UnsupportedVersion {
         /// The file.
@@ -49,25 +48,6 @@ pub enum Error {
         /// The value this build knows (for flags, the known bits).
         supported: u64,
     },
-}
-
-/// The [`Unknown::what`] of a key page's or a footer's codec byte, and of the
-/// footer's codec mask. Codec 1 (mask bit 1) is retired: only pre-release
-/// builds wrote it.
-pub(crate) const PAGE_CODEC: &str = "page codec";
-pub(crate) const FOOTER_CODEC: &str = "footer codec";
-pub(crate) const TABLE_CODEC_MASK: &str = "table codec mask";
-const CODEC_RETIRED: u64 = 1;
-
-/// Whether an [`Error::UnsupportedVersion`] is about something only older
-/// builds wrote: a version below this build's, or the retired codec.
-fn is_older(what: &str, found: u64, supported: u64) -> bool {
-    match what {
-        PAGE_CODEC | FOOTER_CODEC => found == CODEC_RETIRED,
-        // Another unknown bit beside it is a newer build's.
-        TABLE_CODEC_MASK => found & !supported == 1 << CODEC_RETIRED,
-        _ => what.ends_with("version") && found < supported,
-    }
 }
 
 impl Error {
@@ -128,8 +108,8 @@ impl Error {
 }
 
 /// A value this build does not read, from bytes whose own checksums verify:
-/// a newer build wrote it, or an older, pre-release one ([`is_older`]). A
-/// value this build knows, in the wrong place, is damage and not this.
+/// another build wrote it. A value this build knows, in the wrong place, is
+/// damage and not this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unknown {
     /// The field.
@@ -181,15 +161,10 @@ impl fmt::Display for Error {
                 found,
                 supported,
             } => {
-                let by = if is_older(what, *found, *supported) {
-                    "an older, pre-release build; there is no migration"
-                } else {
-                    "a newer build"
-                };
                 write!(
                     f,
                     "{}: unsupported {what} {found:#x} (this build knows {supported:#x}): \
-                     written by {by}; the store is unchanged",
+                     written by another build; the store is unchanged",
                     path.display()
                 )
             }
@@ -221,37 +196,6 @@ impl From<io::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Which unknown values the text calls an older build's.
-    #[test]
-    fn the_text_names_an_older_or_a_newer_build() {
-        for (what, found, supported, older) in [
-            ("manifest version", 1, 2, true),
-            ("manifest version", 3, 2, false),
-            ("table version", 2, 3, true),
-            ("manifest features", 1, 0, false),
-            (PAGE_CODEC, 1, 4, true),
-            (PAGE_CODEC, 2, 4, false),
-            (PAGE_CODEC, 5, 4, false),
-            (FOOTER_CODEC, 1, 4, true),
-            (TABLE_CODEC_MASK, 0b1_0010, 0b1_0000, true),
-            (TABLE_CODEC_MASK, 0b0_0100, 0b1_0000, false),
-            (TABLE_CODEC_MASK, 0b0_0110, 0b1_0000, false),
-        ] {
-            let text = Unknown {
-                what,
-                found,
-                supported,
-            }
-            .error()
-            .to_string();
-            assert_eq!(
-                (text.contains("no migration"), text.contains("newer")),
-                (older, !older),
-                "{text}"
-            );
-        }
-    }
 
     /// A copy has the original's text and variant, and an I/O error's kind and
     /// OS code.

@@ -14,8 +14,8 @@
 //!   - every table's nonce is one of those draws, distinct per table, and
 //!     its uuid and shard are the store's;
 //!   - after every flush and compaction, across at least two rolls, the
-//!     current manifest starts with the same `Identity`, holds no tag 4,
-//!     and every table keeps the nonce it was first seen with;
+//!     current manifest starts with the same `Identity`, and every table
+//!     keeps the nonce it was first seen with;
 //!   - a read-write reopen and a read-only open keep all of it.
 
 mod g3b_util;
@@ -57,13 +57,13 @@ fn check_rolled(fs: &gluon_storage::fs::SimFs, number: u64, id: Identity, v: &Ve
     assert_eq!(
         check_identity_placement(&m),
         Ok(id),
-        "rolled manifest {n}: Identity first, once, and no tag 4"
+        "rolled manifest {n}: Identity first, and once"
     );
     let snap: BTreeMap<u64, (usize, _)> = m.records[0]
         .tags
         .iter()
         .filter_map(|t| match t {
-            Tag::Add2(l, t) => Some((t.number, (usize::from(*l), t.clone()))),
+            Tag::Add(l, t) => Some((t.number, (usize::from(*l), t.clone()))),
             _ => None,
         })
         .collect();
@@ -99,7 +99,7 @@ fn roll_writes_identity_first_and_keeps_every_nonce() {
     assert_eq!(
         m.records.get(1).map(|r| r.tags.clone()),
         Some(vec![
-            Tag::Add2(0, table(3, 1, nonce_of(3))),
+            Tag::Add(0, table(3, 1, nonce_of(3))),
             Tag::Remove(0, 3)
         ]),
         "the carry record, tag 7 with the dead table's nonce"
@@ -177,7 +177,7 @@ fn check_tables(
     }
 }
 
-/// The current manifest starts with `id`, once, and holds no tag 4.
+/// The current manifest starts with `id`, and holds it once.
 fn check_current(fs: &gluon_storage::fs::SimFs, id: &Identity, ctx: &str) -> u64 {
     let (n, _, b) = current_manifest(fs);
     let m = parse_strict(&b).unwrap_or_else(|e| panic!("{ctx}: manifest {n}: {e}"));

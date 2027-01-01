@@ -15,7 +15,7 @@ use repair_util::{
 
 const KEYS: u64 = 1_500;
 
-/// Small enough to be stored inline: the table has key pages only.
+/// Small enough that a frame holds many: no value pages.
 fn value(i: u64) -> Vec<u8> {
     fill(i, 200)
 }
@@ -38,18 +38,18 @@ fn store(unbounded_from: Option<u64>) -> (SimFs, TableInfo) {
     (fs, ts.into_iter().next().unwrap())
 }
 
-/// The file ends after a whole key page, so every page left verifies: only
-/// the manifest's entry count shows the loss. The last page left is a key page
+/// The file ends after a whole frame, so every page left verifies: only
+/// the manifest's entry count shows the loss. The last page left is a frame
 /// too, not a footer.
 #[test]
-fn a_table_cut_between_key_pages_is_reported_and_salvaged_to_its_last_page() {
+fn a_table_cut_between_frames_is_reported_and_salvaged_to_its_last_page() {
     let (base, t) = store(None);
     for pages in [1u64, 2, 20] {
         let ctx = format!("cut to {pages} pages");
         assert!(
-            pages < u64::from(t.footer.group_pages),
+            pages < u64::from(t.footer.frame_pages),
             "test bug: {ctx} of {}",
-            t.footer.group_pages
+            t.footer.frame_pages
         );
         let fs = base.fork();
         rewrite(&fs, &t.path, &t.bytes[..(pages * PAGE) as usize]);
@@ -71,7 +71,7 @@ fn a_table_cut_between_key_pages_is_reported_and_salvaged_to_its_last_page() {
             }
         }
         // The keys of all the pages left, within half a page.
-        let all = u64::from(t.footer.group_pages);
+        let all = u64::from(t.footer.frame_pages);
         assert!(
             2 * read * all > (2 * pages - 1) * KEYS,
             "{ctx}: only {read} keys read"

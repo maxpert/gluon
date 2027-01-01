@@ -5,7 +5,7 @@
 //! with an unreadable page gives the same report as a repair of a store with a
 //! zeroed one, and a store that reads the same. On top of that every key either
 //! reads its value or is in the report ([`covered`]). Every page of a small
-//! table is tried, in both value layouts, and every kind of page of a store
+//! table is tried, and every kind of page of a store
 //! with three levels, a large value, range deletes and a dictionary.
 //!
 //! What still stops a repair, with nothing changed: a device that stops
@@ -16,7 +16,6 @@
 mod audit_util;
 mod bg_util;
 mod cc_util;
-mod cd_util;
 mod repair_util;
 mod verify_util;
 
@@ -26,13 +25,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{Fs, SimFs};
 use gluon_storage::manifest::{TableMeta, TableRd};
 use gluon_storage::page::ObjectIdentity;
 use gluon_storage::range_del::FragListBuilder;
 use gluon_storage::repair::{RepairOptions, RepairReport, repair};
-use gluon_storage::table2::{MemSink, Table2Builder, Table2Options, extended_bounds};
+use gluon_storage::table::{TableBuilder, TableOptions};
+use gluon_storage::table_base::footer::extended_bounds;
+use gluon_storage::table_base::sink::MemSink;
 use gluon_storage::{Db, Options, Result};
 
 use bg_util::{Ev, HookFs, is_table};
@@ -169,11 +169,11 @@ fn as_if_zeroed(
 
 const KEYS: u64 = 400;
 
-/// A table of more pages than repair reads at once, inline and out-of-line values, over a deeper
-/// table that holds an older version of every third key.
-fn small(layout: ValueLayout) -> (SimFs, Options, TableInfo, Values) {
-    let mut o = opts();
-    o.value_layout = layout;
+/// A table of more pages than repair reads at once, with values in blocks, values that
+/// pass their page and one cut into pieces, over a deeper table that holds an older
+/// version of every third key.
+fn small() -> (SimFs, Options, TableInfo, Values) {
+    let o = opts();
     let fs = SimFs::new();
     let db = Db::open(arc(&fs), dir(), o.clone()).expect("open");
     for i in (0..KEYS).step_by(3) {
@@ -182,7 +182,12 @@ fn small(layout: ValueLayout) -> (SimFs, Options, TableInfo, Values) {
     db.compact_all().expect("compact_all");
     let mut want = Values::new();
     for i in 0..KEYS {
-        let v = fill(i, [100, 700, 2_500, 1_500][(i % 4) as usize]);
+        let len = match i % 8 {
+            _ if i == 201 => 40_000,
+            5 => 6_000,
+            r => [100, 700, 2_500, 1_500][r as usize % 4],
+        };
+        let v = fill(i, len);
         db.put(&key(i), &v).expect("put");
         want.insert(key(i), Some(v));
     }
@@ -192,49 +197,46 @@ fn small(layout: ValueLayout) -> (SimFs, Options, TableInfo, Values) {
         .into_iter()
         .max_by_key(|t| t.footer.entries)
         .expect("a table");
-    assert!(t.footer.key_pages >= 3 && t.pages() > 80, "test bug");
+    assert!(
+        t.footer.frames >= 3 && t.pages() > 80 && t.cut_value_pages().is_some(),
+        "test bug"
+    );
     (fs, o, t, want)
 }
 
-const LAYOUTS: [ValueLayout; 2] = [ValueLayout::Runs, ValueLayout::Interleaved { max_back: 4 }];
-
-/// Key pages, value pages, the index, the filter and the footer.
+/// Frames, the pages of long values, the index, the note, the filter and the footer.
 #[test]
 fn each_page_of_a_table_costs_what_a_zeroed_one_does() {
-    for layout in LAYOUTS {
-        let (fs, o, t, want) = small(layout);
-        let mut whole = 0;
-        for p in 0..t.pages() {
-            let ctx = format!("{layout:?}, page {p} of {}", t.pages());
-            let r = as_if_zeroed(&fs, &o, &[(&t, vec![p])], false, &want, &ctx);
-            whole += u32::from(!r.lost());
-            let kept: u64 = r.tables.iter().map(|x| x.entries_recovered).sum();
-            assert!(kept > KEYS / 2, "{ctx}: only {kept} entries kept");
-        }
-        let after = t.pages() - t.footer.group_pages;
-        assert!(
-            whole >= after && whole < t.pages(),
-            "{layout:?}: {whole} pages cost nothing, {after} lie after the key and value pages"
-        );
+    let (fs, o, t, want) = small();
+    let mut whole = 0;
+    for p in 0..t.pages() {
+        let ctx = format!("page {p} of {}", t.pages());
+        let r = as_if_zeroed(&fs, &o, &[(&t, vec![p])], false, &want, &ctx);
+        whole += u32::from(!r.lost());
+        let kept: u64 = r.tables.iter().map(|x| x.entries_recovered).sum();
+        assert!(kept > KEYS / 2, "{ctx}: only {kept} entries kept");
     }
+    let after = t.pages() - t.footer.frame_pages;
+    assert!(
+        whole >= after && whole < t.pages(),
+        "{whole} pages cost nothing, {after} lie after the key and value pages"
+    );
 }
 
 /// Several pages at once, neighbours and the first and last page too.
 #[test]
 fn many_unreadable_pages_cost_what_zeroed_ones_do() {
-    for layout in LAYOUTS {
-        let (fs, o, t, want) = small(layout);
-        let last = t.pages() - 1;
-        for pages in [
-            vec![0, 1, 2],
-            vec![0, last],
-            (0..last).step_by(3).collect(),
-            (5..t.footer.group_pages).collect(),
-        ] {
-            let ctx = format!("{layout:?}, pages {pages:?}");
-            let r = as_if_zeroed(&fs, &o, &[(&t, pages)], false, &want, &ctx);
-            assert!(r.lost(), "{ctx}: nothing reported lost");
-        }
+    let (fs, o, t, want) = small();
+    let last = t.pages() - 1;
+    for pages in [
+        vec![0, 1, 2],
+        vec![0, last],
+        (0..last).step_by(3).collect(),
+        (5..t.footer.frame_pages).collect(),
+    ] {
+        let ctx = format!("pages {pages:?}");
+        let r = as_if_zeroed(&fs, &o, &[(&t, pages)], false, &want, &ctx);
+        assert!(r.lost(), "{ctx}: nothing reported lost");
     }
 }
 
@@ -242,45 +244,36 @@ fn many_unreadable_pages_cost_what_zeroed_ones_do() {
 /// what was checked of it once is not trusted after it is read again.
 #[test]
 fn a_page_that_goes_bad_during_the_repair_is_reported() {
-    for layout in LAYOUTS {
-        let (base, o, t, want) = small(layout);
-        if layout == ValueLayout::Runs {
-            // Every page is read once for its version and once for its
-            // entries; a third time is a key page read again with its values.
-            let reads = Arc::new(Mutex::new(Vec::new()));
-            let (path, seen) = (t.path.clone(), Arc::clone(&reads));
-            repair_with(&base.fork(), &repair_opts(&o, false), move |e| {
-                if let Ev::Read { path: p, .. } = e
-                    && **p == path
-                {
-                    let pages = (0..u32::MAX).take_while(|&q| u64::from(q) * PAGE < 1 << 20);
-                    let hit: Vec<u32> = pages.filter(|&q| touches(e, &path, &[q])).collect();
-                    seen.lock().unwrap().extend(hit);
+    let (base, o, t, want) = small();
+    // Pages are read more than once: for their version, and for their rows.
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let (path, seen) = (t.path.clone(), Arc::clone(&reads));
+    let pages = t.pages();
+    repair_with(&base.fork(), &repair_opts(&o, false), move |e| {
+        let hit = (0..pages).filter(|&q| touches(e, &path, &[q]));
+        seen.lock().unwrap().extend(hit);
+        Ok(())
+    })
+    .expect("a clean repair");
+    let reads = std::mem::take(&mut *reads.lock().unwrap());
+    let twice = |p: u32| reads.iter().filter(|&&q| q == p).count() >= 2;
+    assert!(
+        t.frame_list().iter().any(|&(p, _)| twice(p)),
+        "test bug: no page of a frame is read again"
+    );
+    for p in 0..t.pages() {
+        for good in 1..5u64 {
+            let ctx = format!("page {p} reads {good} times");
+            let fs = base.fork();
+            let (path, n) = (t.path.clone(), AtomicU64::new(0));
+            let r = repair_with(&fs, &repair_opts(&o, false), move |e| {
+                match touches(e, &path, &[p]) && n.fetch_add(1, Ordering::Relaxed) >= good {
+                    true => Err(os(EIO)),
+                    false => Ok(()),
                 }
-                Ok(())
             })
-            .expect("a clean repair");
-            let reads = reads.lock().unwrap();
-            let thrice = |p: u32| reads.iter().filter(|&&q| q == p).count() >= 3;
-            assert!(
-                t.key_pages().iter().any(|&(p, _)| thrice(p)),
-                "test bug: no key page is read again"
-            );
-        }
-        for p in 0..t.pages() {
-            for good in 1..5u64 {
-                let ctx = format!("{layout:?}, page {p} reads {good} times");
-                let fs = base.fork();
-                let (path, n) = (t.path.clone(), AtomicU64::new(0));
-                let r = repair_with(&fs, &repair_opts(&o, false), move |e| {
-                    match touches(e, &path, &[p]) && n.fetch_add(1, Ordering::Relaxed) >= good {
-                        true => Err(os(EIO)),
-                        false => Ok(()),
-                    }
-                })
-                .unwrap_or_else(|e| panic!("{ctx}: repair: {e}"));
-                covered(&r, &read(&fs, &o, &want, &ctx), &want, &ctx);
-            }
+            .unwrap_or_else(|e| panic!("{ctx}: repair: {e}"));
+            covered(&r, &read(&fs, &o, &want, &ctx), &want, &ctx);
         }
     }
 }
@@ -289,46 +282,44 @@ fn a_page_that_goes_bad_during_the_repair_is_reported() {
 /// footer that names the store too, and nothing is lost.
 #[test]
 fn a_short_error_loses_nothing() {
-    for layout in LAYOUTS {
-        let (base, o, t, want) = small(layout);
-        for rebuild in [false, true] {
-            for p in (0..t.pages()).rev().step_by(4) {
-                let ctx = format!("{layout:?}, page {p}, rebuild_manifest {rebuild}");
-                let fs = base.fork();
-                let (path, n) = (t.path.clone(), AtomicU64::new(0));
-                let r = repair_with(&fs, &repair_opts(&o, rebuild), move |e| {
-                    match touches(e, &path, &[p]) && n.fetch_add(1, Ordering::Relaxed) % 3 != 2 {
-                        true => Err(os(EIO)),
-                        false => Ok(()),
-                    }
-                })
-                .unwrap_or_else(|e| panic!("{ctx}: repair: {e}"));
-                assert!(!r.lost(), "{ctx}: {r:?}");
-                assert!(read(&fs, &o, &want, &ctx) == want, "{ctx}: the reads");
-            }
+    let (base, o, t, want) = small();
+    for rebuild in [false, true] {
+        for p in (0..t.pages()).rev().step_by(4) {
+            let ctx = format!("page {p}, rebuild_manifest {rebuild}");
+            let fs = base.fork();
+            let (path, n) = (t.path.clone(), AtomicU64::new(0));
+            let r = repair_with(&fs, &repair_opts(&o, rebuild), move |e| {
+                match touches(e, &path, &[p]) && n.fetch_add(1, Ordering::Relaxed) % 3 != 2 {
+                    true => Err(os(EIO)),
+                    false => Ok(()),
+                }
+            })
+            .unwrap_or_else(|e| panic!("{ctx}: repair: {e}"));
+            assert!(!r.lost(), "{ctx}: {r:?}");
+            assert!(read(&fs, &o, &want, &ctx) == want, "{ctx}: the reads");
         }
     }
 }
 
 // ───────────────────────────── every kind of page ─────────────────────────────
 
-/// Key page, value page, index, footer, filter, range deletes and the pages of
-/// a large value, in a store of three levels and a log.
+/// Frame, value page, index, footer, filter, range deletes, the list and a piece of
+/// a cut value, in a store of three levels and a log.
 #[test]
 fn each_kind_of_page_costs_what_a_zeroed_one_does() {
     let base = repair_util::fresh();
     let ts = sim_tables(&base);
     let want: Values = model().iter().map(|(&i, v)| (key(i), v.clone())).collect();
     for kind in [
-        DamageKind::KeyPage,
-        DamageKind::RunPage,
+        DamageKind::Frame,
+        DamageKind::ValuePage,
         DamageKind::IndexRoot,
         DamageKind::IndexPage,
         DamageKind::Footer,
         DamageKind::Filter,
         DamageKind::RangeDelPage,
-        DamageKind::LargeDir,
-        DamageKind::LargeSegment,
+        DamageKind::LengthList,
+        DamageKind::Piece,
     ] {
         // Only to learn the page and what it holds.
         let d = damage(&base.fork(), &ts, kind);
@@ -346,34 +337,41 @@ fn each_kind_of_page_costs_what_a_zeroed_one_does() {
             let ctx = format!("{}, rebuild_manifest {rebuild}", d.what);
             let bad = [(&d.table, vec![page])];
             let r = as_if_zeroed(&base, &opts(), &bad, rebuild, &want, &ctx);
-            assert_eq!(r.lost(), d.loses(), "{ctx}: lost()");
+            // Without the list alone nothing is lost, but its page holds bytes of the
+            // last piece too.
+            let loses = d.loses() || kind == DamageKind::LengthList;
+            assert_eq!(r.lost(), loses, "{ctx}: lost()");
         }
     }
 }
 
-/// The values packed with the dictionary are lost, each in a range; the others
-/// are kept.
+/// The values packed with the dictionary are lost, each in a range or counted; the
+/// others are kept.
 #[test]
 fn an_unreadable_dictionary_costs_the_values_that_need_it() {
-    for layout in [ValueLayout::Runs, cc_util::ilv4()] {
-        let fx = cc_util::packed_store(&cc_util::Spec::new(cc_util::Shape::L1, layout, true));
-        let ctx = format!("{}: the dictionary", fx.what());
-        let want: Values = fx.model.clone().into_iter().collect();
-        let bad = [(&fx.table, vec![cc_util::dict_page(&fx)])];
-        for rebuild in [false, true] {
-            let r = as_if_zeroed(&fx.fs, &fx.opts, &bad, rebuild, &want, &ctx);
-            let packed = fx.packed_keys();
-            let tr = &r.tables[0];
-            assert_eq!(
-                tr.entries_recovered,
-                cc_util::KEYS - packed.len() as u64,
-                "{ctx}: every other entry"
-            );
-            for k in &packed {
-                let named = tr.lost_ranges.iter().any(|x| x.contains(k));
-                assert!(named, "{ctx}: {} is in no range", cc_util::show(k));
-            }
-        }
+    let fx = cc_util::packed_store();
+    let want: Values = fx
+        .model
+        .iter()
+        .map(|(k, v)| (k.clone(), Some(v.clone())))
+        .collect();
+    let page = (fx.dict_range().start / PAGE) as u32;
+    for rebuild in [false, true] {
+        let ctx = format!("the dictionary, rebuild_manifest {rebuild}");
+        // Also checks that each key reads as in `want` or is reported.
+        let r = as_if_zeroed(
+            &fx.fs,
+            &fx.opts,
+            &[(&fx.table, vec![page])],
+            rebuild,
+            &want,
+            &ctx,
+        );
+        assert_eq!(
+            r.tables[0].entries_recovered,
+            cc_util::KEYS - fx.packed.len() as u64,
+            "{ctx}: every other entry"
+        );
     }
 }
 
@@ -418,12 +416,12 @@ fn only_range_deletes(dels: &[Del]) -> (SimFs, Options, TableInfo, Values) {
     for (start, end, seq) in dels {
         l.push(start, Some(end), &[*seq]).expect("push");
     }
-    let mut b = Table2Builder::new(MemSink::default(), Table2Options::default(), id).expect("new");
-    b.range_dels(Arc::new(l.finish())).expect("range_dels");
+    let list = Arc::new(l.finish());
+    let mut b = TableBuilder::new(MemSink::default(), TableOptions::default(), id, None);
+    b.range_dels(Arc::clone(&list)).expect("range_dels");
     let (sink, built) = b.finish().expect("finish");
     let rd = built.footer.rd.expect("a section");
-    let (smallest, largest, bound_flags) =
-        extended_bounds(&built.footer, built.range_dels.as_deref());
+    let (smallest, largest, bound_flags) = extended_bounds(&built.footer, Some(&list));
     let name = table_name(id.object_id);
     let mut f = fs.create(&dir().join(&name)).expect("create");
     f.append(sink.pages.as_flattened()).expect("append");
@@ -434,7 +432,7 @@ fn only_range_deletes(dels: &[Del]) -> (SimFs, Options, TableInfo, Values) {
         0,
         TableMeta {
             number: id.object_id,
-            size: u64::from(built.pages) * PAGE,
+            size: sink.pages.len() as u64 * PAGE,
             smallest,
             largest,
             min_seq: 0,
@@ -543,40 +541,38 @@ fn stops(
 /// spot, or with the error of a device that is not there.
 #[test]
 fn a_device_that_stops_reading_stops_the_repair() {
-    for layout in LAYOUTS {
-        let (base, o, _, _) = small(layout);
-        let ro = repair_opts(&o, false);
-        let n = Arc::new(AtomicU64::new(0));
-        let count = Arc::clone(&n);
-        repair_with(&base.fork(), &ro, move |e| {
-            if matches!(e, Ev::Read { path, .. } if is_table(path)) {
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(())
-        })
-        .expect("a clean repair");
-        let reads = n.load(Ordering::Relaxed);
-        assert!(reads > 5, "test bug: {reads} reads");
-        for from in 0..reads {
-            for code in [EIO, ENXIO] {
-                let ctx = format!("{layout:?}, error {code} from read {from} of {reads}");
-                let n = AtomicU64::new(0);
-                stops(&base, &ro, &ctx, move |e| match e {
-                    Ev::Read { path, .. }
-                        if is_table(path) && n.fetch_add(1, Ordering::Relaxed) >= from =>
-                    {
-                        Err(os(code))
-                    }
-                    _ => Ok(()),
-                });
-            }
+    let (base, o, _, _) = small();
+    let ro = repair_opts(&o, false);
+    let n = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&n);
+    repair_with(&base.fork(), &ro, move |e| {
+        if matches!(e, Ev::Read { path, .. } if is_table(path)) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    })
+    .expect("a clean repair");
+    let reads = n.load(Ordering::Relaxed);
+    assert!(reads > 5, "test bug: {reads} reads");
+    for from in 0..reads {
+        for code in [EIO, ENXIO] {
+            let ctx = format!("error {code} from read {from} of {reads}");
+            let n = AtomicU64::new(0);
+            stops(&base, &ro, &ctx, move |e| match e {
+                Ev::Read { path, .. }
+                    if is_table(path) && n.fetch_add(1, Ordering::Relaxed) >= from =>
+                {
+                    Err(os(code))
+                }
+                _ => Ok(()),
+            });
         }
     }
 }
 
 #[test]
 fn a_table_that_reads_nowhere_stops_the_repair() {
-    let (base, o, t, _) = small(ValueLayout::Runs);
+    let (base, o, t, _) = small();
     let path = t.path.clone();
     let text = stops(
         &base,
@@ -594,29 +590,27 @@ fn a_table_that_reads_nowhere_stops_the_repair() {
 /// stops the repair.
 #[test]
 fn another_error_on_one_page_stops_the_repair() {
-    for layout in LAYOUTS {
-        let (base, o, t, _) = small(layout);
-        for p in [0, t.footer.group_pages - 1, t.pages() - 1] {
-            let path = t.path.clone();
-            let ctx = format!("{layout:?}, ENXIO on page {p}");
-            let text = stops(
-                &base,
-                &repair_opts(&o, false),
-                &ctx,
-                move |e| match touches(e, &path, &[p]) {
-                    true => Err(os(ENXIO)),
-                    false => Ok(()),
-                },
-            );
-            assert!(text.contains(&t.name), "{ctx}: names no file: {text}");
-        }
+    let (base, o, t, _) = small();
+    for p in [0, t.footer.frame_pages - 1, t.pages() - 1] {
+        let path = t.path.clone();
+        let ctx = format!("ENXIO on page {p}");
+        let text = stops(
+            &base,
+            &repair_opts(&o, false),
+            &ctx,
+            move |e| match touches(e, &path, &[p]) {
+                true => Err(os(ENXIO)),
+                false => Ok(()),
+            },
+        );
+        assert!(text.contains(&t.name), "{ctx}: names no file: {text}");
     }
 }
 
 /// Rebuilt from the footers, a table without one would be left out whole.
 #[test]
 fn an_unreadable_footer_stops_a_repair_from_the_footers() {
-    let (base, o, t, _) = small(ValueLayout::Runs);
+    let (base, o, t, _) = small();
     let (path, p) = (t.path.clone(), t.pages() - 1);
     let text = stops(
         &base,
@@ -638,11 +632,11 @@ fn is_build(p: &Path) -> bool {
 
 type Hit = fn(&Ev<'_>) -> bool;
 
-/// `EIO` on a write or a sync is no bad spot, beside an unreadable key page
+/// `EIO` on a write or a sync is no bad spot, beside an unreadable frame
 /// either. Every original table stays in place and the old store opens.
 #[test]
 fn a_failed_write_stops_the_repair() {
-    let (base, o, t, want) = small(ValueLayout::Runs);
+    let (base, o, t, want) = small();
     let ro = repair_opts(&o, false);
     let of_output: [(&str, Hit); 3] = [
         ("create", |e| matches!(e, Ev::Create(p) if is_build(p))),

@@ -6,8 +6,7 @@
 //!
 //! No timing. The store is `Background::Manual`, so each job runs on a
 //! thread of the test's. The flush is held at the second append to its
-//! table, inside `finish` (the first append is the group region and the
-//! second the whole large region); then the compaction is started and held
+//! table, inside `finish` (its first two appends); then the compaction is started and held
 //! at the second append to its first output; the ledger is read with both
 //! held. Then one runs to its end while the other stays held, then the
 //! other. So one job at a time moves, and each of its file operations
@@ -207,8 +206,7 @@ fn flush_and_compaction_overlap_within_the_budget() {
     }
 }
 
-/// `Options::default()` but `Manual`, and values of 100 KiB to 1 MiB as in
-/// the proof of concept.
+/// `Options::default()` but `Manual`, and values of 100 KiB to 1 MiB.
 #[test]
 fn flush_and_compaction_overlap_within_the_budget_at_the_defaults() {
     const LONGEST: usize = 1 << 20;

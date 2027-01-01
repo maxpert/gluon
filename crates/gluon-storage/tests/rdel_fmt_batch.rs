@@ -13,12 +13,10 @@
 //!   closed store, replays: `Db::open` and a read-only open answer as its ops
 //!   in order say.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_fmt_util;
 mod rdel_util;
+mod table_util;
 
 use std::collections::BTreeMap;
 

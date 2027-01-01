@@ -32,7 +32,7 @@
 //! timed pass. Peak RSS: run each cell alone under `/usr/bin/time -l`
 //! (the test binary holds no other store).
 //!
-//! The open time of `g3a_open`-style opens is cell `open`: `Db::open` plus
+//! The open time is cell `open`: `Db::open` plus
 //! `check_table_cache` of the store at an unlimited share,
 //! `GLUON_META_BENCH_OPS / 1000` times (at least 5), median ns.
 //!
@@ -193,7 +193,7 @@ impl Cfg {
 /// 50, entry cache off; the metadata share capped at `limit`
 /// (`Options::metadata_limit`).
 fn options(cache: u64, limit: Option<u64>) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 20;
     o.wal_segment_bytes = 64 << 20;
     o.table_bytes = 16 << 20;

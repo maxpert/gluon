@@ -55,10 +55,9 @@ const BATCHES: u64 = 2500;
 const READERS: u64 = 3;
 
 fn options() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 4 << 10;
     o.wal_segment_bytes = 16 << 10;
-    o.block_bytes = 256;
     o.table_bytes = 1 << 10;
     o.l0_compaction_trigger = 2;
     o.l0_stop_trigger = 4;

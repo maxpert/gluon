@@ -23,7 +23,7 @@
 //!   between.
 //! - **Block cache.** `block_cache.live` is `Db::cache_usage()`, the cache's
 //!   own charge.
-//! - **Metadata.** For every live table of the store, a fresh `Table2::open`
+//! - **Metadata.** For every live table of the store, a fresh `Table::open`
 //!   gives the structures' charges, `resident_bytes()`. The share's live
 //!   bytes must be at least their sum and at most [`TABLE_SLACK`] plus the
 //!   footer's two keys more per table, for the table and handle structs and
@@ -72,6 +72,11 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// the lower bound whatever this is; this bounds over-counting.
 const TABLE_SLACK: u64 = 2048;
 
+/// The most the buffers of reads hold, which metadata is charged with once this
+/// thread has read: a thread keeps those of one reader. A read is
+/// at most one table of 32 KiB, and unpacks one block.
+const READER: u64 = 48 << 10;
+
 /// How often a `Threads`-mode metadata check is retried, yielding between
 /// tries, while a worker may still hold a finished compaction's inputs.
 const METADATA_RETRIES: usize = 20_000;
@@ -86,11 +91,10 @@ fn ops_per_seed() -> usize {
 /// Small shares so that the memtable switches, flushes, compactions and
 /// cache evictions all happen many times per seed.
 fn opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 32 << 10;
     o.max_imms = 2;
     o.wal_segment_bytes = 16 << 10;
-    o.block_bytes = 256;
     o.table_bytes = 32 << 10;
     o.l0_compaction_trigger = 2;
     o.l0_stop_trigger = 4;
@@ -234,12 +238,12 @@ fn table_files(fs: &SimFs) -> Vec<(PathBuf, u64)> {
 /// the table keeps.
 fn table_charges(fs: &SimFs) -> (u64, u64, u64) {
     let afs: Arc<dyn Fs> = arc(fs);
-    let ts = g3c_util::assert_store_v2(&afs, "metadata charges");
-    let sum = ts.iter().map(|t| t.table.resident_bytes()).sum();
+    let ts = g3c_util::assert_store(&afs, "metadata charges");
+    let sum = ts.iter().map(|t| t.open.resident_bytes() as u64).sum();
     let slack = ts
         .iter()
         .map(|t| {
-            let f = t.table.footer();
+            let f = &t.table.footer;
             TABLE_SLACK + (f.smallest.len() + f.largest.len()) as u64
         })
         .sum();
@@ -274,8 +278,9 @@ fn metadata_matches(u: &MemoryUsage, fs: &SimFs, o: &Options) -> Result<(), Stri
     // The controller's charge plus the staging slots'.
     let control = control_charge(o) + staging_charge(o);
     let sum = tables + control;
+    let slack = slack + READER;
     let live = u.metadata.live;
-    if n == 0 && live != control {
+    if n == 0 && !(control..=control + READER).contains(&live) {
         return Err(format!(
             "no table, but metadata.live is {live}, not the controller's {control}"
         ));
@@ -560,8 +565,8 @@ impl Run {
         assert_eq!(table_files(&self.fs), files, "{ctx}: the same tables");
         if self.quiet() {
             let after = self.db().memory_usage();
-            assert_eq!(
-                after.metadata.live, before.metadata.live,
+            assert!(
+                after.metadata.live.abs_diff(before.metadata.live) <= READER,
                 "{ctx}: metadata after reopen; before {before:?}, after {after:?}"
             );
         } else {
@@ -667,18 +672,17 @@ fn accounting_matches_the_charges_threads() {
 /// changes: writes, reads and the other shares go on as before.
 ///
 /// The fixture: a 256 MiB budget whose cache takes all but 16 MiB of
-/// metadata, one entry per block (`block_bytes = 0`) and 200-byte keys,
-/// so every entry adds its key to an index. Writes go on until metadata
-/// passes 16 MiB, then a little further.
+/// metadata, and range deletes with bounds of 1,000 bytes, which the
+/// tables hold in memory. Writes go on until metadata passes 16 MiB, then
+/// a little further.
 #[test]
 fn metadata_over_its_share_sets_over_and_changes_nothing_else() {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 4 << 20;
     o.max_imms = 1;
-    o.block_bytes = 0;
     o.table_bytes = 64 << 20;
-    o.l0_compaction_trigger = 1000;
-    o.l0_stop_trigger = 1000;
+    o.l0_compaction_trigger = 600;
+    o.l0_stop_trigger = 600;
     o.background = Background::Inline;
     o.block_cache_bytes = 0;
     let bg = background_limit(&o);
@@ -697,13 +701,20 @@ fn metadata_over_its_share_sets_over_and_changes_nothing_else() {
     assert_eq!(u.metadata.limit, MIN_METADATA, "fixture: {u:?}");
 
     const BATCH: u64 = 100;
-    const CAP: u64 = 1_000_000;
+    const CAP: u64 = 200_000;
     let mut written = 0u64;
     let mut over_at = None;
     while written < CAP {
         let mut b = WriteBatch::new();
         for i in written..written + BATCH {
             b.put(&key(i), &i.to_le_bytes());
+        }
+        for i in written / 10..written / 10 + 10 {
+            let mut from = format!("range{i:010}").into_bytes();
+            from.resize(1_000, b'r');
+            let mut to = from.clone();
+            to.push(0);
+            b.delete_range(&from, Some(&to));
         }
         db.write(&b, false).expect("write");
         written += BATCH;

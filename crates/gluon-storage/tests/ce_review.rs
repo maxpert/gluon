@@ -4,9 +4,8 @@
 //! - **A large value behind the window:** a value above 65,536 B behind a run of compressible 1-2
 //!   KiB values (the window holds entries when it comes) is committed without a copy into the
 //!   window; the bytes under `Threads` equal those of `Inline` (the job thread), with and without
-//!   dictionaries. (The window's own bound is checked by the unit test
-//!   `compaction::pack::tests::a_large_value_behind_the_window_is_not_copied_into_it`.)
-//! - **Cuts:** the check for a cut (`Packer::reaches`) drains the window before it compares the
+//!   dictionaries.
+//! - **Cuts:** the check for a cut (`FrameOutput::reaches`) drains the window before it compares the
 //!   exact stored size: a `compact_all` into outputs of a small `table_bytes`, cut several times,
 //!   writes the same files under `Threads` at 2 and 4 encode workers as under `Inline`. In
 //!   no-dictionary mode, where no prefix is buffered and every cut is taken on the window path.
@@ -17,7 +16,6 @@
 
 mod audit_util;
 mod cc_util;
-mod cd_util;
 mod ce_util;
 mod verify_util;
 
@@ -26,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use gluon_storage::budget::background_reserve;
 use gluon_storage::compress::WriteMode;
-use gluon_storage::db::{Background, ValueLayout};
+use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimRng};
 use gluon_storage::{Db, Options};
 
@@ -50,7 +48,7 @@ fn need(o: &Options, background: u64) -> u64 {
 }
 
 fn base(mode: Background, threads: u8, table_bytes: u64, dictionaries: bool) -> Options {
-    let mut o = on(ValueLayout::Runs);
+    let mut o = on();
     o.background = mode;
     o.compression.threads = threads;
     o.table_bytes = table_bytes;

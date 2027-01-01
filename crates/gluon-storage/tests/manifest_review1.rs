@@ -11,7 +11,7 @@
 //! image seed. A failure names its seed.
 //!
 //! Every snapshot starts with tag 6 `Identity`, and tables are tag 7
-//! `AddTable2` (whole 4 KiB pages, a nonce, the writer's uuid and shard); the
+//! `AddTable` (whole 4 KiB pages, a nonce, the writer's uuid and shard); the
 //! model carries the identity.
 //!
 //! Timing: two tests bound wall-clock time (the scan after a damaged frame
@@ -100,7 +100,7 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Tag 7 `AddTable2`.
+    /// Tag 7 `AddTable`.
     Add(u8, TableMeta),
     Remove(u8, u64),
     /// Tag 6 `Identity`.
@@ -296,7 +296,7 @@ fn parse(b: &[u8], ctx: &str) -> (u64, Vec<(usize, usize)>) {
 /// A record in a chained format the engine does not read (`u32 len, u8 type,
 /// 3 zero bytes, u64 checksum` over len, type and payload, seeded with
 /// `prev`), and its checksum. Used only to build forgeries.
-fn old_record(payload: &[u8], prev: u64) -> (Vec<u8>, u64) {
+fn chained_record(payload: &[u8], prev: u64) -> (Vec<u8>, u64) {
     let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
     let ck = xxh3_parts(&[&len, &[1], payload], prev);
     let mut r = len.to_vec();
@@ -596,13 +596,13 @@ fn within<T: Send + 'static>(
 fn forged_frames(real_nonce: u64, number: u64, torn_index: u64) -> Vec<u8> {
     let p = payload(&[LogNumber(0x41)]);
     let mut b = Vec::new();
-    // Old format: two records chained to each other, and one chained from 0
+    // Records without the nonce: two chained to each other, and one chained from 0
     // (the stored checksum of a zeroed frame).
-    let (r1, ck1) = old_record(&p, 0x0123_4567_89ab_cdef);
-    let (r2, _) = old_record(&p, ck1);
+    let (r1, ck1) = chained_record(&p, 0x0123_4567_89ab_cdef);
+    let (r2, _) = chained_record(&p, ck1);
     b.extend_from_slice(&r1);
     b.extend_from_slice(&r2);
-    b.extend_from_slice(&old_record(&p, 0).0);
+    b.extend_from_slice(&chained_record(&p, 0).0);
     // The real frame with guessed nonces.
     let guesses = [0, 1, u64::MAX, SEED_FILE, number, NONCE, torn_index];
     for g in guesses.into_iter().filter(|&g| g != real_nonce) {

@@ -325,7 +325,6 @@ fn big() -> Options {
     o.memtable_bytes = 8 << 20;
     o.max_imms = 2;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 4096;
     o.table_bytes = 4 << 20;
     o.block_cache_bytes = 0;
     o.background = Background::Manual;

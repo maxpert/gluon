@@ -62,6 +62,11 @@ pub fn value(rng: &mut SimRng, f: impl FnOnce(&mut SimRng) -> Vec<u8>) -> Vec<u8
     if !on() || !rng.chance(1, 4) {
         return f(rng);
     }
+    text(rng)
+}
+
+/// Compressible text of 513-2,000 B.
+pub fn text(rng: &mut SimRng) -> Vec<u8> {
     let n = 513 + rng.below(1_488) as usize;
     let mut v = Vec::with_capacity(n + 64);
     while v.len() < n {
@@ -95,6 +100,11 @@ pub fn note(r: &VerifyReport) {
         let (v, n) = s.get();
         s.set((v + 1, n + p));
     });
+}
+
+/// The packed values that the recoveries verified since [`begin`] decoded.
+pub fn packed() -> u64 {
+    SEEN.with(Cell::get).1
 }
 
 /// With the knob set: a test that verified recoveries must have seen

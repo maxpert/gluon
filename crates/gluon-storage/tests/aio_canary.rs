@@ -19,14 +19,6 @@
 //! | `NoBackgroundFloor`: no floor of 1 for background | `background_progress` |
 //! | `LeakPermitOnErr`: a failed op keeps its permit | `gated_err_releases_permit`, `db_get_err_releases_permit` |
 //! | `LminMean`: `lmin` is a mean | `converges_and_holds_mac_with_jitter` (its hold phase) |
-//! | `RFollowsGap`: the writer's `R` follows the live `g` | `forced_gap_writes_identical_tables` |
-//! | `GNoMargin`: the `g` climb moves on any win | `gclimb::flat_curve_holds_g` |
-//!
-//! `adaptive_and_static_write_identical_tables` would fail too, but only
-//! if the adaptive run's live `g` moved before the tables were written,
-//! which depends on the controller's fit of that workload
-//! (`aio_engine::the_adaptive_bytes_run_moves_the_live_gap` checks it), so
-//! it is not a canary target.
 
 #![cfg(gluon_canary)]
 
@@ -36,7 +28,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use gluon_storage::fs::control::canary::{Canary, plant};
 
-use aio_util::{gclimb, named, panic_text};
+use aio_util::{named, panic_text};
 
 fn passes(f: &dyn Fn()) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -102,23 +94,5 @@ fn canary_lmin_mean_fails_holds() {
         Canary::LminMean,
         "converges_and_holds_mac_with_jitter",
         &named::converges_and_holds_mac_with_jitter,
-    );
-}
-
-#[test]
-fn canary_r_following_the_gap_fails_the_forced_gap_bytes_test() {
-    canary(
-        Canary::RFollowsGap,
-        "forced_gap_writes_identical_tables",
-        &named::forced_gap_writes_identical_tables,
-    );
-}
-
-#[test]
-fn canary_g_without_margin_fails_the_flat_curve_test() {
-    canary(
-        Canary::GNoMargin,
-        "flat_curve_holds_g",
-        &gclimb::flat_curve_holds_g,
     );
 }

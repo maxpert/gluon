@@ -13,19 +13,18 @@
 //!   (`wired_util::arena_bound`), wired in whole 1 MiB slabs. The charge
 //!   invariant is also checked here (`g4_util::assert_charge`).
 //! - Correctness: [`concurrent_reads_through_arena_frames_match_the_model`]
-//!   and [`reads_through_recycled_arena_frames_match_the_model`] (also the
-//!   named tests of the engine canary `ArenaDoubleHandout`).
+//!   (also a named test of the engine canary `ArenaDoubleHandout`) and
+//!   [`reads_through_recycled_arena_frames_match_the_model`].
 //!
 //! The fallback to boxed frames is in `wired_frames_fallback.rs`, a binary of
 //! its own (its `mlock` hook is process-wide); the RSS check is
 //! `gluon-bench`'s `tests/wired_frames_rss.rs` (one test per process).
 
 mod g3c_util;
-mod g3d_util;
 mod g4_util;
 mod wired_util;
 
-use g4_util::{Region, Store, all_inline, alternating, assert_charge, read_opts};
+use g4_util::{Region, Store, all_short, alternating, assert_charge, read_opts};
 use wired_util::{
     assert_within_bound, cache_frames, gets_logging_frames, open_wired, seeds, small_store,
 };
@@ -138,7 +137,7 @@ fn wired_bytes_stay_within_cache_spares_and_headroom() {
     let s = Store::build(
         ctx,
         &[
-            Region::new("a", 12_000, all_inline),
+            Region::new("a", 12_000, all_short),
             Region::new("b", 2_000, alternating),
         ],
     );

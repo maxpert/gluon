@@ -179,14 +179,10 @@ fn a_move_survives_a_power_loss_and_a_reopen() {
 #[test]
 fn other_options_rewrite() {
     type Change = fn(&mut Options);
-    let changes: [(&str, Change); 6] = [
+    let changes: [(&str, Change); 4] = [
         ("codec", |o| o.compression.codec = Codec::None),
         ("min_value_bytes", |o| o.compression.min_value_bytes = 64),
-        ("layout", |o| {
-            o.value_layout = crate::page::ValueLayout::Runs;
-        }),
         ("lean pages", |o| o.lean_pages = false),
-        ("inline values", |o| o.inline_value_max = 100),
         ("table size", |o| o.table_bytes = 8 << 10),
     ];
     let fs = SimFs::new();
@@ -456,4 +452,21 @@ fn an_isolated_follower_stays() {
     db.core.state().bad.insert(bad, planted);
     assert_eq!(triggered(&db), 2);
     assert_eq!(level(&db, 1)[0].meta.number, bad);
+}
+
+/// The hash that a compaction writes into its tables under the default options
+/// (footer 0x980). A change of it makes stores rewrite tables they could have
+/// moved: change it only with the bytes of a table, or with a default.
+#[test]
+fn the_hash_of_the_default_options_is_pinned() {
+    let o = Options {
+        background: Background::Manual,
+        reserve_bytes: Some(0),
+        ..Options::default()
+    };
+    let db = open(&SimFs::new(), o);
+    for bottom in [false, true] {
+        let id = db.core.form_id(bottom);
+        assert_eq!(id, 0x3043_90c3_380a_e931, "{id:#018x}, bottom {bottom}");
+    }
 }

@@ -35,7 +35,7 @@
 //!   Once the open ends ([`OpenFs::finish`]) it passes every call straight
 //!   through and records nothing: the WAL and manifest writers the open
 //!   created keep their (wrapped) files for the life of the store.
-//! - **Deny** (a read-only open, rule 7). Every mutating call fails with
+//! - **Deny** (a read-only open). Every mutating call fails with
 //!   `PermissionDenied`, before it reaches the file system: the open writes
 //!   nothing by construction, and a code path that tried to would fail
 //!   rather than write. Reads and [`Fs::lock_existing`] pass through.

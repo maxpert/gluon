@@ -26,41 +26,41 @@
 //!   [`LINEAR_MAX_SOURCES`] sources (measured: 1) a linear pass over the
 //!   heads instead. Both pick the least head under the same total order,
 //!   so they agree exactly.
+//! - **One source left.** A source with no entry left, or none below the upper
+//!   bound, is finished until the next seek. While one source is left a step
+//!   moves it with no selection, and a scan whose last source is a table or a
+//!   level reads that one's entries directly ([`Source::rest`]).
 //! - **Reverse.** A merge positioned by [`MergingIter::seek_rev`] or
 //!   [`MergingIter::seek_rev_before`] yields internal keys in reverse: user
 //!   key descending, then seq ascending. The selection is the same loser tree
 //!   (or linear pass) over the same heads, with the order reversed by a const
-//!   generic on the compare, so the forward path compiles to the code it was.
+//!   generic on the compare, so the forward path pays nothing for it.
 //!   A merge does not turn round in place: a direction change is a re-seek of
 //!   every source (`DbIter` does it). Each source steps back on its own: a
-//!   memtable cursor by reverse refills, a table by its key pages backwards
+//!   memtable cursor by reverse refills, a table by its frames backwards
 //!   (and a shell by its index level 0 pages backwards), a level by its tables
-//!   from last to first. v1 tables are forward only: a reverse seek over one
-//!   is `InvalidArgument`.
+//!   from last to first.
 
-use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
 use gluon_simd::Kernels;
 
-#[cfg(test)]
-use crate::block::Entry;
 use crate::bounds::handle_bounds;
-use crate::cache::{CacheRef, Pages};
-use crate::db::{TableHandle, Version};
+use crate::cache::Pages;
+use crate::db::{RangeBuf, TableHandle, Version};
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq};
 use crate::memtable::{MemCell, MemRange, Memtable, Moved, Place, key_prefix};
-use crate::page::{Canary, ValueKind, planted};
+use crate::pinned::PinnedRows;
+use crate::planted::{Canary, planted};
 use crate::range_del::SpanCursor;
-use crate::table::TableIter;
-use crate::table_cache::{LoadedTable, kind_of};
-use crate::table2::{
-    EntryRef, LargeAt, PageCache, READAHEAD_PAGES, ReadAhead, ReadCounters, Room, Table2,
-    Table2Iter,
-};
+use crate::table::{EndAt, How, TableIter};
+#[cfg(test)]
+use crate::table_base::scan::Entry;
+use crate::table_base::scan::{BOUND_PAGES, BoundKey, READAHEAD_PAGES, ReadAhead, Room};
+use crate::table_cache::LoadedTable;
 
 /// Bytes of a key its head's prefix holds.
 const PREFIX_LEN: usize = 8;
@@ -97,8 +97,8 @@ pub(crate) const LINEAR_MAX_SOURCES: usize = 1;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Val<'s> {
     Bytes(&'s [u8]),
-    /// In the table, unread.
-    Large(LargeAt<'s>),
+    /// The end value of a frame, unread.
+    End(EndAt<'s>),
 }
 
 impl Val<'_> {
@@ -108,9 +108,9 @@ impl Val<'_> {
     fn into_vec(self) -> Result<Vec<u8>> {
         match self {
             Val::Bytes(b) => Ok(b.to_vec()),
-            Val::Large(l) => {
+            Val::End(b) => {
                 let mut out = Vec::new();
-                l.input()?.read_into(&mut out)?;
+                b.append_to(&mut out)?;
                 Ok(out)
             }
         }
@@ -129,13 +129,10 @@ pub(crate) enum Source<'a> {
     /// `Table` once the memtable is handed over to its table
     /// ([`Source::follow`]), and keeps how to read that one.
     Mem(MemRange, Option<Over<'a>>),
-    /// One table v2.
+    /// One table.
     Table(TableSource<'a>),
     /// A level of non-overlapping tables sorted by key, read one at a time.
     Level(LevelIter<'a>),
-    /// One v1 table: only through the [`scan_sources`] test hook, whose
-    /// tests build v1 tables (`table.rs` stays as a test oracle).
-    V1(TableIter),
 }
 
 impl fmt::Debug for Source<'_> {
@@ -144,7 +141,6 @@ impl fmt::Debug for Source<'_> {
             Source::Mem(..) => f.write_str("Source::Mem"),
             Source::Table(_) => f.write_str("Source::Table"),
             Source::Level(l) => write!(f, "Source::Level({} tables)", l.tables.get().len()),
-            Source::V1(_) => f.write_str("Source::V1"),
         }
     }
 }
@@ -153,48 +149,81 @@ impl fmt::Debug for Source<'_> {
 /// that replaces a memtable's: through `pages` if the store has a cache, else
 /// from the files, in a user scan's adaptive reads with no limit hint. It makes
 /// each source where the caller keeps it, one at a time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Over<'a> {
     pub pages: Option<&'a Pages>,
+    /// The reader's lower bound, which bounds the reads in reverse of tables of
+    /// frames.
+    pub lower: Option<BoundKey<'a>>,
+    /// The reader's upper bound, exclusive. A source that takes keys ahead relies on it.
+    pub upper: Option<BoundKey<'a>>,
     /// `IterOptions::keys_only`: the sources decode no packed value and point
     /// to no large one (the keys are still read).
     pub keys_only: bool,
+    /// `IterOptions::whole_range`: the reader reads up to its upper bound.
+    pub whole_range: bool,
+}
+
+/// What a reader's rows lie between, for the sizes of its reads.
+#[derive(Debug, Clone, Default)]
+struct Bounds<'a> {
+    lower: Option<BoundKey<'a>>,
+    /// Exclusive.
+    upper: Option<BoundKey<'a>>,
 }
 
 impl<'a> Over<'a> {
+    fn reads(&self) -> Reads {
+        if self.whole_range {
+            Reads::Whole
+        } else {
+            Reads::Scan
+        }
+    }
+
     /// One table as its own source, loaded now.
-    pub(crate) fn table(self, h: &Arc<TableHandle>) -> Result<Source<'a>> {
+    pub(crate) fn table(&self, h: &Arc<TableHandle>) -> Result<Source<'a>> {
         Ok(Source::Table(self.source(h)?))
     }
 
     /// Level `level` of `version` as one source that owns the version: for a
     /// reader that owns its pin.
-    pub(crate) fn level(self, version: &Arc<Version>, level: usize) -> Source<'a> {
+    pub(crate) fn level(&self, version: &Arc<Version>, level: usize) -> Source<'a> {
         let tables = LevelTables::Owned(Arc::clone(version), level);
         Source::Level(LevelIter::new(
             tables,
             self.pages,
-            Reads::Scan,
+            self.reads(),
+            self.bounds(),
             self.keys_only,
         ))
     }
 
     /// What `cell` holds: the memtable, or already the table its flush wrote.
     /// Positioned as [`Source::mem`].
-    pub(crate) fn cell(self, cell: &Arc<MemCell>) -> Result<Source<'a>> {
+    pub(crate) fn cell(&self, cell: &Arc<MemCell>) -> Result<Source<'a>> {
         let table = match &**cell.place() {
             Place::Mem(_) => None,
             Place::Table(t) => Some(Arc::clone(t)),
         };
         match table {
             Some(t) => self.table(&t),
-            None => Ok(Source::Mem(MemCell::range(cell), Some(self))),
+            None => Ok(Source::Mem(MemCell::range(cell), Some(self.clone()))),
         }
     }
 
-    fn source(self, h: &Arc<TableHandle>) -> Result<TableSource<'a>> {
+    fn bounds(&self) -> Bounds<'a> {
+        Bounds {
+            lower: self.lower.clone(),
+            upper: self.upper.clone(),
+        }
+    }
+
+    fn source(&self, h: &Arc<TableHandle>) -> Result<TableSource<'a>> {
         let t = h.table()?;
-        Ok(TableSource::new(t, self.pages, Reads::Scan, self.keys_only))
+        let (pages, keys_only) = (self.pages, self.keys_only);
+        let bounds = self.bounds();
+        Ok(TableSource::new(t, pages, self.reads(), bounds, keys_only))
     }
 }
 
@@ -224,7 +253,7 @@ impl<'a> Source<'a> {
                 at.and_then(|at| l.tables.get().get(at))
                     .map(|h| h.meta.number)
             }
-            Source::Mem(..) | Source::Table(_) | Source::V1(_) => None,
+            Source::Mem(..) | Source::Table(_) => None,
         };
         Fault { source: i, table }
     }
@@ -270,7 +299,6 @@ impl<'a> Source<'a> {
             }
             Source::Table(t) => t.it.seek(key),
             Source::Level(l) => l.seek(key),
-            Source::V1(t) => t.seek(key),
         }
     }
 
@@ -286,7 +314,6 @@ impl<'a> Source<'a> {
             }
             Source::Table(t) => t.it.step(&mut t.cur),
             Source::Level(l) => l.advance(),
-            Source::V1(t) => t.advance(),
         }
     }
 
@@ -302,14 +329,12 @@ impl<'a> Source<'a> {
             }
             Source::Table(t) => t.it.skip(&mut t.cur),
             Source::Level(l) => l.skip_user_key(),
-            Source::V1(t) => t.skip_user_key(),
         }
     }
 
     /// Positions the source so that the next [`Source::prev`] reaches its last
     /// entry whose user key is `<= key` (its last entry if `None`). No entry
-    /// is current until then. `InvalidArgument` on a forward-only source
-    /// (`V1`).
+    /// is current until then.
     fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         match self {
             Source::Mem(m, _) => {
@@ -324,7 +349,6 @@ impl<'a> Source<'a> {
                 None => t.it.seek_to_last(),
             },
             Source::Level(l) => l.seek_rev(key),
-            Source::V1(_) => Err(forward_only()),
         }
     }
 
@@ -338,7 +362,6 @@ impl<'a> Source<'a> {
             }
             Source::Table(t) => t.it.seek_before(key),
             Source::Level(l) => l.seek_rev_before(key),
-            Source::V1(_) => Err(forward_only()),
         }
     }
 
@@ -354,7 +377,6 @@ impl<'a> Source<'a> {
             }
             Source::Table(t) => t.it.step_back(&mut t.cur),
             Source::Level(l) => l.prev(),
-            Source::V1(_) => Err(forward_only()),
         }
     }
 
@@ -370,11 +392,10 @@ impl<'a> Source<'a> {
             }
             Source::Table(t) => t.it.skip_back(&mut t.cur),
             Source::Level(l) => l.skip_user_key_back(),
-            Source::V1(_) => Err(forward_only()),
         }
     }
 
-    /// The next read starts again at one group (a direction switch).
+    /// The next read starts again at one frame (a direction switch).
     fn restart_read_ahead(&mut self) {
         match self {
             Source::Table(t) => t.it.restart_read_ahead(),
@@ -383,12 +404,12 @@ impl<'a> Source<'a> {
                     it.restart_read_ahead();
                 }
             }
-            Source::Mem(..) | Source::V1(_) => {}
+            Source::Mem(..) => {}
         }
     }
 
     /// The current entry's user key, valid until the next step.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn key(&self) -> &[u8] {
         match self {
             Source::Mem(m, _) => m.key(),
@@ -400,7 +421,6 @@ impl<'a> Source<'a> {
                     &[]
                 }
             }
-            Source::V1(t) => t.key(),
         }
     }
 
@@ -421,7 +441,6 @@ impl<'a> Source<'a> {
             Source::Mem(m, _) => m.seq(),
             Source::Table(t) => t.cur.seq,
             Source::Level(l) => l.cur.seq,
-            Source::V1(t) => t.seq(),
         }
     }
 
@@ -432,7 +451,6 @@ impl<'a> Source<'a> {
             Source::Mem(m, _) => m.kind(),
             Source::Table(t) => t.cur.kind,
             Source::Level(l) => l.cur.kind,
-            Source::V1(t) => t.kind(),
         }
     }
 
@@ -444,15 +462,12 @@ impl<'a> Source<'a> {
             Source::Mem(m, _) => m.buffer_bytes(),
             Source::Table(t) => t.cur.held_bytes() + t.it.held_bytes(),
             Source::Level(l) => l.cur.held_bytes() + l.it.as_ref().map_or(0, TableIt::held_bytes),
-            Source::V1(_) => 0,
         }
     }
 
-    /// The current entry's value, valid until the next step. A table's packed
-    /// value is decoded on the first call for the entry; `Corruption` if that
-    /// fails (never its stored bytes). A table's large value is not read:
-    /// [`Val::Large`] says where it is. (A key-only scan's packed and large
-    /// values are empty.)
+    /// The current entry's value, valid until the next step. A table's block is
+    /// unpacked on the first call that needs it, and the end value of a frame is not
+    /// read: [`Val::End`] says where it is. (A key-only scan's values are empty.)
     #[inline]
     pub(crate) fn value(&self) -> Result<Val<'_>> {
         match self {
@@ -465,245 +480,96 @@ impl<'a> Source<'a> {
                     Ok(Val::Bytes(&[]))
                 }
             }
-            Source::V1(t) => Ok(Val::Bytes(t.value())),
         }
     }
 
-    /// The current entry's packed value, not decoded (`None` for a raw one or
-    /// a memtable's).
-    #[inline]
-    pub(crate) fn packed(&self) -> Option<PackedRef<'_>> {
-        match self {
-            Source::Table(t) => t.cur.packed(t.it.lent()),
-            Source::Level(l) if l.live => l.cur.packed(l.it.as_ref().and_then(TableIt::lent)),
-            _ => None,
-        }
+    /// The iterator of the table that the source reads now.
+    pub(crate) fn table_it(&self) -> Option<&TableIter<'a>> {
+        let it = match self {
+            Source::Table(t) => Some(&t.it),
+            Source::Level(l) => l.it.as_ref(),
+            Source::Mem(..) => None,
+        };
+        it.map(|it| &*it.0)
+    }
+
+    /// [`Source::table_it`] to move, and the current entry, which has to follow.
+    fn table_it_mut(&mut self) -> Option<(&mut TableIter<'a>, &mut Current)> {
+        let (it, cur) = match self {
+            Source::Table(t) => (&mut t.it, &mut t.cur),
+            Source::Level(l) if l.live => (l.it.as_mut()?, &mut l.cur),
+            _ => return None,
+        };
+        Some((&mut it.0, cur))
     }
 }
 
-/// A reverse call on `Source::V1`, the `scan_sources` test hook's
-/// forward-only v1 table.
-#[cold]
-fn forward_only() -> Error {
-    Error::InvalidArgument("a v1 table source is forward-only: no reverse iteration".into())
-}
-
-/// A table source's current entry. `Table2Iter` lends each entry only until
-/// its next step, while the merge reads a source's entry after other sources
-/// step, so the entry is copied into these buffers, which the source owns and
-/// reuses: no allocation per entry once they have grown to the largest key and
-/// value.
-///
-/// A packed value (kinds 2 and 5) is **decoded lazily**. As the source steps
-/// onto it, the decoded buffer is grown to the value's raw length (read from
-/// its varint), so the charge taken at the step covers it. Its stored bytes
-/// are not copied: the source's own table iterator lends them again where they
-/// lie (the read-ahead buffer or a cached page, already charged), as it has
-/// not moved since the step (only this source's step moves it, and that
-/// replaces the entry; [`TableIt::lent`]); the decode itself runs on the first
-/// [`Current::value`] for the entry, with the table's dictionary read where the
-/// table keeps it. A hidden version, one passed in
-/// place, or one whose value is never read is never decoded. A key-only scan
-/// copies nothing.
-///
-/// A **large** value is left in the table: nothing of it is read or held, and
-/// [`Current::value`] says where it is ([`Val::Large`]), asked of the source's
-/// iterator as a packed value's stored bytes are.
+/// A table source's current entry. The next step compares with the key before it,
+/// so the key is copied into a buffer the source owns and reuses. The value is left
+/// to the source's iterator, which has not moved since the step.
 #[derive(Debug)]
 struct Current {
     key: Vec<u8>,
     seq: Seq,
     kind: Kind,
-    /// A raw value's bytes (empty for a packed or a large one, which the
-    /// source's iterator lends).
-    value: Vec<u8>,
-    /// Where the value is.
-    form: Form,
-    /// The packed value's dictionary slot.
-    dict: u16,
-    /// The packed value's decode.
-    lazy: Lazy,
-    /// The table being read, when it has a codec (its dictionaries
-    /// decode its packed values); `None` for a codec-0
-    /// table, whose packed entry (there is none in a table that parses) is
-    /// `Corruption` when its value is read.
-    codec: Option<Arc<LoadedTable>>,
-    /// A key-only scan (`IterOptions::keys_only`): a packed or large value is
-    /// not looked at and reads as empty.
+    /// A key-only scan (`IterOptions::keys_only`): no value is looked at,
+    /// and each reads as empty.
     keys_only: bool,
+    /// The current value is such a one.
+    skipped: bool,
 }
 
-/// Where the value of a [`Current`] or of a `DbIter`'s saved entry is.
+/// Where the value of a `DbIter`'s saved entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Form {
-    /// In the entry's own buffer.
+    /// In the saved entry's buffer.
     Raw,
-    /// Packed: decoded on the first read of the value.
-    Packed,
-    /// Large: in its table, unread.
-    Large,
+    /// The end value of a frame, unread.
+    Frame,
 }
 
 impl Current {
-    /// The key buffer starts with `room`'s bytes ([`Room::key`]). It and the
-    /// value buffer grow to the largest the source passes and keep that room.
+    /// The key buffer starts with `room`'s bytes ([`Room::key`]). It grows to
+    /// the largest key the source passes and keeps that room.
     fn new(keys_only: bool, room: Room) -> Current {
         Current {
             key: Vec::with_capacity(room.key()),
             seq: 0,
             kind: Kind::Value,
-            value: Vec::new(),
-            form: Form::Raw,
-            dict: 0,
-            lazy: Lazy::default(),
-            codec: None,
             keys_only,
+            skipped: false,
         }
     }
 
-    /// The table the source reads from now (`t`), kept when it has a codec. A
-    /// packed entry of the table before (never read before the next step) can
-    /// no longer decode: it would fail, never decode under the new table's
-    /// dictionary.
-    fn reading(&mut self, t: &Arc<LoadedTable>) {
-        self.codec = (t.table().footer().codec.codec_mask != 0).then(|| Arc::clone(t));
-        if self.form == Form::Packed {
-            self.value.clear();
-            self.lazy.reset(&[]);
-        }
-    }
-
-    /// Bytes its buffers hold (the decoded buffer's as reserved at the
-    /// step).
+    /// Bytes its buffers hold.
     #[inline]
     fn held_bytes(&self) -> usize {
-        self.key.capacity() + self.value.capacity() + self.lazy.room
+        self.key.capacity()
     }
 
-    /// Copies entry `e`. A packed value (kinds 2 and 5) is set up for a lazy
-    /// decode instead, and a large one left in its table (out of line).
+    /// Takes the row a table stepped to: its key is copied, and its
+    /// value left to the iterator.
     #[inline]
-    fn set(&mut self, e: &EntryRef<'_>) -> Result<()> {
-        if crate::table2::is_deferred(e.kind) {
-            self.set_deferred(e);
-            return Ok(());
-        }
-        self.form = Form::Raw;
-        self.key.clear();
-        self.key.extend_from_slice(e.key);
-        self.seq = e.seq;
-        self.kind = kind_of(e.kind);
-        self.value.clear();
-        self.value.extend_from_slice(e.value);
+    fn set_frame(&mut self, it: &TableIter<'_>) -> Result<()> {
+        (self.seq, self.kind) = it.entry_into(&mut self.key)?;
+        self.skipped = self.keys_only;
         Ok(())
     }
 
-    /// [`Current::set`] for a packed value: the decoded buffer grown to its
-    /// raw length, its stored bytes left where the iterator lends them; no
-    /// decode (see the type's docs); and for a large one, of which nothing is
-    /// kept. A key-only scan sets up nothing: its value reads as empty.
-    #[cold]
-    #[inline(never)]
-    fn set_deferred(&mut self, e: &EntryRef<'_>) {
-        self.key.clear();
-        self.key.extend_from_slice(e.key);
-        self.seq = e.seq;
-        self.kind = kind_of(e.kind);
-        self.value.clear();
-        if self.keys_only {
-            self.form = Form::Raw;
-            return;
-        }
-        if e.kind == ValueKind::Large {
-            self.form = Form::Large;
-            return;
-        }
-        self.form = Form::Packed;
-        self.dict = e.dict;
-        self.lazy.reset(e.value);
-    }
-
-    /// The current entry's value: a packed one decoded on the first call,
-    /// from the stored bytes the source's iterator `it` lends (`Corruption` if
-    /// it fails: never its stored bytes); a large one where `it` left it.
+    /// The current entry's value, given by the source's iterator `it`.
     #[inline]
     fn value<'s>(&'s self, it: Option<&'s TableIt<'_>>) -> Result<Val<'s>> {
-        match self.form {
-            Form::Raw => Ok(Val::Bytes(&self.value)),
-            Form::Packed => self.decoded(|| it.and_then(TableIt::lent)).map(Val::Bytes),
-            // Never read as the empty `value`.
-            Form::Large => it
-                .and_then(TableIt::large_at)
-                .map(Val::Large)
-                .ok_or_else(|| {
-                    Error::InvalidArgument("a large value read after its source moved".into())
-                }),
+        match it {
+            _ if self.skipped => Ok(Val::Bytes(&[])),
+            Some(i) => i.0.value(),
+            None => Err(source_moved()),
         }
     }
-
-    /// [`Current::value`] for a packed value.
-    #[cold]
-    #[inline(never)]
-    fn decoded<'s>(&'s self, stored: impl FnOnce() -> Option<&'s [u8]>) -> Result<&'s [u8]> {
-        self.lazy.get(|out| match stored() {
-            Some(b) => unpack(self.codec.as_deref(), self.dict, b, out),
-            None => {
-                out.clear();
-                Err(Error::InvalidArgument(
-                    "a packed value read after its source moved".into(),
-                ))
-            }
-        })
-    }
-
-    /// The packed entry's stored bytes (`stored`, lent by the source's
-    /// iterator), table and slot, for a packed one.
-    #[inline]
-    fn packed<'s>(&'s self, stored: Option<&'s [u8]>) -> Option<PackedRef<'s>> {
-        if self.form != Form::Packed {
-            return None;
-        }
-        Some(PackedRef {
-            stored: stored?,
-            table: self.codec.as_ref(),
-            dict: self.dict,
-        })
-    }
-}
-
-/// Decodes `stored`, a packed value of slot `dict` of `table` (`None`: a table
-/// with no codec), into `out`.
-pub(crate) fn unpack(
-    table: Option<&LoadedTable>,
-    dict: u16,
-    stored: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    match table {
-        Some(t) => t.unpack(dict, stored, out),
-        None => {
-            out.clear();
-            Err(Error::corruption(
-                "a packed value (codec 4) in a table whose footer names no codec",
-            ))
-        }
-    }
-}
-
-/// A source's current packed entry, not decoded: its stored bytes, its table
-/// (`None`: one with no codec) and its slot. The reverse resolver copies it
-/// into its saved entry instead of decoding every visible version it passes,
-/// and `scan_with` decodes it into the pair it returns.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PackedRef<'s> {
-    pub stored: &'s [u8],
-    pub table: Option<&'s Arc<LoadedTable>>,
-    pub dict: u16,
 }
 
 /// One packed value's decode, made on the first read of the value, through
 /// `&self` (the lending iterators' `value()` takes `&self`): a [`OnceCell`]
-/// holds the decoded buffer, or the failure. [`Lazy::reset`] (`&mut`, at the
+/// holds the decoded buffer, or the failure. [`Lazy::ready`] (`&mut`, at the
 /// step) takes the last decode's buffer back for the next value and grows it
 /// to that value's raw length, so the decode allocates nothing and the charge
 /// taken at the step covers it.
@@ -721,16 +587,15 @@ pub(crate) struct Lazy {
 }
 
 impl Lazy {
-    /// Ready for a new packed value whose stored bytes are `stored`: the
-    /// last decode's buffer kept and grown to the value's room (its varint;
-    /// nothing on a bad raw length, which the decode reports).
-    pub(crate) fn reset(&mut self, stored: &[u8]) {
+    /// Ready for a new value of `raw` bytes: the last decode's buffer is kept and
+    /// grown to the value's room. `None`: no room is made.
+    pub(crate) fn ready(&mut self, raw: Option<usize>) {
         let spare = self.spare.get_mut();
         if let Some(Some(v)) = self.done.take() {
             *spare = v;
         }
         spare.clear();
-        if let Ok((raw, _)) = crate::compress::parse_raw_len(stored) {
+        if let Some(raw) = raw {
             let room = crate::compress::decoded_room(raw);
             if spare.capacity() < room {
                 spare.reserve_exact(room);
@@ -771,55 +636,37 @@ impl fmt::Debug for Lazy {
     }
 }
 
+/// A value read after its source's iterator moved.
+#[cold]
+fn source_moved() -> Error {
+    Error::InvalidArgument("a value read after its source moved".into())
+}
+
 /// A packed value whose decode failed, read again.
 #[cold]
 fn failed_before() -> Error {
     Error::corruption("a packed value whose decode failed")
 }
 
-/// A loaded table as its iterator's owner: the iterator holds the table, and
-/// so its metadata charge, for its own life and no longer, so a source that
-/// moves on from a table lets it go.
-pub(crate) struct Held(Arc<LoadedTable>);
-
-impl Held {
-    /// For `Db::stats`: the read counters of the table's store. Looked up when
-    /// a scan event counts, so making an iterator moves no shared count.
-    fn read_stats(&self) -> Option<&ReadCounters> {
-        self.0.read_stats().map(|s| &**s)
-    }
-}
-
-impl Borrow<Table2> for Held {
-    #[inline]
-    fn borrow(&self) -> &Table2 {
-        self.0.table()
-    }
-}
-
-/// A table v2 iterator: through the block cache, which it fills (a user scan:
-/// hits verify nothing, a miss reads ahead, verifies and inserts the group it
-/// reaches), or straight from the file (compaction, which must not fill the
-/// cache; a user scan of a store with no cache), reading ahead and verifying
-/// every group it reaches. It owns its table ([`Held`]) and its view of the
-/// cache. It reads no large value ([`TableIt::large_at`]).
-pub(crate) enum TableIt<'a> {
-    Cached(Table2Iter<'a, CacheRef<'a>, Held, CacheRef<'a>>),
-    Direct(Table2Iter<'a, PageCache, Held, PageCache>),
-}
+/// The iterator over a table, with a cache or without. Its values come from
+/// [`TableIter::value`].
+pub(crate) struct TableIt<'a>(Box<TableIter<'a>>);
 
 /// How a merge's table iterators read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reads {
-    /// A user scan: adaptive read-ahead (one group, then doubling up to
+    /// A user scan: adaptive read-ahead (one frame, then doubling up to
     /// `READAHEAD_PAGES`), through the cache if there is one.
     Scan,
+    /// [`Reads::Scan`] by a reader that reads up to its upper bound: the first
+    /// read takes the range at once.
+    Whole,
     /// An engine scan of at most this many entries: adaptive, each source's
     /// reads sized from what the limit still asks for.
     Hinted(usize),
     /// Compaction: reads of this many pages (`P_c`; at most `READAHEAD_PAGES`)
     /// from the first, from the file (its inputs are read in order, whole).
-    Direct(u64),
+    Direct { pages: u64 },
 }
 
 impl Reads {
@@ -827,122 +674,74 @@ impl Reads {
     /// scan and a compaction at once.
     fn room(self) -> Room {
         match self {
-            Reads::Scan => Room::OnDemand,
-            Reads::Hinted(_) | Reads::Direct(_) => Room::Full,
+            Reads::Scan | Reads::Whole => Room::OnDemand,
+            Reads::Hinted(_) | Reads::Direct { .. } => Room::Full,
         }
     }
 }
 
 impl<'a> TableIt<'a> {
-    /// An iterator over `t`, through `pages` if given, starting from the
+    /// An iterator over `t`, through `pages` if given, its reads bounded by the
+    /// reader's `upper` bound (`more`: the range below it goes on in another
+    /// table), starting from the
     /// read-ahead state `ra` (a buffer to reuse, a read size, the entries
     /// yielded) a previous table of the same source handed over.
     fn new(
         t: Arc<LoadedTable>,
         pages: Option<&'a Pages>,
         reads: Reads,
+        bounds: Bounds<'a>,
+        more: bool,
+        keys_only: bool,
         ra: ReadAhead,
     ) -> TableIt<'a> {
-        let room = reads.room();
-        match pages {
-            Some(p) => {
-                let it = Table2::owning_iter_in(Held(t), Some(CacheRef::new(Some(p))), room)
-                    .with_read_stats(Held::read_stats)
-                    .leaving_large();
-                TableIt::Cached(
-                    match reads {
-                        Reads::Hinted(limit) => it.hinted(limit),
-                        Reads::Scan | Reads::Direct(_) => it,
-                    }
-                    .with_read_ahead(ra),
-                )
-            }
-            None => {
-                let it = Table2::owning_iter_in(Held(t), None, room)
-                    .with_read_stats(Held::read_stats)
-                    .leaving_large();
-                TableIt::Direct(
-                    match reads {
-                        Reads::Hinted(limit) => it.adaptive().hinted(limit),
-                        Reads::Scan => it.adaptive(),
-                        Reads::Direct(pages) => it.with_max_pages(pages).compaction_input(),
-                    }
-                    .with_read_ahead(ra),
-                )
-            }
-        }
+        let Bounds { lower, upper } = bounds;
+        let widest = match reads {
+            Reads::Whole => u64::MAX,
+            _ if more => 0,
+            _ => BOUND_PAGES,
+        };
+        let how = How {
+            keys_only,
+            limit: match reads {
+                Reads::Hinted(limit) => Some(limit),
+                _ => None,
+            },
+            lower,
+            upper,
+            widest,
+            pace: match reads {
+                // At most `READAHEAD_PAGES`.
+                Reads::Direct { pages } => Some(pages as u32),
+                _ => None,
+            },
+        };
+        TableIt(Box::new(TableIter::new(t, pages, how, ra)))
     }
 
-    /// Bytes of buffers the iterator holds.
+    /// Bytes the iterator holds, itself too.
     #[inline]
     fn held_bytes(&self) -> usize {
-        match self {
-            TableIt::Cached(i) => i.buffer_bytes(),
-            TableIt::Direct(i) => i.buffer_bytes(),
-        }
-    }
-
-    /// The stored bytes of the packed entry the last step copied into the
-    /// source's [`Current`], lent from the iterator while it has not moved
-    /// since ([`Table2Iter::lent_value`]).
-    #[inline]
-    fn lent(&self) -> Option<&[u8]> {
-        match self {
-            TableIt::Cached(i) => i.lent_value(),
-            TableIt::Direct(i) => i.lent_value(),
-        }
-    }
-
-    /// Where the large value of the entry last stepped to is
-    /// ([`Table2Iter::large_at`]).
-    #[inline]
-    fn large_at(&self) -> Option<LargeAt<'_>> {
-        match self {
-            TableIt::Cached(i) => i.large_at(),
-            TableIt::Direct(i) => i.large_at(),
-        }
-    }
-
-    /// Forgets the lent entry before a move other than a step.
-    #[inline]
-    fn unlend(&mut self) {
-        match self {
-            TableIt::Cached(i) => i.unlend(),
-            TableIt::Direct(i) => i.unlend(),
-        }
+        self.0.held_bytes()
     }
 
     /// The read-ahead buffer and size, for the source's next table.
     fn take_read_ahead(&mut self) -> ReadAhead {
-        self.unlend();
-        match self {
-            TableIt::Cached(i) => i.take_read_ahead(),
-            TableIt::Direct(i) => i.take_read_ahead(),
-        }
+        self.0.take_read_ahead()
     }
 
     fn seek(&mut self, key: &[u8]) -> Result<()> {
-        self.unlend();
-        match self {
-            TableIt::Cached(i) => i.seek(key),
-            TableIt::Direct(i) => i.seek(key),
-        }
+        self.0.seek(key)
     }
 
     /// Steps to the next entry, copied into `cur`; `Ok(false)` at the end.
     #[inline]
     fn step(&mut self, cur: &mut Current) -> Result<bool> {
-        let e = match self {
-            TableIt::Cached(i) => i.next()?,
-            TableIt::Direct(i) => i.next()?,
-        };
-        match e {
-            Some(e) => {
-                cur.set(&e)?;
-                Ok(true)
-            }
-            None => Ok(false),
+        let live = self.0.next()?;
+        if live {
+            cur.set_frame(&self.0)?;
         }
+        Ok(live)
     }
 
     /// Steps past every entry whose user key is `cur`'s, to the first
@@ -950,83 +749,53 @@ impl<'a> TableIt<'a> {
     /// entries are compared in place, not copied.
     fn skip(&mut self, cur: &mut Current) -> Result<bool> {
         loop {
-            let e = match self {
-                TableIt::Cached(i) => i.next()?,
-                TableIt::Direct(i) => i.next()?,
-            };
-            match e {
-                Some(e) if e.key == cur.key.as_slice() => {}
-                Some(e) => {
-                    cur.set(&e)?;
-                    return Ok(true);
-                }
-                None => return Ok(false),
+            if !self.0.next()? {
+                return Ok(false);
             }
+            if self.0.key_is(&cur.key)? {
+                continue;
+            }
+            cur.set_frame(&self.0)?;
+            return Ok(true);
         }
     }
 
     /// Positions after the last entry whose user key is `<= key`
-    /// ([`Table2Iter::seek_for_prev`]).
+    /// (a seek).
     fn seek_for_prev(&mut self, key: &[u8]) -> Result<()> {
-        self.unlend();
-        match self {
-            TableIt::Cached(i) => i.seek_for_prev(key),
-            TableIt::Direct(i) => i.seek_for_prev(key),
-        }
+        self.0.seek_back(Some(key), true, false)
     }
 
     /// Positions after the last entry whose user key is `< key`.
     fn seek_before(&mut self, key: &[u8]) -> Result<()> {
-        self.unlend();
-        match self {
-            TableIt::Cached(i) => i.seek_before(key),
-            TableIt::Direct(i) => i.seek_before(key),
-        }
+        self.0.seek_back(Some(key), false, false)
     }
 
     /// Positions after the table's last entry (a seek).
     fn seek_to_last(&mut self) -> Result<()> {
-        self.unlend();
-        match self {
-            TableIt::Cached(i) => i.seek_to_last(),
-            TableIt::Direct(i) => i.seek_to_last(),
-        }
+        self.0.seek_back(None, true, false)
     }
 
     /// Positions after the table's last entry, keeping the read size handed
     /// over (a level's reverse walk).
     fn seek_end(&mut self) -> Result<()> {
-        self.unlend();
-        match self {
-            TableIt::Cached(i) => i.seek_end(),
-            TableIt::Direct(i) => i.seek_end(),
-        }
+        self.0.seek_back(None, true, true)
     }
 
-    /// The next read starts again at one group.
+    /// The next read starts again at one frame.
     fn restart_read_ahead(&mut self) {
-        self.unlend();
-        match self {
-            TableIt::Cached(i) => i.restart_read_ahead(),
-            TableIt::Direct(i) => i.restart_read_ahead(),
-        }
+        self.0.restart_read_ahead()
     }
 
     /// Steps back to the previous entry, copied into `cur`; `Ok(false)` before
     /// the first.
     #[inline]
     fn step_back(&mut self, cur: &mut Current) -> Result<bool> {
-        let e = match self {
-            TableIt::Cached(i) => i.prev()?,
-            TableIt::Direct(i) => i.prev()?,
-        };
-        match e {
-            Some(e) => {
-                cur.set(&e)?;
-                Ok(true)
-            }
-            None => Ok(false),
+        let live = self.0.prev()?;
+        if live {
+            cur.set_frame(&self.0)?;
         }
+        Ok(live)
     }
 
     /// Steps back past every entry whose user key is `cur`'s, to the last with
@@ -1034,23 +803,19 @@ impl<'a> TableIt<'a> {
     /// entries are compared in place.
     fn skip_back(&mut self, cur: &mut Current) -> Result<bool> {
         loop {
-            let e = match self {
-                TableIt::Cached(i) => i.prev()?,
-                TableIt::Direct(i) => i.prev()?,
-            };
-            match e {
-                Some(e) if e.key == cur.key.as_slice() => {}
-                Some(e) => {
-                    cur.set(&e)?;
-                    return Ok(true);
-                }
-                None => return Ok(false),
+            if !self.0.prev()? {
+                return Ok(false);
             }
+            if self.0.key_is(&cur.key)? {
+                continue;
+            }
+            cur.set_frame(&self.0)?;
+            return Ok(true);
         }
     }
 }
 
-/// One table v2 as a source.
+/// One table as a source.
 pub(crate) struct TableSource<'a> {
     it: TableIt<'a>,
     cur: Current,
@@ -1062,12 +827,20 @@ impl<'a> TableSource<'a> {
         t: Arc<LoadedTable>,
         pages: Option<&'a Pages>,
         reads: Reads,
+        bounds: Bounds<'a>,
         keys_only: bool,
     ) -> TableSource<'a> {
-        let mut cur = Current::new(keys_only, reads.room());
-        cur.reading(&t);
+        let cur = Current::new(keys_only, reads.room());
         TableSource {
-            it: TableIt::new(t, pages, reads, ReadAhead::default()),
+            it: TableIt::new(
+                t,
+                pages,
+                reads,
+                bounds,
+                false,
+                keys_only,
+                ReadAhead::default(),
+            ),
             cur,
         }
     }
@@ -1146,6 +919,8 @@ pub(crate) struct LevelIter<'a> {
     pages: Option<&'a Pages>,
     /// How the tables' iterators read.
     reads: Reads,
+    /// The reader's bounds, for each table's reads.
+    bounds: Bounds<'a>,
     /// Next table to open when the current one is exhausted.
     next: usize,
     it: Option<TableIt<'a>>,
@@ -1161,12 +936,14 @@ impl<'a> LevelIter<'a> {
         tables: LevelTables<'a>,
         pages: Option<&'a Pages>,
         reads: Reads,
+        bounds: Bounds<'a>,
         keys_only: bool,
     ) -> LevelIter<'a> {
         LevelIter {
             tables,
             pages,
             reads,
+            bounds,
             next: 0,
             it: None,
             cur: Current::new(keys_only, reads.room()),
@@ -1190,12 +967,17 @@ impl<'a> LevelIter<'a> {
         self.live = false;
         let Some(h) = self.tables.get().get(i) else {
             // The level holds no table past its last.
-            self.cur.codec = None;
             return Ok(false);
         };
         let t = h.table()?;
-        self.cur.reading(&t);
-        self.it = Some(TableIt::new(t, self.pages, self.reads, ra));
+        let bounds = self.bounds.clone();
+        let more = bounds.upper.as_ref().is_some_and(|u| {
+            let next = self.tables.get().get(i + 1);
+            next.is_some_and(|n| n.meta.smallest.as_slice() < u.key())
+        });
+        let keys_only = self.cur.keys_only;
+        let it = TableIt::new(t, self.pages, self.reads, bounds, more, keys_only, ra);
+        self.it = Some(it);
         self.next = i + 1;
         self.live = true;
         Ok(true)
@@ -1268,7 +1050,7 @@ impl<'a> LevelIter<'a> {
             None => tables.len(),
         };
         self.live = false;
-        let Some(i) = i.checked_sub(1) else {
+        let Some(i) = i.checked_sub(1).filter(|&i| !self.is_below(i)) else {
             self.next = 0;
             return Ok(());
         };
@@ -1291,7 +1073,7 @@ impl<'a> LevelIter<'a> {
             .get()
             .partition_point(|t| t.meta.smallest.as_slice() < key);
         self.live = false;
-        let Some(i) = i.checked_sub(1) else {
+        let Some(i) = i.checked_sub(1).filter(|&i| !self.is_below(i)) else {
             self.next = 0;
             return Ok(());
         };
@@ -1303,11 +1085,21 @@ impl<'a> LevelIter<'a> {
         Ok(())
     }
 
+    /// Whether table `i` ends below the lower bound, and so do all before it: a
+    /// reverse walk ends in front of it.
+    fn is_below(&self, i: usize) -> bool {
+        let (table, lower) = (self.tables.get().get(i), &self.bounds.lower);
+        let below = |l: &BoundKey<'_>| table.is_some_and(|t| handle_bounds(t).ends_before(l.key()));
+        lower.as_ref().is_some_and(below)
+    }
+
     /// Opens the table before the one read (`next - 2`, as `open` leaves
     /// `next` one past the table it opens), positioned after its last
-    /// entry; `false` (and nothing before) at the level's first table.
+    /// entry; `false` (and nothing before) at the level's first table, or at
+    /// the first with rows at or above the lower bound.
     fn open_back(&mut self) -> Result<bool> {
-        let Some(i) = self.next.checked_sub(2) else {
+        let i = self.next.checked_sub(2).filter(|&i| !self.is_below(i));
+        let Some(i) = i else {
             self.next = 0;
             self.live = false;
             return Ok(false);
@@ -1374,7 +1166,7 @@ impl<'a> LevelIter<'a> {
 /// - **Through the cache** (a user scan with a block cache): each table's
 ///   iterator reads through its own view of it. Without (compaction; no
 ///   cache) the iterators read their files.
-/// - **Read sizes**: a user scan's iterators read adaptively (one group, then
+/// - **Read sizes**: a user scan's iterators read adaptively (one frame, then
 ///   doubling up to `READAHEAD_PAGES` pages), with a cache or without; an
 ///   engine scan's ([`ReadSet::scan`]) start at the hint its limit gives, and
 ///   every read of a source holds at most the hint of what the limit still
@@ -1383,6 +1175,7 @@ impl<'a> LevelIter<'a> {
 pub(crate) struct ReadSet<'a> {
     pages: Option<&'a Pages>,
     reads: Reads,
+    bounds: Bounds<'a>,
     tables: Vec<Arc<LoadedTable>>,
     levels: Vec<&'a [Arc<TableHandle>]>,
 }
@@ -1397,8 +1190,11 @@ impl<'a> ReadSet<'a> {
             reads: if pages.is_some() {
                 Reads::Scan
             } else {
-                Reads::Direct(READAHEAD_PAGES)
+                Reads::Direct {
+                    pages: READAHEAD_PAGES,
+                }
             },
+            bounds: Bounds::default(),
             tables: Vec::new(),
             levels: Vec::new(),
         }
@@ -1408,16 +1204,26 @@ impl<'a> ReadSet<'a> {
     /// (`P_c`), within `1..=READAHEAD_PAGES`.
     pub(crate) fn compaction(read_pages: u64) -> ReadSet<'a> {
         ReadSet {
-            reads: Reads::Direct(read_pages.clamp(1, READAHEAD_PAGES)),
+            reads: Reads::Direct {
+                pages: read_pages.clamp(1, READAHEAD_PAGES),
+            },
             ..ReadSet::new(None)
         }
     }
 
     /// A user scan's set of at most `limit` entries: through `pages` if the
     /// store has a cache, else from the files; adaptive reads either way,
-    /// sized from `limit`.
-    pub(crate) fn scan(pages: Option<&'a Pages>, limit: usize) -> ReadSet<'a> {
+    /// sized from `limit` and not past `end`.
+    pub(crate) fn scan(
+        pages: Option<&'a Pages>,
+        limit: usize,
+        end: Option<&'a [u8]>,
+    ) -> ReadSet<'a> {
         ReadSet {
+            bounds: Bounds {
+                lower: None,
+                upper: end.map(BoundKey::Lent),
+            },
             reads: Reads::Hinted(limit),
             ..ReadSet::new(pages)
         }
@@ -1442,17 +1248,30 @@ impl<'a> ReadSet<'a> {
         mems: impl IntoIterator<Item = &'m Arc<Memtable>>,
     ) -> Vec<Source<'a>> {
         let (pages, reads) = (self.pages, self.reads);
+        let bounds = || self.bounds.clone();
         let tables = std::mem::take(&mut self.tables);
         let levels = std::mem::take(&mut self.levels);
         let mems = mems.into_iter();
         let mut out = Vec::with_capacity(mems.size_hint().0 + tables.len() + levels.len());
         out.extend(mems.map(Source::mem));
         for t in tables {
-            out.push(Source::Table(TableSource::new(t, pages, reads, false)));
+            out.push(Source::Table(TableSource::new(
+                t,
+                pages,
+                reads,
+                bounds(),
+                false,
+            )));
         }
         for l in levels {
             let tables = LevelTables::Borrowed(l);
-            out.push(Source::Level(LevelIter::new(tables, pages, reads, false)));
+            out.push(Source::Level(LevelIter::new(
+                tables,
+                pages,
+                reads,
+                bounds(),
+                false,
+            )));
         }
         out
     }
@@ -1467,7 +1286,7 @@ struct Head {
     /// Length of the user key.
     len: usize,
     seq: Seq,
-    /// False once the source is exhausted.
+    /// False once the source is exhausted, or past the merge's upper bound.
     live: bool,
 }
 
@@ -1479,6 +1298,23 @@ impl Head {
         live: false,
     };
 
+    /// [`Head::of`] of a forward merge: a source whose entry is at `stop` or
+    /// past it has none left.
+    #[inline(always)]
+    fn before(s: &Source<'_>, live: bool, stop: Option<&Stop<'_>>) -> Head {
+        let h = Head::of(s, live);
+        match stop {
+            Some(at)
+                if h.live
+                    && (h.prefix > at.prefix
+                        || h.prefix == at.prefix && s.key() >= at.upper.key()) =>
+            {
+                Head::DONE
+            }
+            _ => h,
+        }
+    }
+
     fn of(s: &Source<'_>, live: bool) -> Head {
         if !live {
             return Head::DONE;
@@ -1488,6 +1324,22 @@ impl Head {
             len: s.key().len(),
             seq: s.seq(),
             live: true,
+        }
+    }
+}
+
+/// Where a forward merge ends: the reader's upper bound (exclusive), with its
+/// [`key_prefix`], which decides most compares.
+struct Stop<'a> {
+    prefix: u64,
+    upper: BoundKey<'a>,
+}
+
+impl<'a> Stop<'a> {
+    fn at(upper: BoundKey<'a>) -> Stop<'a> {
+        Stop {
+            prefix: key_prefix(upper.key()),
+            upper,
         }
     }
 }
@@ -1523,6 +1375,11 @@ pub(crate) struct MergingIter<'a, const W: bool = false> {
     /// internal order through its own instance of the compare
     /// (`less::<true>`), so the forward compare carries no direction test.
     rev: bool,
+    /// Where the merge ends, forward.
+    stop: Option<Stop<'a>>,
+    /// At most one head is live. The others stay done until a seek, so a step
+    /// needs no selection.
+    alone: bool,
 }
 
 impl<const W: bool> fmt::Debug for MergingIter<'_, W> {
@@ -1536,34 +1393,42 @@ impl<const W: bool> fmt::Debug for MergingIter<'_, W> {
 }
 
 impl<'a> MergingIter<'a> {
-    /// Merges `sources`, listed newest first, from the first entry whose
-    /// user key is `>= start` (from the beginning if `start` is `None`).
-    pub(crate) fn new(sources: Vec<Source<'a>>, start: Option<&[u8]>) -> Result<Self> {
-        Self::with_kernels(sources, start, gluon_simd::kernels())
-    }
-
-    /// As [`MergingIter::new`], comparing keys through `kernels`.
-    pub(crate) fn with_kernels(
+    /// Merges `sources`, listed newest first, from the first entry whose user key
+    /// is `>= start` (from the beginning if `None`), up to `upper` when it runs
+    /// forward.
+    pub(crate) fn below(
         sources: Vec<Source<'a>>,
         start: Option<&[u8]>,
+        upper: Option<BoundKey<'a>>,
+    ) -> Result<Self> {
+        Self::with_kernels(sources, start, upper, gluon_simd::kernels())
+    }
+
+    /// As [`MergingIter::below`], comparing keys through `kernels`.
+    fn with_kernels(
+        sources: Vec<Source<'a>>,
+        start: Option<&[u8]>,
+        upper: Option<BoundKey<'a>>,
         kernels: &'static Kernels,
     ) -> Result<Self> {
         let tree = sources.len() > LINEAR_MAX_SOURCES;
-        Self::with_selection(sources, start, kernels, tree)
+        Self::selection(sources, start, upper, kernels, tree).map_err(|(e, _)| e)
     }
 
-    /// As [`MergingIter::with_kernels`], with the selection structure
-    /// forced: the loser tree if `tree`, else the linear pass.
+    /// As `MergingIter::new`, comparing keys through `kernels`, with the
+    /// selection structure forced: the loser tree if `tree`, else the linear
+    /// pass.
+    #[cfg(test)]
     fn with_selection(
         sources: Vec<Source<'a>>,
         start: Option<&[u8]>,
         kernels: &'static Kernels,
         tree: bool,
     ) -> Result<Self> {
-        Self::selection(sources, start, kernels, tree).map_err(|(e, _)| e)
+        Self::selection(sources, start, None, kernels, tree).map_err(|(e, _)| e)
     }
 
-    /// As [`MergingIter::new`], for a compaction: an
+    /// As [`MergingIter::below`] with no upper bound, for a compaction: an
     /// error names the source whose first step raised it ([`Fault`]), so the
     /// job can tell which input table it read.
     pub(crate) fn new_attributed(
@@ -1571,16 +1436,18 @@ impl<'a> MergingIter<'a> {
         start: Option<&[u8]>,
     ) -> std::result::Result<Self, (Error, Fault)> {
         let tree = sources.len() > LINEAR_MAX_SOURCES;
-        Self::selection(sources, start, gluon_simd::kernels(), tree)
+        Self::selection(sources, start, None, gluon_simd::kernels(), tree)
     }
 
-    /// [`MergingIter::with_selection`], an error with its [`Fault`].
+    /// The merge, positioned; an error with its [`Fault`].
     fn selection(
         mut sources: Vec<Source<'a>>,
         start: Option<&[u8]>,
+        upper: Option<BoundKey<'a>>,
         kernels: &'static Kernels,
         tree: bool,
     ) -> std::result::Result<Self, (Error, Fault)> {
+        let stop = upper.map(Stop::at);
         let mut heads = Vec::with_capacity(sources.len());
         for (i, s) in sources.iter_mut().enumerate() {
             let step = match start {
@@ -1588,7 +1455,7 @@ impl<'a> MergingIter<'a> {
                 None => s.advance(),
             };
             match step {
-                Ok(live) => heads.push(Head::of(s, live)),
+                Ok(live) => heads.push(Head::before(s, live, stop.as_ref())),
                 Err(e) => return Err((e, s.fault(i))),
             }
         }
@@ -1603,6 +1470,8 @@ impl<'a> MergingIter<'a> {
             seen: Vec::new(),
             grew: false,
             rev: false,
+            stop,
+            alone: false,
         };
         it.rebuild::<false>();
         Ok(it)
@@ -1610,8 +1479,9 @@ impl<'a> MergingIter<'a> {
 
     /// A merge over `sources` (newest first) positioned nowhere: no source is
     /// read until the first seek of either kind (a `DbIter` whose first call
-    /// is a reverse seek reads no first group of any table).
-    pub(crate) fn unpositioned(sources: Vec<Source<'a>>) -> Self {
+    /// is a reverse seek reads no first frame of any table). `upper` as in
+    /// [`MergingIter::below`].
+    pub(crate) fn unpositioned(sources: Vec<Source<'a>>, upper: Option<BoundKey<'a>>) -> Self {
         let k = sources.len();
         let tree = k > LINEAR_MAX_SOURCES;
         MergingIter {
@@ -1624,6 +1494,8 @@ impl<'a> MergingIter<'a> {
             seen: Vec::new(),
             grew: false,
             rev: false,
+            stop: upper.map(Stop::at),
+            alone: false,
         }
     }
 
@@ -1641,6 +1513,8 @@ impl<'a> MergingIter<'a> {
             seen,
             grew: false,
             rev: self.rev,
+            stop: self.stop,
+            alone: self.alone,
         }
     }
 }
@@ -1658,7 +1532,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             self.heads[i] = Head::DONE;
             self.sources[i].seek(key)?;
             let live = self.sources[i].advance()?;
-            self.heads[i] = Head::of(&self.sources[i], live);
+            self.set_head(i, live);
         }
         self.rebuild::<false>();
         Ok(())
@@ -1751,7 +1625,8 @@ impl<'a, const W: bool> MergingIter<'a, W> {
     }
 
     /// Whether the live heads of `a` and `b` have equal user keys.
-    #[inline]
+    /// Always inlined: `skip_user_key` asks it of every other source per row.
+    #[inline(always)]
     fn same_user_key(&self, a: usize, b: usize) -> bool {
         let (ha, hb) = (self.heads[a], self.heads[b]);
         ha.live
@@ -1776,9 +1651,36 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         best
     }
 
+    /// Source `i`'s head after a step forward.
+    #[inline(always)]
+    fn set_head(&mut self, i: usize, live: bool) {
+        self.heads[i] = Head::before(&self.sources[i], live, self.stop.as_ref());
+    }
+
+    /// Whether at most one source is left.
+    fn count_live(&mut self) {
+        self.alone = self.heads.iter().filter(|h| h.live).count() <= 1;
+    }
+
+    /// Whether source `w`, the winner that just stepped, is the only one left:
+    /// then it stays the winner, or the merge is at its end.
+    #[inline(always)]
+    fn stays(&mut self, w: usize) -> bool {
+        let live = self.heads[w].live;
+        if self.alone {
+            self.winner = live.then_some(w);
+            return true;
+        }
+        if !live {
+            self.count_live();
+        }
+        false
+    }
+
     /// Recomputes the winner (in direction `R`) from every head: a linear
     /// pass, or a full rebuild of the tree.
     fn rebuild<const R: bool>(&mut self) {
+        self.count_live();
         if !self.use_tree {
             self.winner = self.select_linear::<R>();
             return;
@@ -1836,6 +1738,25 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         self.winner = self.heads.get(w).is_some_and(|h| h.live).then_some(w);
     }
 
+    /// Lends the current entry, a value to return, and those after it in its source that
+    /// come before every entry of the other sources ([`TableIter::run`]). `false`: the
+    /// source is no table, and nothing was done.
+    fn run(&mut self, range: &Range<'_, '_>, out: &mut PinnedRows) -> Result<bool> {
+        let Some(w) = self
+            .winner
+            .filter(|&w| self.sources[w].table_it().is_some())
+        else {
+            return Ok(false);
+        };
+        let n = self.next_other::<false>(w);
+        match self.frames_before(w, n) {
+            Some((it, _, below)) => it
+                .run(below, range.snapshot, range.limit, out)
+                .map(|()| true),
+            None => Ok(false),
+        }
+    }
+
     /// The source holding the least entry, or `None` at the end. Its
     /// entry is read through [`MergingIter::source`].
     #[inline]
@@ -1858,8 +1779,10 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         };
         let live = self.sources[w].advance()?;
         self.note(w);
-        self.heads[w] = Head::of(&self.sources[w], live);
-        if W {
+        self.set_head(w, live);
+        if self.stays(w) {
+            // No selection: one source is left.
+        } else if W {
             self.replay::<false>(w);
         } else {
             // A compaction's merge: the call costs it about 1%.
@@ -1879,21 +1802,23 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             return Ok(());
         };
         let mut others = false;
-        for j in 0..self.sources.len() {
-            if j != w && self.same_user_key(j, w) {
-                let live = self.sources[j].skip_user_key()?;
-                self.note(j);
-                self.heads[j] = Head::of(&self.sources[j], live);
-                others = true;
+        if !self.alone {
+            for j in 0..self.sources.len() {
+                if j != w && self.same_user_key(j, w) {
+                    let live = self.sources[j].skip_user_key()?;
+                    self.note(j);
+                    self.set_head(j, live);
+                    others = true;
+                }
             }
         }
         let live = self.sources[w].skip_user_key()?;
         self.note(w);
-        self.heads[w] = Head::of(&self.sources[w], live);
+        self.set_head(w, live);
         if others {
             // A loser tree replays only the winner's path.
             self.rebuild::<false>();
-        } else {
+        } else if !self.stays(w) {
             self.replay::<false>(w);
         }
         Ok(())
@@ -1903,8 +1828,7 @@ impl<'a, const W: bool> MergingIter<'a, W> {
     /// whose user key is `<= key` (each source's last entry if `None`); the
     /// winner is then the greatest entry in internal order among them (user
     /// key descending, seq ascending). Every source is moved and the selection
-    /// rebuilt, as [`MergingIter::seek`]. `InvalidArgument` on a forward-only
-    /// source (`Source::V1`).
+    /// rebuilt, as [`MergingIter::seek`].
     pub(crate) fn seek_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         self.rev = true;
         for i in 0..self.sources.len() {
@@ -1944,7 +1868,9 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         let live = self.sources[w].prev()?;
         self.note(w);
         self.heads[w] = Head::of(&self.sources[w], live);
-        self.replay::<true>(w);
+        if !self.stays(w) {
+            self.replay::<true>(w);
+        }
         Ok(())
     }
 
@@ -1960,12 +1886,14 @@ impl<'a, const W: bool> MergingIter<'a, W> {
             return Ok(());
         };
         let mut others = false;
-        for j in 0..self.sources.len() {
-            if j != w && self.same_user_key(j, w) {
-                let live = self.sources[j].skip_user_key_back()?;
-                self.note(j);
-                self.heads[j] = Head::of(&self.sources[j], live);
-                others = true;
+        if !self.alone {
+            for j in 0..self.sources.len() {
+                if j != w && self.same_user_key(j, w) {
+                    let live = self.sources[j].skip_user_key_back()?;
+                    self.note(j);
+                    self.heads[j] = Head::of(&self.sources[j], live);
+                    others = true;
+                }
             }
         }
         let live = self.sources[w].skip_user_key_back()?;
@@ -1973,13 +1901,123 @@ impl<'a, const W: bool> MergingIter<'a, W> {
         self.heads[w] = Head::of(&self.sources[w], live);
         if others {
             self.rebuild::<true>();
-        } else {
+        } else if !self.stays(w) {
             self.replay::<true>(w);
         }
         Ok(())
     }
 
-    /// Every table source's next read starts again at one group (a `DbIter`'s
+    /// In reverse: whether the winner's entry is known to be the newest version of its
+    /// key without a step to the one before it.
+    pub(crate) fn is_newest(&self) -> bool {
+        self.winner.is_some_and(|w| {
+            let n = self.next_other::<true>(w);
+            let alone = !n.is_some_and(|n| self.same_user_key(w, n));
+            alone && self.sources[w].table_it().is_some_and(TableIter::is_newest)
+        })
+    }
+
+    /// The other source whose entry comes first after that of `w`, the winner, in
+    /// direction `R`, the one the merge goes in: one of those that lost against it.
+    /// `None`: `w` is the only one left.
+    fn next_other<const R: bool>(&self, w: usize) -> Option<usize> {
+        if self.alone {
+            // The tree is not kept up for one source.
+            return None;
+        }
+        let first = |a: usize, b: usize| if self.less::<R>(b, a) { b } else { a };
+        let other = |i: &usize| *i != w && self.heads[*i].live;
+        if !self.use_tree {
+            return (0..self.heads.len()).filter(other).reduce(first);
+        }
+        let mut p = (self.heads.len() + w) / 2;
+        let mut best = None;
+        while p >= 1 {
+            let l = self.tree[p];
+            if other(&l) {
+                best = Some(best.map_or(l, |b| first(b, l)));
+            }
+            p /= 2;
+        }
+        best
+    }
+
+    /// Source `w` to move, if it reads a table, and the key of source `n`.
+    #[allow(clippy::type_complexity)]
+    fn frames_before(
+        &mut self,
+        w: usize,
+        n: Option<usize>,
+    ) -> Option<(&mut TableIter<'a>, &mut Current, Option<&[u8]>)> {
+        let (s, key) = match n {
+            None => (&mut self.sources[w], None),
+            Some(n) => {
+                let [s, n] = self.sources.get_disjoint_mut([w, n]).ok()?;
+                (s, Some(n.key()))
+            }
+        };
+        let (it, cur) = s.table_it_mut()?;
+        Some((it, cur, key))
+    }
+
+    /// Forward, at a row that the reader returns, if it is of a table:
+    /// [`TableIter::keys_ahead`], up to the next key of another source. The merge then
+    /// stands at the last row added. Whether no row comes after it.
+    pub(crate) fn keys_ahead(
+        &mut self,
+        snapshot: Seq,
+        ahead: &mut usize,
+        out: &mut PinnedRows,
+    ) -> Result<bool> {
+        let Some(w) = self.winner else {
+            return Ok(false);
+        };
+        let n = self.next_other::<false>(w);
+        if n.is_some_and(|n| self.same_user_key(w, n)) {
+            return Ok(false);
+        }
+        let Some((it, cur, below)) = self.frames_before(w, n) else {
+            return Ok(false);
+        };
+        let done = it.keys_ahead(below, snapshot, ahead, out)?;
+        cur.set_frame(it)?;
+        self.note(w);
+        // Still the first of all.
+        self.heads[w] = Head::of(&self.sources[w], true);
+        Ok(done)
+    }
+
+    /// In reverse, at the oldest version of a key: adds rows by
+    /// [`TableIter::lend_back`], down to the next key of another source, for as long as
+    /// it can, and steps past them. The merge then stands again at the oldest version of
+    /// a key, or at its end. Whether the scan is done.
+    pub(crate) fn lend_back(
+        &mut self,
+        snapshot: Seq,
+        limit: usize,
+        out: &mut PinnedRows,
+    ) -> Result<bool> {
+        while let Some(w) = self.winner {
+            let n = self.next_other::<true>(w);
+            if n.is_some_and(|n| self.same_user_key(w, n)) {
+                break;
+            }
+            let Some((it, _, above)) = self.frames_before(w, n) else {
+                break;
+            };
+            let (lent, done) = it.lend_back(above, snapshot, limit, out)?;
+            if done || out.len() >= limit {
+                return Ok(true);
+            }
+            if !lent {
+                break;
+            }
+            self.prev()?;
+        }
+        Ok(false)
+    }
+
+    /// Every table source's next read starts again at one frame (a `DbIter`'s
     /// direction switch, before it re-seeks).
     pub(crate) fn restart_read_ahead(&mut self) {
         for s in &mut self.sources {
@@ -2012,40 +2050,96 @@ fn not_reversed() -> Error {
     Error::InvalidArgument("a reverse step on a forward merge: seek in reverse first".into())
 }
 
+/// Where a scan puts the pairs it returns: for each, the key, then its value by
+/// one of the two value calls.
+pub(crate) trait Rows {
+    /// Rows so far.
+    fn count(&self) -> usize;
+    /// Whether the last row's key is `key`.
+    fn last_is(&self, key: &[u8]) -> bool;
+    /// Starts a row.
+    fn key(&mut self, key: &[u8]);
+    /// The row's value, not packed. A large one is read here.
+    fn value(&mut self, v: Val<'_>) -> Result<()>;
+    /// The buffer that takes a value block of a frame whole, if the rows go to
+    /// one.
+    #[inline]
+    fn whole_blocks(&mut self) -> Option<&mut RangeBuf> {
+        None
+    }
+    /// The rows, if they hold cache entries.
+    #[inline]
+    fn pins(&mut self) -> Option<&mut PinnedRows> {
+        None
+    }
+}
+
+/// The rows as pairs, each with memory of its own. A packed value is decoded
+/// once, into its pair; without a dictionary the pair's vector keeps the
+/// decoder's working room (192 B) as spare capacity.
+#[derive(Default)]
+pub(crate) struct Pairs(pub(crate) Vec<(Vec<u8>, Vec<u8>)>);
+
+impl Rows for Pairs {
+    #[inline]
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn last_is(&self, key: &[u8]) -> bool {
+        self.0.last().is_some_and(|(k, _)| k.as_slice() == key)
+    }
+
+    #[inline]
+    fn key(&mut self, key: &[u8]) {
+        self.0.push((key.to_vec(), Vec::new()));
+    }
+
+    #[inline]
+    fn value(&mut self, v: Val<'_>) -> Result<()> {
+        if let Some((_, out)) = self.0.last_mut() {
+            *out = v.into_vec()?;
+        }
+        Ok(())
+    }
+}
+
 /// Live pairs with `start <= key < end` (no upper bound if `end` is `None`)
 /// as of `snapshot`, in key order, at most `limit` of them: for each user
 /// key the newest version with `seq <= snapshot`, skipped if a tombstone.
 #[cfg(test)]
-pub(crate) fn scan(
-    sources: Vec<Source<'_>>,
+pub(crate) fn scan<'a>(
+    sources: Vec<Source<'a>>,
     snapshot: Seq,
     start: &[u8],
-    end: Option<&[u8]>,
+    end: Option<&'a [u8]>,
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    scan_spanned(sources, snapshot, start, end, limit, None)
+    let mut rows = Pairs::default();
+    scan_spanned(sources, snapshot, start, end, limit, None, &mut rows)?;
+    Ok(rows.0)
 }
 
-/// [`scan`] with range tombstones: `span`, if any, is asked each key's newest
-/// covering sequence; a key whose newest visible version is below it is
-/// dropped.
-pub(crate) fn scan_spanned(
-    sources: Vec<Source<'_>>,
+/// Adds the pairs of a range to `rows`, which is empty (see [`scan_with`]).
+/// `span`, if any, is asked each key's newest covering sequence; a key whose
+/// newest visible version is below it is dropped.
+pub(crate) fn scan_spanned<'a>(
+    sources: Vec<Source<'a>>,
     snapshot: Seq,
     start: &[u8],
-    end: Option<&[u8]>,
+    end: Option<&'a [u8]>,
     limit: usize,
     span: Option<&mut SpanCursor>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    scan_with(
-        sources,
+    rows: &mut impl Rows,
+) -> Result<()> {
+    let range = Range {
         snapshot,
-        start,
         end,
         limit,
-        gluon_simd::kernels(),
         span,
-    )
+    };
+    scan_with(sources, start, range, gluon_simd::kernels(), rows)
 }
 
 /// What a scan does with the merge's current entry.
@@ -2059,40 +2153,50 @@ enum Step {
     Drop,
 }
 
-/// [`scan`], comparing keys through `kernels`.
+/// What a scan returns, from its start on.
+pub(crate) struct Range<'a, 's> {
+    pub(crate) snapshot: Seq,
+    /// The upper bound, exclusive.
+    pub(crate) end: Option<&'a [u8]>,
+    /// The most rows.
+    pub(crate) limit: usize,
+    /// The range tombstones that can cover a key.
+    pub(crate) span: Option<&'s mut SpanCursor>,
+}
+
+/// The scan's loop: live pairs from `start` on, as `range` says, in key order:
+/// for each user key the newest version with `seq <= snapshot`, skipped if it is
+/// a tombstone or covered.
 ///
-/// Only returned pairs are copied, and of the large values only theirs are
-/// read, each straight into its pair. A packed value is decoded once, into its
-/// pair and not into the source's buffer first; without a dictionary the pair's
-/// vector keeps the decoder's working room (192 B) as spare capacity.
+/// Rows that hold cache entries take the rows that one source has before the next key of
+/// the others as one run ([`MergingIter::run`]). Only returned pairs are copied, and of
+/// the large values only theirs are read. A packed value is decoded once, straight into
+/// the row and not into the source's buffer first.
 ///
 /// Versions of the key last returned are recognised by comparing with the
 /// result's last key; a visible tombstone makes the merge skip its key in every
 /// source in place ([`MergingIter::skip_user_key`]), so no key is kept aside.
-fn scan_with(
-    sources: Vec<Source<'_>>,
-    snapshot: Seq,
+///
+/// Once one source is left, and it is a table or a level, [`Source::rest`] reads
+/// what it still has. A memtable that is left goes on here.
+fn scan_with<'a>(
+    sources: Vec<Source<'a>>,
     start: &[u8],
-    end: Option<&[u8]>,
-    limit: usize,
+    mut range: Range<'a, '_>,
     kernels: &'static Kernels,
-    mut span: Option<&mut SpanCursor>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    if limit == 0 || end.is_some_and(|e| e <= start) {
-        return Ok(out);
+    rows: &mut impl Rows,
+) -> Result<()> {
+    if range.limit == 0 || range.end.is_some_and(|e| e <= start) {
+        return Ok(());
     }
-    let mut it = MergingIter::with_kernels(sources, Some(start), kernels)?;
-    while out.len() < limit {
-        let Some(w) = it.current() else { break };
+    let upper = range.end.map(BoundKey::Lent);
+    let mut it = MergingIter::with_kernels(sources, Some(start), upper, kernels)?;
+    while let Some(w) = it.current() {
         let s = it.source(w);
         let key = s.key();
-        if end.is_some_and(|end| key >= end) {
-            break;
-        }
-        let step = if s.seq() > snapshot || out.last().is_some_and(|(k, _)| k.as_slice() == key) {
+        let step = if s.seq() > range.snapshot || rows.last_is(key) {
             Step::Pass
-        } else if let Some(sp) = span.as_deref_mut()
+        } else if let Some(sp) = range.span.as_deref_mut()
             && sp.seq_at(key)?.0 > s.seq()
         {
             // The newest visible version is covered.
@@ -2100,72 +2204,87 @@ fn scan_with(
         } else {
             match s.kind() {
                 Kind::Value => {
-                    let v = match s.packed() {
-                        Some(p) => {
-                            let mut v = Vec::new();
-                            unpack(p.table.map(|t| &**t), p.dict, p.stored, &mut v)?;
-                            v
-                        }
-                        None => s.value()?.into_vec()?,
+                    let lent = match rows.pins() {
+                        Some(out) if range.span.is_none() => it.run(&range, out)?,
+                        _ => false,
                     };
-                    out.push((key.to_vec(), v));
+                    if !lent {
+                        let s = it.source(w);
+                        rows.key(s.key());
+                        rows.value(s.value()?)?;
+                    }
                     Step::Take
                 }
                 Kind::Tombstone => Step::Drop,
             }
         };
+        let s = it.source(w);
+        if it.alone && matches!(s, Source::Table(_) | Source::Level(_)) {
+            let dropped = matches!(step, Step::Drop).then(|| s.key().to_vec());
+            return it.sources[w].rest(&mut range, dropped, rows);
+        }
         match step {
+            // Behind the last row nothing is read or unpacked.
+            Step::Take if rows.count() >= range.limit => break,
             Step::Pass | Step::Take => it.advance()?,
             Step::Drop => it.skip_user_key()?,
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-/// One source for [`scan_sources`]. Test hook; not API.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum ScanSource {
-    /// A memtable, read as a user scan reads it.
-    Mem(Arc<Memtable>),
-    /// One table (an L0 table), read as a user scan reads it.
-    Table(Arc<crate::table::Table>),
-    /// One level: non-overlapping tables sorted by key, each with the
-    /// metadata its builder returned.
-    Level(Vec<(crate::table::TableMeta, Arc<crate::table::Table>)>),
-}
-
-/// [`scan`] over `sources`, listed newest first, with the merge's key
-/// comparisons made through `kernels`. Test hook: it lets the tests build any
-/// mix of sources and force a SIMD level. Results must equal `Db::scan`'s for
-/// the same sources and must not depend on `kernels`. Not API.
-#[doc(hidden)]
-pub fn scan_sources(
-    sources: Vec<ScanSource>,
-    snapshot: Seq,
-    start: &[u8],
-    end: Option<&[u8]>,
-    limit: usize,
-    kernels: &'static gluon_simd::Kernels,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    // The hook's tables are v1 (its tests build them with the v1 table API,
-    // kept as a test oracle), read by the v1 table iterator. A level's tables
-    // are sorted and disjoint, so each is merged as its own source: no two of
-    // them hold the same user key, so the merged stream is the one a level
-    // source gives.
-    let mut out: Vec<Source<'_>> = Vec::with_capacity(sources.len());
-    for s in sources {
-        match s {
-            ScanSource::Mem(m) => out.push(Source::mem(&m)),
-            // User scans fill the block cache, as `Db::scan`'s sources do.
-            ScanSource::Table(t) => out.push(Source::V1(t.iter_with(true))),
-            ScanSource::Level(ts) => {
-                out.extend(ts.into_iter().map(|(_, t)| Source::V1(t.iter_with(true))));
+impl Source<'_> {
+    /// Adds what a table or level source has after its current entry to `rows`,
+    /// read from the table iterators with no merge and no copy of an entry.
+    /// `dropped`: the current entry's key, if it is deleted.
+    fn rest(
+        &mut self,
+        range: &mut Range<'_, '_>,
+        dropped: Option<Vec<u8>>,
+        rows: &mut impl Rows,
+    ) -> Result<()> {
+        let mut gone = Gone {
+            on: dropped.is_some(),
+            key: dropped.unwrap_or_default(),
+        };
+        match self {
+            Source::Table(t) => {
+                t.it.0.rest(range, &mut gone, rows)?;
+            }
+            Source::Level(l) => loop {
+                if l.live
+                    && let Some(it) = l.it.as_mut()
+                {
+                    if it.0.rest(range, &mut gone, rows)? {
+                        break;
+                    }
+                    l.live = false;
+                }
+                if !l.open(l.next)? {
+                    break;
+                }
+            },
+            Source::Mem(..) => {
+                return Err(Error::InvalidArgument("not a table or a level".into()));
             }
         }
+        Ok(())
     }
-    let sources = out;
-    scan_with(sources, snapshot, start, end, limit, kernels, None)
+}
+
+/// The key last dropped by [`Source::rest`], whose older versions are passed.
+pub(crate) struct Gone {
+    pub(crate) key: Vec<u8>,
+    pub(crate) on: bool,
+}
+
+impl Gone {
+    #[inline]
+    pub(crate) fn set(&mut self, key: &[u8]) {
+        self.key.clear();
+        self.key.extend_from_slice(key);
+        self.on = true;
+    }
 }
 
 /// Tests of the reverse merge.
@@ -2249,6 +2368,27 @@ mod tests {
         }
     }
 
+    /// Entries with the same key and sequence number come in the order of the
+    /// sources, the first one's first, in either mode.
+    #[test]
+    fn equal_entries_come_in_the_order_of_the_sources() {
+        for k in [2usize, 6, 13] {
+            let mems: Vec<Arc<Memtable>> = (0..k).map(|_| Arc::new(Memtable::new())).collect();
+            for (i, m) in mems.iter().enumerate() {
+                m.insert(b"a key of more than 8 bytes", 7, Kind::Value, &[i as u8]);
+                m.insert(b"short", 7, Kind::Value, &[i as u8]);
+            }
+            let want: Vec<u8> = (0..k as u8).chain(0..k as u8).collect();
+            for level in gluon_simd::SimdLevel::available() {
+                for tree in [false, true] {
+                    let all = merge_all(&mems, tree, Kernels::for_level(level).unwrap());
+                    let got: Vec<u8> = all.iter().map(|e| e.value[0]).collect();
+                    assert_eq!(got, want, "{k} sources, tree {tree}, {}", level.name());
+                }
+            }
+        }
+    }
+
     /// Skipping a user key drains it from every source, in either mode.
     #[test]
     fn skip_user_key_drains_every_source() {
@@ -2277,9 +2417,11 @@ mod tests {
     #[test]
     fn level_skip_crosses_tables() {
         use crate::fs::{Fs, SimFs};
-        use crate::table::table_path;
+        use crate::table::{Table, TableBuilder, TableOptions};
+        use crate::table_base::pages::ObjectIdentity;
+        use crate::table_base::sink::FileSink;
+        use crate::table_base::table_path;
         use crate::table_cache::identity;
-        use crate::table2::{FileSink, ObjectIdentity, Table2, Table2Builder, Table2Options};
         use std::path::Path;
 
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
@@ -2296,7 +2438,6 @@ mod tests {
                 (b"z", 4, Kind::Value),
             ],
         ];
-        // The level's tables are table v2.
         let handles: Vec<Arc<TableHandle>> = tables
             .iter()
             .enumerate()
@@ -2310,7 +2451,7 @@ mod tests {
                     nonce: 7,
                 };
                 let sink = FileSink::create(&fs, &path).unwrap();
-                let mut b = Table2Builder::new(sink, Table2Options::default(), id).unwrap();
+                let mut b = TableBuilder::new(sink, TableOptions::default(), id, None);
                 for (k, seq, kind) in entries.iter() {
                     let v = seq.to_le_bytes();
                     let v: &[u8] = if *kind == Kind::Value { &v } else { b"" };
@@ -2330,12 +2471,13 @@ mod tests {
                     origin_shard: 0,
                     rd: None,
                 };
-                let table = Table2::open(&fs, &path, m.pages, identity(&meta)).unwrap();
+                let table =
+                    Table::open(fs.open(&path).unwrap(), m.pages, &identity(&meta)).unwrap();
                 TableHandle::fixed(meta, Arc::new(LoadedTable::fixed(table)))
             })
             .collect();
 
-        let mut set = ReadSet::new(None);
+        let mut set = ReadSet::compaction(READAHEAD_PAGES);
         set.level(&handles);
         let mut sources = set.sources(std::iter::empty());
         let s = &mut sources[0];

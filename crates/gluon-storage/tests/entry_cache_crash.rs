@@ -88,16 +88,14 @@ fn options(seed: u64, mode: Background) -> Options {
         1 => (20 << 20, 20),
         _ => (16 << 20, 25 + r.below(26) as u8),
     };
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1024 + r.below(3072) as usize;
     o.wal_segment_bytes = if r.chance(1, 2) {
         1024 + r.below(4096)
     } else {
         64 << 20
     };
-    // The draw picks the inline cutoff, which lays values out inline or in run pages (values here
-    // reach 1,299 bytes).
-    o.inline_value_max = [0, 64, 512, 2048][r.below(4) as usize];
+    let _ = r.below(4); // a seed keeps the draws after it
     o.table_bytes = 1024 + r.below(3072);
     o.l0_compaction_trigger = 2 + r.below(3) as usize;
     o.level_base_bytes = 4096 + r.below(8192);

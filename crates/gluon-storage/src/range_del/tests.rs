@@ -62,9 +62,6 @@ impl FenceKeys for Starts<'_> {
     fn key(&self, i: usize) -> &[u8] {
         &self.0.start(i)[self.1..]
     }
-    fn seq(&self, _: usize) -> Seq {
-        0
-    }
 }
 
 /// Length of the common prefix of `a` and `b`.

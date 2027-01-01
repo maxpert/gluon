@@ -142,13 +142,7 @@ fn a_gated_read_allocates_nothing_static() {
     let fs = SimFs::new();
     let path = Path::new("/t/000001.gtb");
     write_table_file(&fs, path, 16);
-    let g = GatedFs::new(
-        Arc::new(fs.clone()),
-        ControlConfig {
-            adaptive: false,
-            gap_prior: 1,
-        },
-    );
+    let g = GatedFs::new(Arc::new(fs.clone()), ControlConfig { adaptive: false });
     let raw = fs.open(path).unwrap();
     let gated = g.open(path).unwrap();
     let mut buf = vec![0u8; PAGE as usize];

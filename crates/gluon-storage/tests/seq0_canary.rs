@@ -1,4 +1,4 @@
-//! **Canaries** for zeroed seqs and `NO_VEND` pages. Each planted bug must
+//! **Canaries** for zeroed seqs. Each planted bug must
 //! fail its named test, and each named test must pass with nothing planted.
 //! Compiled only with the cfg `gluon_canary`. A planted bug applies to the
 //! planting thread: every named test runs its store (`Background::Inline`),
@@ -16,21 +16,13 @@
 //! | `page::Seq0Tombstone` | zeroes a kept tombstone | `cases::kept_tombstone_keeps_its_seq` |
 //! | `page::Seq0KeepsFloor` | keeps the fragment floor at the bottom while zeroing | `cases::range_i` .. `range_iv` |
 //! | `entry_cache::Seq0FillsZero` | the fill keeps `vseq` = 0 | `seq0_util/race::stalled_reader` and `cases::fill_of_a_zeroed_version` |
-//! | `page::Seq0IgnoresOption` | zeroes at the bottom although `lean_pages` is false | `lean_off_identity`'s engine case (`seq0_util/identity`) |
-//! | `gluon_simd::page::NoVendKernelReadsHeader` | the scalar kernel reads `page[0..2n]` when `vend_off` = 0 | `novend_kernels` (`gluon-simd/tests/novend_util`) |
-//! | `page::NoVendIgnoresHeap` | the parser accepts `NO_VEND` with `vheap_len` > 0 | `novend_page`'s `hostile_no_vend_with_a_value_heap` (`novend_page_util`) |
+//! | `page::Seq0IgnoresOption` | zeroes at the bottom although `lean_pages` is false | `seq0_util/identity::engine_identity_with_lean_off` |
 
 #![cfg(gluon_canary)]
 
 mod bg_util;
-mod g1_util;
-mod g2_util;
-mod g3a_util;
-mod novend_page_util;
 mod seq0_util;
 
-#[path = "../../gluon-simd/tests/novend_util/mod.rs"]
-mod novend_util;
 #[path = "seq0_util/race.rs"]
 mod race;
 
@@ -141,32 +133,8 @@ fn seq0_fills_zero_fails_the_fill_check() {
 fn seq0_ignores_option() {
     canary(
         "Seq0IgnoresOption",
-        "lean_off_identity engine_tables_equal_main_with_lean_off",
+        "lean_off_keeps_every_sequence",
         &page(pc::Canary::Seq0IgnoresOption),
         &identity::engine_identity_with_lean_off,
-    );
-}
-
-#[test]
-fn no_vend_kernel_reads_header() {
-    use gluon_simd::page::canary as sc;
-    canary(
-        "NoVendKernelReadsHeader",
-        "novend_kernels",
-        &|on| sc::plant(on.then_some(sc::Canary::NoVendKernelReadsHeader)),
-        &|| {
-            novend_util::k17_without_a_column_matches_the_spec();
-            novend_util::absent_column_equals_a_zero_column();
-        },
-    );
-}
-
-#[test]
-fn no_vend_ignores_heap() {
-    canary(
-        "NoVendIgnoresHeap",
-        "novend_page hostile_no_vend_with_a_value_heap",
-        &page(pc::Canary::NoVendIgnoresHeap),
-        &novend_page_util::hostile_no_vend_with_a_value_heap,
     );
 }

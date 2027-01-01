@@ -4,10 +4,11 @@
 //!
 //! - Exit 0 when nothing was lost (a clean store; `--rebuild-manifest` on
 //!   a clean store too, with `manifest_rebuilt` and `leftover_risk` in the
-//!   JSON), 1 when the repair succeeded with losses (a damaged key page), 2
+//!   JSON), 1 when the repair succeeded with losses (a damaged frame), 2
 //!   when it failed (the store is open in this process; a directory that
 //!   is not a store), with the error printed (with `--json`, a JSON object
-//!   with `error`).
+//!   with `error`). Also when another version wrote a table, with and without
+//!   `--repair`: then no file is changed.
 //! - `--json` prints one JSON object (the report's `to_json`), which
 //!   parses and carries the report's fields.
 //! - `--dry-run` writes nothing (a hash of every file and the listing are
@@ -77,12 +78,12 @@ impl Store {
         Store(d)
     }
 
-    /// Flips a byte of the middle key page of an L1 table; returns the
-    /// key indices of that page.
-    fn damage_key_page(&self) -> Vec<u64> {
+    /// Flips a byte of the middle frame of an L1 table; returns the
+    /// key indices of that frame.
+    fn damage_frame(&self) -> Vec<u64> {
         let f: Arc<dyn Fs> = Arc::new(StdFs);
         let ts = verify_util::tables(&f, &self.0);
-        let d = damage(&*f, &ts, DamageKind::KeyPage);
+        let d = damage(&*f, &ts, DamageKind::Frame);
         d.unconstrained().into_iter().collect()
     }
 }
@@ -210,7 +211,7 @@ fn clean_store_exits_0() {
 #[test]
 fn damaged_store_exits_1() {
     let s = Store::new("damaged");
-    let skip = s.damage_key_page();
+    let skip = s.damage_frame();
     let o = fsck(&s.0, &["--repair"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     reads_model(&s.0, &skip);
@@ -219,7 +220,7 @@ fn damaged_store_exits_1() {
 #[test]
 fn json_report_parses() {
     let s = Store::new("json");
-    s.damage_key_page();
+    s.damage_frame();
     let o = fsck(&s.0, &["--repair", "--json"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     let v = json_object(&o);
@@ -247,7 +248,7 @@ fn json_report_parses() {
 #[test]
 fn dry_run_writes_nothing() {
     let s = Store::new("dry");
-    s.damage_key_page();
+    s.damage_frame();
     let before = snapshot(&s.0);
     let o = fsck(&s.0, &["--repair", "--dry-run", "--json"]);
     let after = snapshot(&s.0);
@@ -280,6 +281,42 @@ fn rebuild_manifest_exits_0() {
     assert!(field_bool(&v, "leftover_risk", &o), "{}", text(&o));
     assert!(!field_bool(&v, "lost", &o), "{}", text(&o));
     reads_model(&s.0, &[]);
+}
+
+/// A table whose footer verifies and has a lower or a higher version number than this
+/// build's: the program names the file, and leaves every file as it was.
+#[test]
+fn a_table_of_another_version_exits_2() {
+    const VERSION_AT: usize = 0x08;
+    let f: Arc<dyn Fs> = Arc::new(StdFs);
+    for newer in [false, true] {
+        let s = Store::new(if newer { "newer" } else { "older" });
+        let ts = verify_util::tables(&f, &s.0);
+        let t = verify_util::table_where(&ts, "L1+", |t| t.level > 0);
+        let mut b = t.bytes.clone();
+        let at = b.len() - 4096;
+        let known = b[at + VERSION_AT];
+        b[at + VERSION_AT] = if newer { known + 1 } else { known - 1 };
+        verify_util::reseal(&mut b[at..], t.identity().seed());
+        fs::write(&t.path, &b).expect("test: write the table");
+        let before = snapshot(&s.0);
+        for args in [
+            &[][..],
+            &["--json"],
+            &["--repair"],
+            &["--repair", "--dry-run"],
+            &["--repair", "--rebuild-manifest"],
+        ] {
+            let o = fsck(&s.0, args);
+            let what = format!("newer {newer}, {args:?}: {}", text(&o));
+            assert_eq!(o.status.code(), Some(2), "{what}");
+            assert!(
+                what.contains(&t.name) && what.contains("version"),
+                "the refusal is not printed: {what}"
+            );
+            assert_eq!(snapshot(&s.0), before, "the store changed: {what}");
+        }
+    }
 }
 
 #[test]
@@ -337,7 +374,7 @@ fn failure_exits_2() {
 fn report_to_json_parses_and_matches() {
     let sim = repair_util::fresh();
     let ts = repair_util::sim_tables(&sim);
-    damage(&sim, &ts, DamageKind::KeyPage);
+    damage(&sim, &ts, DamageKind::Frame);
     let r = repair_util::run_repair(&sim, &repair_util::ropts(), "to_json");
     let s = r.to_json();
     let v = match parse_json(&s) {

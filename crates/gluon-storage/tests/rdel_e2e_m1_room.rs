@@ -41,6 +41,10 @@ use rdel_e2e_util::open_ok;
 
 const MIB: u64 = 1 << 20;
 const L1_KEYS: u64 = 3_000_000;
+/// Deletes of one L0 table. A delete takes 69.3 B of the carried list, so 8 tables take
+/// 3,049,432 B: more than the fallback (2,911,024 B), what the background share has besides the
+/// compaction's own term.
+const M1_FLUSH: u64 = 5_500;
 
 /// Runs `f` on its own thread and fails if it takes longer than `limit`
 /// (a blocked write is a hang) or panics.
@@ -70,7 +74,7 @@ fn dkey(i: u64, c: u8) -> Vec<u8> {
 
 /// The options of `rdel_e2e_review3`'s `m1_transient_refusal_*`.
 fn opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = mode;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;
@@ -78,7 +82,8 @@ fn opts(mode: Background) -> Options {
     o.l0_compaction_trigger = 8;
     o.l0_stop_trigger = 8;
     o.level_base_bytes = 1 << 40;
-    o.memtable_range_del_bytes = 256 << 10;
+    // Room for `M1_FLUSH` deletes in one memtable.
+    o.memtable_range_del_bytes = 512 << 10;
     o.table_range_del_bytes = 16 << 10;
     o.metadata_limit = Some(10 * MIB);
     o.reserve_bytes = Some(0);
@@ -133,7 +138,7 @@ fn case(mode: Background) {
                 refused = Some(e);
                 break;
             }
-            if j % 3_000 == 2_999
+            if j % M1_FLUSH == M1_FLUSH - 1
                 && let Err(e) = db.flush()
             {
                 refused = Some(e);

@@ -1,22 +1,19 @@
-//! Hostile manifests, each with valid checksums, and the refusal of a manifest
-//! of the oldest form (no `Identity`, tables as tag 4).
+//! Hostile manifests, each with valid checksums.
 //!
 //! - Through `manifest::recover`, on manifests built by the test encoder
 //!   (`tests/g3b_util`): a second `Identity` (same uuid, in record 0 and in
 //!   a later record), a changed uuid (and shard), a misplaced `Identity`, a
-//!   missing one (tag 4 or tag 7 tables), tag 4 after an `Identity`, and a
-//!   falling `NextFile`. Each is `Corruption` whose message names the rule,
+//!   missing one, and a falling `NextFile`. Each is `Corruption` whose message names the rule,
 //!   and recovery writes nothing. Each has a valid control that recovers.
 //! - Through `Db::open`, read-write and read-only, on stores the engine
 //!   built and whose manifest is then rewritten in place (same number and
-//!   nonce, valid checksums): the same cases, and the oldest form of the store.
+//!   nonce, valid checksums): the same cases.
 //!   Each open is `Corruption` naming the rule and leaves `CURRENT`, the
 //!   manifests, the tables and the WAL as they were.
 //!
 //! "Naming the rule" is checked loosely, on the lower-cased message: an
 //! `Identity` case must mention "identity" (a changed uuid: "identity" or
-//! "uuid"), tag 4 "tag 4" or "addtable", and `NextFile` "nextfile" or
-//! "next_file".
+//! "uuid"), and `NextFile` "nextfile" or "next_file".
 //!
 //! What the cases take as given:
 //! - "A changed uuid" inside one manifest can only be a second `Identity`
@@ -34,7 +31,6 @@ use g3b_util::*;
 
 const IDENT_WORDS: &[&str] = &["identity"];
 const UUID_WORDS: &[&str] = &["identity", "uuid"];
-const TAG4_WORDS: &[&str] = &["tag 4", "addtable"];
 const NEXT_FILE_WORDS: &[&str] = &["nextfile", "next_file"];
 
 fn changed(id: &Identity) -> Identity {
@@ -58,8 +54,8 @@ fn snap() -> Vec<Tag> {
         Tag::LogNumber(3),
         Tag::NextFile(0x20),
         Tag::LastSeq(100),
-        Tag::Add2(0, table(5, 1, nonce_of(5))),
-        Tag::Add2(1, table(6, 2, nonce_of(6))),
+        Tag::Add(0, table(5, 1, nonce_of(5))),
+        Tag::Add(1, table(6, 2, nonce_of(6))),
     ]
 }
 
@@ -97,7 +93,7 @@ fn valid_controls_recover() {
         vec![Tag::NextFile(0x20)],
         vec![
             Tag::NextFile(0x21),
-            Tag::Add2(2, table(0x20, 3, nonce_of(0x20))),
+            Tag::Add(2, table(0x20, 3, nonce_of(0x20))),
         ],
         vec![Tag::Remove(0, 5)],
     ];
@@ -118,7 +114,7 @@ fn table_from_another_store_is_accepted() {
     let mut t = table(0x20, 1, 0x55);
     t.store_uuid = OTHER_UUID;
     t.origin_shard = 7;
-    let edits = vec![snap(), vec![Tag::Add2(3, t.clone()), Tag::NextFile(0x21)]];
+    let edits = vec![snap(), vec![Tag::Add(3, t.clone()), Tag::NextFile(0x21)]];
     let fs = build_store(9, &manifest(9, &edits).bytes);
     let v = recover_fs(&fs).unwrap_or_else(|e| panic!("inherited table: {e}"));
     assert_eq!(tables(&v)[&0x20].1, t);
@@ -180,49 +176,16 @@ fn misplaced_identity_is_corruption() {
 
 #[test]
 fn missing_identity_is_corruption() {
+    expect_hostile(&[snap_without_ident()], IDENT_WORDS, "no Identity");
     expect_hostile(
-        &[snap_without_ident()],
+        &[snap_without_ident(), vec![Tag::LogNumber(4)]],
         IDENT_WORDS,
-        "no Identity, tables as tag 7",
-    );
-    // The oldest form: no Identity, tables as tag 4.
-    let m0: Vec<Tag> = snap_without_ident()
-        .into_iter()
-        .map(|t| match t {
-            Tag::Add2(l, m) => Tag::Add4(l, m),
-            t => t,
-        })
-        .collect();
-    expect_hostile(std::slice::from_ref(&m0), IDENT_WORDS, "no Identity edit");
-    expect_hostile(
-        &[m0, vec![Tag::LogNumber(4)]],
-        IDENT_WORDS,
-        "a manifest without an identity with an edit",
+        "no Identity, and an edit",
     );
     expect_hostile(
         &[vec![Tag::LogNumber(0), Tag::NextFile(2), Tag::LastSeq(0)]],
         IDENT_WORDS,
         "an empty snapshot without an identity",
-    );
-}
-
-#[test]
-fn tag_4_after_identity_is_corruption() {
-    let mut s = snap();
-    s.push(Tag::Add4(2, table(7, 1, 0)));
-    expect_hostile(&[s], TAG4_WORDS, "tag 4 in the snapshot after Identity");
-    expect_hostile(
-        &[snap(), vec![Tag::Add4(2, table(7, 1, 0))]],
-        TAG4_WORDS,
-        "tag 4 in a later record",
-    );
-    expect_hostile(
-        &[
-            snap(),
-            vec![Tag::Remove(0, 5), Tag::Add4(1, table(5, 1, 0))],
-        ],
-        TAG4_WORDS,
-        "tag 4 in a move",
     );
 }
 
@@ -241,7 +204,7 @@ fn falling_next_file_is_corruption() {
     expect_hostile(
         &[
             snap(),
-            vec![Tag::Add2(2, table(0x21, 1, 1)), Tag::NextFile(0x22)],
+            vec![Tag::Add(2, table(0x21, 1, 1)), Tag::NextFile(0x22)],
             vec![Tag::LastSeq(200), Tag::NextFile(0x21)],
         ],
         NEXT_FILE_WORDS,
@@ -298,11 +261,16 @@ fn expect_open_refused(hostile: impl Fn(&mut Vec<Vec<Tag>>), words: &[&str], wha
     }
 }
 
-/// A manifest of the oldest form (no `Identity`, tables as tag 4) is
-/// refused with `Corruption`, read-write and read-only.
 #[test]
-fn open_refuses_an_m0_store() {
-    expect_open_refused(|e| to_m0(e), IDENT_WORDS, "a manifest without an identity");
+fn open_refuses_a_missing_identity() {
+    expect_open_refused(
+        |e| {
+            ident_of(e);
+            e[0].remove(0);
+        },
+        IDENT_WORDS,
+        "a manifest without an identity",
+    );
 }
 
 /// The engine's own store opens, read-write and read-only, and its
@@ -365,34 +333,6 @@ fn open_refuses_a_misplaced_identity() {
         },
         IDENT_WORDS,
         "Identity second in record 0",
-    );
-}
-
-/// The first table the manifest adds (tag 7), wherever it is, is rewritten
-/// as tag 4. A new store's record 0 is `Identity, LogNumber, NextFile,
-/// LastSeq` only, and its tables arrive in later records (flushes and the
-/// compaction), so the rewritten table is usually in a later record; it is
-/// after the `Identity` either way.
-#[test]
-fn open_refuses_tag_4_after_identity() {
-    expect_open_refused(
-        |e| {
-            ident_of(e);
-            let (r, i) = e
-                .iter()
-                .enumerate()
-                .find_map(|(r, rec)| {
-                    rec.iter()
-                        .position(|t| matches!(t, Tag::Add2(..)))
-                        .map(|i| (r, i))
-                })
-                .expect("fixture: the engine's manifest adds a table (tag 7)");
-            if let Tag::Add2(l, m) = e[r][i].clone() {
-                e[r][i] = Tag::Add4(l, m);
-            }
-        },
-        TAG4_WORDS,
-        "a table added as tag 4 after Identity",
     );
 }
 

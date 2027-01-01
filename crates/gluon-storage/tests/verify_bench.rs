@@ -54,7 +54,7 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn options() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Threads;
     o.block_cache_bytes = 64 << 20;
     o.memory_budget = 1 << 30;

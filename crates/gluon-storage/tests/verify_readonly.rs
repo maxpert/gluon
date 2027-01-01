@@ -17,7 +17,7 @@ mod verify_util;
 use gluon_storage::Db;
 
 use verify_util::{
-    PAGE, dir, fresh, image, in_page, key, key_page_near, open_ro, open_rw, opts, rot_in, show,
+    PAGE, dir, frame_near, fresh, image, in_page, key, open_ro, open_rw, opts, rot_in, show,
     sim_tables, table_where, verify,
 };
 
@@ -32,7 +32,7 @@ fn verify_writes_nothing() {
             if corrupt {
                 let ts = sim_tables(&fs);
                 let t = table_where(&ts, "L1+", |t| t.level > 0);
-                let p = key_page_near(&t, 0.4);
+                let p = frame_near(&t, 0.4);
                 rot_in(&fs, &t.path, in_page(p, 0, PAGE));
             }
             let db = if read_only {
@@ -56,22 +56,22 @@ fn verify_writes_nothing() {
     }
 }
 
-type CacheState = (u64, u64, u64, Vec<(u64, u64)>);
+type CacheState = (u64, u64, Vec<(u64, u64)>, Vec<u64>);
 
 fn cache_state(db: &Db, numbers: &[u64]) -> CacheState {
     (
         db.cache_entries(),
         db.cache_usage(),
-        db.cache_protected_usage(),
+        db.cache_meta_usage(),
         numbers
             .iter()
-            .map(|&n| db.cache_usage_of_table(n))
+            .map(|&n| db.cache_entries_of_table(n))
             .collect(),
     )
 }
 
 /// A warm block cache of 1 MiB over a store several times larger;
-/// `verify` (twice) leaves its entries, usage, protected usage and every
+/// `verify` (twice) leaves its entries, usage, metadata usage and every
 /// table's pages unchanged.
 #[test]
 fn verify_leaves_the_block_cache_untouched() {

@@ -1,9 +1,9 @@
-//! The memory budget on table v2.
+//! The memory budget of a store's tables.
 //!
 //! - **Resident bytes are charged.** With every table loaded and nothing
 //!   running (`Background::Inline`, between calls), the metadata share's
 //!   live bytes are at least the sum of every live table's
-//!   `Table2::resident_bytes()` (the table opened on its own, outside the
+//!   `Table::resident_bytes()` (the table opened on its own, outside the
 //!   engine) and at most [`TABLE_SLACK`] plus the footer's two keys more
 //!   per table, for the rest (the table and handle structs, the footer).
 //!   Checked after flushes, after a compaction that removes tables, after a
@@ -13,7 +13,7 @@
 //!   thread through an `Fs` that stops every append to a table file until
 //!   the test thread has sampled `Db::memory_usage()`. Some sampled
 //!   `background.live` is above 0; after the call returns, it is 0.
-//!   (`tests/mem2_*.rs` check that the builder does not hold the large region
+//!   (`tests/mem2_*.rs` check that the builder does not hold large values
 //!   in RAM.)
 //! - **Ledger invariants**, at every sample and every quiet point: each
 //!   share's live bytes within its limit (metadata may pass only with
@@ -34,7 +34,6 @@ use gluon_storage::budget::MemoryUsage;
 use gluon_storage::db::Background;
 use gluon_storage::fs::control::CONTROL_CHARGE;
 use gluon_storage::fs::{FileLock, Fs, ReadableFile, SimFs, WritableFile};
-use gluon_storage::table2::PAGE_SIZE;
 use gluon_storage::{Db, Options};
 use gluon_sys::StagingSlots;
 
@@ -43,7 +42,7 @@ use gluon_sys::StagingSlots;
 const TABLE_SLACK: u64 = 2048;
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 2 << 20;
     o.table_bytes = 4 << 20;
     o.l0_compaction_trigger = 64;
@@ -113,22 +112,31 @@ fn staging_charge(o: &Options) -> u64 {
     }
 }
 
+/// The most the buffers of reads hold, which metadata is charged with once this
+/// thread has read: a thread keeps those of one reader.
+const READER: u64 = 128 << 10;
+
 /// The metadata share's live bytes against the live tables' resident bytes
-/// plus the controller's charge (`control`).
-fn check_metadata(db: &Db, fs: &Arc<dyn Fs>, control: u64, ctx: &str) {
+/// plus the controller's charge (`control`), and at most `readers` for buffers.
+fn check_metadata(db: &Db, fs: &Arc<dyn Fs>, control: u64, readers: u64, ctx: &str) {
     let n = db
         .check_table_cache()
         .unwrap_or_else(|e| panic!("{ctx}: load every table: {e}"));
-    let ts = assert_store_v2(fs, ctx);
+    let ts = assert_store(fs, ctx);
     assert_eq!(n as usize, ts.len(), "{ctx}: tables the version names");
-    let resident: u64 = ts.iter().map(|t| t.table.resident_bytes()).sum::<u64>() + control;
+    let resident: u64 = ts
+        .iter()
+        .map(|t| t.open.resident_bytes() as u64)
+        .sum::<u64>()
+        + control;
     let slack: u64 = ts
         .iter()
         .map(|t| {
-            let f = t.table.footer();
+            let f = &t.table.footer;
             TABLE_SLACK + (f.smallest.len() + f.largest.len()) as u64
         })
-        .sum();
+        .sum::<u64>()
+        + readers;
     let u = db.memory_usage();
     check_ledger(&u, db, true, ctx);
     assert!(!u.over, "{ctx}: fixture: metadata within its share");
@@ -193,6 +201,7 @@ fn charged_with(adaptive: bool) {
             &db,
             &fs,
             control,
+            0,
             &format!("adaptive_io {adaptive}, after flush {round}"),
         );
     }
@@ -201,14 +210,16 @@ fn charged_with(adaptive: bool) {
         &db,
         &fs,
         control,
+        0,
         &format!("adaptive_io {adaptive}, after a compaction removed the L0 tables"),
     );
     check_all(&db, &m, &m.keys().cloned().collect::<Vec<_>>(), "reads");
-    // Reads fill the block cache; the metadata charge does not move.
+    // Reads fill the block cache; the metadata charge gains their buffers.
     check_metadata(
         &db,
         &fs,
         control,
+        READER,
         &format!("adaptive_io {adaptive}, after reads"),
     );
     db.close().unwrap();
@@ -218,6 +229,7 @@ fn charged_with(adaptive: bool) {
         &db,
         &fs,
         control,
+        0,
         &format!("adaptive_io {adaptive}, after a reopen"),
     );
     db.close().unwrap();
@@ -411,13 +423,13 @@ fn sampled(
     samples
 }
 
-/// The large region bytes of the tables that are live now and were not in
-/// `before`.
+/// The bytes of the values longer than 4 KiB in the tables that are live now and were
+/// not in `before`.
 fn new_large_bytes(fs: &Arc<dyn Fs>, before: &[u64], ctx: &str) -> Vec<u64> {
-    assert_store_v2(fs, ctx)
+    assert_store(fs, ctx)
         .iter()
         .filter(|t| !before.contains(&t.meta.number))
-        .map(|t| u64::from(t.table.footer().large_pages) * PAGE_SIZE as u64)
+        .map(|t| t.open.footer().end_raw_bytes)
         .collect()
 }
 
@@ -433,7 +445,7 @@ fn check_builder_charge(samples: &[MemoryUsage], large: &[u64], db: &Db, ctx: &s
     let want = large.iter().copied().max().unwrap_or(0);
     assert!(
         want > 0,
-        "{ctx}: fixture: the new tables have no large region"
+        "{ctx}: fixture: the new tables have no long value"
     );
     let peak = samples.iter().map(|u| u.background.live).max().unwrap_or(0);
     assert!(
@@ -481,6 +493,7 @@ fn a_builders_charge_is_visible_during_flush_and_compaction_and_released() {
         &db,
         &fs,
         control_charge(&opts()) + staging_charge(&opts()),
+        READER,
         ctx,
     );
     db.close().unwrap();

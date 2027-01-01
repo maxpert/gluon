@@ -5,10 +5,12 @@
 //!   mapped in `verify_util`'s module docs); a WAL record before the synced
 //!   end; a manifest-named table missing or truncated; many flips in many
 //!   tables, every one reported; `problems_total` past the 1,000 cap.
-//! - **Semantic edits** with valid checksums: a key page resealed
-//!   after a structural edit (`Structure`), two key pages swapped and
+//! - **Semantic edits** with valid checksums: a frame resealed
+//!   after a structural edit (`Structure`), two frames swapped and
 //!   resealed (`Structure` or `Order`), and a footer that is not its
 //!   manifest record's (`Bounds`).
+//! - **Random edits** with valid checksums, in every part of a table: `verify`
+//!   never panics and never fails.
 //! - **Forged manifests:** one whose bounds or entry count are not the
 //!   table's, or that puts an L0 table in L1 between two tables whose keys it
 //!   overlaps, is refused at open. No forged record can reach verify's
@@ -28,25 +30,25 @@ use gluon_storage::{Options, WriteBatch};
 
 use verify_util::named::{self, REGIONS};
 use verify_util::{
-    arc, dir, fill, fresh, install_manifest, key_page_near, of, open_rw, opts, reseal, rewrite,
+    arc, dir, fill, fresh, install_manifest, of, open_rw, opts, reseal, reseal_frame, rewrite,
     show, sim_tables, state, table_where, verify,
 };
 
 // ───────────────────────────── flips ─────────────────────────────
 
 #[test]
-fn flip_in_a_key_page() {
-    named::key_page_flip();
-}
-
-#[test]
-fn flip_in_a_run_page() {
-    named::run_page_flip();
+fn flip_in_a_frame() {
+    named::frame_flip();
 }
 
 #[test]
 fn flip_in_a_value_page() {
     named::value_page_flip();
+}
+
+#[test]
+fn flip_in_a_cut_value() {
+    named::cut_value_flip();
 }
 
 #[test]
@@ -122,12 +124,11 @@ fn every_region_at_once() {
     }
 }
 
-/// A store whose tables hold more than 1,000 key pages: 3,000 entries of
-/// 1,500-byte inline values (two a page), in two L0 tables.
+/// A store whose tables hold more than 1,000 frames: 3,000 entries of
+/// 1,500 bytes that do not pack (two a page), in two L0 tables.
 fn many_pages_store() -> (gluon_storage::fs::SimFs, Options) {
     let fs = gluon_storage::fs::SimFs::new();
     let mut o = opts();
-    o.inline_value_max = 2_048;
     o.memtable_bytes = 16 << 20;
     let db = Db::open(arc(&fs), dir(), o.clone()).expect("test: open");
     for half in 0..2u64 {
@@ -148,27 +149,27 @@ fn many_pages_store() -> (gluon_storage::fs::SimFs, Options) {
     (fs, o)
 }
 
-/// One flipped byte in every key page of every table (more than
+/// One flipped byte in every frame of every table (more than
 /// 1,000): `problems` holds exactly 1,000, `problems_total` counts every
 /// one.
 #[test]
 fn problems_total_counts_past_the_cap() {
     let (fs, o) = many_pages_store();
     let ts = sim_tables(&fs);
-    let key_pages: u64 = ts.iter().map(|t| u64::from(t.footer.key_pages)).sum();
+    let frames: u64 = ts.iter().map(|t| u64::from(t.footer.frames)).sum();
     assert!(
-        key_pages > MAX_PROBLEMS as u64 + 100,
-        "test bug: {key_pages} key pages in {} tables",
+        frames > MAX_PROBLEMS as u64 + 100,
+        "test bug: {frames} frames in {} tables",
         ts.len()
     );
     for t in &ts {
         let mut b = t.bytes.clone();
-        for (p, _) in t.key_pages() {
+        for (p, _) in t.frame_list() {
             b[p as usize * PAGE_SIZE + 0x200] ^= 0x10;
         }
         rewrite(&fs, &t.path, &b);
     }
-    let db = Db::open(arc(&fs), dir(), o).expect("open: no key page is read at open");
+    let db = Db::open(arc(&fs), dir(), o).expect("open: no frame is read at open");
     let r = verify(&db);
     assert_eq!(MAX_PROBLEMS, 1_000);
     assert_eq!(
@@ -178,8 +179,8 @@ fn problems_total_counts_past_the_cap() {
         show(&r)
     );
     assert!(
-        r.problems_total >= key_pages,
-        "{key_pages} flipped key pages, problems_total {}; {}",
+        r.problems_total >= frames,
+        "{frames} flipped frames, problems_total {}; {}",
         r.problems_total,
         show(&r)
     );
@@ -191,16 +192,6 @@ fn problems_total_counts_past_the_cap() {
 }
 
 // ───────────────────────────── semantic edits ─────────────────────────────
-
-fn le16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-/// Offset of entry `i`'s `kend` in a key page (group `i / 16`, column
-/// `+0x50`).
-fn kend_at(i: usize) -> usize {
-    0x80 + 128 * (i / 16) + 0x50 + 2 * (i % 16)
-}
 
 /// Asserts that `name` has a problem, that each of its problems is one of
 /// `allowed` (never `Checksum`: the checksums are valid), and that no
@@ -230,67 +221,45 @@ fn assert_semantic(
     );
 }
 
-/// A key page whose last `kend` points one past its key heap,
-/// resealed: `Structure`, never `Checksum`.
+/// A frame that says a wrong length of its key block, resealed: `Structure`, never
+/// `Checksum`.
 #[test]
 fn resealed_structural_edit_is_structure() {
     let fs = fresh();
     let ts = sim_tables(&fs);
     let t = table_where(&ts, "L1+", |t| t.level > 0);
-    let p = key_page_near(&t, 0.5);
+    let frames = t.frames();
+    let at = frames[frames.len() / 2].at;
     let mut b = t.bytes.clone();
-    let pg = &mut b[p as usize * PAGE_SIZE..(p as usize + 1) * PAGE_SIZE];
-    let n = usize::from(le16(pg, 0x04));
-    let kheap_len = le16(pg, 0x10);
-    let at = kend_at(n - 1);
-    pg[at..at + 2].copy_from_slice(&(kheap_len + 1).to_le_bytes());
-    reseal(pg, t.identity().seed());
+    // The unpacked length of the key block.
+    b[at + 10] ^= 1;
+    reseal_frame(&mut b, at, t.identity().seed());
     rewrite(&fs, &t.path, &b);
     let db = open_rw(&fs);
     let r = verify(&db);
-    let what = format!("key page {p} of {}: kend past the heap, resealed", t.name);
-    assert_semantic(
-        &r,
-        &t.name,
-        &[ProblemKind::Structure, ProblemKind::Order],
-        &what,
-    );
-    assert!(
-        of(&r, &t.name)
-            .iter()
-            .any(|x| x.kind == ProblemKind::Structure),
-        "{what}: no Structure; {}",
-        show(&r)
-    );
+    let what = format!("frame at {at} of {}: a wrong length, resealed", t.name);
+    assert_semantic(&r, &t.name, &[ProblemKind::Structure], &what);
 }
 
-/// Two adjacent key pages (no run pages) swapped, each with its own
-/// `page_no` and checksum: keys out of order across pages, and pages that
-/// disagree with index level 0. `Order` or `Structure`, never `Checksum`.
+/// Two frames of a page each swapped, each resealed for its new place: keys out of
+/// order across frames, and frames that disagree with the index. `Order` or
+/// `Structure`, never `Checksum`.
 #[test]
-fn swapped_key_pages_are_order_or_structure() {
+fn swapped_frames_are_order_or_structure() {
     let fs = fresh();
     let ts = sim_tables(&fs);
-    let t = table_where(&ts, "L1+", |t| t.level > 0);
-    let kp = t.key_pages();
-    let mid = kp.len() / 2;
-    let i = (1..kp.len() - 2)
-        .map(|d| (mid + d) % (kp.len() - 2) + 1)
-        .find(|&i| kp[i].1 == 0 && kp[i + 1].1 == 0 && kp[i + 1].0 == kp[i].0 + 1)
-        .expect("test bug: no two adjacent key pages without runs");
-    let (p, q) = (kp[i].0 as usize, kp[i + 1].0 as usize);
+    let t = table_where(&ts, "L1+ with two whole pages", |t| {
+        t.level > 0 && t.whole_pages().len() >= 2
+    });
+    let whole = t.whole_pages();
+    let mid = whole.len() / 2;
+    let (p, q) = (whole[mid - 1] as usize, whole[mid] as usize);
     let mut b = t.bytes.clone();
-    let (pa, pb) = (
-        b[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].to_vec(),
-        b[q * PAGE_SIZE..(q + 1) * PAGE_SIZE].to_vec(),
-    );
-    b[p * PAGE_SIZE..(p + 1) * PAGE_SIZE].copy_from_slice(&pb);
-    b[q * PAGE_SIZE..(q + 1) * PAGE_SIZE].copy_from_slice(&pa);
-    let seed = t.identity().seed();
-    for no in [p, q] {
-        let pg = &mut b[no * PAGE_SIZE..(no + 1) * PAGE_SIZE];
-        pg[0xFF0..0xFF4].copy_from_slice(&(no as u32).to_le_bytes());
-        reseal(pg, seed);
+    let (a, z) = (p * PAGE_SIZE, q * PAGE_SIZE);
+    b[a..a + PAGE_SIZE].copy_from_slice(&t.bytes[z..z + PAGE_SIZE]);
+    b[z..z + PAGE_SIZE].copy_from_slice(&t.bytes[a..a + PAGE_SIZE]);
+    for at in [a, z] {
+        reseal_frame(&mut b, at, t.identity().seed());
     }
     rewrite(&fs, &t.path, &b);
     let db = open_rw(&fs);
@@ -299,8 +268,53 @@ fn swapped_key_pages_are_order_or_structure() {
         &r,
         &t.name,
         &[ProblemKind::Order, ProblemKind::Structure],
-        &format!("key pages {p} and {q} of {} swapped, resealed", t.name),
+        &format!(
+            "the frames of pages {p} and {q} of {} swapped, resealed",
+            t.name
+        ),
     );
+}
+
+/// One random bit in each part of a table, sealed again: whatever it says now, `verify`
+/// gives a report and neither fails nor panics.
+#[test]
+fn resealed_random_edits_never_panic() {
+    let fs = fresh();
+    let ts = sim_tables(&fs);
+    let db = open_rw(&fs);
+    let mut r = gluon_storage::fs::SimRng::new(0x5EA1ED);
+    let t = table_where(&ts, "range deletes", |t| t.footer.rd.is_some());
+    let seed = t.identity().seed();
+    let frames: Vec<usize> = t.frames().iter().map(|f| f.at).collect();
+    for round in 0..200 {
+        let mut b = t.bytes.clone();
+        let what = if round % 2 == 0 {
+            // From its header to the end of its first page, half of them in the header
+            // and the first bytes of the key block.
+            let at = frames[r.below(frames.len() as u64) as usize];
+            let len = PAGE_SIZE - at % PAGE_SIZE;
+            let most = if round % 4 == 0 { len.min(64) } else { len };
+            let i = at + 8 + r.below(most as u64 - 8) as usize;
+            b[i] ^= 1 << r.below(8);
+            reseal_frame(&mut b, at, seed);
+            format!("round {round}: byte {i}, the frame at {at}")
+        } else {
+            let first = t.footer.frame_pages + t.footer.codec.dict_pages;
+            let p = if round % 4 == 1 {
+                t.footer_page()
+            } else {
+                first + r.below(u64::from(t.pages() - first)) as u32
+            } as usize;
+            let i = p * PAGE_SIZE + r.below(0xFF8) as usize;
+            b[i] ^= 1 << r.below(8);
+            reseal(&mut b[p * PAGE_SIZE..][..PAGE_SIZE], seed);
+            format!("round {round}: byte {i}, page {p} of {}", t.pages())
+        };
+        rewrite(&fs, &t.path, &b);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.verify()));
+        let r = r.unwrap_or_else(|_| panic!("{what}: verify panicked"));
+        r.unwrap_or_else(|e| panic!("{what}: verify: {e}"));
+    }
 }
 
 /// The position of the first table of L1+ recorded without range
@@ -327,7 +341,8 @@ fn assert_refused(fs: &gluon_storage::fs::SimFs, what: &str) {
 }
 
 /// A table's footer, rewritten under the open store, has a higher `max_seq`
-/// than the manifest records: `Bounds`, for that table only.
+/// than the manifest records, and than its frames have: `Bounds` and `Structure`, for
+/// that table only.
 #[test]
 fn footer_max_seq_past_the_record_is_bounds() {
     let fs = fresh();
@@ -343,7 +358,12 @@ fn footer_max_seq_past_the_record_is_bounds() {
     reseal(footer, t.identity().seed());
     rewrite(&fs, &t.path, &b);
     let r = verify(&db);
-    assert_semantic(&r, &t.name, &[ProblemKind::Bounds], "footer max_seq + 1");
+    // The footer is wrong against its own frames too.
+    let kinds = [ProblemKind::Bounds, ProblemKind::Structure];
+    assert_semantic(&r, &t.name, &kinds, "footer max_seq + 1");
+    for kind in kinds {
+        assert!(of(&r, &t.name).iter().any(|p| p.kind == kind), "{kind:?}");
+    }
 }
 
 /// The manifest records one more entry than the table holds.

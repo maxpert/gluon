@@ -46,7 +46,7 @@ fn seeds(default: u64) -> Vec<u64> {
 
 /// Default options with `paranoid_checks` on.
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.paranoid_checks = true;
     o
 }

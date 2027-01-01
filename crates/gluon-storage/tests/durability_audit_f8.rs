@@ -1,8 +1,7 @@
-//! `move_to_lost` must not move a table into `lost/` on the word of a sync it cannot trust.
+//! An open must not move a table into `lost/` on the word of a sync it cannot trust.
 //!
-//! `move_to_lost` syncs through the handle that wrote the file, if one is open. Otherwise it syncs,
-//! then stats, and on error leaves the file in place and fails open. Open's strays have no writer
-//! open, so open takes the second branch.
+//! `LostDir::move_in` syncs the file, then stats it, and on an error leaves the file in place and
+//! fails the open.
 //!
 //! - A failed `sync_file` of a stray: open fails, the stray stays in place, nothing is in `lost/`;
 //!   with the fault gone the next open moves it.
@@ -27,9 +26,8 @@ use gluon_storage::{Db, Options};
 const DIR: &str = "/db";
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.block_cache_bytes = 0;
     o.l0_compaction_trigger = 8;
     o.background = Background::Manual;

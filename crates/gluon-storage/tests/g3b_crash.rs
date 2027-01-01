@@ -18,7 +18,7 @@
 //! - a new store's uuid is two `Fs::nonce` draws (each half
 //!   little-endian), shard 0, epoch 0;
 //! - the current manifest's accepted records start with that `Identity`,
-//!   hold it once and no tag 4;
+//!   and hold it once;
 //! - every table's uuid and shard are the store's, its nonce is a logged
 //!   draw, and a table number keeps the nonce it was first seen with.
 //!

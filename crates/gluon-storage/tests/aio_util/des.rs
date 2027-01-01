@@ -62,7 +62,6 @@ pub trait Policy {
     fn mode(&self) -> IoMode;
     fn target(&self) -> u32;
     fn bg_cap(&self) -> u32;
-    fn gap(&self) -> u8;
     fn compaction_read_pages(&self) -> u32;
     fn stats(&self) -> IoStats;
 }
@@ -91,9 +90,6 @@ impl Policy for Controller {
     }
     fn bg_cap(&self) -> u32 {
         Controller::bg_cap(self)
-    }
-    fn gap(&self) -> u8 {
-        Controller::gap(self)
     }
     fn compaction_read_pages(&self) -> u32 {
         Controller::compaction_read_pages(self)
@@ -131,9 +127,6 @@ impl Policy for Ungated {
     fn bg_cap(&self) -> u32 {
         u32::MAX
     }
-    fn gap(&self) -> u8 {
-        0
-    }
     fn compaction_read_pages(&self) -> u32 {
         64
     }
@@ -142,28 +135,14 @@ impl Policy for Ungated {
     }
 }
 
-/// An adaptive controller with the default prior.
+/// An adaptive controller.
 pub fn adaptive() -> Controller {
-    Controller::new(ControlConfig {
-        adaptive: true,
-        gap_prior: 1,
-    })
-}
-
-/// An adaptive controller with prior `g`.
-pub fn adaptive_with_prior(g: u8) -> Controller {
-    Controller::new(ControlConfig {
-        adaptive: true,
-        gap_prior: g,
-    })
+    Controller::new(ControlConfig { adaptive: true })
 }
 
 /// A static controller (`adaptive_io = false`).
 pub fn static_mode() -> Controller {
-    Controller::new(ControlConfig {
-        adaptive: false,
-        gap_prior: 1,
-    })
+    Controller::new(ControlConfig { adaptive: false })
 }
 
 // ---------------------------------------------------------------------------

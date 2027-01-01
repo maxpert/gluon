@@ -33,10 +33,9 @@ use store_safety_util::*;
 fn opts() -> Options {
     {
         // `Options` is `#[non_exhaustive]`.
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 1 << 20;
-        o.block_bytes = 256;
         o.table_bytes = 3 << 10;
         o.l0_compaction_trigger = 64;
         o.level_base_bytes = 64 << 20;

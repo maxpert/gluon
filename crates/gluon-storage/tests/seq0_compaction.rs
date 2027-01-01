@@ -6,11 +6,9 @@
 //! seed `GLUON_SEQ0_SEED`. Run: `cargo test -p gluon-storage --release --test
 //! seq0_compaction`.
 
-mod g1_util;
-mod g2_util;
 mod seq0_util;
 
-use seq0_util::cases;
+use seq0_util::{cases, identity};
 
 #[test]
 fn s4_1_1_no_snapshot_compact_all_zeroes_everything() {
@@ -123,126 +121,14 @@ fn r1_f2_recompaction_of_zeroed_inputs_keeps_the_bound() {
     cases::recompaction_keeps_the_zero_bound();
 }
 
-// ───────────────────────────── pages at `seq_w` 0 ─────────────────────────────
+/// With `lean_pages` off no sequence number is zeroed.
+#[test]
+fn lean_off_keeps_every_sequence() {
+    identity::engine_identity_with_lean_off();
+}
 
-/// Pages of `n` > 1 entries at `seq_w` 0.
-mod pages {
-    use crate::g1_util::*;
-    use crate::g2_util::*;
-
-    fn lean0() -> BuilderConfig {
-        lean(cfg(0, 0, 75, 128, 2))
-    }
-
-    /// `n` unique 3-byte keys, every one at seq 0; values of 0 to 12
-    /// bytes (runs at `C` = 0, an empty value inline).
-    fn zeroed(n: usize) -> Model {
-        let mut m = Model::default();
-        let mut rng = SimRng::new(0x060_412 ^ n as u64);
-        for i in 0..n {
-            let k = format!("{i:03}");
-            m.put(
-                k.as_bytes(),
-                0,
-                Kind::Value,
-                &value_bytes(&mut rng, (i * 5) % 13),
-            );
-        }
-        m
-    }
-
-    /// 60 keys at seq 0, a third also with a held version above 2^32, one
-    /// held tombstone and one key with two held versions.
-    fn mixed() -> Model {
-        let mut m = Model::default();
-        let mut rng = SimRng::new(0x060_4122);
-        let held = (1u64 << 32) + 77;
-        for i in 0..60usize {
-            let k = format!("mx{i:03}");
-            if i % 3 == 0 {
-                m.put(
-                    k.as_bytes(),
-                    held + i as u64,
-                    Kind::Value,
-                    &value_bytes(&mut rng, 9),
-                );
-            }
-            if i == 9 {
-                m.put(k.as_bytes(), held + 1_000, Kind::Tombstone, &[]);
-                m.put(
-                    k.as_bytes(),
-                    held + 2_000,
-                    Kind::Value,
-                    &value_bytes(&mut rng, 4),
-                );
-            }
-            m.put(
-                k.as_bytes(),
-                0,
-                Kind::Value,
-                &value_bytes(&mut rng, (i * 7) % 11),
-            );
-        }
-        m
-    }
-
-    /// Builds `m` lean at every level; the first key page must hold every
-    /// entry with `seq_w` = `want_w`; `parse_key_page` and the view at
-    /// every level accept it and give the model's entries, in order.
-    fn check(name: &str, m: &Model, want_w: usize) {
-        let c = lean0();
-        let want = oracle_region(m, &c, ID);
-        let es = m.entries();
-        assert_eq!(
-            hdr(&want.pages[0]).n,
-            es.len(),
-            "test bug: {name}: the oracle's first key page does not hold every entry"
-        );
-        for k in levels() {
-            let ctx = format!("{name}: level {}", k.level());
-            let r = build_at(m, &c, ID, k, &ctx);
-            assert_region_eq(&r, &want, &ctx);
-            let pages = key_page_cases(&ctx, &r, &c);
-            assert_eq!(pages.len(), 1, "{ctx}: key pages");
-            let p = &pages[0];
-            let h = hdr(&p.page);
-            assert_eq!(h.n, es.len(), "{ctx}: entries on the page");
-            assert_eq!(h.seq_w, want_w, "{ctx}: seq_w");
-            if want_w == 0 {
-                assert_eq!(h.seq_off, 0, "{ctx}: seq_off at seq_w 0");
-            }
-            let d = decoded(p);
-            let got: Vec<(Vec<u8>, u64)> =
-                d.entries().iter().map(|e| (e.key.clone(), e.seq)).collect();
-            let model: Vec<(Vec<u8>, u64)> = es.iter().map(|e| (e.key.clone(), e.seq)).collect();
-            assert_eq!(got, model, "{ctx}: parse_key_page's (key, seq) entries");
-            for lv in levels() {
-                validate_key_page(&p.page, p.page_no, &p.ctx, lv).unwrap_or_else(|e| {
-                    panic!("{ctx}: validate_key_page at {} rejects it: {e}", lv.level())
-                });
-                let v = view_at(p, lv);
-                assert_eq!(
-                    v.len(),
-                    d.entries().len(),
-                    "{ctx}: view length at {}",
-                    lv.level()
-                );
-                for (i, e) in d.entries().iter().enumerate() {
-                    assert_eq!(&v.entry(i), e, "{ctx}: view at {}: entry {i}", lv.level());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn s4_1_12_pages_of_zeroed_entries_at_seq_w_0() {
-        for n in [2usize, 16, 17, 256] {
-            check(&format!("{n} zeroed entries"), &zeroed(n), 0);
-        }
-    }
-
-    #[test]
-    fn s4_1_12_page_mixing_zeroed_and_held_above_2_32() {
-        check("zeroed and held", &mixed(), 8);
-    }
+/// The same script with `lean_pages` on zeroes them all.
+#[test]
+fn lean_on_zeroes_the_same_script() {
+    identity::engine_lean_on_differs();
 }

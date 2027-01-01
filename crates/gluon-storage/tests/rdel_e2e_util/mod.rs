@@ -15,8 +15,7 @@
 //! - [`ec`]: the entry cache cases and the thread gate.
 //! - [`iters`]: `iter_diff`'s and `rev_diff`'s workloads.
 //!
-//! Included by path where they need the format utilities (`g1_util`, `g2_util`,
-//! `g3a_util`, `g3b_util`, `rdel_fmt_util`, `rdel_util`): `built.rs` (hand-built
+//! Included by path where they need the format utilities (`table_util`, `g3b_util`, `rdel_fmt_util`, `rdel_util`): `built.rs` (hand-built
 //! stores), `get_cases.rs`, `scan_cases.rs`, `carry_cases.rs`, `charge_cases.rs`
 //! (with the counting allocator). `rdel_e2e_canary.rs` includes them all.
 //!
@@ -152,7 +151,7 @@ pub fn open_ok(fs: &SimFs, o: &Options, ctx: &str) -> Db {
 /// Small options: 64 KiB memtables and tables, 4 KiB WAL segments,
 /// frequent flushes and compactions, no reserve file.
 pub fn small(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 10;
     o.wal_segment_bytes = 32 << 10;
     o.table_bytes = 16 << 10;

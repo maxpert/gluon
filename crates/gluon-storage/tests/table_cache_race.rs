@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use gluon_storage::db::Background;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, SimRng, WritableFile};
-use gluon_storage::table2::PAGE_SIZE;
+use gluon_storage::table_base::pages::PAGE_SIZE;
 use gluon_storage::{Db, Options, WriteBatch};
 use gluon_sys::StagingSlots;
 use table_cache_util::*;
@@ -206,7 +206,7 @@ impl fmt::Debug for GateReadable {
 ///
 /// A table load reads the footer page (`read_exact_at`), then the filter and
 /// index pages, which end at the footer (`read_block`). A point read reads a
-/// key page (`read_exact_at`) and a scan reads ahead over key pages
+/// frame (`read_exact_at`) and a scan reads ahead over frames
 /// (`read_block`), all before the filter and index pages, which take at least
 /// one page each.
 fn is_load_read(offset: u64, len: u64, file_len: u64) -> bool {
@@ -338,9 +338,8 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn options(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 10;
-    o.block_bytes = 512;
     o.table_bytes = 8 << 10;
     o.l0_compaction_trigger = 2;
     o.level_base_bytes = 1 << 30;
@@ -462,10 +461,9 @@ fn big_value(i: u64) -> Vec<u8> {
 }
 
 fn big_options(mode: Background, cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.max_imms = 1;
-    o.block_bytes = 1024;
     o.table_bytes = 1 << 20;
     o.l0_compaction_trigger = 2;
     o.l0_stop_trigger = 4;

@@ -82,7 +82,7 @@ jobs:
             if GLUON_SIMD=$level cargo run -q --release -p gluon-simd --example levels >/dev/null 2>&1; then
               echo "== $level"; ran=$((ran + 1))
               GLUON_SIMD=$level cargo test -q --release -p gluon-simd
-              GLUON_SIMD=$level cargo test -q --release -p gluon-storage --test golden_stores --test g1_golden --test g3a_golden --test ce_golden --test compress_fmt_golden --test compress_table_golden --test rdel_fmt_golden --test table --test crash
+              GLUON_SIMD=$level cargo test -q --release -p gluon-storage --test golden_stores --test frame_format --test crash
             else
               echo "== $level: not on this CPU"
             fi

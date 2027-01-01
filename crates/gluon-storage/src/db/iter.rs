@@ -22,7 +22,7 @@
 //!   ([`Over::level`]). The merge is built at the first positioning
 //!   call, so `Db::iter` itself reads nothing and allocates nothing per
 //!   source; later positioning calls re-seek it in place. Reads go through the
-//!   block cache if the store has one, adaptive from one group, with no limit
+//!   block cache if the store has one, adaptive from one frame, with no limit
 //!   hint ([`Over`]).
 //! - **Its buffers' charge**: the read-ahead, entry and cursor buffers of its
 //!   sources and the merge's own state, a metadata charge whose growth makes
@@ -48,15 +48,17 @@
 //! (`advance`); a visible tombstone skips its user key in every source
 //! (`skip_user_key`); a visible value stops the iterator there, and `key`
 //! and `value` lend from the winning source; `next` is `skip_user_key`,
-//! then resolution. Resolution stops, and the iterator becomes invalid, at
-//! the first key at or above `upper_bound`. Nothing is copied per entry
+//! then resolution. A source that reaches `upper_bound` is finished for the
+//! merge, and the iterator becomes invalid when all are. While one source is
+//! left, a step moves it alone, with no selection; a seek or a direction switch
+//! looks at every source again. Nothing is copied per entry
 //! beyond what the sources copy.
 //!
 //! # Resolution (reverse)
 //!
 //! The merge runs in reverse internal order (user key descending, seq
 //! ascending), so a key's versions arrive oldest first, from every source
-//! and from every key page of a version chain (`CONT_PREV`). The resolver
+//! and from every frame of a version chain. The resolver
 //! decides a key only once the merge has passed all its versions (as RocksDB's
 //! `PrevInternal` does): it copies the key into the **saved entry** when it
 //! reaches it, and, for each version at or below the read seq, the kind (and a
@@ -75,23 +77,32 @@
 //! position saves the current key and seeks every source to its last entry
 //! below it (`seek_rev_before`); `next` after a reverse one seeks every source
 //! forward to the saved key and skips its versions. Either way the read size
-//! restarts at one group. One seek per source per switch.
+//! restarts at one frame. One seek per source per switch.
 //!
 //! The saved key's buffer is 1 KiB (the longest key) from the first
 //! reverse call, and the value's grows to the largest visible value
 //! passed; both are part of the charge, and neither allocates per entry once
 //! grown.
 //!
+//! # Keys taken ahead
+//!
+//! An iterator without values that stands in a table takes the keys of the
+//! rest of a part of it at once, up to the next key of another source, and if there is
+//! none, those of a few blocks behind it that the cache holds (`Run`). `next` gives
+//! them out one by one. Rows that need a decision (versions, deletes, range deletes) are
+//! resolved as above.
+//!
 //! # Large values
 //!
-//! A value over 64 KiB that a table holds is not read as the iterator moves.
+//! The end value of a frame is not read as the iterator moves.
 //! `value()` reads it, once for the position, into a buffer that lives until
 //! the next move and has a charge of its own (made before the read); a walk
 //! that never asks reads none of its bytes. In reverse the saved entry keeps
-//! where the value is ([`LargeInput`], the table's file and the reference), not
+//! where the value is ([`EndPlace`]), not
 //! its bytes. The file is there whenever `value()` comes: the pinned version
 //! names every table a source reads, whatever a compaction replaced since, for
-//! a snapshot's reads as for any other.
+//! a snapshot's reads as for any other. In reverse all other values
+//! are unpacked as the iterator passes them, a block at a time.
 //!
 //! # Errors
 //!
@@ -109,11 +120,14 @@ use std::sync::Arc;
 
 use super::{Core, IterOptions, IterSeq, Snapshot, View, seam};
 use crate::error::{Error, Result};
-use crate::iter::{Form, Lazy, MergingIter, Over, PackedRef, Source, Val};
+use crate::iter::{Form, MergingIter, Over, Rows, Source, Val};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::memtable::Place;
-use crate::page::{Canary, LargeInput, planted};
+use crate::pinned::{PinnedRows, Slot};
+use crate::planted::{Canary, planted};
 use crate::range_del::{MemHeld, SpanCursor};
+use crate::table::{EndAt, EndPlace, TableIter};
+use crate::table_base::scan::BoundKey;
 use crate::table_cache::{LoadedTable, MetaCharge};
 
 /// `next` calls between two checks of the buffers' charge (see the module
@@ -157,18 +171,15 @@ impl Drop for LongPin {
     }
 }
 
-/// An iterator's state for the values it reads on demand: packed and large
-/// ones.
+/// An iterator's state for the values it reads on demand.
 #[derive(Default)]
-struct Codec {
-    /// The saved packed value's table (`None`: one with no codec) and
-    /// slot, and its decode.
+struct OnDemand {
+    /// The table of the saved end value.
     table: Option<Arc<LoadedTable>>,
-    dict: u16,
-    lazy: Lazy,
-    /// The saved entry's large value, unread.
-    saved_large: Option<LargeInput>,
-    /// The large value `value()` read at this position, or `None` when that
+    /// The saved entry's end value, unread: the merge's source it came from, and
+    /// its place in `table`.
+    saved_end: Option<(usize, EndPlace)>,
+    /// The end value `value()` read at this position, or `None` when that
     /// failed. Every call that moves the iterator empties it.
     large: OnceCell<Option<LargeRead>>,
     /// After RocksDB's iterator status: a value whose decode or read failed
@@ -177,32 +188,40 @@ struct Codec {
     fault: Cell<Option<Error>>,
 }
 
-/// A large value read, with its charge.
+/// A value read when it was asked for, with its charge.
 struct LargeRead {
     bytes: Vec<u8>,
+    /// Given back when this is dropped.
     _charge: MetaCharge,
 }
 
-impl LargeRead {
-    /// Charged before the buffer is made.
-    fn new(core: &Core, v: &LargeInput) -> Result<LargeRead> {
-        let mut charge = MetaCharge::new(&core.ledger, Some(&core.tables));
-        charge.set(v.read_bytes() as u64);
-        let mut bytes = Vec::new();
-        v.read_into(&mut bytes)?;
-        charge.set(bytes.capacity() as u64);
-        Ok(LargeRead {
-            bytes,
-            _charge: charge,
-        })
-    }
+/// The end value of a frame as a [`LargeRead`]: charged before it is read.
+fn read_end(
+    core: &Core,
+    place: &EndPlace,
+    read: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<LargeRead> {
+    // With the unpacker's room, or the buffer would double.
+    let room = crate::compress::decoded_room(place.len());
+    let mut charge = MetaCharge::new(&core.ledger, Some(&core.tables));
+    charge.set((room + place.read_bytes()) as u64);
+    let mut bytes = Vec::new();
+    bytes.reserve_exact(room);
+    read(&mut bytes)?;
+    charge.set(bytes.capacity() as u64);
+    Ok(LargeRead {
+        bytes,
+        _charge: charge,
+    })
 }
 
 struct State<'db> {
     view: Arc<View>,
     seq: Seq,
-    lower: Option<Box<[u8]>>,
-    upper: Option<Box<[u8]>>,
+    /// As `upper`.
+    lower: Option<Arc<[u8]>>,
+    /// Shared with the merge's sources, which bound their reads by it.
+    upper: Option<Arc<[u8]>>,
     /// Built at the first positioning call. Boxed: keeps `DbIter` small
     /// to move (one allocation, beside the merge's own, at the build).
     merge: Option<Box<MergingIter<'db, true>>>,
@@ -215,6 +234,9 @@ struct State<'db> {
     /// at the first entry past the current key, and `key` and `value` lend
     /// from the saved entry (see "Resolution (reverse)" in the module docs).
     rev: bool,
+    /// In reverse, the next row is the last one that the reader takes: the merge need
+    /// not go past it.
+    last_row: bool,
     /// The saved entry's key: the user key being resolved in reverse, and
     /// once decided the current key. 1 KiB (`MAX_KEY_LEN`) from the first
     /// reverse call, so it never grows; empty until then.
@@ -222,21 +244,59 @@ struct State<'db> {
     /// The saved entry's value: the newest visible version's value seen so
     /// far, grown to the largest visible value passed.
     saved_value: Vec<u8>,
-    /// What the saved value is: its bytes; a packed value's stored bytes,
-    /// decoded on the first `value()` (its table, slot and decode in `codec`);
-    /// or nothing, for a large one (`codec` says where it is).
+    /// What the saved value is: its bytes, or nothing, for an
+    /// end value (`on_demand` says where it is).
     saved_form: Form,
-    /// The saved buffers' capacities when last charged.
+    /// [`State::saved_bytes`] when last charged.
     saved_charged: usize,
-    /// The on-demand state, made on first need (a packed or large value saved,
-    /// a large one read, or a failure): boxed, so an iterator over raw values stays its size.
-    codec: OnceCell<Box<Codec>>,
-    /// `IterOptions::keys_only`: the sources decode no packed value and point
-    /// to no large one.
+    /// The on-demand state, made on first need (an end value saved
+    /// or read, or a failure): boxed, so an iterator over raw values stays its size.
+    on_demand: OnceCell<Box<OnDemand>>,
+    /// `IterOptions::keys_only`: the sources unpack no value and point
+    /// to no end value.
     keys_only: bool,
+    /// The keys taken ahead, if only keys are asked for.
+    run: Option<Box<Run>>,
+    /// `IterOptions::whole_range`: the first reads take the range at once.
+    whole_range: bool,
     /// The span cursor, built with the merge when a range tombstone may exist;
     /// `None` otherwise. Boxed, as the merge.
     span: Option<Box<SpanCursor>>,
+}
+
+/// Keys that a forward iterator without values took from its current source at once: the
+/// current one and those behind it. The merge stands at the last of them.
+struct Run {
+    /// Without values. Empty: the merge's row is the current one.
+    rows: PinnedRows,
+    /// The current one.
+    at: usize,
+    /// No key comes after them.
+    done: bool,
+    /// Entries of the cache to take behind the next part.
+    ahead: usize,
+}
+
+impl Run {
+    fn new() -> Run {
+        Run {
+            rows: PinnedRows::new(),
+            at: 0,
+            done: false,
+            ahead: 1,
+        }
+    }
+
+    /// The current key, if it has one.
+    #[inline]
+    fn key(&self) -> Option<&[u8]> {
+        self.rows.get(self.at).map(|r| r.0)
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        (self.at, self.done) = (0, false);
+    }
 }
 
 impl fmt::Debug for DbIter<'_> {
@@ -290,18 +350,21 @@ impl<'db> DbIter<'db> {
             state: State {
                 view,
                 seq: at.seq,
-                lower: o.lower_bound.map(Box::from),
-                upper: o.upper_bound.map(Box::from),
+                lower: o.lower_bound.map(Arc::from),
+                upper: o.upper_bound.map(Arc::from),
                 merge: None,
                 valid: false,
                 check_in: CHECK_EVERY,
                 rev: false,
+                last_row: false,
                 saved_key: Vec::new(),
                 saved_value: Vec::new(),
                 saved_form: Form::Raw,
                 saved_charged: 0,
-                codec: OnceCell::new(),
+                on_demand: OnceCell::new(),
                 keys_only: o.keys_only,
+                run: o.keys_only.then(|| Box::new(Run::new())),
+                whole_range: o.whole_range,
                 span: None,
             },
             pin,
@@ -314,10 +377,7 @@ impl<'db> DbIter<'db> {
         if let Some(e) = self.sticky() {
             return Err(e);
         }
-        let r = self.position(None);
-        // One user op per seek-family call.
-        self.core.gate.op_done(1);
-        r
+        self.position(None)
     }
 
     /// The first live key `>= max(key, lower_bound)` and `< upper_bound`.
@@ -325,9 +385,7 @@ impl<'db> DbIter<'db> {
         if let Some(e) = self.sticky() {
             return Err(e);
         }
-        let r = self.position(Some(key));
-        self.core.gate.op_done(1);
-        r
+        self.position(Some(key))
     }
 
     /// The next live key. On an unpositioned or exhausted iterator: Ok,
@@ -344,6 +402,9 @@ impl<'db> DbIter<'db> {
         }
         if st.rev {
             return self.switch(State::turn_forward);
+        }
+        if st.run.is_some() {
+            return self.next_key();
         }
         let r = st
             .merge
@@ -364,16 +425,82 @@ impl<'db> DbIter<'db> {
         r
     }
 
+    /// [`DbIter::next`] of a forward iterator without values: the next key taken ahead,
+    /// or a step of the merge, and then as many keys as its source gives at once.
+    #[inline]
+    fn next_key(&mut self) -> Result<()> {
+        if let Some(run) = self.state.run.as_deref_mut()
+            && run.at + 1 < run.rows.len()
+        {
+            run.at += 1;
+            return Ok(());
+        }
+        self.next_run()
+    }
+
+    fn next_run(&mut self) -> Result<()> {
+        let st = &mut self.state;
+        let r = st.next_run();
+        if r.is_err() || !st.valid {
+            st.drop_run();
+        }
+        self.moved(r)
+    }
+
+    /// Ends a step that gave `r`: an error leaves the iterator invalid, and the buffers
+    /// are charged again when they may have grown.
+    #[inline]
+    fn moved(&mut self, r: Result<()>) -> Result<()> {
+        let st = &mut self.state;
+        if r.is_err() {
+            st.valid = false;
+        }
+        st.check_in -= 1;
+        if st.check_in == 0
+            || !st.valid
+            || st.saved_bytes() != st.saved_charged
+            || st.merge.as_ref().is_some_and(|m| m.grew())
+            || st.span_changed()
+        {
+            self.update_charge();
+        }
+        r
+    }
+
+    /// Adds the live pairs between the bounds to `rows`, which is empty: the last
+    /// `limit`, the last one first. Rows of one table are lent from block to block; the
+    /// others are found one at a time, as [`DbIter::prev`] does.
+    pub(super) fn rows_back(mut self, limit: usize, rows: &mut PinnedRows) -> Result<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        self.state.last_row = limit == 1;
+        self.position_rev(None)?;
+        while self.state.valid {
+            let st = &mut self.state;
+            st.add_saved(self.core, rows)?;
+            if rows.len() >= limit {
+                break;
+            }
+            if st.span.is_none()
+                && let Some(m) = st.merge.as_mut()
+                && m.lend_back(st.seq, limit, rows)?
+            {
+                break;
+            }
+            st.last_row = rows.len() + 1 >= limit;
+            self.prev()?;
+        }
+        Ok(())
+    }
+
     /// Positions at the last live key `< upper_bound` and `>= lower_bound`
     /// (invalid if there is none).
     pub fn seek_to_last(&mut self) -> Result<()> {
         if let Some(e) = self.sticky() {
             return Err(e);
         }
-        let r = self.position_rev(None);
-        // One user op per seek-family call.
-        self.core.gate.op_done(1);
-        r
+        self.position_rev(None)
     }
 
     /// The last live key `<= key`, `< upper_bound` and `>= lower_bound`.
@@ -381,9 +508,7 @@ impl<'db> DbIter<'db> {
         if let Some(e) = self.sticky() {
             return Err(e);
         }
-        let r = self.position_rev(Some(key));
-        self.core.gate.op_done(1);
-        r
+        self.position_rev(Some(key))
     }
 
     /// The previous live key. On an unpositioned or exhausted
@@ -400,19 +525,7 @@ impl<'db> DbIter<'db> {
             return self.switch(State::turn_back);
         }
         let r = st.resolve_rev();
-        if r.is_err() {
-            st.valid = false;
-        }
-        st.check_in -= 1;
-        if st.check_in == 0
-            || !st.valid
-            || st.saved_bytes() != st.saved_charged
-            || st.merge.as_ref().is_some_and(|m| m.grew())
-            || st.span_changed()
-        {
-            self.update_charge();
-        }
-        r
+        self.moved(r)
     }
 
     /// Whether the iterator is positioned on a pair.
@@ -446,19 +559,24 @@ impl<'db> DbIter<'db> {
     /// sticky error, if any, taken (the iterator is then invalid).
     #[inline]
     fn sticky(&mut self) -> Option<Error> {
-        self.state.codec.get_mut()?;
+        self.state.on_demand.get_mut()?;
         self.take_sticky()
     }
 
     #[cold]
     #[inline(never)]
     fn take_sticky(&mut self) -> Option<Error> {
-        let c = self.state.codec.get_mut()?;
-        c.large.take();
-        c.saved_large = None;
-        let e = c.fault.get_mut().take()?;
-        self.state.valid = false;
-        Some(e)
+        let c = self.state.on_demand.get_mut()?;
+        let read = c.large.take().is_some();
+        let end = c.saved_end.take().is_some();
+        let e = c.fault.get_mut().take();
+        if e.is_some() {
+            self.state.valid = false;
+        } else if self.state.valid && read && end {
+            // This move counts the pages that its source may hold since then.
+            self.state.check_in = 1;
+        }
+        e
     }
 
     /// A direction switch (`turn`: [`State::turn_back`] or
@@ -484,6 +602,7 @@ impl<'db> DbIter<'db> {
     fn position(&mut self, key: Option<&[u8]>) -> Result<()> {
         let st = &mut self.state;
         st.valid = false;
+        st.drop_run();
         let r = st.seek(self.core, key);
         if r.is_err() {
             st.valid = false;
@@ -498,6 +617,7 @@ impl<'db> DbIter<'db> {
     fn position_rev(&mut self, key: Option<&[u8]>) -> Result<()> {
         let st = &mut self.state;
         st.valid = false;
+        st.drop_run();
         let r = st.seek_rev(self.core, key);
         if r.is_err() {
             st.valid = false;
@@ -543,7 +663,10 @@ impl<'db> State<'db> {
     fn sources(&self, core: &'db Core) -> Result<Vec<Source<'db>>> {
         let over = Over {
             pages: core.cache.as_deref(),
+            lower: self.lower.clone().map(BoundKey::Shared),
+            upper: self.upper.clone().map(BoundKey::Shared),
             keys_only: self.keys_only,
+            whole_range: self.whole_range,
         };
         let version = &self.view.version;
         let l0 = version.levels.first().map_or(&[][..], Vec::as_slice);
@@ -609,10 +732,19 @@ impl<'db> State<'db> {
             None => {
                 self.span = self.span_cursor()?;
                 let sources = self.sources(core)?;
-                self.merge = Some(Box::new(MergingIter::new(sources, target)?.watched()));
+                let m = MergingIter::below(sources, target, self.stop())?;
+                self.merge = Some(Box::new(m.watched()));
             }
         }
         self.resolve()
+    }
+
+    /// Where the merge ends, forward: at the upper bound.
+    fn stop(&self) -> Option<BoundKey<'db>> {
+        if planted(Canary::IterUpperInclusive) {
+            return None;
+        }
+        self.upper.clone().map(BoundKey::Shared)
     }
 
     /// Whether the span cursor's held lists changed since the last charge.
@@ -621,8 +753,8 @@ impl<'db> State<'db> {
         self.span.as_mut().is_some_and(|sp| sp.take_changed())
     }
 
-    /// From the merge's current entry, steps to the first visible value
-    /// below the upper bound (see "Resolution" in the module docs).
+    /// From the merge's current entry, steps to the first visible value. The
+    /// merge ends at the upper bound (see "Resolution" in the module docs).
     fn resolve(&mut self) -> Result<()> {
         self.valid = false;
         let Some(m) = self.merge.as_mut() else {
@@ -633,16 +765,10 @@ impl<'db> State<'db> {
                 return Ok(());
             };
             let s = m.source(w);
-            if let Some(up) = self.upper.as_deref() {
-                let key = s.key();
-                let past = if planted(Canary::IterUpperInclusive) {
-                    key > up
-                } else {
-                    key >= up
-                };
-                if past {
-                    return Ok(());
-                }
+            if planted(Canary::IterUpperInclusive)
+                && self.upper.as_deref().is_some_and(|up| s.key() > up)
+            {
+                return Ok(());
             }
             if s.seq() > self.seq && !planted(Canary::IterIgnoresSnapshot) {
                 m.advance()?;
@@ -674,30 +800,82 @@ impl<'db> State<'db> {
         if self.rev {
             return Some(&self.saved_key);
         }
+        if let Some(key) = self.run.as_ref().and_then(|r| r.key()) {
+            return Some(key);
+        }
         let m = self.merge.as_ref()?;
         Some(m.source(m.current()?).key())
+    }
+
+    /// A step of a forward iterator without values, past the keys taken ahead.
+    fn next_run(&mut self) -> Result<()> {
+        if self.run.as_ref().is_some_and(|r| r.done) {
+            self.valid = false;
+            return Ok(());
+        }
+        if let Some(run) = &mut self.run {
+            run.clear();
+        }
+        if let Some(m) = self.merge.as_mut() {
+            m.skip_user_key()?;
+        }
+        self.resolve()?;
+        if self.valid
+            && self.span.is_none()
+            && let (Some(run), Some(m)) = (&mut self.run, &mut self.merge)
+        {
+            run.done = m.keys_ahead(self.seq, &mut run.ahead, &mut run.rows)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the keys taken ahead: the iterator goes elsewhere.
+    fn drop_run(&mut self) {
+        if let Some(run) = &mut self.run {
+            run.clear();
+            run.ahead = 1;
+        }
+    }
+
+    /// Adds the saved entry, the current row in reverse, to `rows`.
+    fn add_saved(&mut self, core: &Core, rows: &mut PinnedRows) -> Result<()> {
+        rows.key(&self.saved_key);
+        let (mut slot, base) = (Slot::Off, rows.own().len());
+        if self.saved_form == Form::Frame {
+            slot = Slot::Want;
+            self.read_saved_end(core, &mut slot, rows.own())?;
+        } else if let Some(v) = self.value(core) {
+            rows.own().extend_from_slice(v);
+        } else {
+            let fault = self
+                .on_demand
+                .get_mut()
+                .and_then(|c| c.fault.get_mut().take());
+            return Err(fault.unwrap_or_else(nothing_saved));
+        }
+        rows.take(slot, base);
+        Ok(())
     }
 
     fn value(&self, core: &Core) -> Option<&[u8]> {
         if !self.valid {
             return None;
         }
+        if !self.rev && self.run.as_ref().is_some_and(|r| r.key().is_some()) {
+            return Some(&[]);
+        }
         let r = if self.rev {
             match self.saved_form {
                 Form::Raw => return Some(&self.saved_value),
-                Form::Packed => self.saved_decoded(),
-                Form::Large => self.large(core, || {
-                    self.codec()
-                        .saved_large
-                        .clone()
-                        .ok_or_else(|| Error::InvalidArgument("no large value saved".into()))
-                }),
+                Form::Frame => self.saved_end(core),
             }
         } else {
             let m = self.merge.as_ref()?;
             match m.source(m.current()?).value() {
                 Ok(Val::Bytes(v)) => Ok(v),
-                Ok(Val::Large(at)) => self.large(core, || at.input()),
+                Ok(Val::End(at)) => {
+                    self.large(|| read_end(core, &at.place(), |out| at.append_to(out)))
+                }
                 Err(e) => Err(e),
             }
         };
@@ -707,26 +885,39 @@ impl<'db> State<'db> {
         }
     }
 
-    /// The saved packed value, decoded on the first call.
+    /// The saved end value of a table, read on the first call: through
+    /// the iterator that passed it, which may still have its pages, unless that
+    /// reads another table by now.
     #[cold]
     #[inline(never)]
-    fn saved_decoded(&self) -> Result<&[u8]> {
-        let c = self.codec();
-        c.lazy
-            .get(|out| crate::iter::unpack(c.table.as_deref(), c.dict, &self.saved_value, out))
+    fn saved_end(&self, core: &Core) -> Result<&[u8]> {
+        let (_, place) = self.on_demand().saved_end.ok_or_else(nothing_saved)?;
+        let read = |out: &mut Vec<u8>| self.read_saved_end(core, &mut Slot::Off, out);
+        self.large(|| read_end(core, &place, read))
     }
 
-    /// The current entry's large value, read on the first call from where
-    /// `at` says it is.
+    /// Leaves that value in `slot`, or appends it to `out` if no entry holds it.
+    fn read_saved_end(&self, core: &Core, slot: &mut Slot, out: &mut Vec<u8>) -> Result<()> {
+        let c = self.on_demand();
+        let (w, place) = c.saved_end.ok_or_else(nothing_saved)?;
+        let table = c.table.as_ref().ok_or_else(nothing_saved)?;
+        let it = self.merge.as_ref().and_then(|m| m.source(w).table_it());
+        let key = Some(self.saved_key.as_slice());
+        match it.filter(|it| Arc::ptr_eq(it.table(), table)) {
+            Some(it) => it.read_end(&place, key, slot, out),
+            None => TableIter::over(table, core.cache.as_deref()).read_end(&place, key, slot, out),
+        }
+    }
+
+    /// The current entry's end value, read by `read` on the first call.
     #[cold]
     #[inline(never)]
-    fn large(&self, core: &Core, at: impl FnOnce() -> Result<LargeInput>) -> Result<&[u8]> {
-        let cell = &self.codec().large;
+    fn large(&self, read: impl FnOnce() -> Result<LargeRead>) -> Result<&[u8]> {
+        let cell = &self.on_demand().large;
         let mut failed = None;
         let read = cell.get_or_init(|| {
-            at().and_then(|v| LargeRead::new(core, &v))
-                .map_err(|e| failed = Some(e))
-                .ok()
+            let r = read();
+            r.map_err(|e| failed = Some(e)).ok()
         });
         match read {
             Some(r) => Ok(&r.bytes),
@@ -742,24 +933,24 @@ impl<'db> State<'db> {
     #[cold]
     #[inline(never)]
     fn failed(&self, e: Error) -> Option<&[u8]> {
-        let fault = &self.codec().fault;
+        let fault = &self.on_demand().fault;
         let first = fault.take().unwrap_or(e);
         fault.set(Some(first));
         None
     }
 
-    /// The codec state, made now if it is not.
+    /// The on-demand state, made now if it is not.
     #[cold]
-    fn codec(&self) -> &Codec {
-        self.codec.get_or_init(Box::default)
+    fn on_demand(&self) -> &OnDemand {
+        self.on_demand.get_or_init(Box::default)
     }
 
-    /// Bytes the saved entry's buffers hold.
+    /// Bytes the saved entry's buffers and the keys taken ahead hold.
     #[inline]
     fn saved_bytes(&self) -> usize {
         self.saved_key.capacity()
             + self.saved_value.capacity()
-            + self.codec.get().map_or(0, |c| c.lazy.room)
+            + self.run.as_ref().map_or(0, |r| r.rows.memory_bytes())
     }
 
     /// The saved key's buffer at its full size (1 KiB), on the first
@@ -785,7 +976,8 @@ impl<'db> State<'db> {
         if self.merge.is_none() {
             self.span = self.span_cursor()?;
             let sources = self.sources(core)?;
-            self.merge = Some(Box::new(MergingIter::unpositioned(sources).watched()));
+            let m = MergingIter::unpositioned(sources, self.stop());
+            self.merge = Some(Box::new(m.watched()));
         }
         let Some(m) = self.merge.as_mut() else {
             return Ok(());
@@ -800,7 +992,7 @@ impl<'db> State<'db> {
 
     /// `prev` on a forward iterator. The current key is saved, every source is
     /// re-seeked to its last entry below it (`seek_rev_before`; the read size
-    /// restarts at one group), and resolution runs in reverse.
+    /// restarts at one frame), and resolution runs in reverse.
     fn turn_back(&mut self) -> Result<()> {
         self.saved_ready();
         let Some(m) = self.merge.as_mut() else {
@@ -809,8 +1001,14 @@ impl<'db> State<'db> {
         let Some(w) = m.current() else {
             return Ok(());
         };
+        let key = self.run.as_ref().and_then(|r| r.key());
         self.saved_key.clear();
-        self.saved_key.extend_from_slice(m.source(w).key());
+        self.saved_key
+            .extend_from_slice(key.unwrap_or_else(|| m.source(w).key()));
+        if let Some(run) = &mut self.run {
+            run.clear();
+            run.ahead = 1;
+        }
         self.rev = true;
         m.restart_read_ahead();
         if planted(Canary::RevSwitchNoSkip) {
@@ -862,6 +1060,8 @@ impl<'db> State<'db> {
             // its sequence (compared with the cover).
             let mut newest: Option<Kind> = None;
             let mut newest_seq: Seq = 0;
+            // The merge still stands at the key.
+            let mut stands = false;
             loop {
                 let s = m.source(w);
                 if s.seq() > self.seq {
@@ -873,37 +1073,26 @@ impl<'db> State<'db> {
                 if newest.is_none() || !planted(Canary::RevKeepsOldest) {
                     let kind = s.kind();
                     if kind == Kind::Value {
-                        // A packed version is copied as stored, not decoded,
-                        // and of a large one only its place is kept: only the
+                        // Of an end value only its place is kept: only the
                         // one the key resolves to is read, on `value()`.
-                        match s.packed() {
-                            Some(p) => {
-                                if self.codec.get().is_none() {
-                                    let _ = self.codec.set(Box::default());
-                                }
-                                if let Some(c) = self.codec.get_mut() {
-                                    save_packed(&mut self.saved_value, &mut c.table, p);
-                                    c.dict = p.dict;
-                                    self.saved_form = Form::Packed;
-                                }
+                        self.saved_value.clear();
+                        match s.value()? {
+                            Val::Bytes(v) => {
+                                self.saved_form = Form::Raw;
+                                self.saved_value.extend_from_slice(v);
                             }
-                            None => {
-                                self.saved_value.clear();
-                                match s.value()? {
-                                    Val::Bytes(v) => {
-                                        self.saved_form = Form::Raw;
-                                        self.saved_value.extend_from_slice(v);
-                                    }
-                                    Val::Large(at) => {
-                                        save_large(&mut self.codec, at.input()?);
-                                        self.saved_form = Form::Large;
-                                    }
-                                }
+                            Val::End(at) => {
+                                save_end(&mut self.on_demand, w, &at);
+                                self.saved_form = Form::Frame;
                             }
                         }
                     }
                     newest = Some(kind);
                     newest_seq = s.seq();
+                }
+                if self.last_row && m.is_newest() {
+                    stands = true;
+                    break;
                 }
                 m.prev()?;
                 match m.current() {
@@ -918,47 +1107,33 @@ impl<'db> State<'db> {
                     None => false,
                 };
                 if !covered {
-                    if self.saved_form == Form::Packed
-                        && let Some(c) = self.codec.get_mut()
-                    {
-                        // The decoded buffer grown now, so the charge
-                        // after this call covers it.
-                        c.lazy.reset(&self.saved_value);
-                    }
                     self.valid = true;
                     return Ok(());
                 }
+            }
+            if stands {
+                m.prev()?;
             }
         }
     }
 }
 
-/// Keeps where visible version `v`, a large value, is.
 #[cold]
-#[inline(never)]
-fn save_large(codec: &mut OnceCell<Box<Codec>>, v: LargeInput) {
-    if codec.get().is_none() {
-        let _ = codec.set(Box::default());
-    }
-    if let Some(c) = codec.get_mut() {
-        c.saved_large = Some(v);
-    }
+fn nothing_saved() -> Error {
+    Error::InvalidArgument("no large value saved".into())
 }
 
-/// Copies visible version `p` (a packed value, not decoded) over the saved
-/// value: its stored bytes, and its table (one `Arc` clone when the table
-/// changes).
+/// Keeps where the visible version `at`, an end value of source `w`, is.
 #[cold]
 #[inline(never)]
-fn save_packed(value: &mut Vec<u8>, table: &mut Option<Arc<LoadedTable>>, p: PackedRef<'_>) {
-    value.clear();
-    value.extend_from_slice(p.stored);
-    let same = match (&*table, p.table) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (None, None) => true,
-        _ => false,
-    };
-    if !same {
-        *table = p.table.cloned();
+fn save_end(on_demand: &mut OnceCell<Box<OnDemand>>, w: usize, at: &EndAt<'_>) {
+    if on_demand.get().is_none() {
+        let _ = on_demand.set(Box::default());
+    }
+    if let Some(c) = on_demand.get_mut() {
+        c.saved_end = Some((w, at.place()));
+        if !c.table.as_ref().is_some_and(|t| Arc::ptr_eq(t, at.table())) {
+            c.table = Some(Arc::clone(at.table()));
+        }
     }
 }

@@ -25,9 +25,7 @@
 //! the writer gives records appended with no sync since the segment's create)
 //! and a u32 `head_check` before the checksum, both seeded with the segment's
 //! number N from its file name (`SEED_WAL_HEAD ^ N` and `SEED_WAL ^ N`).
-//! Version 1 (a v1 segment) is refused with `InvalidArgument`, which
-//! `tests/wal_v2.rs` covers, so the bad-version cases here use versions 0 and
-//! 3. Keys are at most 1,024 bytes.
+//! Keys are at most 1,024 bytes.
 //!
 //! Knobs (`GLUON_AUDIT_KNOBS`, see `tests/audit_util/mod.rs`), all off by
 //! default, honoured by the seeded harness (`crash_cycles`):

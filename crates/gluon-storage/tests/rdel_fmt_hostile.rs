@@ -8,9 +8,8 @@
 //!
 //! **Get before scan**, so that a scan cannot find the damage first and hide
 //! what a point read does with it: every table case is read through
-//! `Table2::open`, the table-level `get`/`get_value` and `Table2Iter`
-//! (`assert_hostile` of `g3a_util`: point reads first, on their own); then
-//! through the engine, with the table at L1, in the Full and the shell form:
+//! `Table::open` and the table-level `get` (`assert_hostile` of
+//! `table_util`); then through the engine, with the table at L1, in the Full and the shell form:
 //! point reads first, then a forward and a reverse scan. Every answer is
 //! `Corruption` or the model's, and at least one is `Corruption`. The one
 //! exception is a footer flag no version has used (bit 31): a newer build's
@@ -27,24 +26,22 @@
 //! The batch cases are in `src/batch/rdel_tests.rs` and `wal_v2.rs`
 //! (`malformed_or_oversized_op3_is_refused_and_a_bad_record`).
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_fmt_util;
 mod rdel_util;
+mod table_util;
 
 use gluon_storage::IterOptions;
 use gluon_storage::fs::SimFs;
 use gluon_storage::manifest::{Identity, TableMeta};
-use gluon_storage::table2::FooterRd;
+use gluon_storage::table_base::footer::FooterRd;
 
-use g3a_util::*;
-use rdel_fmt_util::named::{self, m50, o};
+use rdel_fmt_util::named::{self, m50};
 use rdel_fmt_util::section::*;
 use rdel_fmt_util::store::{self, Placed, Wal};
 use rdel_fmt_util::{fr, show};
 use rdel_util::oracle::Frag;
+use table_util::*;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -85,19 +82,19 @@ impl Env {
 
     /// The flagged table with entries ([`m50`], [`frags3`]).
     fn t(&self) -> RdTable {
-        let t = rd_table(&m50(), &o(), self.id(), &frags3());
+        let t = rd_table(&m50(), self.id(), &frags3());
         assert_eq!(t.rd.len(), 3, "fixture: three section pages");
         t
     }
 
     /// The entry-free table ([`frags3`]).
     fn e(&self) -> RdTable {
-        rd_table(&Model::default(), &o(), self.id(), &frags3())
+        rd_table(&Model::default(), self.id(), &frags3())
     }
 
     /// The unflagged table ([`m50`]).
     fn plain(&self) -> RdTable {
-        rd_table(&m50(), &o(), self.id(), &[])
+        rd_table(&m50(), self.id(), &[])
     }
 
     /// `t` with the footer's `rd` fields changed by `f`, re-encoded.
@@ -111,7 +108,7 @@ impl Env {
     /// A table of `model` whose section holds `stream` and whose footer
     /// says `rd`.
     fn raw(&self, model: &Model, frags: &[Frag], stream: &[u8], rd: FooterRd) -> RdTable {
-        rd_table_raw(model, &o(), self.id(), frags, stream, Some(rd))
+        rd_table_raw(model, self.id(), frags, stream, Some(rd))
     }
 
     /// A table of `model` and the (possibly non-canonical) `frags`, with
@@ -269,41 +266,35 @@ fn engine_refuses(env: &Env, t: &RdTable, meta: &TableMeta, no: Refusal, what: &
     }
 }
 
-/// A table case: `Corruption` through the table API (g3a's
-/// `assert_hostile`, every level) and through the engine.
+/// A table case: `Corruption` through the table API (`assert_hostile`) and
+/// through the engine.
 fn hostile(env: &Env, valid: &RdTable, t: &RdTable, what: &str) {
-    assert_hostile(&t.pages, t.n_pages(), t.id, &t.model, what);
+    assert_hostile(&t.pages, &t.id, &t.model, what);
     engine_refuses(env, t, &record_for(valid, t), Refusal::Corruption, what);
 }
 
 /// A footer flag no version has used: `UnsupportedVersion`, never
-/// `Corruption`, through the table API (every level) and the engine.
+/// `Corruption`, through the table API and the engine.
 fn newer(env: &Env, valid: &RdTable, t: &RdTable, what: &str) {
-    for k in levels() {
-        let r = no_panic(|| read_everything(&t.pages, t.n_pages(), t.id, k, &t.model))
-            .unwrap_or_else(|p| panic!("{what}: level {}: panicked: {p}", k.level()));
-        assert!(
-            matches!(&r, Err(e) if Refusal::Newer.is(e)),
-            "{what}: level {}: not {:?}: {r:?}",
-            k.level(),
-            Refusal::Newer
-        );
-    }
+    let r = no_panic(|| read_everything(&t.pages, &t.id, &t.model))
+        .unwrap_or_else(|p| panic!("{what}: panicked: {p}"));
+    assert!(
+        matches!(&r, Err(e) if Refusal::Newer.is(e)),
+        "{what}: not {:?}: {r:?}",
+        Refusal::Newer
+    );
     engine_refuses(env, t, &record_for(valid, t), Refusal::Newer, what);
 }
 
-/// The control of a test: `valid` opens at every level, its list and
+/// The control of a test: `valid` opens, its list and
 /// every entry read back, and the engine reads it (Full and shell).
 fn control(env: &Env, valid: &RdTable) {
-    for k in levels() {
-        let tb = open_ok(&valid.pages, valid.id, k, "control");
-        if !valid.frags.is_empty() {
-            let got = tb.range_dels().expect("control: the list");
-            rdel_util::assert_frags_eq("control", &rdel_util::frags_of(got), &valid.frags);
-        }
-        read_everything(&valid.pages, valid.n_pages(), valid.id, k, &valid.model)
-            .unwrap_or_else(|e| panic!("control: level {}: {e}", k.level()));
+    let tb = open_pages(&valid.pages, &valid.id).unwrap_or_else(|e| panic!("control: {e}"));
+    if !valid.frags.is_empty() {
+        let got = tb.range_dels().expect("control: the list");
+        rdel_util::assert_frags_eq("control", &rdel_util::frags_of(got), &valid.frags);
     }
+    read_model(&tb, &valid.model).unwrap_or_else(|e| panic!("control: {e}"));
     let fs = env.base.fork();
     store::write_table(&fs, 100, &valid.pages);
     let meta = valid.meta();
@@ -337,8 +328,8 @@ fn control(env: &Env, valid: &RdTable) {
 
 /// The footer's `rd_*` fields against its flag, the tiling of the regions, the
 /// bounds on the totals (overflow included) and the sequence bounds, on the
-/// table with entries and on the entry-free table. Flag bit 31, which no
-/// version has used, is a newer build's.
+/// table with entries and on the entry-free table. Flag bits 1 and 31, which no
+/// table has, are a newer build's.
 #[test]
 fn footer_rd_fields() {
     let env = Env::new();
@@ -427,22 +418,19 @@ fn footer_rd_fields() {
             t.poke_footer(|b| put32(b, F_FLAGS, 1 | (1 << bit)));
             t
         };
-        add("flag bit 1 set", flagged(1));
         for (what, t) in cases {
             hostile(&env, &valid, &t, &what);
         }
-        newer(
-            &env,
-            &valid,
-            &flagged(31),
-            &format!("{tag}: flag bit 31 set"),
-        );
+        for bit in [1, 31] {
+            let what = format!("{tag}: flag bit {bit} set");
+            newer(&env, &valid, &flagged(bit), &what);
+        }
     }
 }
 
 /// A footer with the range-tombstone flag clear: each `rd_*` field non-zero in
-/// turn, a byte of `0xE8..0x100`, flag bit 1 alone, `entries = 0`; and flag
-/// bit 31, a newer build's.
+/// turn, a byte of `0xE8..0x100`, `entries = 0`; and flag bits 1 and 31, a newer
+/// build's.
 #[test]
 fn footer_flag_clear() {
     let env = Env::new();
@@ -477,14 +465,16 @@ fn footer_flag_clear() {
         t.poke_footer(|b| put32(b, F_FLAGS, 1 << bit));
         t
     };
-    cases.push(("flag clear, flag bit 1".into(), flagged(1)));
     let mut t = valid.clone();
     t.poke_footer(|b| put64(b, 0x70, 0));
     cases.push(("entries 0 without the flag".into(), t));
     for (what, t) in cases {
         hostile(&env, &valid, &t, &what);
     }
-    newer(&env, &valid, &flagged(31), "flag clear, flag bit 31");
+    for bit in [1, 31] {
+        let what = format!("flag clear, flag bit {bit}");
+        newer(&env, &valid, &flagged(bit), &what);
+    }
 }
 
 /// An entry-free table with each footer field that must then be zero non-zero
@@ -496,9 +486,9 @@ fn footer_entry_free_fields() {
     let valid = env.e();
     control(&env, &valid);
     let fields: [(&str, usize, u8); 22] = [
-        ("key_pages", 0x34, 4),
-        ("group_pages", 0x38, 4),
-        ("large_pages", 0x40, 4),
+        ("frames", 0x34, 4),
+        ("frame_pages", 0x38, 4),
+        ("note_pages", 0x40, 4),
         ("filter_pages_per_plane", 0x54, 4),
         ("filter_blocks", 0x58, 4),
         ("filter_millibits_per_key", 0x5C, 4),
@@ -516,8 +506,8 @@ fn footer_entry_free_fields() {
         ("smallest_len", 0xA8, 2),
         ("largest_len", 0xAA, 2),
         ("tcp_len", 0xAC, 2),
-        ("run_value_bytes", 0xB0, 8),
-        ("large_value_bytes", 0xB8, 8),
+        ("end_values", 0xB0, 8),
+        ("end_raw_bytes", 0xB8, 8),
     ];
     for (name, at, width) in fields {
         let mut t = valid.clone();
@@ -535,9 +525,9 @@ fn footer_entry_free_fields() {
     }
 }
 
-/// An entry-free table's footer regions are pinned (`large_first =
+/// An entry-free table's footer regions are pinned (`behind_pages =
 /// filter_first = 0`, `index_first = rd_pages`, the section then the footer
-/// tiling the object). Each of `large_first` (0x3C), `filter_first` (0x50) and
+/// tiling the object). Each of `behind_pages` (0x3C), `filter_first` (0x50) and
 /// `index_first` (0x64) off its value, one at a time; `filter_first` past the
 /// footer page among them (a reader that trusted it would compute `footer_no -
 /// filter_first`).
@@ -550,10 +540,10 @@ fn footer_entry_free_regions() {
     let rd_pages = valid.footer.rd.unwrap().pages;
     assert_eq!(rd_pages, footer_no, "fixture: the section, then the footer");
     let cases: Vec<(&str, usize, u32)> = vec![
-        ("large_first", 0x3C, 1),
-        ("large_first", 0x3C, footer_no),
-        ("large_first", 0x3C, footer_no + 1),
-        ("large_first", 0x3C, u32::MAX),
+        ("behind_pages", 0x3C, 1),
+        ("behind_pages", 0x3C, footer_no),
+        ("behind_pages", 0x3C, footer_no + 1),
+        ("behind_pages", 0x3C, u32::MAX),
         ("filter_first", 0x50, 1),
         ("filter_first", 0x50, rd_pages),
         ("filter_first", 0x50, footer_no + 1),
@@ -628,7 +618,7 @@ fn section_pages() {
         let mut other_id = valid.id;
         other_id.object_id += 1;
         other_id.nonce ^= 0x5555;
-        let other = rd_table(&valid.model, &o(), other_id, &valid.frags);
+        let other = rd_table(&valid.model, other_id, &valid.frags);
         let mut t = valid.clone();
         t.pages[t.rd.start as usize] = other.pages[other.rd.start as usize];
         cases.push((format!("{tag}: another table's section page, as it is"), t));

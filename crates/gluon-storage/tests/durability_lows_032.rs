@@ -7,8 +7,8 @@
 //!   `CURRENT` read-back. Shown with the open's peak charge of that share
 //!   (`RecoveryReport::background_peak`) during a copy, and during a comparison that finds the copy
 //!   already there. No other open step charges the background share here (no reserve, no flush).
-//! - **A leftover `LOST.tmp` is removed before recovery starts**, next to
-//!   `remove_reserve_tmp`: a full-disk open with a leftover `LOST.tmp` and
+//! - **A leftover `LOST.tmp` is removed before recovery starts**, as a
+//!   leftover `RESERVE.tmp` is: a full-disk open with a leftover `LOST.tmp` and
 //!   no reserve succeeds, as removing it frees the room the open needs.
 //! - **A fault that the read-back consumes.** The `CURRENT` read-back after a rename onto `CURRENT`
 //!   that ran out of space can consume an armed `Read` fault on `CURRENT`; the open then releases
@@ -36,10 +36,9 @@ const DIR: &str = "/db";
 const LOST_CHUNK: u64 = 64 << 10;
 
 fn opts(paranoid: bool) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 4 << 20;
     o.wal_segment_bytes = 4 << 20;
-    o.block_bytes = 4096;
     o.table_bytes = 4 << 20;
     o.block_cache_bytes = 0;
     o.background = Background::Manual;

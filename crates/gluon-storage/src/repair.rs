@@ -36,10 +36,9 @@
 //!
 //! Repair works within the background share of the budget in
 //! [`RepairOptions::open`] and returns [`Error::OverBudget`], before it writes
-//! anything, when the merge cannot fit. A merge that fits only without the memory
-//! for compression dictionaries writes its tables without them. Two things are
-//! not counted: the one large value being copied (up to 64 MiB) and the
-//! operations replayed from the log.
+//! anything, when the merge cannot fit. The new tables have no compression
+//! dictionaries. Two things are not counted: the one large value being copied (up
+//! to 64 MiB) and the operations replayed from the log.
 
 // Implementation notes.
 //
@@ -52,18 +51,17 @@
 //
 // # Fixed by the interface
 //
-// - **The budget.** Repair's working memory (a group window per cursor, the
+// - **The budget.** Repair's working memory (a window per cursor, the
 //   salvaged range tombstones and the encoder) is checked against the
 //   background share of [`RepairOptions::open`]
 //   ([`crate::budget::background_reserve`]; the share of the write mode those
 //   options open in, without the dictionary terms in no-dictionary mode): the
-//   merge is a compaction. When the encoder fits that share only without
-//   dictionaries, the outputs are written without them. When it does not fit
-//   then either, [`repair`] returns [`Error::OverBudget`] before it writes
-//   anything.
+//   merge is a compaction. When it does not fit, [`repair`] returns
+//   [`Error::OverBudget`] before it writes anything. The outputs have no
+//   dictionaries.
 //   The one large value being copied (up to 64 MiB) and the replayed log's
 //   operations are not in that check, so a repair can use more than the share.
-// - **[`KeyRange`]** bounds are both inclusive (a lost key page's keys may
+// - **[`KeyRange`]** bounds are both inclusive (a lost frame's keys may
 //   include its neighbours' boundary keys, through tie runs); `None` is
 //   unbounded. A range-delete span `[start, end)` is reported as
 //   `lower = start`, `upper = end`.
@@ -176,7 +174,7 @@
 //   header-only floor segment a failed repair created), the segments after the
 //   one a chain stops in, the segments below the chain, and the `lost/` count.
 //   "No record" means read whole and found to hold none; a segment that does
-//   not read, or that has a WAL version 1 header, counts (`may_hold_record`).
+//   not read counts (`may_hold_record`).
 //   These reads are uncharged and bounded to one segment at a time, as the
 //   check below the chain.
 //
@@ -519,50 +517,15 @@
 //   above the WAL's tail), `w`'s `first_seq` stays `last_seq + 1` and the old
 //   store does not open after a failed run, as with the unsealed-tail link.
 //
-// # ILV tables
+// # Tables
 //
-// An ILV table is salvaged per key page, as a runs table: its inline
-// entries and tombstones, and each out-of-line value only when every
-// covered page it touches passes this key page's `rhash` (the page
-// numbers from its own head). Neither the map nor any other key page is read.
-// Choices:
-//
-// - The cursor's window starts up to 16 pages before the key page it
-//   reads (the format bound on the carried page), so one read holds the
-//   carried page, the key page and its own pages.
-// - A value whose bytes cross from the carried page into the own pages is
-//   copied into one buffer of the cursor (at most one value, 64 KiB, charged
-//   with the cursor's window in step 3); every other value is lent from the
-//   window, as on a runs table.
-// - With no footer, a key page is tried with `FLAG_ILV` clear and set
-//   while the group region's end is found (before the merge); the parsed
-//   key pages must agree, else the table is one lost range and is never
-//   read. A footer-less ILV table's window is `16 + window_pages(64, …)`.
-// - [`TableRepair::unreferenced_value_bytes`] counts, on an ILV table,
-//   exactly the value pages no surviving key page covers: the pages of a
-//   stretch the walk could not parse, after the stretch's first page (the key
-//   page the walk expected there), less every page a surviving key page covers
-//   (its carried page and its own pages; a key page up to 16 pages later may
-//   carry one, so a page is counted once the walk is 16 pages past it), and
-//   never a damaged key page (a stretch page whose trailer still names it a
-//   key page of this table: value pages have no trailer).
-//
-// # Codec tables
-//
-// A codec-4 table's key pages parse under its footer's codec context. A
-// packed entry (kind 2 or 5) is salvaged only decoded: its stored bytes
-// verified (as any value's), its slot's dictionary read at the cursor's
-// open and checked (F14), the value decoded (F6, F7, F9) into the
-// cursor's buffer and written raw. Otherwise its value is lost: a point
+// Each input is read frame by frame ([`frames`]). A packed value block is
+// decoded from verified bytes with the footer's dictionary, read and checked
+// when the cursor opens; a value that does not decode is lost: a point
 // tombstone at its seq (`values_lost`) and a lost range holding its key
-// (adjacent ones coalesce). With no footer the directory is lost with
-// it: each key page parses under the codec its own trailer and `aux`
-// give (so its raw entries are salvaged); its slot-0 packed entries need
-// no dictionary and are still decoded from verified bytes, and those of
-// slots 1 and up are lost. The cursor's decoder, decoded value and
-// dictionaries are charged with its window in step 3; a codec-0 table
-// adds nothing, and a footer-less one is charged the decoder and decoded
-// value (its codec is unknown).
+// (adjacent ones coalesce). With no footer the directory is lost with it, so
+// only what was packed without a dictionary is decoded. The outputs are packed
+// without a dictionary: a compaction trains one again.
 //
 // # Whose log it is
 //
@@ -596,8 +559,8 @@
 //   permission) fails the repair at once. So does any error of a write or a
 //   sync: those never go through `SpotFile`.
 // - **A spot may fail on one read and not on another.** Each read is judged on
-//   its own; a key page that a later read of the window brings in again is
-//   verified again before it is used ([`TableReader::next`]).
+//   its own; a frame that a later read of the window brings in again is
+//   verified again before it is used ([`frames::FrameReader`]).
 // - The log and the manifest are not covered: one that does not read fails the
 //   repair (`rebuild_manifest` does without the manifest).
 //
@@ -622,12 +585,14 @@
 //   be left out for good, a whole table for one page. A repair that takes
 //   them from the manifest goes on and salvages the table without its
 //   footer.
-// - **The outputs have the layout and the bottommost codec of
+// - **The outputs have the bottommost codec of
 //   [`RepairOptions::open`]**, whatever the inputs had: nothing lies below
 //   them. They are encoded on the caller's thread. They are cut by their
 //   raw size, not by the stored one as a compaction's: a dry run, which
 //   encodes nothing, reports the same outputs. So a compressed one is
 //   smaller than `table_bytes`.
+
+mod frames;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -641,20 +606,22 @@ use gluon_simd::Kernels;
 
 use crate::batch::{BatchIter, BatchOp};
 use crate::budget::{self, Ledger};
-use crate::compaction::{self, DropRule, ENTRY_OVERHEAD, Encode, MAX_LEVELS, Output, TargetSize};
-use crate::compress::{Codec, WriteMode};
+use crate::compaction::{self, DropRule, ENTRY_OVERHEAD, MAX_LEVELS};
+use crate::compress::Codec;
 use crate::db::{self, LostDir, Moved, Options};
 use crate::error::{Error, Result};
 use crate::fs::{AlignedBuf, BlockBuf, Fs, ReadableFile};
 use crate::key::{Kind, Seq};
 use crate::manifest::{self, Identity, ManifestWriter, TableMeta, VersionState};
-use crate::page::{
-    self, Canary, Cutoffs, KeyPageView, LargePages, LargeRef, MAX_RUN_PAGES, ObjectIdentity,
-    PAGE_SIZE, PAGE_TYPE_DATA, PageBuf, PageEntry, TableContext, ValueKind, ValueLoc, planted,
-};
-use crate::table::table_path;
-use crate::table2::{self, Footer, PAGE_TYPE_RANGE_DEL, SalvagedFrag};
+use crate::planted::{Canary, planted};
+use crate::table::Footer;
+use crate::table::salvage::frames_end;
+use crate::table_base::pages::{ObjectIdentity, PAGE_SIZE, PAGE_TYPE_RANGE_DEL, PageBuf};
+use crate::table_base::range_dels::SalvagedFrag;
+use crate::table_base::{self, table_path};
 use crate::wal::{self, ReplayEvent, StoreKey, WalWriter};
+
+use frames::{FrameOut, FrameReader, FramesIn};
 
 /// What [`repair`] does.
 #[derive(Debug, Clone)]
@@ -662,11 +629,9 @@ use crate::wal::{self, ReplayEvent, StoreKey, WalWriter};
 pub struct RepairOptions {
     /// The options the repaired store will be opened with: the memory
     /// budget (its background share bounds repair's working memory, except
-    /// the value being copied and the replayed log), the output cut (`table_bytes`), the value layout and the codec of the
+    /// the value being copied and the replayed log), the output cut (`table_bytes`) and the codec of the
     /// repaired tables (`compression.bottommost_codec`, else
-    /// `compression.codec`), whatever the old ones had, and the inline
-    /// limits (`inline_value_max`, `old_version_inline_max`) to use when
-    /// neither a footer nor the manifest says otherwise.
+    /// `compression.codec`), whatever the old ones had.
     pub open: Options,
     /// Salvage and report only: no file is created, changed or moved.
     pub dry_run: bool,
@@ -720,22 +685,19 @@ pub struct TableRepair {
     /// Point entries (puts and tombstones) salvaged whole: key, seq and
     /// value verified.
     pub entries_recovered: u64,
-    /// Entries whose key and seq verified but whose value did not (a run
-    /// page or a large extent; a packed value that did not decode, or whose
+    /// Entries whose key and seq verified but whose value did not (a
+    /// damaged piece of a long value; a packed value that did not decode, or whose
     /// dictionary failed its check or went with the footer). Each became a
     /// point tombstone at its seq.
     pub values_lost: u64,
-    /// Key ranges whose entries were lost with their key page, one per
-    /// lost key page (or run of adjacent lost key pages), bounded by the
-    /// neighbouring key pages or index level 0; also each run of
+    /// Key ranges whose entries were lost with their frame, one per
+    /// lost frame (or run of adjacent lost frames), bounded by the
+    /// neighbouring frames or index level 0; also each run of
     /// adjacent packed entries whose values were lost, from its first key
     /// to its last.
     pub lost_ranges: Vec<KeyRange>,
     /// Whether any of the table's range tombstones were lost.
     pub range_dels_lost: bool,
-    /// In an interleaved table, the bytes of the value pages that no
-    /// surviving key page uses. 0 in a table of the runs layout.
-    pub unreferenced_value_bytes: u64,
     /// The file name under `<dir>/lost/` the original was moved to (in a
     /// dry run: would be moved to); `None` when its move failed (it is in
     /// [`RepairReport::not_moved`]) or the file was missing.
@@ -872,8 +834,8 @@ impl RepairReport {
             json_ranges(&mut s, &t.lost_ranges);
             let _ = write!(
                 s,
-                ",\"range_dels_lost\":{},\"unreferenced_value_bytes\":{},\"lost_name\":",
-                t.range_dels_lost, t.unreferenced_value_bytes
+                ",\"range_dels_lost\":{},\"lost_name\":",
+                t.range_dels_lost
             );
             json_opt_str(&mut s, t.lost_name.as_deref());
             s.push('}');
@@ -988,8 +950,7 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 /// budget ([`Error::OverBudget`]), or an I/O error other than a table page that
 /// the device cannot read. A failed repair leaves the
 /// old store in place, but may have moved damaged log segments to `lost/`. A
-/// store in which a newer build, or one from before the format was settled,
-/// wrote anything is
+/// store in which another build wrote anything this one does not know is
 /// [`Error::UnsupportedVersion`], before the first write.
 ///
 /// `fs` should not read tables through the OS page cache: pass
@@ -1008,12 +969,11 @@ fn json_ranges(s: &mut String, rs: &[KeyRange]) {
 ///    the merge needs every range tombstone before its first key. Then the
 ///    WAL, from the manifest's floor (or the lowest segment present), as
 ///    open replays it.
-/// 3. The budget: the cursors' group windows, the salvaged range
-///    tombstones and the encoder against the background share, with an
-///    encoder without dictionaries if the one with them does not fit;
+/// 3. The budget: the cursors' frame windows, the salvaged range
+///    tombstones and the encoder against the background share;
 ///    `OverBudget` before anything is written.
-/// 4. The merge: one streaming pass over every table's group
-///    region, salvaged page by page, and the WAL, writing the newest
+/// 4. The merge: one streaming pass over every table's
+///    frames, salvaged page by page, and the WAL, writing the newest
 ///    visible version of each key into output tables of one level (in a
 ///    dry run, only counting them).
 /// 5. The install: outputs synced under their `build-` names, `sync_dir`;
@@ -1091,8 +1051,8 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
     let manifest = live.filter(|_| !opts.rebuild_manifest);
     let rebuilt = manifest.is_none();
     let mut plan = match &manifest {
-        Some(st) => plan_from_manifest(&fs, dir, st, &opts.open, k)?,
-        None => plan_from_footers(&fs, dir, footers, &identity, &opts.open, k)?,
+        Some(st) => plan_from_manifest(&fs, dir, st, k)?,
+        None => plan_from_footers(&fs, dir, footers, &identity, k)?,
     };
     let table_seq_max = plan.inputs.iter().map(|t| t.max_seq).max().unwrap_or(0);
     let wal_floor = match &manifest {
@@ -1124,14 +1084,14 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
 
     // 3. The budget: the background share of the write mode the
     // options open in: without the dictionary terms in no-dictionary mode, as
-    // the store itself charges. When the need passes it with dictionaries, the
-    // outputs are written without them; the share stays the same.
-    let mut mode = budget::write_mode(&opts.open);
+    // the store itself charges.
     let share = {
-        let (f, c) = budget::reserve_terms_in(&opts.open, mode);
+        let (f, c) = budget::reserve_terms_in(&opts.open, budget::write_mode(&opts.open));
         f.saturating_add(c)
     };
-    let mut encoder = budget::repair_encode_term(&opts.open, mode);
+    // The outputs have no dictionaries.
+    let packs = opts.open.compression.codec_for(true) != Codec::None;
+    let encoder = frames::writer_bytes(packs);
     let windows: u64 = plan
         .cursors
         .iter()
@@ -1150,14 +1110,10 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         .map(|f| (f.start.len() + f.end.as_ref().map_or(0, Vec::len) + 64) as u64)
         .sum();
     let merge_bytes = windows.saturating_add(frag_bytes);
-    if mode == WriteMode::Dictionaries && merge_bytes.saturating_add(encoder) > share {
-        mode = WriteMode::NoDictionary;
-        encoder = budget::repair_encode_term(&opts.open, mode);
-    }
     if merge_bytes.saturating_add(encoder) > share {
         return Err(Error::OverBudget(format!(
-            "repair: {} cursors need {windows} B of group windows (with each ILV cursor's \
-             owned buffer and each codec cursor's decoder, decoded value and dictionaries), \
+            "repair: {} cursors need {windows} B of read buffers (with each packed \
+             cursor's decoder, decoded value and dictionaries), \
              the range tombstones {frag_bytes} B and the encoder {encoder} B, above the \
              background share of {share} B",
             plan.cursors.len()
@@ -1203,8 +1159,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         dir,
         dry,
         identity,
-        table_opts: opts.open.table_options(),
-        encode: output_encode(&opts.open, mode),
+        packs,
         ledger: &ledger,
         table_bytes: opts.open.table_bytes.max(1),
         key_limit: budget::output_key_limit(opts.open.table_bytes),
@@ -1343,7 +1298,7 @@ pub fn repair(fs: Arc<dyn Fs>, dir: &Path, opts: &RepairOptions) -> Result<Repai
         for n in wal_moves.iter().chain(&others) {
             fs.sync_file(&wal_dir.join(n))?;
         }
-        // M3: the copies, each synced and its entry synced.
+        // The copies, each synced and its entry synced.
         for n in &manifests {
             lost.copy_in(&dir.join(n), n)?;
         }
@@ -1596,7 +1551,6 @@ impl TableRepair {
             values_lost: 0,
             lost_ranges: Vec::new(),
             range_dels_lost: false,
-            unreferenced_value_bytes: 0,
             lost_name: None,
         }
     }
@@ -1677,7 +1631,7 @@ fn retire_old_wal(
     out
 }
 
-/// `UnsupportedVersion` if a newer build wrote anything the store in `dir`
+/// `UnsupportedVersion` if another version wrote anything the store in `dir`
 /// holds, before the repair creates, writes, renames or moves a file (a dry
 /// run and `--rebuild-manifest` too): every manifest (the one `CURRENT` names
 /// was read by [`read_manifest`]), every WAL segment, below the floor and past
@@ -1713,7 +1667,7 @@ fn refuse_newer(
         };
         let path = dir.join(name);
         if let Ok(f) = fs.open(&path) {
-            table2::refuse_newer_table(&*f, &path, listed.get(&number).copied(), k)?;
+            table_base::refuse::refuse_other_version(&*f, &path, listed.get(&number).copied(), k)?;
         }
     }
     Ok(())
@@ -1749,17 +1703,6 @@ fn read_manifest(fs: &Arc<dyn Fs>, dir: &Path) -> Result<Option<VersionState>> {
     }
 }
 
-/// How the outputs are encoded: with the bottommost codec, on the caller's
-/// thread, each cut at `table_bytes` of raw entries. `None`: raw.
-fn output_encode(o: &Options, mode: WriteMode) -> Option<Encode> {
-    (o.compression.codec_for(true) != Codec::None).then(|| Encode {
-        dictionaries: mode == WriteMode::Dictionaries,
-        min_value_bytes: o.compression.min_value_bytes as usize,
-        target: TargetSize::Raw(o.table_bytes.max(1)),
-        pool: None,
-    })
-}
-
 /// The level the outputs go to: the shallowest level at least 1 whose
 /// target (`level_base_bytes × level_multiplier^(level - 1)`) holds them,
 /// so that the repaired store needs no compaction to settle; the deepest
@@ -1788,30 +1731,14 @@ struct Input {
     pages: u32,
     /// The footer, when it verified.
     footer: Option<Footer>,
+    /// What is known of its frames.
+    frames: FramesIn,
     /// The file is missing or holds no page: nothing of it can be read.
     missing: bool,
-    /// With no footer, its parsed key pages disagree on `FLAG_ILV`. Nothing is
-    /// salvaged from it: its whole range (the manifest record's) is one lost
-    /// range, and the file goes to `lost/` like any input.
-    unsupported: bool,
-    /// An ILV table (the footer's `ILV_TABLE`, or with no footer every parsed
-    /// key page's `FLAG_ILV`).
-    ilv: bool,
-    /// The group region's end: the footer's `group_pages`, else found by
-    /// walking the key pages ([`group_end_by_walk`]).
-    group_end: u32,
-    /// With no footer, the entries the manifest records when the walk met no
-    /// page of a later region: the file may be cut inside the group region,
-    /// and only this count tells ([`TableReader::next`]).
-    open_end: Option<u64>,
-    /// The large region: its first page and its pages (without the footer,
-    /// everything from the group region's end to the last page).
-    large_first: u32,
-    large_pages: u32,
-    /// `(C, O)` to parse key pages with: the footer's, else candidates.
-    cutoffs: Vec<Cutoffs>,
-    /// Pages a cursor reads at once: at least one group (a key page and
-    /// its run, at most 1 + `MAX_RUN_PAGES`).
+    /// The end of the frames: the footer's `frame_pages`, else the first page of
+    /// another section ([`frames_end`]), so maybe with dictionaries before it.
+    frames_end: u32,
+    /// Pages a cursor reads at once.
     window: u32,
     /// The table's point key range (footer, else manifest), the outer
     /// bounds of a lost range that reaches the table's first or last page.
@@ -1822,7 +1749,7 @@ struct Input {
     /// The largest seq the table holds (footer and salvaged fragments).
     max_seq: Seq,
     /// Canary `RepairTrustsIndex`: the index did not verify, and the
-    /// planted salvage found no key page through it.
+    /// planted salvage found no frame through it.
     index_lost: bool,
     rep: TableRepair,
 }
@@ -1839,37 +1766,6 @@ struct Plan {
     left_out: Vec<LeftOutTable>,
 }
 
-/// The cutoffs to try on a key page whose table's footer did not read: the
-/// options', then every other one a footer of the store records, then 512 and
-/// 0: a store written under them, repaired under the current ones, may have no
-/// footer left that says so. A page that parses under two of them reads the
-/// same under both (the parser checks each value's place against the cutoffs,
-/// which decide nothing else), so one more candidate never changes what
-/// another reads.
-fn cutoff_candidates(o: &Options, seen: &[Cutoffs]) -> Vec<Cutoffs> {
-    let mut out = Vec::new();
-    if let Ok(c) = Cutoffs::new(
-        o.inline_value_max as usize,
-        o.old_version_inline_max as usize,
-    ) {
-        out.push(c);
-    }
-    let legacy = Cutoffs::new(
-        page::BuilderConfig::DEFAULT_INLINE_MAX,
-        page::BuilderConfig::DEFAULT_OLD_INLINE_MAX,
-    );
-    for &c in seen.iter().chain(&legacy) {
-        if !out.contains(&c) {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn footer_cutoffs(f: &Footer) -> Option<Cutoffs> {
-    Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max)).ok()
-}
-
 /// The manifest path: the version's tables, identity and level from the
 /// manifest; one cursor per L0 table (newest first, as the version lists
 /// them), one per deeper level.
@@ -1877,13 +1773,11 @@ fn plan_from_manifest(
     fs: &Arc<dyn Fs>,
     dir: &Path,
     st: &VersionState,
-    o: &Options,
     k: &'static Kernels,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
-    // One table file open at a time. A first pass reads each footer (the
-    // cutoff candidates come from all of them); a second probes each table,
-    // opening it again.
+    // One table file open at a time. A first pass reads each footer; a second
+    // probes each table, opening it again.
     let mut probes = Vec::new();
     for (level, metas) in st.levels.iter().enumerate() {
         let mut cursor = Vec::new();
@@ -1914,27 +1808,11 @@ fn plan_from_manifest(
             plan.cursors.push(cursor);
         }
     }
-    let seen: Vec<Cutoffs> = probes
-        .iter()
-        .filter_map(|p| p.5.as_ref().and_then(footer_cutoffs))
-        .collect();
-    let cands = cutoff_candidates(o, &seen);
     for (number, name, level, meta, id, footer) in probes {
         let path = dir.join(&name);
         let f = open_table(fs, &path)?;
-        let input = probe(
-            number,
-            name,
-            level,
-            meta,
-            id,
-            f,
-            footer,
-            &cands,
-            k,
-            &mut plan.frags,
-        )
-        .map_err(|e| in_file(e, &path))?;
+        let input = probe(number, name, level, meta, id, f, footer, k, &mut plan.frags)
+            .map_err(|e| in_file(e, &path))?;
         plan.inputs.push(input);
     }
     Ok(plan)
@@ -1991,12 +1869,12 @@ fn own_footer(fs: &Arc<dyn Fs>, path: &Path) -> Result<Option<(ObjectIdentity, F
     }
 }
 
-/// An I/O error with `path` in its text and its kind kept; any other error
-/// as it is.
+/// An I/O error with `path` in its text and its kind kept, and the refusal of a newer
+/// build's bytes naming `path` if it names none; any other error as it is.
 fn in_file(e: Error, path: &Path) -> Error {
     match e {
         Error::Io(e) => Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
-        e => e,
+        e => e.in_file(|| path.to_owned()),
     }
 }
 
@@ -2284,7 +2162,6 @@ fn plan_from_footers(
     dir: &Path,
     footers: Footers,
     identity: &Identity,
-    o: &Options,
     k: &'static Kernels,
 ) -> Result<Plan> {
     let Footers { found, left_out } = footers;
@@ -2292,11 +2169,6 @@ fn plan_from_footers(
         left_out,
         ..Plan::default()
     };
-    let seen: Vec<Cutoffs> = found
-        .iter()
-        .filter_map(|t| footer_cutoffs(&t.footer))
-        .collect();
-    let cands = cutoff_candidates(o, &seen);
     for t in found {
         let Found {
             number,
@@ -2322,7 +2194,6 @@ fn plan_from_footers(
             id,
             f,
             Some(footer),
-            &cands,
             k,
             &mut plan.frags,
         )
@@ -2393,8 +2264,8 @@ fn read_footer(
     f.read_spot(u64::from(p) * PAGE_SIZE as u64, &mut last)?;
     let id = id
         .copied()
-        .unwrap_or_else(|| table2::footer_identity(&last));
-    let footer = table2::parse_footer(&last, pages, &id).ok();
+        .unwrap_or_else(|| table_base::footer::footer_identity(&last));
+    let footer = Footer::parse(&last, pages, &id, gluon_simd::kernels()).ok();
     Ok(footer.map(|ft| (id, ft)))
 }
 
@@ -2414,9 +2285,9 @@ fn read_pages(f: &dyn ReadableFile, p: u32, n: u32) -> Result<Vec<PageBuf>> {
 /// What [`repair`] learns of one table before the merge: its regions,
 /// its range tombstones (salvaged up to the section's first bad page, into
 /// `frags`; none if, without a footer, the section's start is not certain),
-/// and, without a footer, where its group region ends. Reads the footer (done
-/// by the caller), the section, and, only without a footer, the key pages'
-/// headers.
+/// and, without a footer, where its frames end. Reads the footer (done
+/// by the caller), the section, and, only without a footer, the
+/// other pages.
 #[allow(clippy::too_many_arguments)]
 fn probe(
     number: u64,
@@ -2426,7 +2297,6 @@ fn probe(
     id: ObjectIdentity,
     file: Option<(SpotFile, u32)>,
     footer: Option<Footer>,
-    cands: &[Cutoffs],
     k: &'static Kernels,
     frags: &mut Vec<SalvagedFrag>,
 ) -> Result<Input> {
@@ -2445,14 +2315,9 @@ fn probe(
         seed,
         pages: 0,
         footer: None,
+        frames: FramesIn::default(),
         missing: true,
-        unsupported: false,
-        ilv: false,
-        group_end: 0,
-        open_end: None,
-        large_first: 0,
-        large_pages: 0,
-        cutoffs: Vec::new(),
+        frames_end: 0,
         window: 1,
         smallest: meta_lo,
         largest: meta_hi,
@@ -2479,49 +2344,50 @@ fn probe(
         return Ok(input);
     };
     input.missing = false;
+    input.window = frames::WINDOW;
     input.pages = pages;
     let last = pages - 1;
     // Index pages and the section: what a manifest record or footer says.
     let rd_expected = input.meta.as_ref().map(|m| m.rd.is_some());
+    // The pages between the section and the index.
+    let behind = footer.as_ref().map_or(0, |f| f.note_pages);
+    if let Some(f) = &footer {
+        let first = f.index_first.saturating_sub(behind);
+        input.frames = FramesIn {
+            note: first..first + behind,
+            rows: Some(f.entries),
+        };
+    }
     match footer {
         Some(ft) => {
-            input.group_end = ft.group_pages.min(last);
-            input.large_first = ft.large_first;
-            input.large_pages = ft.large_pages;
-            input.cutoffs = footer_cutoffs(&ft).into_iter().collect();
+            input.frames_end = ft.frame_pages.min(last);
             input.max_seq = ft.max_seq;
             if ft.entries > 0 {
                 input.smallest = Some(ft.smallest.clone());
                 input.largest = Some(ft.largest.clone());
             }
-            let runs = ft.group_pages.saturating_sub(ft.key_pages);
-            input.window = window_pages(runs, ft.group_pages);
-            // An ILV table's window also holds the 16 pages behind the
-            // cursor's key page (its carried page).
-            input.ilv = ft.ilv_map_pages > 0;
-            if input.ilv {
-                input.window = ilv_window(input.window);
-            }
             if planted(Canary::RepairTrustsIndex) && ft.entries > 0 {
-                // The planted bug: key pages found through the index (root
+                // The planted bug: frames found through the index (root
                 // and level 0), which must verify for any to be found.
                 let ok = (ft.index_first..ft.index_first.saturating_add(ft.index_pages)).all(|q| {
-                    read_page(&f, q)
-                        .is_ok_and(|b| table2::sealed_type(&b, seed, id.object_id, q, k).is_some())
+                    read_page(&f, q).is_ok_and(|b| {
+                        table_base::pages::sealed_type(&b, seed, id.object_id, q, k).is_some()
+                    })
                 });
                 input.index_lost = !ok;
             }
             if let Some(rd) = ft.rd {
-                // An ILV table's get map lies between the section and the
-                // index.
+                // The note lies between the section and the index.
                 let first = ft
                     .index_first
-                    .checked_sub(ft.ilv_map_pages)
+                    .checked_sub(behind)
                     .and_then(|m| m.checked_sub(rd.pages));
                 let section = match first {
                     Some(first) if first.checked_add(rd.pages).is_some_and(|e| e <= last) => {
                         let pages = read_pages(&f, first, rd.pages)?;
-                        Some(table2::salvage_section(&ft, &pages, first, seed, k))
+                        Some(table_base::range_dels::salvage_section(
+                            &ft, &pages, first, seed, k,
+                        ))
                     }
                     _ => None,
                 };
@@ -2540,55 +2406,21 @@ fn probe(
         }
         None => {
             // No footer (the manifest path only: its record gives the
-            // identity). Every candidate `(C, O)`, the group region's end
-            // found by walking, the large region up to the last page. In a
-            // file cut short that page is no footer: it is read as the others.
+            // identity). In a file cut short the last page is no footer: it is read
+            // as the others.
             let cut = input
                 .meta
                 .as_ref()
                 .is_some_and(|m| u64::from(pages) < m.size / PAGE_SIZE as u64);
             let last = if cut { pages } else { last };
-            input.cutoffs = cands.to_vec();
-            input.window = window_pages(MAX_RUN_PAGES as u32, last);
-            let ctx = |c: Cutoffs, ilv: bool| TableContext {
-                object_id: id.object_id,
-                seed,
-                cutoffs: c,
-                group_pages: last,
-                large_pages: last,
-                ilv,
-                codec: crate::page::CodecContext::NONE,
-            };
-            // No footer, so no `ILV_TABLE` to read: each key page is tried
-            // with `FLAG_ILV` set and clear, and the parsed ones must agree.
-            let ctxs: Vec<TableContext> = cands
-                .iter()
-                .flat_map(|&c| [ctx(c, false), ctx(c, true)])
-                .collect();
-            let walk = group_end_by_walk(&f, last, &ctxs, input.window, k)?;
-            input.group_end = walk.end;
-            if walk.open {
-                input.open_end = input.meta.as_ref().map(|m| m.entries);
-            }
-            if walk.ilv && walk.runs {
-                // They disagree: the whole table is one lost range, the
-                // manifest record's, and nothing of it is read.
-                input.unsupported = true;
-                input.rep.lost_ranges.push(KeyRange {
-                    lower: input.smallest.clone(),
-                    upper: input.largest.clone(),
-                });
-            } else if walk.ilv {
-                input.ilv = true;
-                input.window = ilv_window(input.window);
-            }
-            input.large_first = input.group_end;
-            input.large_pages = last - input.group_end;
+            input.frames_end = frames_end(&f, last, id.object_id, seed, k)?;
+            // The note: its pages follow each other.
+            let mut note = 0..0;
             if let Some(m) = &input.meta {
                 input.max_seq = m.max_seq.max(m.rd.as_ref().map_or(0, |r| r.max_seq));
             }
-            // The section: the section pages that verify after the group
-            // region, from the first, as long as they follow each other. A
+            // The section: the section pages that verify after the
+            // frames, from the first, as long as they follow each other. A
             // page that is not one after the run (an index page, or a bad
             // section page) ends it; only a section page after that end is
             // a gap (the index pages that follow a whole section are not one).
@@ -2598,9 +2430,17 @@ fn probe(
             let mut pages_rd: Vec<PageBuf> = Vec::new();
             let mut ended = false;
             let mut gap = false;
-            for q in input.group_end..last {
+            for q in input.frames_end..last {
                 let b = read_page(&f, q)?;
-                let is_rd = table2::sealed_as(&b, seed, id.object_id, q, PAGE_TYPE_RANGE_DEL, k);
+                let is = |t| table_base::pages::sealed_as(&b, seed, id.object_id, q, t, k);
+                let is_rd = is(PAGE_TYPE_RANGE_DEL);
+                if !is_rd && is(table_base::pages::PAGE_TYPE_NOTE) {
+                    if note.is_empty() {
+                        note = q..q + 1;
+                    } else if note.end == q {
+                        note.end += 1;
+                    }
+                }
                 match (is_rd, first) {
                     (true, None) => {
                         first = Some(q);
@@ -2612,6 +2452,10 @@ fn probe(
                     (false, None) => {}
                 }
             }
+            input.frames = FramesIn {
+                note,
+                rows: input.meta.as_ref().map(|m| m.entries),
+            };
             // Only a section read from its first page is used: a later page may
             // start inside a record, whose bytes can decode as range tombstones
             // that never were and hide good keys of every table. The page is the
@@ -2621,15 +2465,19 @@ fn probe(
             let starts = match first.map(|s| s.checked_sub(1)) {
                 Some(Some(before)) => {
                     let b = read_page(&f, before)?;
-                    table2::sealed_type(&b, seed, id.object_id, before, k)
+                    table_base::pages::sealed_type(&b, seed, id.object_id, before, k)
                         .is_some_and(|t| t != PAGE_TYPE_RANGE_DEL)
                 }
                 _ => true,
             };
             let (got, whole) = match first {
-                Some(s) if starts => {
-                    table2::salvage_section_prefix(&pages_rd, s, seed, id.object_id, k)
-                }
+                Some(s) if starts => table_base::range_dels::salvage_section_prefix(
+                    &pages_rd,
+                    s,
+                    seed,
+                    id.object_id,
+                    k,
+                ),
                 Some(_) => (Vec::new(), false),
                 None => (Vec::new(), true),
             };
@@ -2660,30 +2508,18 @@ fn probe(
     Ok(input)
 }
 
-/// What a cursor reading `t` holds (step 3's budget): its window; on an
-/// ILV table the `owned` buffer of a value crossing from its carried page (at
-/// most 65,536 bytes: 16 pages; none on a table of one key page, and at most
-/// its `run_value_bytes`); on a codec table whose footer read its decoder
-/// ([`crate::compress::DECODER_CONTEXT_BYTES`]), its decoded value (at most
-/// 65,536 bytes), its dictionaries and the buffer they are read into; on a
-/// table whose footer did not read, the decoder and decoded value (its codec
-/// is unknown and its slot-0 packed values are decoded; no dictionary is
-/// read). A codec-0 runs table adds nothing.
+/// What a cursor reading `t` holds (for the budget): its window and what every
+/// [`FrameReader`] holds; on a
+/// packed table whose footer read its decoded value (at most 65,536 bytes), its
+/// dictionaries and the buffer they are read into; on a table whose footer did
+/// not read, the decoded value (its codec is unknown and its values packed
+/// without a dictionary are decoded).
 fn cursor_bytes(t: &Input) -> u64 {
     let mut b = u64::from(t.window) * PAGE_SIZE as u64;
-    if t.ilv && !planted(Canary::IlvRepairOwnedUncharged) {
-        // A value crosses from a carried page only on a key page after the
-        // table's first (a carried page lies before its key page), and is
-        // at most the table's out-of-line bytes: a one-key-page table, or
-        // one with no out-of-line value, never fills the buffer.
-        let owned = match &t.footer {
-            Some(f) if f.key_pages <= 1 => 0,
-            Some(f) => f.run_value_bytes.min(crate::compress::MAX_RAW_LEN as u64),
-            None => crate::compress::MAX_RAW_LEN as u64,
-        };
-        b += owned;
+    if !t.missing {
+        b += frames::READER_HELD;
     }
-    let decode = (crate::compress::DECODER_CONTEXT_BYTES + crate::compress::MAX_RAW_LEN) as u64;
+    let decode = crate::compress::MAX_RAW_LEN as u64;
     match &t.footer {
         Some(f) if f.codec.codec_mask != 0 => {
             let dicts: u64 = f.codec.dicts.iter().map(|d| u64::from(d.len)).sum();
@@ -2699,33 +2535,10 @@ fn cursor_bytes(t: &Input) -> u64 {
             b += decode + dicts + buf;
         }
         Some(_) => {}
-        // No footer: the codec is unknown, and a slot-0 packed value is
-        // decoded (`TableReader::open`).
+        // No footer: the codec is unknown.
         None => b += decode,
     }
     b
-}
-
-/// The format bound on how far behind its key page an ILV range's carried page
-/// lies (`ILV_BACK_MAX`).
-const ILV_BACK: u32 = 16;
-
-/// An ILV table's window: its runs window and the 16 pages behind the cursor's
-/// key page.
-fn ilv_window(runs_window: u32) -> u32 {
-    if planted(Canary::IlvRepairNoBackWindow) {
-        runs_window
-    } else {
-        runs_window.saturating_add(ILV_BACK)
-    }
-}
-
-/// A cursor's window: one group at least (1 + its table's run pages, at
-/// most `MAX_RUN_PAGES`), 16 pages at least for the read size, and no
-/// more than the group region.
-fn window_pages(runs: u32, group_pages: u32) -> u32 {
-    let group = 1 + runs.min(MAX_RUN_PAGES as u32);
-    group.max(16).min(group_pages.max(group))
 }
 
 /// The span a manifest record gives a table with range tombstones: its
@@ -2753,128 +2566,6 @@ fn partial_span(got: &[SalvagedFrag], first_read: bool) -> KeyRange {
         },
         upper: None,
     }
-}
-
-/// Without a footer: where the group region ends. Walks from page 0 as the
-/// cursor will (a key page that verifies: on past its run; a page that
-/// does not: the next page), and stops at the first page that is a sealed
-/// page of another type (a large directory, filter, section or index
-/// page): the regions after the group region.
-///
-/// With no large region the dictionary region (unsealed pages) lies between
-/// the last group and that page. The pages after the last key page that parsed
-/// are taken as the dictionary region, and the group region ends before them,
-/// only when they tile exactly into dictionaries (`dictionary_region`) whose
-/// ids' low 32 bits are the `aux` of the walk's codec-4 key pages; otherwise
-/// they stay in the group region (damaged group pages: their keys a lost
-/// range).
-fn group_end_by_walk(
-    f: &dyn ReadableFile,
-    last: u32,
-    ctxs: &[TableContext],
-    window: u32,
-    k: &'static Kernels,
-) -> Result<GroupWalk> {
-    let mut w = Window::new(window);
-    let mut p = 0u32;
-    let mut out = GroupWalk {
-        end: 0,
-        open: false,
-        ilv: false,
-        runs: false,
-    };
-    // One past the last parsed group, and the `aux` (a dictionary id's low 32
-    // bits) of each codec-4 key page with a dictionary slot.
-    let mut parsed_end = 0u32;
-    let mut auxes: Vec<u32> = Vec::new();
-    while p < last {
-        w.ensure(f, p, 1, last)?;
-        let Some(b) = w.page(p) else {
-            return Err(Error::corruption("repair: a page not read"));
-        };
-        // No footer, so each page's own codec fields stand in for its codec
-        // context ([`page_codec`]).
-        let codec = page_codec(b);
-        if let Some((run, ilv)) = ctxs.iter().find_map(|c| {
-            let c = TableContext { codec, ..*c };
-            KeyPageView::parse_with_kernels(b, p, &c, k)
-                .ok()
-                .map(|v| (v.run_pages(), c.ilv))
-        }) {
-            if ilv {
-                out.ilv = true;
-            } else {
-                out.runs = true;
-            }
-            if codec.dict_count > 0 && auxes.len() < crate::page::MAX_DICTS {
-                let aux = u32::from_le_bytes([b[0x28], b[0x29], b[0x2A], b[0x2B]]);
-                if !auxes.contains(&aux) {
-                    auxes.push(aux);
-                }
-            }
-            p = p.saturating_add(1 + run);
-            parsed_end = p.min(last);
-            continue;
-        }
-        let seed = ctxs.first().map_or(0, |c| c.seed);
-        let obj = ctxs.first().map_or(0, |c| c.object_id);
-        if table2::sealed_type(b, seed, obj, p, k).is_some_and(|t| t != PAGE_TYPE_DATA) {
-            out.end = dictionary_start(f, parsed_end, p, &auxes)?;
-            return Ok(out);
-        }
-        p += 1;
-    }
-    out.end = dictionary_start(f, parsed_end, p.min(last), &auxes)?;
-    out.open = true;
-    Ok(out)
-}
-
-/// Where the group region found by the walk ends: `from` when pages `from..to`
-/// (after the last parsed group) are exactly a dictionary region, else `to`. A
-/// dictionary region is at most 128 pages, tiled from its first page by
-/// dictionaries of at most 16 pages, each its bytes then zeros to its last
-/// page's end, and XXH3-64 of its bytes (`SEED_FILE`) is its id, whose low 32
-/// bits a key page names in `aux`. A dictionary's length is taken as ending at
-/// its last non-zero byte (one that ends in zero bytes is not recognised, and
-/// its region stays in the group region). Reads one dictionary's pages at a
-/// time (at most 64 KiB).
-fn dictionary_start(f: &dyn ReadableFile, from: u32, to: u32, auxes: &[u32]) -> Result<u32> {
-    const MAX_REGION: u32 = 128;
-    const MAX_DICT: u32 = 16;
-    if auxes.is_empty() || from >= to || to - from > MAX_REGION {
-        return Ok(to);
-    }
-    let mut buf: Vec<u8> = Vec::new();
-    let mut q = from;
-    'tiles: while q < to {
-        buf.clear();
-        for m in 1..=MAX_DICT.min(to - q) {
-            let at = buf.len();
-            buf.resize(at + PAGE_SIZE, 0);
-            f.read_exact_at(u64::from(q + m - 1) * PAGE_SIZE as u64, &mut buf[at..])?;
-            let Some(nz) = buf[at..].iter().rposition(|&x| x != 0) else {
-                continue;
-            };
-            let len = at + nz + 1;
-            let id = crate::coding::xxh3(&buf[..len], crate::coding::SEED_FILE);
-            if auxes.contains(&(id as u32)) {
-                q += m;
-                continue 'tiles;
-            }
-        }
-        return Ok(to);
-    }
-    Ok(from)
-}
-
-/// What [`group_end_by_walk`] found: where the group region ends, whether
-/// no page of a later region was met (`open`), and whether key pages with
-/// `FLAG_ILV` and without it parsed.
-struct GroupWalk {
-    end: u32,
-    open: bool,
-    ilv: bool,
-    runs: bool,
 }
 
 // ───────────────────────────── the WAL ─────────────────────────────
@@ -3470,12 +3161,11 @@ fn holds_record(fs: &Arc<dyn Fs>, path: &Path, n: u64, log: LogKey) -> Result<bo
     holds().map_err(|e| in_file(e, path))
 }
 
-/// Whether segment `n` holds a record ([`holds_record`]); a segment gone,
-/// or with a WAL version 1 header, holds none here.
+/// Whether segment `n` holds a record ([`holds_record`]); a segment gone
+/// holds none.
 fn wal_holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64, log: LogKey) -> Result<bool> {
     match holds_record(fs, &wal::segment_path(dir, n), n, log) {
         Ok(b) => Ok(b),
-        Err(Error::InvalidArgument(_)) => Ok(false),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -3484,10 +3174,9 @@ fn wal_holds_record(fs: &Arc<dyn Fs>, dir: &Path, n: u64, log: LogKey) -> Result
 /// Whether WAL segment `n`, stored at `path`, may hold a record, so that its
 /// bytes count as lost. Only a segment read whole and found to hold none (a
 /// header-only one) loses nothing; one gone holds none. Any other outcome
-/// counts it, conservatively: a read error (it cannot be shown empty, and
-/// counting does not fail the repair) or a WAL version 1 header. Reads the
-/// whole segment, uncharged (as the check below the chain does), one at a
-/// time.
+/// counts it, conservatively: a read error does not show it empty, and
+/// counting does not fail the repair. Reads the whole segment, uncharged (as
+/// the check below the chain does), one at a time.
 fn may_hold_record(fs: &Arc<dyn Fs>, path: &Path, n: u64, log: LogKey) -> bool {
     match holds_record(fs, path, n, log) {
         Ok(b) => b,
@@ -3525,14 +3214,15 @@ fn lost_log_number(name: &str) -> Option<u64> {
 /// - **Not in `wal/`:** the copy counts whole, if it may hold a record
 ///   ([`may_hold_record`]). A segment open set aside that meets the floor rule
 ///   counts too: an over-report, conservative.
-/// - **In `wal/` (M3's copy):** the copy counts by how much it is longer than
-///   `wal/n`: the bytes the seal before the commit trimmed away, which the
-///   rerun's own read of `wal/n` no longer sees. A copy that was not trimmed
-///   has a difference of 0, so the bytes the rerun counts from `wal/n` itself
-///   are not counted twice. The difference counts as the first run's count of
-///   the tail did, without a record check. A `wal/n` that cannot be opened for
-///   its length counts as 0 B long (conservative). A file in `lost/` that is
-///   another store's segment of that number is no copy of `wal/n`.
+/// - **In `wal/`** (it was copied before the commit): the copy counts by how
+///   much it is longer than `wal/n`: the bytes the seal before the commit
+///   trimmed away, which the rerun's own read of `wal/n` no longer sees. A copy
+///   that was not trimmed has a difference of 0, so the bytes the rerun counts
+///   from `wal/n` itself are not counted twice. The difference counts as the
+///   first run's count of the tail did, without a record check. A `wal/n` that
+///   cannot be opened for its length counts as 0 B long (conservative). A file
+///   in `lost/` that is another store's segment of that number is no copy of
+///   `wal/n`.
 ///
 /// Reads each whole-count candidate whole, uncharged, one at a time.
 fn lost_still_lost(
@@ -3816,12 +3506,6 @@ impl Window {
         Ok(true)
     }
 
-    /// Resident page `p`.
-    fn page(&self, p: u32) -> Option<&PageBuf> {
-        let i = p.checked_sub(self.first).filter(|&i| i < self.n)? as usize;
-        self.buf.as_deref()?.as_chunks::<PAGE_SIZE>().0.get(i)
-    }
-
     /// Bytes `from..to` counted from resident page `p`'s first byte.
     fn bytes(&self, p: u32, from: usize, to: usize) -> Option<&[u8]> {
         let i = p.checked_sub(self.first).filter(|&i| i < self.n)? as usize;
@@ -3836,626 +3520,18 @@ impl Window {
 #[derive(Debug, Clone, Copy)]
 enum Class {
     Tomb,
-    /// Bytes `start..end` of the key page.
-    Inline(usize, usize),
-    /// Bytes `start..end` of the group's run, every run page of it
-    /// verified.
-    Run(usize, usize),
-    /// A large extent, checked when the merge consumes the entry.
-    Large(LargeRef),
-    /// Key and seq verified, the value not (a run page that does not match
-    /// its `rhash`): a point tombstone at its seq.
+    /// A value in memory: [`Src::value`].
+    Value,
+    /// Key and seq verified, the value not: a point tombstone at its seq.
     Lost,
-    /// An ILV value whose bytes cross from the carried page into the key
-    /// page's own pages, every page it touches verified, copied into the
-    /// reader's buffer (the two parts are not adjacent in the file).
-    Owned,
-    /// A packed value (kind 2 or 5) whose stored bytes verified, decoded with
-    /// its slot's checked dictionary into the reader's `decoded` buffer: the
-    /// raw value, written raw.
-    Decoded,
-}
-
-/// A large extent's pages, read from the table file a segment (at most 16
-/// pages) at a time.
-struct FileLarge<'f> {
-    file: &'f dyn ReadableFile,
-    /// The large region: logical pages `base..end`.
-    base: u32,
-    end: u32,
-    buf: Vec<PageBuf>,
-    /// An I/O error other than a short file: returned, not taken for a
-    /// lost value.
-    io: Option<Error>,
-}
-
-impl LargePages for FileLarge<'_> {
-    fn pages(&mut self, rel: usize, n: usize) -> Result<&[PageBuf]> {
-        let p = u32::try_from(rel)
-            .ok()
-            .and_then(|r| self.base.checked_add(r))
-            .filter(|&p| u64::from(p) + n as u64 <= u64::from(self.end))
-            .ok_or_else(|| Error::corruption("repair: a large extent past the large region"))?;
-        self.buf.clear();
-        self.buf.resize(n, [0u8; PAGE_SIZE]);
-        let at = u64::from(p) * PAGE_SIZE as u64;
-        if let Err(e) = self.file.read_exact_at(at, self.buf.as_flattened_mut()) {
-            if e.kind() != io::ErrorKind::UnexpectedEof {
-                self.io = Some(Error::Io(io::Error::new(e.kind(), e.to_string())));
-            }
-            return Err(e.into());
-        }
-        Ok(&self.buf)
-    }
-}
-
-/// One table's salvage: its group region walked from page 0 by `p + 1 +
-/// run_pages`, each key page verified on its own (checksum and every page
-/// rule), its run pages by their `rhash`. A page that does not verify starts a
-/// lost range; the walk goes on to the next page that verifies as a key page.
-/// The index and the filter are never read.
-struct TableReader {
-    input: usize,
-    /// The table's file number (the merge's tie on equal `(key, seq)` goes to
-    /// the higher number).
-    number: u64,
-    file: SpotFile,
-    win: Window,
-    k: &'static Kernels,
-    /// The parse context: `group_pages` is the walk's bound.
-    ctx: TableContext,
-    cands: Vec<Cutoffs>,
-    bound: u32,
-    /// The large region's context (`group_pages` = its first page) and end.
-    large_ctx: TableContext,
-    large_end: u32,
-    /// The next page to try as a key page, once the group is done.
-    p: u32,
-    in_group: bool,
-    g_page: u32,
-    g_n: usize,
-    g_i: usize,
-    g_run: u32,
-    /// Bit `j`: run page `j` of the group verified (on an ILV table, covered
-    /// page `j`).
-    g_ok: u64,
-    /// The table is an ILV table; the current key page's range head and its
-    /// first covered page (`base`).
-    ilv: bool,
-    g_head: usize,
-    g_base: u32,
-    /// A value crossing from the carried page ([`Class::Owned`]).
-    owned: Vec<u8>,
-    /// The first page of the stretch the walk could not parse.
-    skip_from: Option<u32>,
-    /// The stretch pages that may be value pages no surviving key page covers,
-    /// ascending: counted once no key page later than 16 pages past one can
-    /// carry it, unless a surviving key page covers it first. At most 17 at a
-    /// time.
-    unref: Vec<u32>,
-    /// The table's codec context, from its footer (`derive_codec`: no footer,
-    /// so each key page's own `codec`, `dict` and `aux` are taken as the
-    /// footer's would be; its slot-0 packed entries are still decoded, and
-    /// those of slots 1 and up are lost with the directory).
-    derive_codec: bool,
-    /// `dicts[s]` is slot `s`'s dictionary (slot 0: none), read and checked
-    /// (F14) at open; `None` for a slot that failed (its packed entries are
-    /// lost). Empty on a codec-0 table; without a footer only slot 0 (no
-    /// dictionary to read).
-    dicts: Vec<Option<crate::compress::TableDict>>,
-    /// The decoder (made at the first packed entry, fixed in size:
-    /// [`crate::compress::DECODER_CONTEXT_BYTES`]), the slot it is bound to,
-    /// and the decoded value ([`Class::Decoded`], at most 65,536 bytes).
-    decoder: Option<crate::compress::ValueDecoder>,
-    bound_slot: Option<u16>,
-    decoded: Vec<u8>,
-    /// The current entry is a packed one whose value is lost, and the lost
-    /// range of such entries being built (adjacent ones coalesce).
-    packed_lost: bool,
-    lost_run: Option<KeyRange>,
-    entry: PageEntry,
-    class: Class,
-    /// The last key of the last key page that verified.
-    prev_last: Option<Vec<u8>>,
-    /// The lower bound of the lost range being walked, if any.
-    lost_lower: Option<Option<Vec<u8>>>,
-    /// [`Input::open_end`].
-    open_end: Option<u64>,
-    smallest: Option<Vec<u8>>,
-    largest: Option<Vec<u8>>,
-}
-
-impl TableReader {
-    fn open(
-        input: usize,
-        t: &Input,
-        fs: &Arc<dyn Fs>,
-        dir: &Path,
-        k: &'static Kernels,
-    ) -> Result<TableReader> {
-        let file = SpotFile::new(fs.open(&dir.join(&t.name))?);
-        let cutoffs = t
-            .cutoffs
-            .first()
-            .copied()
-            .map_or_else(|| Cutoffs::new(0, 0), Ok)?;
-        let bound = if t.index_lost { 0 } else { t.group_end };
-        let large_end = t.large_first.saturating_add(t.large_pages).min(t.pages);
-        // The footer's codec context, so a codec-4 key page parses (it was
-        // junk under `NONE`).
-        let codec = t
-            .footer
-            .as_ref()
-            .map_or(crate::page::CodecContext::NONE, |f| f.codec.context());
-        // With no footer the directory is lost, but slot 0 needs none: its
-        // packed values are still decoded (from verified bytes, as with a
-        // footer); slots 1 and up are lost.
-        let dicts = match &t.footer {
-            Some(f) if f.codec.codec_mask != 0 => load_dicts(&file, f, k)?,
-            Some(_) => Vec::new(),
-            None => vec![Some(crate::compress::TableDict::none())],
-        };
-        Ok(TableReader {
-            input,
-            number: t.number,
-            file,
-            win: Window::new(t.window),
-            k,
-            ctx: TableContext {
-                object_id: t.id.object_id,
-                seed: t.seed,
-                cutoffs,
-                group_pages: bound,
-                large_pages: t.large_pages,
-                // The footer's `ILV_TABLE`, or with no footer the flag every
-                // parsed key page agreed on.
-                ilv: t.ilv,
-                codec,
-            },
-            cands: t.cutoffs.clone(),
-            bound,
-            large_ctx: TableContext {
-                object_id: t.id.object_id,
-                seed: t.seed,
-                cutoffs,
-                group_pages: t.large_first,
-                large_pages: large_end.saturating_sub(t.large_first),
-                // As `ctx`.
-                ilv: t.ilv,
-                codec,
-            },
-            large_end,
-            p: 0,
-            in_group: false,
-            g_page: 0,
-            g_n: 0,
-            g_i: 0,
-            g_run: 0,
-            g_ok: 0,
-            ilv: t.ilv,
-            g_head: 0,
-            g_base: 0,
-            owned: Vec::new(),
-            skip_from: None,
-            unref: Vec::new(),
-            derive_codec: t.footer.is_none(),
-            dicts,
-            decoder: None,
-            bound_slot: None,
-            decoded: Vec::new(),
-            packed_lost: false,
-            lost_run: None,
-            entry: PageEntry {
-                key: Vec::new(),
-                seq: 0,
-                kind: ValueKind::Tombstone,
-                same_key: false,
-                value: ValueLoc::None,
-            },
-            class: Class::Tomb,
-            prev_last: None,
-            // The planted `RepairTrustsIndex` with a bad index finds no key
-            // page: the whole table is one lost range.
-            lost_lower: t.index_lost.then(|| t.smallest.clone()),
-            open_end: t.open_end,
-            smallest: t.smallest.clone(),
-            largest: t.largest.clone(),
-        })
-    }
-
-    /// Whether page `p` (resident) verifies as a key page under one of the
-    /// candidate cutoffs; its run pages if so.
-    fn parse_at(&mut self, p: u32) -> Option<u32> {
-        let b = self.win.page(p)?;
-        if self.derive_codec {
-            self.ctx.codec = page_codec(b);
-        }
-        for c in &self.cands {
-            self.ctx.cutoffs = *c;
-            if let Ok(v) = KeyPageView::parse_with_kernels(b, p, &self.ctx, self.k) {
-                return Some(v.run_pages());
-            }
-        }
-        None
-    }
-
-    /// Decodes entry `g_i` of the current group.
-    fn decode(&mut self) -> Result<()> {
-        let page = self
-            .win
-            .page(self.g_page)
-            .ok_or_else(|| Error::corruption("repair: a key page not read"))?;
-        let v = KeyPageView::trusted(page, self.g_page, self.k);
-        if self.g_i >= v.len() {
-            return Err(Error::corruption("repair: an entry past its key page"));
-        }
-        v.entry_into(self.g_i, &mut self.entry);
-        let slot = v.dict();
-        self.class = match self.entry.value {
-            ValueLoc::None => Class::Tomb,
-            ValueLoc::Inline { start, end } => Class::Inline(start, end),
-            // An ILV value, as bytes `[head + start, head + end)` of the
-            // covered pages, salvaged only when every covered page it touches
-            // passed this key page's `rhash`.
-            ValueLoc::Run { start, end } if self.ilv => {
-                let (a, b) = (self.g_head + start as usize, self.g_head + end as usize);
-                // The planted `IlvRepairJ1PastEnd`: `end / 4,096`, one page
-                // past a value that ends on a page boundary.
-                let j1 = if planted(Canary::IlvRepairJ1PastEnd) {
-                    b / PAGE_SIZE
-                } else {
-                    b.saturating_sub(1).max(a) / PAGE_SIZE
-                };
-                let (j0, j1) = (a / PAGE_SIZE, j1);
-                let ok = (j0..=j1).all(|j| j < 64 && self.g_ok & (1u64 << j) != 0);
-                if !ok {
-                    Class::Lost
-                } else if self.g_head > 0 && j0 == 0 && j1 >= 1 {
-                    let carried = self.win.bytes(self.g_base, a, PAGE_SIZE);
-                    let own = self
-                        .win
-                        .bytes(self.g_page.saturating_add(1), 0, b - PAGE_SIZE);
-                    match (carried, own) {
-                        (Some(x), Some(y)) => {
-                            self.owned.clear();
-                            // Exactly one value (at most 65,535 bytes,
-                            // the budget's bound), never a doubling.
-                            self.owned.reserve_exact(x.len() + y.len());
-                            self.owned.extend_from_slice(x);
-                            self.owned.extend_from_slice(y);
-                            Class::Owned
-                        }
-                        _ => Class::Lost,
-                    }
-                } else {
-                    Class::Run(a, b)
-                }
-            }
-            ValueLoc::Run { start, end } => {
-                let (a, b) = (start as usize, end as usize);
-                let ok = (a / PAGE_SIZE..b.div_ceil(PAGE_SIZE))
-                    .all(|j| j < 64 && self.g_ok & (1u64 << j) != 0);
-                if ok { Class::Run(a, b) } else { Class::Lost }
-            }
-            ValueLoc::Large(r) => Class::Large(r),
-        };
-        // A packed entry is salvaged only decoded, from verified stored bytes
-        // with its slot's checked dictionary; else its value is lost (a point
-        // tombstone, and a lost range). The planted `CcRepairLendsStored`
-        // keeps the stored bytes.
-        self.packed_lost = false;
-        if matches!(
-            self.entry.kind,
-            ValueKind::PackedValue | ValueKind::PackedRun
-        ) && !planted(Canary::CcRepairLendsStored)
-        {
-            self.class = self.unpack(slot);
-            self.packed_lost = matches!(self.class, Class::Lost);
-        }
-        Ok(())
-    }
-
-    /// Decodes the current packed entry's stored bytes (its class) with slot
-    /// `slot`'s dictionary: [`Class::Decoded`], or [`Class::Lost`] when the
-    /// bytes did not verify, the slot has no checked dictionary (it failed
-    /// F14, or the footer is lost and the slot is not 0) or the decode fails
-    /// (F6, F7, F9).
-    fn unpack(&mut self, slot: u16) -> Class {
-        if matches!(self.class, Class::Lost | Class::Tomb | Class::Large(_)) {
-            return Class::Lost;
-        }
-        let Some(Some(dict)) = self.dicts.get(usize::from(slot)) else {
-            return Class::Lost;
-        };
-        let dec = match &mut self.decoder {
-            Some(d) => d,
-            None => match crate::compress::ValueDecoder::fixed(self.k.level()) {
-                Ok(d) => self.decoder.insert(d),
-                Err(_) => return Class::Lost,
-            },
-        };
-        if self.bound_slot != Some(slot) {
-            dec.rebind(dict);
-            self.bound_slot = Some(slot);
-        }
-        let stored = value_of(
-            &self.win,
-            self.class,
-            self.ilv,
-            self.g_page,
-            self.g_head,
-            self.g_base,
-            &self.owned,
-            &[],
-        );
-        match dec.unpack_ref(stored) {
-            Ok(v) => {
-                if self.decoded.capacity() == 0 {
-                    self.decoded.reserve_exact(crate::compress::MAX_RAW_LEN);
-                }
-                self.decoded.clear();
-                self.decoded.extend_from_slice(v);
-                Class::Decoded
-            }
-            Err(_) => Class::Lost,
-        }
-    }
-
-    /// The lost range of packed entries, after entry `g_i` was decoded:
-    /// extended by a lost one, else closed into `rep`.
-    fn note_packed(&mut self, rep: &mut TableRepair) {
-        if self.packed_lost {
-            let key = Some(self.entry.key.clone());
-            match &mut self.lost_run {
-                Some(r) => r.upper = key,
-                None => {
-                    self.lost_run = Some(KeyRange {
-                        lower: key.clone(),
-                        upper: key,
-                    })
-                }
-            }
-        } else if let Some(r) = self.lost_run.take() {
-            rep.lost_ranges.push(r);
-        }
-    }
-
-    /// Counts the candidate pages no key page at or after `p` can still cover
-    /// (all of them with `p` = `u32::MAX`).
-    fn settle_unref(&mut self, p: u32, rep: &mut TableRepair) {
-        let gone = self
-            .unref
-            .iter()
-            .take_while(|&&c| u64::from(c) + u64::from(ILV_BACK) < u64::from(p))
-            .count();
-        rep.unreferenced_value_bytes += gone as u64 * PAGE_SIZE as u64;
-        self.unref.drain(..gone);
-    }
-
-    /// Moves to the next entry; `false` at the table's end. Lost ranges
-    /// go to `rep` as the walk closes them.
-    fn next(&mut self, rep: &mut TableRepair) -> Result<bool> {
-        loop {
-            if self.in_group {
-                if self.g_i + 1 < self.g_n {
-                    self.g_i += 1;
-                    self.decode()?;
-                    self.note_packed(rep);
-                    return Ok(true);
-                }
-                self.prev_last = Some(self.entry.key.clone());
-                self.p = self.g_page.saturating_add(1 + self.g_run);
-                self.in_group = false;
-            }
-            if self.p >= self.bound {
-                if let Some(r) = self.lost_run.take() {
-                    rep.lost_ranges.push(r);
-                }
-                if let Some(lower) = self.lost_lower.take() {
-                    rep.lost_ranges.push(KeyRange {
-                        lower,
-                        upper: self.largest.clone(),
-                    });
-                } else if self
-                    .open_end
-                    .is_some_and(|n| rep.entries_recovered + rep.values_lost < n)
-                {
-                    // Every page left verified, and entries are missing: the
-                    // file was cut after them.
-                    rep.lost_ranges.push(KeyRange {
-                        lower: self.prev_last.clone().or_else(|| self.smallest.clone()),
-                        upper: self.largest.clone(),
-                    });
-                }
-                self.skip_from = None;
-                self.settle_unref(u32::MAX, rep);
-                return Ok(false);
-            }
-            let p = self.p;
-            self.settle_unref(p, rep);
-            // On an ILV table the window starts up to 16 pages back, where the
-            // key page's carried page may lie.
-            let back = if self.ilv { p.min(ILV_BACK) } else { 0 };
-            self.win
-                .ensure(&self.file, p - back, back + 1, self.bound)?;
-            let mut parsed = self.parse_at(p);
-            let mut range = None;
-            if let Some(run) = parsed {
-                range = if self.ilv {
-                    let page = self
-                        .win
-                        .page(p)
-                        .ok_or_else(|| Error::corruption("repair: a key page not read"))?;
-                    KeyPageView::trusted(page, p, self.k).ilv()
-                } else {
-                    None
-                };
-                let from = match range {
-                    Some(r) if r.head > 0 => r.base.min(p),
-                    _ => p,
-                };
-                let read = self
-                    .win
-                    .ensure(&self.file, from, p - from + 1 + run, self.bound)?;
-                // The key page came in again with its group, and this time it
-                // may not have read.
-                if read && self.parse_at(p) != Some(run) {
-                    parsed = None;
-                }
-            }
-            if let Some(run) = parsed {
-                let page = self
-                    .win
-                    .page(p)
-                    .ok_or_else(|| Error::corruption("repair: a key page not read"))?;
-                let v = KeyPageView::trusted(page, p, self.k);
-                let mut ok = 0u64;
-                if let Some(r) = range {
-                    // L1: each covered page against this key page's
-                    // `rhash` (its page numbers from its own head).
-                    let skip = planted(Canary::IlvRepairSkipsRhash);
-                    for j in 0..r.covered.min(64) {
-                        if let (Some(no), Some(want)) = (v.covered_page(j), v.covered_hash(j))
-                            && let Some(vp) = self.win.page(no)
-                            && (skip || self.k.xxh3_4096(vp, crate::coding::SEED_FILE) == want)
-                        {
-                            ok |= 1 << j;
-                        }
-                    }
-                } else {
-                    for j in 0..run.min(64) {
-                        if let Some(rp) = self.win.page(p + 1 + j)
-                            && v.verify_run_page(j, rp).is_ok()
-                        {
-                            ok |= 1 << j;
-                        }
-                    }
-                }
-                // A surviving key page covers its carried page and its own
-                // pages: none of them counts. The planted
-                // `IlvRepairUnrefNextOnly` canary clears less: only the first
-                // survivor after a stretch clears, its carried page, and the
-                // rest counts at once.
-                let first_after = self.skip_from.take().is_some();
-                if let Some(r) = range {
-                    let covered: Vec<u32> = (0..r.covered.min(64))
-                        .filter_map(|j| v.covered_page(j))
-                        .collect();
-                    self.unref.retain(|c| !covered.contains(c));
-                }
-                if planted(Canary::IlvRepairUnrefNextOnly) {
-                    if first_after {
-                        rep.unreferenced_value_bytes += self.unref.len() as u64 * PAGE_SIZE as u64;
-                    }
-                    self.unref.clear();
-                }
-                self.g_head = range.map_or(0, |r| usize::from(r.head));
-                self.g_base = range.map_or(p.saturating_add(1), |r| r.base);
-                self.g_page = p;
-                self.g_n = v.len();
-                self.g_i = 0;
-                self.g_run = run;
-                self.g_ok = ok;
-                self.in_group = true;
-                self.decode()?;
-                self.note_packed(rep);
-                if let Some(lower) = self.lost_lower.take() {
-                    rep.lost_ranges.push(KeyRange {
-                        lower,
-                        upper: Some(self.entry.key.clone()),
-                    });
-                }
-                return Ok(true);
-            }
-            if self.lost_lower.is_none() {
-                self.lost_lower = Some(self.prev_last.clone().or_else(|| self.smallest.clone()));
-            }
-            if self.ilv {
-                // The stretch's first page is the key page the walk expected;
-                // a later one whose trailer still names it a key page of this
-                // table is a damaged key page (never a value page: ILV value
-                // pages have no trailer).
-                if self.skip_from.is_none() {
-                    self.skip_from = Some(p);
-                } else if !self.win.page(p).is_some_and(|b| {
-                    table2::trailer_names(b, self.ctx.object_id, p, PAGE_TYPE_DATA)
-                }) {
-                    self.unref.push(p);
-                }
-            }
-            self.p = p + 1;
-        }
-    }
-
-    /// The current entry's value bytes (inline, run, owned or decoded).
-    fn value(&self) -> &[u8] {
-        value_of(
-            &self.win,
-            self.class,
-            self.ilv,
-            self.g_page,
-            self.g_head,
-            self.g_base,
-            &self.owned,
-            &self.decoded,
-        )
-    }
-
-    /// Checks the large extent `r`, reading the value into `out` when
-    /// given. `false` when it does not verify; an I/O error is `Err`.
-    fn large(&self, r: &LargeRef, out: Option<&mut Vec<u8>>) -> Result<bool> {
-        let mut src = FileLarge {
-            file: &self.file,
-            base: self.large_ctx.group_pages,
-            end: self.large_end,
-            buf: Vec::new(),
-            io: None,
-        };
-        match page::check_large(r, &self.large_ctx, &mut src, out) {
-            Ok(()) => Ok(true),
-            Err(_) => match src.io.take() {
-                Some(e) => Err(e),
-                None => Ok(false),
-            },
-        }
-    }
-}
-
-/// A reader's current value bytes for `class` (split from
-/// [`TableReader::value`] so the decoder can borrow them).
-#[allow(clippy::too_many_arguments)]
-fn value_of<'a>(
-    win: &'a Window,
-    class: Class,
-    ilv: bool,
-    g_page: u32,
-    g_head: usize,
-    g_base: u32,
-    owned: &'a [u8],
-    decoded: &'a [u8],
-) -> &'a [u8] {
-    match class {
-        Class::Inline(a, b) => win.page(g_page).and_then(|pg| pg.get(a..b)).unwrap_or(&[]),
-        // An ILV value lies in one covered page run: from `base` when the
-        // range starts fresh or the value is in the carried page, else in the
-        // own pages after the key page.
-        Class::Run(a, b) if ilv => if g_head > 0 && a >= PAGE_SIZE {
-            win.bytes(g_page.saturating_add(1), a - PAGE_SIZE, b - PAGE_SIZE)
-        } else {
-            win.bytes(g_base, a, b)
-        }
-        .unwrap_or(&[]),
-        Class::Run(a, b) => win.bytes(g_page.saturating_add(1), a, b).unwrap_or(&[]),
-        Class::Owned => owned,
-        Class::Decoded => decoded,
-        _ => &[],
-    }
+    /// The end value of a frame, behind it in the file: checked and unpacked when
+    /// the merge consumes the entry.
+    End,
 }
 
 /// A codec table's dictionaries, slot `s` at `[s]` (slot 0: none), each read
-/// and checked (F14); a slot that fails, or whose pages are short, is `None`
-/// (its packed entries are lost). The planted `CcRepairSkipsDictCheck` takes
-/// the bytes unchecked. Any other I/O error is `Err`.
+/// and checked; a slot that fails, or whose pages are short, is `None`
+/// (its packed entries are lost). Any other I/O error is `Err`.
 fn load_dicts(
     file: &dyn ReadableFile,
     f: &Footer,
@@ -4478,40 +3554,13 @@ fn load_dicts(
             }
             Err(e) => return Err(e.into()),
         }
-        let ok =
-            planted(Canary::CcRepairSkipsDictCheck) || table2::check_dict_bytes(&buf, d, k).is_ok();
+        let ok = table_base::dict::check_dict_bytes(&buf, d, k).is_ok();
         out.push(
             ok.then(|| crate::compress::TableDict::new(buf.get(..len).unwrap_or_default()).ok())
                 .flatten(),
         );
     }
     Ok(out)
-}
-
-/// With no footer, the codec context a key page's own trailer `codec`, `dict`
-/// and header `aux` imply (the trailer byte at `0xFF5`, the slot at `0xFF6`,
-/// `aux` at `0x28`), so a codec-4 page still parses and its raw entries are
-/// salvaged. Its slot-0 packed entries are decoded (no dictionary); those of
-/// slots 1 and up are lost: the directory went with the footer.
-fn page_codec(b: &PageBuf) -> crate::page::CodecContext {
-    let codec = b[0xFF5];
-    let dict = u16::from_le_bytes([b[0xFF6], b[0xFF7]]);
-    let aux = u32::from_le_bytes([b[0x28], b[0x29], b[0x2A], b[0x2B]]);
-    if codec != crate::page::CODEC_SIMDLZ {
-        return crate::page::CodecContext::NONE;
-    }
-    let mut ids = [0u64; crate::page::MAX_DICTS];
-    if let Some(id) = usize::from(dict)
-        .checked_sub(1)
-        .and_then(|s| ids.get_mut(s))
-    {
-        *id = u64::from(aux);
-    }
-    crate::page::CodecContext {
-        codec_mask: crate::page::CODEC_MASK_SIMDLZ,
-        dict_count: dict.min(crate::page::MAX_DICTS as u16) as u8,
-        dict_ids: ids,
-    }
 }
 
 /// One source of the merge.
@@ -4521,7 +3570,7 @@ enum Src {
     Tables {
         list: Vec<usize>,
         at: usize,
-        cur: Option<Box<TableReader>>,
+        cur: Option<Box<FrameReader>>,
     },
     /// The WAL's ops in key order.
     Wal { ops: WalOps, pos: Option<usize> },
@@ -4556,10 +3605,8 @@ impl Src {
                     return Ok(false);
                 };
                 *at += 1;
-                // A footer-less table whose key pages disagree on `FLAG_ILV`
-                // is never read (one lost range).
-                if !inputs[i].missing && !inputs[i].unsupported {
-                    let r = TableReader::open(i, &inputs[i], fs, dir, k)
+                if !inputs[i].missing {
+                    let r = FrameReader::open(i, &inputs[i], fs, dir, k)
                         .map_err(|e| in_file(e, &dir.join(&inputs[i].name)))?;
                     *cur = Some(Box::new(r));
                 }
@@ -4574,21 +3621,21 @@ impl Src {
     fn key(&self) -> &[u8] {
         match self {
             Src::Wal { ops, pos } => Self::wal_op(ops, *pos).map_or(&[], |o| ops.key(o)),
-            Src::Tables { cur, .. } => cur.as_ref().map_or(&[], |r| &r.entry.key),
+            Src::Tables { cur, .. } => cur.as_ref().map_or(&[], |r| &r.key),
         }
     }
 
     fn seq(&self) -> Seq {
         match self {
             Src::Wal { ops, pos } => Self::wal_op(ops, *pos).map_or(0, |o| o.seq),
-            Src::Tables { cur, .. } => cur.as_ref().map_or(0, |r| r.entry.seq),
+            Src::Tables { cur, .. } => cur.as_ref().map_or(0, |r| r.seq),
         }
     }
 
     fn class(&self) -> Class {
         match self {
             Src::Wal { ops, pos } => match Self::wal_op(ops, *pos) {
-                Some(o) if o.kind == Kind::Value => Class::Inline(0, o.value_len),
+                Some(o) if o.kind == Kind::Value => Class::Value,
                 _ => Class::Tomb,
             },
             Src::Tables { cur, .. } => cur.as_ref().map_or(Class::Tomb, |r| r.class),
@@ -4621,9 +3668,10 @@ impl Src {
         }
     }
 
-    fn large(&self, r: &LargeRef, out: Option<&mut Vec<u8>>) -> Result<bool> {
+    /// [`FrameReader::end_value`].
+    fn far(&mut self, out: Option<&mut Vec<u8>>) -> Result<bool> {
         match self {
-            Src::Tables { cur: Some(t), .. } => t.large(r, out),
+            Src::Tables { cur: Some(t), .. } => t.end_value(out),
             _ => Ok(false),
         }
     }
@@ -4673,7 +3721,7 @@ fn sift_down(heap: &mut [usize], srcs: &[Src], mut i: usize) {
 
 /// Whether a source other than the heap's top (`heap[0]`) is at `(key,
 /// seq)` with a value that may be intact (anything but a known lost
-/// value; a large extent is checked only when it is consumed).
+/// value; an end value is checked only when it is consumed).
 fn intact_twin(heap: &[usize], srcs: &[Src], key: &[u8], seq: Seq) -> bool {
     heap.iter().skip(1).any(|&j| {
         let s = &srcs[j];
@@ -4731,8 +3779,8 @@ struct Sink<'a> {
     dir: &'a Path,
     dry: bool,
     identity: Identity,
-    table_opts: table2::Table2Options,
-    encode: Option<Encode>,
+    /// The outputs' values are packed.
+    packs: bool,
     ledger: &'a Arc<Ledger>,
     table_bytes: u64,
     key_limit: u64,
@@ -4746,7 +3794,7 @@ struct Sink<'a> {
 }
 
 struct OpenOut {
-    out: Option<Output>,
+    out: Option<Box<FrameOut>>,
     size: u64,
     keys: u64,
 }
@@ -4769,15 +3817,14 @@ impl Sink<'_> {
             let out = if self.dry {
                 None
             } else {
-                Some(Output::create_build(
+                Some(Box::new(FrameOut::create(
                     self.fs,
                     self.dir,
                     number,
                     &self.identity,
-                    self.table_opts,
+                    self.packs,
                     self.ledger,
-                    self.encode.as_ref(),
-                )?)
+                )?))
             };
             self.cur = Some(OpenOut {
                 out,
@@ -4787,7 +3834,7 @@ impl Sink<'_> {
         }
         if let Some(c) = self.cur.as_mut() {
             if let Some(o) = c.out.as_mut() {
-                o.add_stored(key, seq, original, Kind::Value, value, true)?;
+                o.add(key, seq, original, value)?;
             }
             c.size = c
                 .size
@@ -4799,7 +3846,7 @@ impl Sink<'_> {
         Ok(())
     }
 
-    /// Finishes the open output (synced, by `Output::finish`).
+    /// Finishes the open output (synced).
     fn cut(&mut self) -> Result<()> {
         if let Some(c) = self.cur.take()
             && let Some(o) = c.out
@@ -4896,19 +3943,18 @@ fn merge(
         let covered = seq < key_cover;
         let (kind, recovered) = match s.class() {
             Class::Tomb => (Kind::Tombstone, true),
-            Class::Inline(..) | Class::Run(..) | Class::Owned | Class::Decoded => {
-                (Kind::Value, true)
-            }
+            Class::Value => (Kind::Value, true),
             Class::Lost => (Kind::Tombstone, false),
-            Class::Large(r) => {
+            Class::End => {
                 large.clear();
                 let want = !covered && first;
-                let ok = s
-                    .large(&r, want.then_some(&mut large))
-                    .map_err(|e| match s.input() {
-                        Some(i) => in_file(e, &dir.join(&plan.inputs[i].name)),
-                        None => e,
-                    })?;
+                let ok =
+                    srcs[w]
+                        .far(want.then_some(&mut large))
+                        .map_err(|e| match srcs[w].input() {
+                            Some(i) => in_file(e, &dir.join(&plan.inputs[i].name)),
+                            None => e,
+                        })?;
                 if ok {
                     (Kind::Value, true)
                 } else {
@@ -4916,6 +3962,7 @@ fn merge(
                 }
             }
         };
+        let s = &srcs[w];
         if let Some(i) = s.input() {
             let rep = &mut plan.inputs[i].rep;
             if recovered {
@@ -4936,7 +3983,7 @@ fn merge(
             first = false;
             if keep && kind == Kind::Value {
                 let value = match s.class() {
-                    Class::Large(_) => large.as_slice(),
+                    Class::End => large.as_slice(),
                     _ => s.value(),
                 };
                 // An entry already stored at 0 lost its original seq; its
@@ -5015,15 +4062,5 @@ mod tests {
             }],
         );
         assert_eq!(s, "[{\"lower\":\"00ab\",\"upper\":null}]");
-    }
-
-    #[test]
-    fn window_holds_one_group_at_least() {
-        assert_eq!(window_pages(0, 1), 1);
-        assert_eq!(window_pages(0, 100), 16);
-        assert_eq!(window_pages(2, 3), 3);
-        assert_eq!(window_pages(64, 1000), 65);
-        assert_eq!(window_pages(500, 1000), 65);
-        assert_eq!(window_pages(64, 10), 65, "a group is never cut");
     }
 }

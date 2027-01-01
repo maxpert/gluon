@@ -29,10 +29,9 @@ const DIR: &str = "/db";
 
 fn small() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 2048;
         o.wal_segment_bytes = 4096;
-        o.block_bytes = 256;
         o.table_bytes = 2048;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 8192;
@@ -49,24 +48,6 @@ fn open_on(fs: Arc<dyn Fs>, opts: Options) -> Result<Db, Error> {
 // ---------------------------------------------------------------------------
 // Option limits
 
-/// `block_bytes` above the table builder's limit (1 GiB) is rejected at open, before anything is
-/// created. Otherwise the first flush would fail inside `TableBuilder::new` and poison the store.
-#[test]
-fn m1_block_bytes_above_the_builder_limit_is_rejected_at_open() {
-    let fs = SimFs::new();
-    let opts = {
-        let mut o = small();
-        o.block_bytes = 2 << 30;
-        o
-    };
-    let r = open_on(Arc::new(fs.clone()), opts);
-    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{:?}", r.err());
-    assert!(
-        !fs.exists(Path::new(DIR)),
-        "a rejected open created the store"
-    );
-}
-
 /// The other options with a downstream limit, each just past it, are rejected at open too:
 /// - `memtable_bytes` and `table_bytes` above 1 GiB: a table's index and
 ///   filter blocks are framed with `u32` lengths, so table targets stay far
@@ -76,11 +57,6 @@ fn m1_block_bytes_above_the_builder_limit_is_rejected_at_open() {
 #[test]
 fn m1_every_option_past_its_limit_is_rejected_at_open() {
     let cases = [
-        ("block_bytes", {
-            let mut o = small();
-            o.block_bytes = (1 << 30) + 1;
-            o
-        }),
         ("memtable_bytes", {
             let mut o = small();
             o.memtable_bytes = (1 << 30) + 1;
@@ -125,10 +101,9 @@ fn m1_every_option_past_its_limit_is_rejected_at_open() {
 #[test]
 fn m1_options_at_their_limits_flush_and_compact() {
     let opts = {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1 << 30;
         o.wal_segment_bytes = 0;
-        o.block_bytes = 1 << 30;
         o.table_bytes = 1 << 30;
         o.l0_compaction_trigger = 1;
         o.level_base_bytes = 1;
@@ -368,10 +343,9 @@ fn is_wal_dir(p: &Path) -> bool {
 /// syncs, so every acknowledged write must survive a power loss.
 fn fault_opts() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 1 << 20;
-        o.block_bytes = 128;
         o.table_bytes = 512;
         o.l0_compaction_trigger = 64;
         o.level_base_bytes = 1 << 30;

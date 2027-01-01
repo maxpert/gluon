@@ -215,10 +215,10 @@ pub fn purge_keeps_inputs_a_live_holder_pins(mode: Background, kind: PinKind) {
 /// The cut-point sweep of a deferred purge (its `remove`s, its `sync_dir`s
 /// and the manifest roll included): `Manual`, every write synced. The script,
 /// on a store created first: round 0 flushed, a holder of `kind`, round 1
-/// flushed (its compaction defers), the holder dropped, a background step
+/// flushed in two tables (the compaction after the second defers), the holder dropped, a background step
 /// (the purge), round 2 flushed, close. Dry-run once to count its mutating
 /// operations; then for every cut point power is cut there, the image is
-/// taken (power loss, or a process crash for odd points), and the reopened
+/// taken (after a power loss and after a process crash), and the reopened
 /// store must hold every acknowledged write, name only tables that exist, and
 /// keep no table a durable `RemoveTable` edit dropped (in the store or in
 /// `lost/`).
@@ -227,6 +227,7 @@ pub fn every_cut_point_of_a_deferred_purge(kind: PinKind) {
     within_for(&ctx.clone(), 6 * HANG, move || {
         let mut o = pin_opts(Background::Manual);
         o.sync_writes = true;
+        o.l0_compaction_trigger = 3;
         let fresh = || {
             let sim = SimFs::new();
             drop(open_on(Arc::new(sim.clone()), &o, "create the store"));
@@ -241,18 +242,15 @@ pub fn every_cut_point_of_a_deferred_purge(kind: PinKind) {
             sim.mutating_ops() - base
         };
         assert!(total > 50, "{ctx}: test bug: {total} mutating ops");
-        for cut in 0..total {
+        // Both kinds at every cut: a fault may show in one of them only.
+        let kinds = [CrashKind::PowerLoss, CrashKind::Process];
+        for (cut, crash) in (0..total).flat_map(|c| kinds.map(|k| (c, k))) {
             let (sim, _) = fresh();
             let mut acked = Model::new();
             let mut pending = None;
             sim.cut_power_after(cut);
             let _ = purge_script(&sim, &o, kind, &mut acked, &mut pending);
             let mut rng = SimRng::new(cut);
-            let crash = if cut.is_multiple_of(2) {
-                CrashKind::PowerLoss
-            } else {
-                CrashKind::Process
-            };
             let img = sim.crash(crash, &mut rng);
             check_image(
                 &img,
@@ -309,10 +307,14 @@ fn purge_script(
             Holder::Iter(Box::new(it))
         }
     };
-    for i in 15..45 {
-        script_put(&db, acked, pending, 1, i)?;
+    // Two tables: the holder keeps the first one too, since its memtable was handed over to
+    // that table. Nobody holds the second, so a purge that comes too early deletes it.
+    for part in [15..30, 30..45] {
+        for i in part {
+            script_put(&db, acked, pending, 1, i)?;
+        }
+        db.flush()?;
     }
-    db.flush()?;
     drop(holder);
     db.run_background_once()?;
     for i in 40..60 {

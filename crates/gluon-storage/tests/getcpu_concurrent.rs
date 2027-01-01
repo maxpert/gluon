@@ -1,12 +1,10 @@
 //! **Frames are never shared wrongly**: 8 getter threads and 2 long scanners on
 //! a 16-page cache, with background compaction: every `get` and every scan row
-//! equals the model, and the charge equals the resident pages at quiescence.
+//! equals the model, and the cache is within its capacity at quiescence.
 //!
-//! The store is `g5_util::engine::mixed_store` (one L0 table: inline
-//! groups, groups with short runs read whole, long runs, empty values,
-//! tombstones), opened with `Background::Threads` (flushes and
-//! compactions on the store's own workers, beside the readers) at gap 1
-//! and 4. Eight getter threads run seeded mixes of `get` (present and
+//! The store is `g5_util::mixed_store` (one L0 table with values of many
+//! lengths, empty values and tombstones), opened with `Background::Threads` (flushes and
+//! compactions on the store's own workers, beside the readers). Eight getter threads run seeded mixes of `get` (present and
 //! absent keys) and `get_at` at a snapshot taken before the threads
 //! start; two scanner threads run long scans (100 to 2,000 rows, and a
 //! full scan); an eleventh thread rewrites chunks of the store with the
@@ -25,19 +23,17 @@
 //! replays one; the seed and the thread are in every failure message.
 
 mod g3c_util;
-mod g3d_util;
 mod g4_util;
 mod g5_util;
-mod getcpu_util;
 
 use std::sync::{Arc, Barrier};
 
 use gluon_storage::db::Background;
 use gluon_storage::{Db, Snapshot};
 
-use g4_util::{PAGE_COST, Rng, Store, absent, assert_charge};
-use g5_util::engine::*;
-use g5_util::show;
+use g3c_util::show;
+use g4_util::{PAGE_COST, Rng, Store, absent, assert_charge, read_opts};
+use g5_util::mixed_store;
 
 const GETTERS: usize = 8;
 const SCANNERS: usize = 2;
@@ -145,43 +141,41 @@ fn rewriter(db: &Db, s: &Store, seed: u64, start: &Barrier) {
 fn eight_getters_and_two_scanners_with_background_compaction_on_a_16_page_cache() {
     let s = Arc::new(mixed_store("getcpu concurrent"));
     let cache = 16 * PAGE_COST;
-    for seed in getcpu_util::seeds(2) {
-        for g in [1u8, 4] {
-            let ctx = format!("seed {seed}, gap {g}");
-            let mut o = gap_opts(cache, g);
-            o.background = Background::Threads;
-            o.l0_compaction_trigger = 3;
-            o.memtable_bytes = 4 << 20;
-            let db = Db::open(Arc::new(s.sim.clone()), g3c_util::dir(), o)
-                .unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
-            let snap = db.snapshot();
-            let start = Barrier::new(GETTERS + SCANNERS + 1);
-            std::thread::scope(|sc| {
-                for t in 0..GETTERS {
-                    let (db, s, snap, start) = (&db, &*s, &snap, &start);
-                    sc.spawn(move || getter(db, s, snap, seed, t, start));
-                }
-                for t in 0..SCANNERS {
-                    let (db, s, snap, start) = (&db, &*s, &snap, &start);
-                    sc.spawn(move || scanner(db, s, snap, seed, t, start));
-                }
-                let (db, s, start) = (&db, &*s, &start);
-                sc.spawn(move || rewriter(db, s, seed, start));
-            });
-            db.compact()
-                .unwrap_or_else(|e| panic!("{ctx}: compact: {e}"));
-            assert_charge(&db, cache, &format!("{ctx}: at quiescence"));
-            g3c_util::check_gets(&db, &s.model, &s.keys, &format!("{ctx}: after the threads"));
-            g3c_util::check_gets_at(
-                &db,
-                &snap,
-                &s.model,
-                &s.keys,
-                &format!("{ctx}: get_at after the threads"),
-            );
-            assert_charge(&db, cache, &format!("{ctx}: after the last reads"));
-            drop(snap);
-            db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
-        }
+    for seed in g3c_util::seeds("GLUON_GETCPU_SEEDS", "GLUON_GETCPU_SEED", 2) {
+        let ctx = format!("seed {seed}");
+        let mut o = read_opts(cache);
+        o.background = Background::Threads;
+        o.l0_compaction_trigger = 3;
+        o.memtable_bytes = 4 << 20;
+        let db = Db::open(Arc::new(s.sim.clone()), g3c_util::dir(), o)
+            .unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
+        let snap = db.snapshot();
+        let start = Barrier::new(GETTERS + SCANNERS + 1);
+        std::thread::scope(|sc| {
+            for t in 0..GETTERS {
+                let (db, s, snap, start) = (&db, &*s, &snap, &start);
+                sc.spawn(move || getter(db, s, snap, seed, t, start));
+            }
+            for t in 0..SCANNERS {
+                let (db, s, snap, start) = (&db, &*s, &snap, &start);
+                sc.spawn(move || scanner(db, s, snap, seed, t, start));
+            }
+            let (db, s, start) = (&db, &*s, &start);
+            sc.spawn(move || rewriter(db, s, seed, start));
+        });
+        db.compact()
+            .unwrap_or_else(|e| panic!("{ctx}: compact: {e}"));
+        assert_charge(&db, cache, &format!("{ctx}: at quiescence"));
+        g3c_util::check_gets(&db, &s.model, &s.keys, &format!("{ctx}: after the threads"));
+        g3c_util::check_gets_at(
+            &db,
+            &snap,
+            &s.model,
+            &s.keys,
+            &format!("{ctx}: get_at after the threads"),
+        );
+        assert_charge(&db, cache, &format!("{ctx}: after the last reads"));
+        drop(snap);
+        db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
     }
 }

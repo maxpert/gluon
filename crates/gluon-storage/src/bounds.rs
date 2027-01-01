@@ -46,7 +46,7 @@ pub(crate) struct TableBounds<'a> {
     pub end: End,
 }
 
-/// The upper end of a query range (a compaction's input range; later, a scan's).
+/// The upper end of a query range (a compaction's input range).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum QueryEnd<'a> {
     Inclusive(&'a [u8]),

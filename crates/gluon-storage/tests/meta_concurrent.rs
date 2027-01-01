@@ -7,7 +7,7 @@
 //!   touches; the writer's keys (`w…`) are checked at the end.
 //! - **Forced transitions** (deterministic hooks, no sleeps): a demotion
 //!   while a reader holds the Full form, and a promotion while a reader
-//!   holds the shell. The reader is parked inside a key page read of the
+//!   holds the shell. The reader is parked inside a frame read of the
 //!   table (`LogFs::hold`, cache off), the hook runs, the reader is
 //!   released and must answer right; the table then has its new form.
 //!
@@ -127,7 +127,7 @@ fn readers_writer_and_compaction_below_the_shells() {
     );
 }
 
-/// Parks a reader of table `number` inside one of its key page reads, runs
+/// Parks a reader of table `number` inside one of its frame reads, runs
 /// `transition`, releases the reader and checks its answer.
 fn while_a_reader_holds(
     s: &'static Store,
@@ -143,7 +143,7 @@ fn while_a_reader_holds(
         .unwrap()
         .clone();
     fs.hold(move |r| {
-        r.table == number && !t.touches_meta(r) && r.offset < u64::from(t.group_pages) * PS
+        r.table == number && !t.touches_meta(r) && r.offset < u64::from(t.frame_pages) * PS
     });
     let _release = fs.releaser();
     let reader = {

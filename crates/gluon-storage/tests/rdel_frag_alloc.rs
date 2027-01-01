@@ -155,9 +155,6 @@ impl FenceKeys for Keys<'_> {
     fn key(&self, i: usize) -> &[u8] {
         self.0[i]
     }
-    fn seq(&self, _: usize) -> Seq {
-        0
-    }
 }
 
 /// What `FenceIndex::build` allocates (count, live bytes) over `keys`.

@@ -8,7 +8,7 @@
 //! named by no manifest, and the next open moves it to `lost/`, an
 //! operator-visible "lost file" no crash of a healthy store should leave.
 //!
-//! Per seed: a fork of the `verify_util` fixture with one flipped key-page
+//! Per seed: a fork of the `verify_util` fixture with one flipped frame
 //! byte near 80% of the last L1 table, so `compact_all`'s step creates
 //! outputs before it reads the page (as in
 //! `isolate_util::named::failed_job_leaves_no_output`). The mode alternates
@@ -62,7 +62,7 @@ use isolate_util::{
     Recorder, assert_no_stray_tables, file_name, fixture_value, is_corruption, open_with, seeds,
     write_synced,
 };
-use verify_util::{PAGE, fill, fresh, in_page, key, key_page_near, rot_in, sim_tables};
+use verify_util::{PAGE, fill, frame_near, fresh, in_page, key, rot_in, sim_tables};
 
 const CYCLES: u64 = 3;
 const DEFAULT_SEEDS: u64 = 8;
@@ -162,10 +162,10 @@ fn run_seed(seed: u64) {
         .rfind(|t| t.level > 0)
         .cloned()
         .expect("test bug: no L1+ table");
-    let p = key_page_near(&t, 0.8);
+    let p = frame_near(&t, 0.8);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
     let base_ctx = format!(
-        "seed {seed} ({mode:?}): {rot:?}: key page {p} of {} (L{})",
+        "seed {seed} ({mode:?}): {rot:?}: frame {p} of {} (L{})",
         t.name, t.level
     );
     let mut model = Model::new();

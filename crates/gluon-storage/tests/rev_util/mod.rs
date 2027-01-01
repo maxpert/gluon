@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! DbIter::{seek_to_last, seek_for_prev(key), prev}            (public)
-//! Table2Iter::{prev, seek_for_prev(key), seek_to_last}         (public)
+//! TableIter::{prev, seek_for_prev(key), seek_to_last}         (public)
 //! page::canary::Canary::{RevKeepsOldest, RevIgnoresContPrev, RevMergeIgnoresSeq,
 //!     RevSwitchNoSkip, RevSpanStartsAtGroup, RevSkipsContCheck, MemRevInclusive}
 //!                                                              (--cfg gluon_canary)
@@ -324,8 +324,7 @@ pub fn hot_key() -> Vec<u8> {
     b"hot/key/with/many/versions".to_vec()
 }
 
-/// A value: empty, inline (1..=100 B), inline or run at the default
-/// `C` = 512 (300..1,800 B), or large (65,537 B).
+/// A value: empty, short (1..=100 B), longer (300..1,800 B), or large (65,537 B).
 pub fn rand_value(rng: &mut SimRng) -> Vec<u8> {
     let n = match rng.below(40) {
         0 => 0,

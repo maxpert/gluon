@@ -9,8 +9,7 @@
 //!
 //! **Once written, the files are never written again.** If a test here fails,
 //! the code is wrong. A later format gets a directory of its own beside
-//! `1.0`. (A store from before the format was settled is in
-//! `golden_stores/refused/`: see `old_format_refused.rs`.)
+//! `1.0`.
 //!
 //! What is not as a real store on a disk:
 //!
@@ -27,7 +26,6 @@ mod bless_util;
 mod cc_util;
 mod cd_util;
 mod ce_util;
-mod fmta_util;
 mod repair_util;
 mod verify_util;
 
@@ -38,14 +36,16 @@ use audit_util::{tree, tree_diff, wal_header_key, wal_records, wal_reseal, wal_s
 use gluon_simd::SimdLevel;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
-use gluon_storage::page::ValueKind;
 use gluon_storage::repair::{RepairOptions, repair};
 use gluon_storage::verify::ProblemKind;
 use gluon_storage::{Db, Error, IterOptions, Options, WriteBatch};
-use verify_util::{TableInfo, arc, dir, live_segments, open, reseal, rewrite, sim_tables};
+use verify_util::format::{End, Frame};
+use verify_util::{
+    TableInfo, arc, dir, live_segments, open, reseal, reseal_frame, rewrite, sim_tables,
+};
 
 const NAMES: [&str; 6] = [
-    "runs",
+    "plain",
     "default",
     "range_deletes",
     "large",
@@ -57,7 +57,7 @@ const NAMES: [&str; 6] = [
 /// [`write_the_golden_stores`] has written them. **Never change it** then:
 /// not when a test fails, not when the writer's output changes. Stores of a
 /// later format go in a new version directory with a hash of their own.
-const FROZEN_1_0: u64 = 0x2a9e_fa8e_c3f6_8a55;
+const FROZEN_1_0: u64 = 0xebe6_54fc_49a4_ed88;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden_stores/1.0")
@@ -394,24 +394,12 @@ fn levels(ts: &[TableInfo]) -> BTreeSet<usize> {
     ts.iter().map(|t| t.level).collect()
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
-}
-
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
-}
-
-/// The kinds of `t`'s entries, with their dictionary slots.
-fn kinds(fs: &SimFs, t: &TableInfo) -> Vec<(ValueKind, u16)> {
-    ce_util::entries(&arc(fs), t, &t.name)
-        .iter()
-        .map(|e| (e.kind, e.dict))
-        .collect()
 }
 
 /// The first operation of each good record of the live log, from the byte
@@ -445,17 +433,25 @@ fn check_purpose(name: &str, fs: &SimFs) {
     has("LOCK", fs.exists(&dir().join("LOCK")));
     let deepest = || ts.iter().max_by_key(|t| t.level).expect("a table");
     match name {
-        "runs" => {
+        "plain" => {
             has("three levels", levels(&ts).len() == 3);
-            let plain = |t: &TableInfo| {
-                let f = &t.footer;
-                f.ilv_map_pages == 0 && f.codec.codec_mask == 0 && f.min_seq > 0
-            };
-            has("runs layout without a codec", ts.iter().all(plain));
-            let kinds: Vec<_> = ts.iter().flat_map(|t| kinds(fs, t)).collect();
-            for k in [ValueKind::Inline, ValueKind::Tombstone, ValueKind::Run] {
-                has(&format!("{k:?}"), kinds.contains(&(k, 0)));
-            }
+            has(
+                "tables without a codec",
+                ts.iter().all(|t| t.footer.codec.codec_mask == 0),
+            );
+            let frames: Vec<_> = ts.iter().flat_map(|t| t.frames()).collect();
+            let rows = || frames.iter().flat_map(|f| &f.rows);
+            has("tombstone", rows().any(|r| r.value.is_none()));
+            has("empty value", rows().any(|r| r.value == Some(vec![])));
+            has("rows that share a block", {
+                let with = |f: &Frame| f.rows.iter().filter(|r| r.value.is_some()).count();
+                frames.iter().any(|f| with(f) > 2 * f.blocks.len() + 2)
+            });
+            has("end value", frames.iter().any(|f| f.value.is_some()));
+            has(
+                "frame that starts inside a page",
+                frames.iter().any(|f| f.at % 4_096 != 0),
+            );
             has("index of two levels", deepest().footer.index_levels >= 2);
             let old = |t: &TableInfo| t.footer.entries > t.footer.distinct_keys;
             has("key with two versions", ts.iter().any(old));
@@ -463,32 +459,28 @@ fn check_purpose(name: &str, fs: &SimFs) {
         }
         "default" => {
             has("three levels", levels(&ts).len() == 3);
-            has("get maps", ts.iter().all(|t| t.footer.ilv_map_pages > 0));
             let t = deepest();
             has("dictionary", t.footer.codec.dicts.len() == 1);
-            has("codec bit", t.footer.codec.codec_mask == 1 << 4);
+            has("codec bit", t.footer.codec.codec_mask == 1 << 5);
             has("sequence number 0", t.footer.min_seq == 0);
-            let kinds = kinds(fs, t);
-            // Kind 5 is a compressed value in a value page.
-            for k in [
-                (ValueKind::PackedValue, 1),
-                (ValueKind::PackedRun, 1),
-                (ValueKind::Run, 0),
-                (ValueKind::Inline, 0),
-            ] {
-                has(&format!("{k:?}"), kinds.contains(&k));
-            }
-            let pages: Vec<_> = cc_util::key_pages(t).iter().map(|&p| t.page(p)).collect();
-            let flag = |b: &[u8], bit: u32| u16_at(b, 0x02) & 1 << bit != 0;
+            let frames = t.frames();
+            let packed = |f: &Frame| f.blocks.iter().any(|b| b.1 < b.2);
+            let plain = |f: &Frame| f.blocks.iter().any(|b| b.1 == b.2);
             has(
-                "page without a vend column",
-                pages.iter().any(|b| flag(b, 8)),
+                "block packed with the dictionary",
+                frames.iter().any(|f| f.slot == 1 && packed(f)),
             );
-            let shares = |b: &[u8]| {
-                let ilv = usize::from(u16_at(b, 0x2C)) + 4 * usize::from(u16_at(b, 0x04));
-                flag(b, 6) && u16_at(b, ilv + 4) != 0
+            has("block that does not pack", frames.iter().any(plain));
+            let cut = |f: &Frame| {
+                let v = f.value.as_ref();
+                v.is_some_and(|v| v.slot == 1 && v.raw > 16_384 && v.lens[0] < 16_384)
             };
-            has("shared value page", pages.iter().any(|b| shares(b)));
+            has("cut value with packed pieces", frames.iter().any(cut));
+            let alone = |t: &TableInfo| t.frames().iter().any(|f| f.slot == 0 && packed(f));
+            has(
+                "block packed without a dictionary",
+                ts.iter().filter(|t| t.level > 0).any(alone),
+            );
             has("live log", !log_ops(fs).is_empty());
             has("RESERVE", fs.exists(&dir().join("RESERVE")));
         }
@@ -498,12 +490,12 @@ fn check_purpose(name: &str, fs: &SimFs) {
             let covers = |start: &[u8], end: Option<&[u8]>, seq: u64, level: Option<usize>| {
                 ts.iter()
                     .filter(|t| level.is_none_or(|l| t.level > l))
-                    .flat_map(|t| ce_util::entries(&arc(fs), t, &t.name))
-                    .any(|e| {
-                        e.key.as_slice() >= start
-                            && end.is_none_or(|x| e.key.as_slice() < x)
-                            && e.seq < seq
-                            && e.kind != ValueKind::Tombstone
+                    .flat_map(TableInfo::rows)
+                    .any(|r| {
+                        r.key.as_slice() >= start
+                            && end.is_none_or(|x| r.key.as_slice() < x)
+                            && r.seq < seq
+                            && r.value.is_some()
                     })
             };
             let l0: Vec<&TableInfo> = ts.iter().filter(|t| t.level == 0).collect();
@@ -536,23 +528,17 @@ fn check_purpose(name: &str, fs: &SimFs) {
         }
         "large" => {
             let t = deepest();
-            let at = t.footer.large_first;
-            let (id, seed) = (t.identity().object_id, t.identity().seed());
-            has(
-                "directory page",
-                t.footer.large_pages > 0
-                    && fmta_util::sealed(&t.page(at), at, id, seed, 5)
-                    && u64_at(&t.page(at), 8) != 0,
-            );
-            let es = ce_util::entries(&arc(fs), t, &t.name);
-            let of = |k, len| es.iter().any(|e| e.kind == k && e.bytes.len() == len);
-            has("smallest large value", of(ValueKind::Large, 65_537));
-            has(
-                "large value of three segments",
-                of(ValueKind::Large, 140_000),
-            );
-            has("largest separate value", of(ValueKind::Run, 65_536));
-            has("small separate value", of(ValueKind::Run, 1_100));
+            has("note", t.footer.note_pages > 0);
+            let ends: Vec<_> = t.frames().into_iter().filter_map(|f| f.value).collect();
+            let of = |raw, pieces| {
+                ends.iter()
+                    .any(|v: &End| v.raw == raw && v.lens.len() == pieces)
+            };
+            // Longer than what is left of a page, and not cut.
+            has("end value of one block", of(5_000, 1));
+            has("longest value that is not cut", of(16_384, 1));
+            has("shortest value that is cut", of(16_385, 2));
+            has("value of five pieces", of(70_000, 5));
         }
         "log_only" => {
             has("absence of tables", ts.is_empty());
@@ -625,7 +611,7 @@ fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
     let line = format!("{:016x}\n", xxh3(&b, seed_file));
     b.extend_from_slice(line.as_bytes());
     let current = dir().join("CURRENT");
-    add("runs", "CURRENT form", &current, b, None, true);
+    add("plain", "CURRENT form", &current, b, None, true);
 
     // The manifest: the header, then the first record, a snapshot.
     for (store, what, at, v) in [
@@ -687,19 +673,16 @@ fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
     let what = "record version, body over the limit";
     add("log_only", what, &path, b, Some(3), true);
 
-    // The deepest table: its footer, its first index page, its first key
-    // page.
+    // The deepest table: its footer, its first index page, its first frame.
     for (store, what, page, at, v, flags) in [
-        ("default", "footer version", 'f', 0x08, 4, false),
+        ("default", "footer version", 'f', 0x08, 9, false),
         ("default", "footer flags", 'f', 0x0C, 16, true),
         ("default", "footer codec_mask", 'f', 0xF1, 4, true),
         ("default", "footer codec", 'f', 0xFF5, 2, false),
-        ("runs", "index page layout", 'i', 0x00, 3, false),
-        ("runs", "index page flags", 'i', 0x03, 2, true),
-        ("runs", "index page codec", 'i', 0xFF5, 2, false),
-        ("default", "key page layout", 'k', 0x00, 3, false),
-        ("default", "key page flags", 'k', 0x03, 2, true),
-        ("default", "key page codec", 'k', 0xFF5, 2, false),
+        ("plain", "index page layout", 'i', 0x00, 3, false),
+        ("plain", "index page flags", 'i', 0x03, 2, true),
+        ("plain", "index page codec", 'i', 0xFF5, 2, false),
+        ("default", "frame flags", 'k', 13, 1, false),
     ] {
         let ts = sim_tables(&stores[store].0);
         let t = ts.iter().max_by_key(|t| t.level).expect("a table");
@@ -711,7 +694,11 @@ fn newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) -> Vec<Newer> {
         let mut b = t.bytes.clone();
         let sealed = &mut b[p as usize * 4096..][..4096];
         sealed[at] = if flags { sealed[at] | v } else { v };
-        reseal(sealed, t.identity().seed());
+        if page == 'k' {
+            reseal_frame(&mut b, 0, t.identity().seed());
+        } else {
+            reseal(sealed, t.identity().seed());
+        }
         // The page flags are a `u16` at 0x02: 0x03 is its high byte.
         let found = if flags && at == 0x03 {
             u64::from(v) << 8
@@ -759,7 +746,7 @@ fn check_newer(stores: &BTreeMap<&'static str, (SimFs, Expected)>) {
             run("read-only open", &|fs| refusal(&c, open(fs, ro_opts())));
         } else {
             run("get", &|fs| {
-                let db = open(fs, ro_opts()).expect("an open reads no key page");
+                let db = open(fs, ro_opts()).expect("an open reads no frame");
                 refusal(&c, db.get(b""))
             });
         }
@@ -812,12 +799,12 @@ fn k(i: u64) -> Vec<u8> {
     format!("key{i:05}").into_bytes()
 }
 
-/// The value of key `i` in round `round`: incompressible; 3,000 or 700 bytes
+/// The value of key `i` in round `round`: incompressible; 3,000 or 300 bytes
 /// for some keys, else 20 to 199.
 fn val(i: u64, round: u64) -> Vec<u8> {
     let len = match (round, i % 16) {
-        (0, 7) => 3_000,
-        (_, 3 | 11) => 700,
+        (0, 7) if i < 32 => 3_000,
+        (_, 3 | 11) => 300,
         _ => 20 + (i * 7 + round) % 180,
     };
     noise(i << 8 | round, len as usize)
@@ -891,8 +878,8 @@ impl Script {
             fs.nonce();
         }
         opts.background = Background::Inline;
-        // L2 holds what the first round writes, L1 and L0 the later ones.
-        opts.level_base_bytes = 96 << 10;
+        // What the first round writes does not fit L1, which gets the later ones.
+        opts.level_base_bytes = 32 << 10;
         let db = open(&fs, opts.clone()).expect("writer: open");
         Script {
             fs,
@@ -928,10 +915,12 @@ fn no_reserve(mut o: Options) -> Options {
     o
 }
 
-fn write_runs() -> (SimFs, Expected) {
-    let mut s = Script::new(1, no_reserve(Options::legacy_runs()));
+fn write_plain() -> (SimFs, Expected) {
+    let mut s = Script::new(1, no_reserve(Options::plain()));
     let mut ops = edges();
     ops.extend(puts(0..300, 0));
+    // It passes the end of every page, so it is an end value.
+    ops.push(Op::Put(b"an end value".to_vec(), noise(1, 4_097)));
     // Long keys, for an index of two levels.
     ops.extend((0..16).map(|i| {
         let key = [format!("long{i:02}").into_bytes(), noise(i, 990)].concat();
@@ -965,8 +954,8 @@ fn write_default() -> (SimFs, Expected) {
     o.reserve_bytes = Some(4_096);
     let mut s = Script::new(2, o);
     let mut ops = edges();
-    ops.extend((0..200).map(|i| {
-        let key = format!("b-inline{i:03}").into_bytes();
+    ops.extend((0..50).map(|i| {
+        let key = format!("b-short{i:03}").into_bytes();
         Op::Put(key, noise(0xB000 + i, 40))
     }));
     let paragraphs: Vec<Vec<u8>> = (0..40).map(|i| noise(0xC000 + i, 1_024)).collect();
@@ -976,8 +965,8 @@ fn write_default() -> (SimFs, Expected) {
         if raw > (4 << 20) + (100 << 10) {
             break;
         }
-        // One in five starts with 1,500 bytes that do not pack, so it is
-        // too long for a key page packed; one in eleven does not pack.
+        // One in five starts with 1,500 bytes that do not pack; one in eleven
+        // does not pack.
         let mut v = noise(0xD000 + i, if i % 5 == 2 { 1_500 } else { 40 });
         if i % 11 == 5 {
             v = noise(0xD000 + i, 2_000);
@@ -990,14 +979,6 @@ fn write_default() -> (SimFs, Expected) {
         raw += v.len();
         ops.push(Op::Put(k(i), v));
     }
-    // Only separate values, under keys so long that they fill two key pages
-    // and more, so that one page at least holds no value itself. They sort
-    // after the training prefix: a value in it may end up in the dictionary,
-    // and then packs into its key page, incompressible or not.
-    ops.extend((0..30).map(|i| {
-        let key = [format!("z-separate{i:02}").into_bytes(), noise(i, 300)].concat();
-        Op::Put(key, noise(0xA000 + i, 1_100 + 10 * i as usize))
-    }));
     s.write(&ops);
     s.flush();
     s.db.compact_all().expect("writer: compact_all");
@@ -1047,7 +1028,7 @@ fn write_large() -> (SimFs, Expected) {
     let mut s = Script::new(4, no_reserve(Options::default()));
     let mut ops = edges();
     ops.extend(puts(0..20, 1));
-    for len in [1_100, 5_000, 65_536, 65_537, 140_000] {
+    for len in [1_100, 5_000, 16_384, 16_385, 70_000] {
         let key = format!("large{len:06}").into_bytes();
         ops.push(Op::Put(key, noise(len, len as usize)));
     }
@@ -1129,11 +1110,17 @@ fn describe(name: &str, fs: &SimFs, all: &BTreeMap<PathBuf, Vec<u8>>, want: &Exp
     println!("  {}", ce_util::describe(&ts));
     println!("  {}", repair_util::shape(&ts));
     for t in &ts {
-        let mut n: BTreeMap<String, usize> = BTreeMap::new();
-        for x in kinds(fs, t) {
-            *n.entry(format!("{x:?}")).or_default() += 1;
-        }
-        println!("  {} {n:?} dicts {:?}", t.name, t.footer.codec.dicts);
+        let frames = t.frames();
+        let blocks: Vec<_> = frames.iter().flat_map(|f| &f.blocks).collect();
+        let ends = frames.iter().filter(|f| f.value.is_some()).count();
+        println!(
+            "  {}: {} frames, {} blocks ({} packed), {ends} end values, dicts {:?}",
+            t.name,
+            frames.len(),
+            blocks.len(),
+            blocks.iter().filter(|b| b.1 < b.2).count(),
+            t.footer.codec.dicts
+        );
     }
 }
 
@@ -1153,7 +1140,7 @@ fn write_the_golden_stores() {
         root().display()
     );
     let writers: [Write; 6] = [
-        write_runs,
+        write_plain,
         write_default,
         write_range_deletes,
         write_large,

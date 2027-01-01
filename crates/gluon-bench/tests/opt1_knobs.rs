@@ -1,4 +1,4 @@
-//! Every layout and compression knob is a `gluon-bench` flag, is applied to
+//! The lean-page knob and every compression knob is a `gluon-bench` flag, is applied to
 //! the store, and is recorded in the meta line of every run record (`load` and
 //! `run`).
 //!
@@ -7,13 +7,7 @@
 //!
 //! | Flag | Setting | Recorded value |
 //! |---|---|---|
-//! | `--value-layout runs\|interleaved` | `value_layout` | `runs`, `interleaved` |
-//! | `--ilv-max-back N` | `ilv_max_back` | `N` under `interleaved` (4 when the flag is absent) |
-//! | `--ilv-get-pages N` | `interleave_get_pages` | `N` |
-//! | `--inline-value-max C` | `inline_value_max` | `C` |
-//! | `--old-inline-max O` | `old_version_inline_max` | `O` |
 //! | `--lean-pages on\|off` | `lean_pages` | `true`, `false` |
-//! | `--key-page-share P` | `key_page_share` | `P` |
 //! | `--codec none\|simdlz` | `compression.codec` | `none`, `simdlz` |
 //! | `--bottommost-codec none\|simdlz` | `compression.bottommost_codec` | `none`, `simdlz` |
 //! | `--min-value-bytes N` | `compression.min_value_bytes` | `N` |
@@ -24,17 +18,13 @@
 //! pin its fields), so the knobs live in the meta line that follows each
 //! record, as every other engine setting does.
 //!
-//! The values not pinned here (left open): the spelling of `ilv_max_back`
-//! under `runs`, and of `compression.bottommost_codec` when it is unset (= the
-//! same as `codec`); the test checks only that the entries exist.
+//! Left open: the spelling of `compression.bottommost_codec` when it is unset
+//! (= the same as `codec`); the test checks only that the entry exists.
 //!
-//! Applied: a load under `--value-layout interleaved` writes ILV tables
-//! (footer `ilv_map_pages > 0`) and one under `runs` none; the footer's
-//! `inline_max` is `--inline-value-max`. Refused: an out-of-range or
-//! unknown knob value fails the command (exit status not 0), naming the
-//! flag or the field; nothing is clamped or wrapped (`--ilv-max-back 260`
-//! is not 4). No experiment switch: no `PACK_MIN`, `GLUON_POC` or `poc_` in
-//! `crates/gluon-bench/src`.
+//! Applied: the codec of a load is in its tables' footers. Refused: an
+//! out-of-range or unknown knob value fails the command (exit status not 0),
+//! naming the flag or the field; nothing is clamped or wrapped. No experiment
+//! switch: no `PACK_MIN`, `GLUON_POC` or `poc_` in `crates/gluon-bench/src`.
 //!
 //! Run: `cargo test -p gluon-bench --release --test opt1_knobs`.
 
@@ -48,9 +38,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gluon_bench::record::RunRecord;
 use gluon_storage::Options;
 use gluon_storage::compress::Codec;
-use gluon_storage::db::ValueLayout;
-use gluon_storage::page::{ObjectIdentity, PAGE_SIZE, PageBuf};
-use gluon_storage::table2::{Footer, parse_footer};
+use gluon_storage::table::parse_footer;
+use gluon_storage::table_base::footer::Footer;
+use gluon_storage::table_base::pages::{ObjectIdentity, PAGE_SIZE, PageBuf};
 use serde_json::Value;
 
 #[derive(Debug)]
@@ -125,20 +115,14 @@ fn setting<'a>(meta: &'a Value, key: &str) -> Option<&'a str> {
 
 /// Every knob's `settings` entry (module docs' table).
 const KNOB_SETTINGS: &[&str] = &[
-    "value_layout",
-    "ilv_max_back",
-    "interleave_get_pages",
-    "inline_value_max",
-    "old_version_inline_max",
     "lean_pages",
-    "key_page_share",
     "compression.codec",
     "compression.bottommost_codec",
     "compression.min_value_bytes",
     "compression.threads",
 ];
 
-/// A small data set: a few tables, values above every cutoff used here.
+/// A small data set: a few tables, values above every `min_value_bytes` used here.
 const SMALL: &[&str] = &[
     "--keys",
     "2000",
@@ -195,20 +179,8 @@ fn every_knob_is_recorded_at_its_default() {
         &out,
     ]);
     let o = Options::default();
-    let layout = match o.value_layout {
-        ValueLayout::Runs => "runs",
-        ValueLayout::Interleaved { .. } => "interleaved",
-    };
-    let mut want = vec![
-        ("value_layout", layout.to_owned()),
-        ("interleave_get_pages", o.interleave_get_pages.to_string()),
-        ("inline_value_max", o.inline_value_max.to_string()),
-        (
-            "old_version_inline_max",
-            o.old_version_inline_max.to_string(),
-        ),
+    let want = vec![
         ("lean_pages", o.lean_pages.to_string()),
-        ("key_page_share", o.key_page_share.to_string()),
         (
             "compression.codec",
             codec_name(o.compression.codec).to_owned(),
@@ -219,9 +191,6 @@ fn every_knob_is_recorded_at_its_default() {
         ),
         ("compression.threads", o.compression.threads.to_string()),
     ];
-    if let ValueLayout::Interleaved { max_back } = o.value_layout {
-        want.push(("ilv_max_back", max_back.to_string()));
-    }
     let ms = metas(&out);
     assert_eq!(ms.len(), 2, "a load and a run");
     let mut fails = Vec::new();
@@ -238,20 +207,8 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
     let t = TempDir::new("flags");
     let (out, d) = (t.path("out.jsonl"), t.path("data"));
     let load_knobs: &[&str] = &[
-        "--value-layout",
-        "interleaved",
-        "--ilv-max-back",
-        "7",
-        "--ilv-get-pages",
-        "5",
-        "--inline-value-max",
-        "1000",
-        "--old-inline-max",
-        "100",
         "--lean-pages",
         "on",
-        "--key-page-share",
-        "30",
         "--codec",
         "simdlz",
         "--bottommost-codec",
@@ -262,20 +219,8 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
         "3",
     ];
     let run_knobs: &[&str] = &[
-        "--value-layout",
-        "interleaved",
-        "--ilv-max-back",
-        "16",
-        "--ilv-get-pages",
-        "64",
-        "--inline-value-max",
-        "2048",
-        "--old-inline-max",
-        "0",
         "--lean-pages",
         "off",
-        "--key-page-share",
-        "100",
         "--codec",
         "none",
         "--bottommost-codec",
@@ -302,82 +247,26 @@ fn every_knob_flag_is_recorded_in_every_run_record() {
         run_knobs,
     ]
     .concat());
-    // A third run: `--value-layout runs`, and `interleaved` with no
-    // `--ilv-max-back` (the default `max_back`, 4).
-    ok(&[
-        "run",
-        "readrandom",
-        "--dir",
-        &d,
-        "--ops",
-        "500",
-        "--memtable-bytes",
-        "256K",
-        "--value-layout",
-        "runs",
-        "--out",
-        &out,
-    ]);
-    ok(&[
-        "run",
-        "readrandom",
-        "--dir",
-        &d,
-        "--ops",
-        "500",
-        "--memtable-bytes",
-        "256K",
-        "--value-layout",
-        "interleaved",
-        "--out",
-        &out,
-    ]);
     let s = |k: &'static str, v: &str| (k, v.to_owned());
     let want_load = [
-        s("value_layout", "interleaved"),
-        s("ilv_max_back", "7"),
-        s("interleave_get_pages", "5"),
-        s("inline_value_max", "1000"),
-        s("old_version_inline_max", "100"),
         s("lean_pages", "true"),
-        s("key_page_share", "30"),
         s("compression.codec", "simdlz"),
         s("compression.bottommost_codec", "none"),
         s("compression.min_value_bytes", "256"),
         s("compression.threads", "3"),
     ];
     let want_run = [
-        s("value_layout", "interleaved"),
-        s("ilv_max_back", "16"),
-        s("interleave_get_pages", "64"),
-        s("inline_value_max", "2048"),
-        s("old_version_inline_max", "0"),
         s("lean_pages", "false"),
-        s("key_page_share", "100"),
         s("compression.codec", "none"),
         s("compression.bottommost_codec", "simdlz"),
         s("compression.min_value_bytes", "65536"),
         s("compression.threads", "16"),
     ];
-    let want_runs = [s("value_layout", "runs")];
-    let want_ilv_default = [s("value_layout", "interleaved"), s("ilv_max_back", "4")];
     let ms = metas(&out);
-    assert_eq!(ms.len(), 4, "a load and three runs");
+    assert_eq!(ms.len(), 2, "a load and a run");
     let mut fails = Vec::new();
     check_meta(&ms[0], &want_load, "load", &mut fails);
-    check_meta(&ms[1], &want_run, "run 1", &mut fails);
-    check_meta(
-        &ms[2],
-        &want_runs,
-        "run 2 (--value-layout runs)",
-        &mut fails,
-    );
-    check_meta(
-        &ms[3],
-        &want_ilv_default,
-        "run 3 (--value-layout interleaved alone)",
-        &mut fails,
-    );
+    check_meta(&ms[1], &want_run, "run", &mut fails);
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
@@ -414,83 +303,22 @@ fn footers(db_dir: &Path) -> Vec<Footer> {
     out
 }
 
-/// The flags are applied, not only recorded: `--value-layout` decides
-/// whether the load's tables are ILV, and `--inline-value-max` is each
-/// table's `inline_max`.
+/// The flags are applied, not only recorded: a load with no knob flag packs the
+/// keys of its small rows (the values are noise), and one with `--codec none` does not.
 #[test]
-fn layout_flags_are_applied_to_the_tables() {
-    for (layout, ilv) in [("runs", false), ("interleaved", true)] {
-        let t = TempDir::new(layout);
+fn the_codec_flag_is_applied_to_the_tables() {
+    let small: Vec<&str> = SMALL
+        .iter()
+        .map(|a| if *a == "1500" { "100" } else { *a })
+        .collect();
+    for (flags, packed) in [(&[][..], true), (&["--codec", "none"][..], false)] {
+        let t = TempDir::new("codec");
         let (out, d) = (t.path("out.jsonl"), t.path("data"));
-        ok(&[
-            &["load", "--dir", &d, "--out", &out][..],
-            SMALL,
-            &[
-                "--value-layout",
-                layout,
-                "--inline-value-max",
-                "1024",
-                "--lean-pages",
-                "on",
-            ],
-        ]
-        .concat());
-        let fs = footers(&Path::new(&d).join("db"));
-        assert!(!fs.is_empty(), "{layout}: the load wrote no table");
-        for (i, f) in fs.iter().enumerate() {
-            assert_eq!(
-                f.ilv_map_pages > 0,
-                ilv,
-                "{layout}: table {i}: ILV_TABLE (ilv_map_pages {})",
-                f.ilv_map_pages
-            );
-            assert_eq!(f.inline_max, 1024, "{layout}: table {i}: inline_max");
-        }
-    }
-}
-
-/// A load with no knob flag writes the default shape (interleaved, `C` 1,024);
-/// the flags still select the plain one (runs, `C` 2,048, lean off, no codec);
-/// and `--ilv-max-back` alone keeps the default layout.
-#[test]
-fn flags_select_the_shape_from_before_the_flip() {
-    let old: &[&str] = &[
-        "--value-layout",
-        "runs",
-        "--inline-value-max",
-        "2048",
-        "--lean-pages",
-        "off",
-        "--codec",
-        "none",
-    ];
-    let back: &[&str] = &["--ilv-max-back", "7"];
-    // The flags, then: ILV tables, `C`, and the recorded settings.
-    type Case<'a> = (&'a [&'a str], bool, u16, [&'a str; 4]);
-    let cases: [Case<'_>; 3] = [
-        (&[], true, 1_024, ["interleaved", "4", "true", "simdlz"]),
-        (back, true, 1_024, ["interleaved", "7", "true", "simdlz"]),
-        (old, false, 2_048, ["runs", "none", "false", "none"]),
-    ];
-    for (flags, ilv, c, want) in cases {
-        let t = TempDir::new("shape");
-        let (out, d) = (t.path("out.jsonl"), t.path("data"));
-        ok(&[&["load", "--dir", &d, "--out", &out][..], SMALL, flags].concat());
+        ok(&[&["load", "--dir", &d, "--out", &out][..], &small, flags].concat());
         let fs = footers(&Path::new(&d).join("db"));
         assert!(!fs.is_empty(), "{flags:?}: the load wrote no table");
         for f in &fs {
-            assert_eq!(f.ilv_map_pages > 0, ilv, "{flags:?}: ILV_TABLE");
-            assert_eq!(f.inline_max, c, "{flags:?}: inline_max");
-        }
-        let m = &metas(&out)[0];
-        let keys = [
-            "value_layout",
-            "ilv_max_back",
-            "lean_pages",
-            "compression.codec",
-        ];
-        for (k, w) in keys.into_iter().zip(want) {
-            assert_eq!(setting(m, k), Some(w), "{flags:?}: {k}");
+            assert_eq!(f.codec.codec_mask != 0, packed, "{flags:?}: codec_mask");
         }
     }
 }
@@ -502,43 +330,6 @@ fn flags_select_the_shape_from_before_the_flip() {
 #[test]
 fn out_of_range_knob_flags_are_refused() {
     let cases: &[(&[&str], &[&str])] = &[
-        (&["--value-layout", "region"], &["--value-layout"]),
-        (
-            &["--value-layout", "interleaved", "--ilv-max-back", "0"],
-            &["--ilv-max-back", "value_layout", "max_back"],
-        ),
-        (
-            &["--value-layout", "interleaved", "--ilv-max-back", "17"],
-            &["--ilv-max-back", "value_layout", "max_back"],
-        ),
-        (
-            &["--value-layout", "interleaved", "--ilv-max-back", "260"],
-            &["--ilv-max-back", "value_layout", "max_back"],
-        ),
-        (
-            &["--value-layout", "runs", "--ilv-max-back", "4"],
-            &["--ilv-max-back"],
-        ),
-        (
-            &["--ilv-get-pages", "0"],
-            &["--ilv-get-pages", "interleave_get_pages"],
-        ),
-        (
-            &["--ilv-get-pages", "65"],
-            &["--ilv-get-pages", "interleave_get_pages"],
-        ),
-        (
-            &["--ilv-get-pages", "264"],
-            &["--ilv-get-pages", "interleave_get_pages"],
-        ),
-        (
-            &["--inline-value-max", "2049"],
-            &["--inline-value-max", "inline_value_max"],
-        ),
-        (
-            &["--key-page-share", "101"],
-            &["--key-page-share", "key_page_share"],
-        ),
         (&["--codec", "lz4"], &["--codec"]),
         (&["--bottommost-codec", "zstd"], &["--bottommost-codec"]),
         (

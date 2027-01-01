@@ -7,10 +7,8 @@
 //! | `K1LastByteAt(level)` | [`k1_every_level_equals_scalar`] |
 //! | `K4SkipHints` | [`k4_matches_oracle`] |
 //! | `K10WrongLane` | [`k10_matches_oracle`] |
-//! | `K11RendOffByOne` | [`k11_prefix_sums_match_oracle`] |
 //! | `K12LastNotRebased` | [`k12_matches_oracle`] |
 //! | `K13ShortLongCopy` | [`k13_matches_oracle`] |
-//! | `K15DropStretch` | [`k15_matches_oracle`] |
 
 use super::*;
 
@@ -30,7 +28,7 @@ pub fn k1_seeds(rng: &mut Rng) -> Vec<u64> {
     ]
 }
 
-/// Page-shaped inputs: random, all zero, all `FF`, a key page's shape
+/// Page-shaped inputs: random, all zero, all `FF`, a page's shape
 /// (header and groups, a zero middle, a trailer), random with a zero tail,
 /// and a single set bit.
 pub fn k1_inputs(rng: &mut Rng) -> Vec<Vec<u8>> {
@@ -50,15 +48,14 @@ pub fn k1_inputs(rng: &mut Rng) -> Vec<Vec<u8>> {
     let at = rng.below(PAGE_LEN as u64) as usize;
     bit[at] = 1 << rng.below(8);
     out.push(bit);
-    // Every input ends in a non-zero byte at least once (both lengths).
+    // One input is sure to end in a byte that is not zero.
     let mut ends = rng.bytes(PAGE_LEN);
     ends[CHECKSUM_LEN - 1] |= 1;
-    ends[PAGE_LEN - 1] |= 1;
     out.push(ends);
     out
 }
 
-/// K1 at both fixed lengths: every level equals the scalar reference, on
+/// K1: every level equals the scalar reference, on
 /// page-shaped inputs, several seeds and every alignment from 0 to 63.
 pub fn k1_every_level_equals_scalar() {
     for seed in seeds(4) {
@@ -68,22 +65,14 @@ pub fn k1_every_level_equals_scalar() {
             for align in [0usize, 1, 3, 7, 8, 15, 31, 63] {
                 let mut a = Aligned::new(PAGE_LEN, align);
                 a.bytes_mut().copy_from_slice(input);
-                let p4096: &[u8; PAGE_LEN] = a.bytes().try_into().unwrap();
                 let p4088: &[u8; CHECKSUM_LEN] = a.bytes()[..CHECKSUM_LEN].try_into().unwrap();
                 for &hs in &hseeds {
                     let w88 = page::xxh3_4088(p4088, hs);
-                    let w96 = page::xxh3_4096(p4096, hs);
                     for k in levels() {
                         assert_eq!(
                             k.xxh3_4088(p4088, hs),
                             w88,
                             "seed {seed} input {ii} align {align} hash seed {hs:#x}: K1 4,088 at {}",
-                            k.level()
-                        );
-                        assert_eq!(
-                            k.xxh3_4096(p4096, hs),
-                            w96,
-                            "seed {seed} input {ii} align {align} hash seed {hs:#x}: K1 4,096 at {}",
                             k.level()
                         );
                     }
@@ -111,11 +100,11 @@ fn k4_case(b: &[u8; PAGE_LEN], p: &GroupCheck, ctx: &dyn Fn() -> String) -> bool
 /// K4 against its oracle at every level: valid column regions of every
 /// shape, then single-byte mutations anywhere in the hint line, the
 /// groups and the seq column, targeted mutations of each rule (a hint, an
-/// unused lane's head, tag, `kend` and `kinds`, a `kend` step, a short
+/// unused lane's head, `kend` and `kinds`, a reserved byte, a `kend` step, a short
 /// head with a suffix, a seq order break in a `SAME_KEY` run, the span
 /// bounds) and out-of-range parameters.
 pub fn k4_matches_oracle() {
-    let mut rejected = [0usize; 8];
+    let mut rejected = [0usize; 9];
     for seed in seeds(2) {
         let mut rng = Rng::new(seed ^ 0x4);
         for (n, w) in k4_shapes() {
@@ -162,7 +151,6 @@ pub fn k4_matches_oracle() {
             for lane in n..16 * g {
                 for (f, at) in [
                     ("head", head_at(lane)),
-                    ("tag", tag_at(lane)),
                     ("kend", kend_at(lane)),
                     ("kinds", kinds_at(lane)),
                 ] {
@@ -173,13 +161,19 @@ pub fn k4_matches_oracle() {
                     rejected[6] += 1;
                 }
             }
+            // Rule 8: each reserved byte, of entries and of unused lanes.
+            for lane in 0..16 * g {
+                let mut b = s.page;
+                b[reserved_at(lane)] ^= 1 << rng.below(8);
+                let ctx = || format!("seed {seed} n {n} seq_w {w}: reserved byte {lane}");
+                assert!(!k4_case(&b, &s.check, &ctx), "{}: must fail", ctx());
+                rejected[8] += 1;
+            }
             // Rules 1 to 4 on random entries.
             for _ in 0..8 {
                 let i = rng.below(n as u64) as usize;
                 for (rule, f) in [
-                    // Codes 2 and 5 are valid kinds now; 6 is the first code
-                    // K4 still rejects.
-                    (1usize, "kind code 6"),
+                    (1usize, "a bit of kinds 0 to 2"),
                     (1, "kinds bit 6"),
                     (1, "head count 5"),
                     (2, "head byte past valid"),
@@ -191,7 +185,7 @@ pub fn k4_matches_oracle() {
                     let mut b = s.page;
                     let mut p = s.check;
                     match f {
-                        "kind code 6" => b[kinds_at(i)] = (b[kinds_at(i)] & !7) | 6,
+                        "a bit of kinds 0 to 2" => b[kinds_at(i)] |= rng.pick(&[1, 2, 4]),
                         "kinds bit 6" => b[kinds_at(i)] |= 0x40,
                         "head count 5" => b[kinds_at(i)] = (b[kinds_at(i)] & !0x38) | (5 << 3),
                         "head byte past valid" => {
@@ -413,27 +407,8 @@ fn lens_u16(rng: &mut Rng, n: usize) -> Vec<u16> {
         .collect()
 }
 
-fn lens_u32(rng: &mut Rng, n: usize) -> Vec<u32> {
-    let mode = rng.below(4);
-    (0..n)
-        .map(|_| match mode {
-            0 => rng.next_u64() as u32,
-            1 => {
-                if rng.chance(1, 3) {
-                    0
-                } else {
-                    rng.range(1, 65_536) as u32
-                }
-            }
-            _ => rng.below(5000) as u32,
-        })
-        .collect()
-}
-
-/// K11's prefix sums against their oracle at every level: `u16` (`kend`,
-/// `vend`) and `u32` (`rend`), lengths 0 to 300 (every count of a page and
-/// past it), starts of 0 and random, sums that wrap, and output slices at
-/// every alignment.
+/// K11's prefix sum against its oracle at every level: lengths 0 to 300 (every count of a page
+/// and past it), starts of 0 and random, sums that wrap, and output slices at every alignment.
 pub fn k11_prefix_sums_match_oracle() {
     for seed in seeds(4) {
         let mut rng = Rng::new(seed ^ 0x11);
@@ -464,67 +439,7 @@ pub fn k11_prefix_sums_match_oracle() {
                     },
                     &ctx,
                 );
-                let l32 = lens_u32(&mut rng, n);
-                let s32 = if rng.chance(1, 2) {
-                    0
-                } else {
-                    rng.next_u64() as u32
-                };
-                let want32 = o_prefix_u32(&l32, s32);
-                let ctx = || format!("seed {seed} n {n} offset {off}: prefix_sum_u32 start {s32}");
-                all_levels(
-                    &want32,
-                    || {
-                        let mut out = vec![0xAAAA_AAAAu32; n];
-                        page::prefix_sum_u32(&l32, s32, &mut out);
-                        out
-                    },
-                    |k| {
-                        let mut buf = vec![0xAAAA_AAAAu32; n + 8];
-                        k.prefix_sum_u32(&l32, s32, &mut buf[off..off + n]);
-                        buf[off..off + n].to_vec()
-                    },
-                    &ctx,
-                );
             }
-        }
-    }
-}
-
-/// K11's leaf position sum against its oracle at every level: run bytes of
-/// 0 to 64 (valid) and up to 255, every `k` from 0 to 20.
-pub fn k11_leaf_sum_matches_oracle() {
-    for seed in seeds(4) {
-        let mut rng = Rng::new(seed ^ 0x1F);
-        for case in 0..500 {
-            let mut run = [0u8; 16];
-            let max = if rng.chance(1, 4) { 255 } else { 64 };
-            for r in run.iter_mut() {
-                *r = rng.range(0, max) as u8;
-            }
-            if case == 0 {
-                run = [64; 16];
-            } else if case == 1 {
-                run = [255; 16];
-            }
-            for k in 0..=20usize {
-                let want = o_leaf_sum(&run, k);
-                let ctx = || format!("seed {seed} case {case}: run {run:?} k {k}");
-                all_levels(
-                    &want,
-                    || page::leaf_position_sum(&run, k),
-                    |kk| kk.leaf_position_sum(&run, k),
-                    &ctx,
-                );
-            }
-            let want = o_leaf_sum(&run, usize::MAX);
-            let ctx = || format!("seed {seed} case {case}: k = usize::MAX");
-            all_levels(
-                &want,
-                || page::leaf_position_sum(&run, usize::MAX),
-                |kk| kk.leaf_position_sum(&run, usize::MAX),
-                &ctx,
-            );
         }
     }
 }
@@ -678,106 +593,6 @@ pub fn k13_matches_oracle() {
                     "seed {seed} stitch {case}: level {}: pieces {:?}",
                     k.level(),
                     pieces.iter().map(|p| p.len()).collect::<Vec<_>>()
-                );
-            }
-        }
-    }
-}
-
-// ───────────────────────────── K15 ─────────────────────────────
-
-/// A valid `rend` column of `n` entries: run values of 1 to 65,536 bytes,
-/// zero steps for entries that are not `RunValue`s, ends that land on page
-/// boundaries, and a total of at most 262,144 bytes.
-pub fn k15_rend(rng: &mut Rng, n: usize) -> Vec<u32> {
-    let mut rend = Vec::with_capacity(n);
-    let mut at = 0u32;
-    let budget = 262_144u32;
-    let mode = rng.below(4);
-    for _ in 0..n {
-        let left = budget - at;
-        let step = if left == 0 || rng.chance(1, 3) {
-            0
-        } else {
-            let want = match mode {
-                0 => rng.range(1, 2000) as u32,
-                1 => {
-                    // End on the next page boundary.
-                    let to = 4096 - at % 4096;
-                    if to == 0 { 4096 } else { to }
-                }
-                2 => rng.range(1, 65_536) as u32,
-                _ => rng.pick(&[1u32, 4095, 4096, 4097, 8192, 100]),
-            };
-            want.min(left).min(65_536)
-        };
-        at += step;
-        rend.push(at);
-    }
-    rend
-}
-
-/// Selection masks: none, all, alternating (128 stretches at 256 entries),
-/// a contiguous slice, single bits at the edges, and random.
-pub fn k15_masks(rng: &mut Rng, n: usize) -> Vec<[u64; 4]> {
-    let mut out = vec![
-        [0; 4],
-        [u64::MAX; 4],
-        [0x5555_5555_5555_5555; 4],
-        [0xAAAA_AAAA_AAAA_AAAA; 4],
-        [1, 0, 0, 0],
-        [0, 0, 0, 1 << 63],
-        [
-            rng.next_u64(),
-            rng.next_u64(),
-            rng.next_u64(),
-            rng.next_u64(),
-        ],
-    ];
-    let a = rng.below(n.max(1) as u64) as usize;
-    let b = a + rng.below((n - a).max(1) as u64) as usize;
-    let mut slice = [0u64; 4];
-    for i in a..=b.min(255) {
-        slice[i / 64] |= 1 << (i % 64);
-    }
-    out.push(slice);
-    out
-}
-
-/// K15 against its oracle at every level: random valid columns of 1 to 256
-/// entries, values ending exactly on page boundaries, empty steps, a
-/// 64-page run, and the masks of [`k15_masks`].
-pub fn k15_matches_oracle() {
-    for seed in seeds(4) {
-        let mut rng = Rng::new(seed ^ 0x15);
-        let mut columns: Vec<Vec<u32>> = Vec::new();
-        for n in [1usize, 2, 15, 16, 17, 63, 64, 65, 128, 200, 255, 256] {
-            for _ in 0..4 {
-                columns.push(k15_rend(&mut rng, n));
-            }
-        }
-        // Exactly 64 pages: four 65,536-byte values, then empty steps.
-        columns.push(vec![65_536, 131_072, 196_608, 262_144, 262_144]);
-        // 256 entries of exactly one page each would pass 64 pages; 64 of
-        // them, each ending on a boundary, interleaved with empty steps.
-        columns.push((0..128).map(|i| 4096 * (i as u32 / 2 + 1)).collect());
-        // Every entry a one-byte value (256 stretches of one byte).
-        columns.push((1..=256).collect());
-        for (ci, rend) in columns.iter().enumerate() {
-            let bytes = rend_bytes(rend);
-            for (mi, mask) in k15_masks(&mut rng, rend.len()).iter().enumerate() {
-                let want = o_wanted_pages(mask, rend);
-                let ctx = || {
-                    format!(
-                        "seed {seed} column {ci} (n {}) mask {mi} {mask:x?}",
-                        rend.len()
-                    )
-                };
-                all_levels(
-                    &want,
-                    || page::wanted_pages(mask, &bytes),
-                    |k| k.wanted_pages(mask, &bytes),
-                    &ctx,
                 );
             }
         }

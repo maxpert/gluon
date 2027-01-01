@@ -10,7 +10,7 @@
 //! - **The reserve:** "compression on" is `codec ≠ None` or `bottommost_codec = Some(Simdlz)`. Off,
 //!   the terms are exactly those without compression; on, the flush and the compaction terms each
 //!   grow by at least the parts whose size is measured or fixed: the prefix buffer (4 MiB + 256
-//!   KiB), the `EncoderDict` (114,703 B), the trainer's peak with its list of samples (1,065,000 B), and
+//!   KiB), the `EncoderDict` (114,735 B), the trainer's peak with its list of samples (1,065,000 B), and
 //!   per encode thread a `ValueEncoder`'s `memory_bytes()` (its `Compressor` and verify context).
 //!   The compaction term grows by at least the flush term's growth (it adds the input decoders).
 //!   The terms grow with `threads` and depend on the options alone, never on `memory_budget`.
@@ -28,13 +28,13 @@
 
 mod audit_util;
 mod cc_util;
-mod cd_util;
 mod ce_util;
 mod verify_util;
 
 use gluon_storage::budget::{background_reserve, reserve_terms, reserve_terms_no_dictionary};
-use gluon_storage::compress::{Codec, CompressionOptions, ValueEncoder, WriteMode};
-use gluon_storage::db::ValueLayout;
+use gluon_storage::compress::{
+    Codec, CompressionOptions, ENCODER_CONTEXT_BYTES, ValueEncoder, WriteMode,
+};
 use gluon_storage::fs::{SimFs, SimRng};
 use gluon_storage::{Db, Error, Options};
 
@@ -43,7 +43,7 @@ use ce_util::*;
 /// The prefix buffer, one output at a time.
 const PREFIX: u64 = (4 << 20) + (256 << 10);
 /// The `EncoderDict` (measured).
-const ENC_DICT: u64 = 114_703;
+const ENC_DICT: u64 = 114_735;
 /// The trainer's peak besides its samples (671,799 B measured) and the
 /// longest list of samples (24,576 of 16 B), rounded down.
 const TRAINER: u64 = 1_065_000;
@@ -60,11 +60,11 @@ fn off_has_no_codec_and_the_documented_numbers() {
     assert_eq!(c.bottommost_codec, None, "bottommost_codec (None = codec)");
     assert_eq!(c.min_value_bytes, 128, "min_value_bytes");
     assert_eq!(c.threads, 2, "threads");
-    assert_eq!(Options::legacy_runs().compression, c, "legacy_runs()");
+    assert_eq!(Options::plain().compression, c, "plain()");
 }
 
 fn open_with(f: impl FnOnce(&mut Options)) -> gluon_storage::Result<Db> {
-    let mut o = cc_util::opts(ValueLayout::Runs);
+    let mut o = cc_util::opts();
     o.compression.codec = Codec::Simdlz;
     f(&mut o);
     let fs = SimFs::new();
@@ -133,7 +133,7 @@ fn every_bound_of_the_writer_options_opens() {
         }),
     ];
     for (name, set) in ok {
-        let mut o = cc_util::opts(ValueLayout::Runs);
+        let mut o = cc_util::opts();
         o.compression.codec = Codec::Simdlz;
         set(&mut o);
         fit_budget(&mut o);
@@ -163,36 +163,58 @@ fn need(o: &Options, background: u64) -> u64 {
 }
 
 fn with(f: impl FnOnce(&mut Options)) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     f(&mut o);
     o
 }
 
-/// Off, exactly the terms without compression (14,555,312 B at the defaults); on, each term grows
+/// The reserve at the defaults without compression. Each of the two jobs holds what the
+/// builder of frames may without encoders.
+const OFF: u64 = 21_737_744;
+
+/// Two inputs, so that a merge with compression counts as the sum of its parts: with more
+/// inputs its term may be what it holds at once, which is not a sum
+/// (`memory_budget_reserve.rs` measures that one).
+fn few_inputs(o: &mut Options) {
+    o.l0_compaction_trigger = 1;
+    o.l0_stop_trigger = 1;
+    o.max_imms = 0;
+}
+
+/// Off, exactly the terms without compression; on, each term grows
 /// by at least the measured rows.
 #[test]
 fn compression_on_adds_the_encode_terms_to_both_jobs() {
-    let off = Options::legacy_runs();
+    let off = Options::plain();
     let (f0, c0) = reserve_terms(&off);
     assert_eq!(
         f0 + c0,
-        14_555_312,
+        OFF,
         "the reserve at the defaults (compression off)"
     );
+    let off = with(few_inputs);
+    let (f0, c0) = reserve_terms(&off);
     let ctx = enc_ctx();
     eprintln!("ValueEncoder::memory_bytes() = {ctx} B");
     for (name, o) in [
         (
             "codec simdlz",
-            with(|o| o.compression.codec = Codec::Simdlz),
+            with(|o| {
+                few_inputs(o);
+                o.compression.codec = Codec::Simdlz;
+            }),
         ),
         (
             "bottommost only",
-            with(|o| o.compression.bottommost_codec = Some(Codec::Simdlz)),
+            with(|o| {
+                few_inputs(o);
+                o.compression.bottommost_codec = Some(Codec::Simdlz);
+            }),
         ),
         (
             "codec simdlz, bottommost none",
             with(|o| {
+                few_inputs(o);
                 o.compression.codec = Codec::Simdlz;
                 o.compression.bottommost_codec = Some(Codec::None);
             }),
@@ -206,10 +228,11 @@ fn compression_on_adds_the_encode_terms_to_both_jobs() {
             df >= floor,
             "{name}: the flush term grew by {df} B, under the measured parts ({floor} B)"
         );
+        // The builder of a merge keeps fewer encode threads busy than that of a flush,
+        // so its term may grow by less.
         assert!(
-            dc >= df,
-            "{name}: the compaction term grew by {dc} B, less than the flush's {df} B \
-             (it also holds the input decoders)"
+            dc >= floor,
+            "{name}: the compaction term grew by {dc} B, under the measured parts ({floor} B)"
         );
         assert_eq!(
             background_reserve(&o),
@@ -218,7 +241,8 @@ fn compression_on_adds_the_encode_terms_to_both_jobs() {
         );
     }
     // `bottommost_codec: Some(None)` with `codec: None` is off.
-    let both_off = with(|o| o.compression.bottommost_codec = Some(Codec::None));
+    let mut both_off = off.clone();
+    both_off.compression.bottommost_codec = Some(Codec::None);
     assert_eq!(
         reserve_terms(&both_off),
         (f0, c0),
@@ -226,15 +250,14 @@ fn compression_on_adds_the_encode_terms_to_both_jobs() {
     );
 }
 
-/// More than 2 threads grow the terms, with and without dictionaries. With
-/// dictionaries the terms hold at least 2 threads' contexts and windows (the
-/// trainer's samples use that room), so 1 thread reserves as much as 2;
-/// without dictionaries 1 thread reserves less.
+/// Every thread grows the terms, with and without dictionaries. What dictionaries
+/// add does not depend on the threads.
 #[test]
 fn the_encode_terms_grow_with_threads_and_not_with_the_budget() {
     let ctx = enc_ctx();
     let opts = |threads: u8, budget: u64| {
         with(|o| {
+            few_inputs(o);
             o.compression.codec = Codec::Simdlz;
             o.compression.threads = threads;
             o.memory_budget = budget;
@@ -255,12 +278,29 @@ fn the_encode_terms_grow_with_threads_and_not_with_the_budget() {
         "the terms do not depend on memory_budget"
     );
     let (f1, c1) = at(1, 1 << 30);
-    assert_eq!(
-        (f1, c1),
-        (f2, c2),
-        "with dictionaries, 1 thread has the terms of 2"
-    );
     let ((nf1, nc1), (nf2, nc2), (nf4, nc4)) = (no_dict(1), no_dict(2), no_dict(4));
+    let (nf8, nc8) = no_dict(8);
+    let (f8, c8) = at(8, 1 << 30);
+    for (threads, adds) in [
+        (1, (f1 - nf1, c1 - nc1)),
+        (4, (f4 - nf4, c4 - nc4)),
+        (8, (f8 - nf8, c8 - nc8)),
+    ] {
+        assert_eq!(
+            adds,
+            (f2 - nf2, c2 - nc2),
+            "dictionaries, {threads} threads"
+        );
+    }
+    // A merge keeps half of the threads busy: two more threads are two contexts and
+    // the lots of one encoder. A flush has the lots of both.
+    assert_eq!(nf8 - nf4, 2 * (nf4 - nf2), "a flush, 4 threads more");
+    assert_eq!(nc8 - nc4, 2 * (nc4 - nc2), "a merge, 4 threads more");
+    assert_eq!(
+        (nf4 - nf2) - (nc4 - nc2),
+        (nc4 - nc2) - 2 * ENCODER_CONTEXT_BYTES,
+        "the lots of one encoder more"
+    );
     assert!(
         nf1 < nf2 && nc1 < nc2,
         "without dictionaries, 1 thread has smaller terms than 2: \
@@ -278,13 +318,14 @@ fn the_encode_terms_grow_with_threads_and_not_with_the_budget() {
 /// compression off.
 #[test]
 fn the_no_dictionary_terms_drop_the_dictionary_rows() {
-    let off = Options::legacy_runs();
+    let off = with(few_inputs);
     assert_eq!(
         reserve_terms_no_dictionary(&off),
         reserve_terms(&off),
         "compression off: no dictionary term to drop"
     );
-    let on = with(|o| o.compression.codec = Codec::Simdlz);
+    let mut on = off.clone();
+    on.compression.codec = Codec::Simdlz;
     let (f, c) = reserve_terms(&on);
     let (nf, nc) = reserve_terms_no_dictionary(&on);
     let (f0, c0) = reserve_terms(&off);
@@ -305,7 +346,7 @@ fn the_no_dictionary_terms_drop_the_dictionary_rows() {
 /// The fallback store: 300 MiB of block cache so every need is above the
 /// 256 MiB minimum budget.
 fn fallback_opts() -> Options {
-    let mut o = on(ValueLayout::Runs);
+    let mut o = on();
     o.block_cache_bytes = 300 * MIB;
     o
 }

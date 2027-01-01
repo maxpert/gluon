@@ -14,19 +14,13 @@
 //! | `RdSkipsManifestMatch` | the load skips the check of the record's bounds and `rd_*` fields against the table | `manifest_bounds_disagree` (`rdel_fmt_util::named`) |
 //! | `RdAcceptsEqualTouching` | the decode skips `is_canonical` | `stream_touching_equal_lists` (`named`) |
 //! | `RdLastSeqPointOnly` | recovery's last sequence ignores `rd_max_seq` | `tombstone_only_table_holds_last_seq` (`named`) |
-//! | `RdChargeAfterDecode` | the section is decoded before its charge is taken | `charge_before_section_allocation` (`rdel_fmt_util/alloc.rs`) |
 
 #![cfg(gluon_canary)]
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_fmt_util;
 mod rdel_util;
-
-#[path = "rdel_fmt_util/alloc.rs"]
-mod alloc;
+mod table_util;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -87,14 +81,5 @@ fn rd_last_seq_point_only() {
         Canary::RdLastSeqPointOnly,
         "tombstone_only_table_holds_last_seq",
         &named::tombstone_only_table_holds_last_seq,
-    );
-}
-
-#[test]
-fn rd_charge_after_decode() {
-    canary(
-        Canary::RdChargeAfterDecode,
-        "charge_before_section_allocation",
-        &alloc::charge_before_section_allocation,
     );
 }

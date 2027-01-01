@@ -13,15 +13,10 @@
 //!   snapshot; an iterator created before a put, a delete, a flush,
 //!   `compact_all` and a manifest roll returns exactly its creation-time
 //!   model; two iterators at different seqs interleave on one thread.
-//! - Values: inline, run (`C` = 0) and large (64 KiB + 1 and 1 MiB) values
+//! - Values: short, long and large (64 KiB + 1 and 1 MiB) values
 //!   are returned whole, from the memtable and from tables.
 //! - Types: `DbIter: Send` (compile time); an iterator moved to another
 //!   thread mid-walk continues.
-//!
-//! Not tested here: the gate's op count (one user op per seek-family call,
-//! none per `next`): `IoStats::user_ops` is batched per thread and reaches
-//! the controller at its next sample, and is not counted in static mode, so
-//! no exact count is observable from a test.
 //!
 //! Run: `cargo test -p gluon-storage --release --test iter_api`.
 
@@ -490,54 +485,50 @@ fn two_iterators_interleave() {
 // ---------------------------------------------------------------------------
 // Values
 
-/// Inline (100 B), run (`C` = 0) and large (64 KiB + 1, 1 MiB) values come
+/// Short (100 B), long and large (64 KiB + 1, 1 MiB) values come
 /// back whole, from the memtable, L0 and L1.
 #[test]
 fn values_are_returned_whole() {
-    for c in [512u32, 0] {
-        let sim = SimFs::new();
-        let mut o = opts();
-        o.inline_value_max = c;
-        o.old_version_inline_max = 0;
-        let db = open_on(Arc::new(sim.clone()), &o, "values");
-        let mut m = Model::new();
-        let lens = [
-            0usize,
-            1,
-            100,
-            511,
-            512,
-            513,
-            4095,
-            4096,
-            4097,
-            65_536,
-            65_537,
-            1 << 20,
-        ];
-        for (i, &len) in lens.iter().enumerate() {
-            let k = format!("v{i:02}-{len}").into_bytes();
-            let v: Vec<u8> = (0..len).map(|j| (j * 31 + i) as u8).collect();
-            db.put(&k, &v).unwrap();
-            m.insert(k, v);
-        }
-        for stage in ["memtable", "L0", "L1"] {
-            match stage {
-                "L0" => db.flush().unwrap(),
-                "L1" => db.compact_all().unwrap(),
-                _ => {}
-            }
-            let ctx = format!("C = {c}, {stage}");
-            let got = walk(&db, IterOptions::default()).unwrap();
-            assert_pairs(&got, &pairs(&m), &ctx);
-            for (k, v) in &m {
-                let mut it = db.iter(IterOptions::default()).unwrap();
-                it.seek(k).unwrap();
-                at(&it, k, v, &format!("{ctx}: seek {}", show(k)));
-            }
-        }
-        db.close().unwrap();
+    let sim = SimFs::new();
+    let o = opts();
+    let db = open_on(Arc::new(sim.clone()), &o, "values");
+    let mut m = Model::new();
+    let lens = [
+        0usize,
+        1,
+        100,
+        511,
+        512,
+        513,
+        4095,
+        4096,
+        4097,
+        65_536,
+        65_537,
+        1 << 20,
+    ];
+    for (i, &len) in lens.iter().enumerate() {
+        let k = format!("v{i:02}-{len}").into_bytes();
+        let v: Vec<u8> = (0..len).map(|j| (j * 31 + i) as u8).collect();
+        db.put(&k, &v).unwrap();
+        m.insert(k, v);
     }
+    for stage in ["memtable", "L0", "L1"] {
+        match stage {
+            "L0" => db.flush().unwrap(),
+            "L1" => db.compact_all().unwrap(),
+            _ => {}
+        }
+        let ctx = stage;
+        let got = walk(&db, IterOptions::default()).unwrap();
+        assert_pairs(&got, &pairs(&m), ctx);
+        for (k, v) in &m {
+            let mut it = db.iter(IterOptions::default()).unwrap();
+            it.seek(k).unwrap();
+            at(&it, k, v, &format!("{ctx}: seek {}", show(k)));
+        }
+    }
+    db.close().unwrap();
 }
 
 // ---------------------------------------------------------------------------

@@ -409,7 +409,7 @@ pub fn payload_tables(p: &[u8]) -> (Vec<u64>, Vec<u64>) {
                 removes.push(u64_at(p, at));
                 at += 8;
             }
-            // `Identity` (32 bytes) and `AddTable2` (level, number, u32 pages,
+            // `Identity` (32 bytes) and `AddTable` (level, number, u32 pages,
             // nonce, 16 B uuid, u32 shard, two keys, three u64s).
             6 => at += 32,
             7 => {
@@ -471,7 +471,7 @@ pub fn pre_open(fs: &Arc<dyn Fs>, dir: &Path) -> PreOpen {
     }
 }
 
-/// A table v2's page size.
+/// A table's page size.
 pub const TABLE_PAGE: usize = 4096;
 
 /// Whether `a` and `b` are the same table under two names: the same length,

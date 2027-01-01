@@ -4,12 +4,8 @@
 //! with many versions) is checked against a `BTreeMap` model per snapshot: `get`, `multi_get`,
 //! `scan`, `get_at` and `scan_at`.
 //!
-//! The same run also opens every table the engine wrote and checks that the positions resolved
-//! through the fence equal `partition_point` over the table's index, so the engine's own tables
-//! (flush and compaction outputs) are covered. The tables are opened as `Table2` under their
-//! manifest identity; the index is level 0 (one entry per key page) and the fence is
-//! `Table2::fence_get` and `fence_seek`. The engine's tables ignore `block_bytes`, so the two
-//! `block_bytes` runs write the same tables.
+//! The same run also opens every table the engine wrote and checks each key it holds, and keys
+//! between them, against its rows: the index finds the right frame for all of them.
 //!
 //! Run with `GLUON_SIMD=scalar` too: `Db` uses the process-wide kernels.
 //!
@@ -18,15 +14,17 @@
 
 mod g3c_util;
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use gluon_storage::fs::{Fs, SimFs, SimRng};
-use gluon_storage::key::{MAX_SEQ, Seq, cmp_internal};
+use gluon_storage::key::MAX_SEQ;
+use gluon_storage::table::Reader;
 use gluon_storage::{Db, Options, Snapshot};
+
+use g3c_util::format::{Frame, answer, check_all};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -62,14 +60,13 @@ fn show(k: &[u8]) -> String {
     s
 }
 
-/// Tiny blocks and tables, so that flushes and compactions are frequent
+/// Tiny tables, so that flushes and compactions are frequent
 /// and every table has many index entries.
-fn opts(block_bytes: usize) -> Options {
+fn opts() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 3000;
         o.wal_segment_bytes = 8192;
-        o.block_bytes = block_bytes;
         o.table_bytes = 6000;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 12_000;
@@ -183,85 +180,48 @@ fn check_snapshot(db: &Db, snap: &Snapshot, m: &Model, probes: &[Vec<u8>], ctx: 
     assert!(all == want, "{ctx}: scan_at differs from the model");
 }
 
-/// Opens every live table of the store (under the identity its manifest entry records) and checks
-/// the fence positions against `partition_point` over its index level 0 (each key page's last
-/// `(key, seq)`), for every probe key at several snapshots, including each entry's own seq. Returns
-/// the number of tables, and of those whose index holds one user key at several seqs.
+/// Every live table of the store answers each of its keys, at its own sequence numbers and
+/// beside them, and each probe key as its rows say. Returns the number of tables, and of those
+/// whose index holds one user key at several seqs.
 fn check_tables(sim: &SimFs, probes: &[Vec<u8>], ctx: &str) -> (usize, usize) {
     let fs: Arc<dyn Fs> = Arc::new(sim.clone());
-    let mut n_tables = 0;
+    let live = g3c_util::assert_store(&fs, ctx);
     let mut n_spanning = 0;
-    for live in g3c_util::assert_store_v2(&fs, ctx) {
-        let t = &live.table;
-        let name = format!("{:016x}.gtb", live.meta.number);
-        n_tables += 1;
-        let pages = t.footer().key_pages;
-        let idx: Vec<(Vec<u8>, Seq)> = (0..pages)
-            .map(|i| {
-                let (k, s) = t.group_last(i).unwrap();
-                (k.to_vec(), s)
-            })
-            .collect();
-        // The fence's answer as a position: the key page's ordinal, or
-        // `key_pages` past the last.
-        let resolve_get = |k: &[u8], snap: Seq| {
-            t.fence_get(k, snap)
-                .map_or(pages as usize, |g| g.ordinal as usize)
-        };
-        let resolve_seek = |k: &[u8]| {
-            t.fence_seek(k)
-                .map_or(pages as usize, |g| g.ordinal as usize)
-        };
-        if idx.windows(2).any(|w| w[0].0 == w[1].0) {
-            n_spanning += 1;
-        }
-        // Each key's index seqs, so a probe of an index key runs at its
-        // own seqs and one either side.
-        let mut seqs_of: BTreeMap<&[u8], Vec<Seq>> = BTreeMap::new();
-        for (k, s) in &idx {
-            seqs_of.entry(k).or_default().push(*s);
-        }
-        for k in probes.iter().chain(idx.iter().map(|(k, _)| k)) {
-            let mut snaps: Vec<Seq> = vec![0, 1, MAX_SEQ];
-            for &s in seqs_of.get(k.as_slice()).into_iter().flatten() {
-                snaps.extend([s, s.saturating_sub(1), (s + 1).min(MAX_SEQ)]);
-            }
-            for &snap in &snaps {
-                let want = idx
-                    .partition_point(|(ik, is)| cmp_internal(ik, *is, k, snap) == Ordering::Less);
-                let got = resolve_get(k, snap);
+    for t in &live {
+        let rows: Vec<_> = t.table.rows().cloned().collect();
+        check_all(&t.open, &rows);
+        let (mut r, mut out) = (Reader::default(), Vec::new());
+        for k in probes {
+            for snap in [0, 1, MAX_SEQ] {
+                let got = t.open.get(k, snap, &mut r, &mut out).unwrap();
+                let (want, value) = answer(&rows, k, snap);
                 assert_eq!(
                     got,
                     want,
-                    "{ctx}: table {name} ({} key pages): fence_get({}, {snap})",
-                    idx.len(),
+                    "{ctx}: table {}: {} at {snap}",
+                    t.meta.number,
                     show(k)
                 );
+                assert!(out == value, "{ctx}: table {}: {}", t.meta.number, show(k));
             }
-            let want = idx.partition_point(|(ik, _)| ik.as_slice() < k.as_slice());
-            assert_eq!(
-                resolve_seek(k),
-                want,
-                "{ctx}: table {name}: fence_seek({})",
-                show(k)
-            );
         }
+        let last = |f: &Frame| f.rows.last().unwrap().key.clone();
+        let mut lasts = t.table.frames.windows(2);
+        n_spanning += usize::from(lasts.any(|w| last(&w[0]) == last(&w[1])));
     }
-    (n_tables, n_spanning)
+    (live.len(), n_spanning)
 }
 
 /// The differential workload.
 #[test]
 fn db_results_unchanged() {
     for seed in seeds() {
-        for block_bytes in [0usize, 96] {
-            run(seed, block_bytes);
-        }
+        run(seed);
     }
 }
 
-fn run(seed: u64, block_bytes: usize) {
-    let ctx0 = format!("seed {seed}, block_bytes {block_bytes}");
+fn run(seed: u64) {
+    let ctx0 = format!("seed {seed}");
     let mut rng = SimRng::new(seed ^ 0xD8_E017);
     let u = universe(&mut rng);
     let probes = probe_keys(&u);
@@ -271,7 +231,7 @@ fn run(seed: u64, block_bytes: usize) {
         .collect();
 
     let sim = SimFs::new();
-    let mut db = Db::open(Arc::new(sim.clone()), Path::new(DIR), opts(block_bytes))
+    let mut db = Db::open(Arc::new(sim.clone()), Path::new(DIR), opts())
         .unwrap_or_else(|e| panic!("{ctx0}: open: {e}"));
     let mut m = Model::new();
     let mut snaps: Vec<(Snapshot, Model)> = Vec::new();
@@ -329,7 +289,7 @@ fn run(seed: u64, block_bytes: usize) {
                 // checked above.
                 snaps.clear();
                 drop(db);
-                db = Db::open(Arc::new(sim.clone()), Path::new(DIR), opts(block_bytes))
+                db = Db::open(Arc::new(sim.clone()), Path::new(DIR), opts())
                     .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
             }
             _ => {}
@@ -344,8 +304,8 @@ fn run(seed: u64, block_bytes: usize) {
             assert!(n > 0, "{ctx}: the workload wrote no table");
         }
     }
-    // Key pages are 4 KiB whatever `block_bytes` is, so a hot key's versions span key pages only if
-    // they pass a page; that case is covered at the table level by `tests/g3a_versions.rs`.
+    // A hot key's versions span frames only if they pass a page; `tests/frame_scan.rs` covers that
+    // case.
     // Reported, not required.
     if spanning == 0 {
         eprintln!("{ctx0}: no table indexed one user key at several seqs");

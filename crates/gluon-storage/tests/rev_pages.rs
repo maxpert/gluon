@@ -1,6 +1,6 @@
-//! **Versions spanning key pages**, in reverse (fixed cases).
+//! **Versions spanning frames**, in reverse (fixed cases).
 //!
-//! One key with enough versions to cross one, two and three key pages
+//! One key with enough versions to cross one, two and three frames
 //! (`CONT_PREV`/`CONT_NEXT` chains), read in reverse at a snapshot above
 //! all its versions, inside the run on each page (the versions at each
 //! page boundary included), and below all of them; then:
@@ -20,7 +20,6 @@
 
 mod bg_util;
 mod g3c_util;
-mod g3d_util;
 mod iter_util;
 #[path = "rev_util/pages.rs"]
 mod rev_pages_util;
@@ -30,10 +29,11 @@ use gluon_storage::key::Seq;
 
 use iter_util::show;
 use rev_pages_util::*;
+use rev_util::named::opts;
 
 #[test]
-fn versions_cross_one_two_and_three_key_pages() {
-    versions_cross_key_pages();
+fn versions_cross_one_two_and_three_frames() {
+    versions_cross_frames();
 }
 
 #[test]
@@ -69,71 +69,69 @@ fn snap_of(s: &Store, seq: Seq) -> (String, Seq, Option<&gluon_storage::Snapshot
     (n.clone(), seq, Some(sn))
 }
 
-/// The key in three sources, each a chain across key pages: a deeper
+/// The key in three sources, each a chain across frames: a deeper
 /// level (`compact_all`), an L0 table, and the memtable (versions only,
 /// no page there).
 #[test]
 fn a_chain_also_in_l0_and_the_memtable() {
-    for values in [Values::Inline, Values::Runs] {
-        for cache in rev_util::named::CACHES {
-            let ctx = format!("chain in three sources, {values:?}, cache {cache}");
-            let mut s = Store::new(&chain_opts(cache, values), &ctx);
-            s.neighbours("a/", 50);
-            s.snap("before the chain".into());
-            let deep = s.chain(HOT, 300, None);
-            s.neighbours("z/", 50);
-            s.db.compact_all().unwrap();
-            let l0 = s.chain(HOT, 300, Some(7));
-            s.neighbours("b/", 20);
-            s.db.flush().unwrap();
-            let mem = s.chain(HOT, 40, Some(5));
-            let shape = s.db.shape();
+    for cache in rev_util::named::CACHES {
+        let ctx = format!("chain in three sources, cache {cache}");
+        let mut s = Store::new(&opts(cache), &ctx);
+        s.neighbours("a/", 50);
+        s.snap("before the chain".into());
+        let deep = s.chain(HOT, 300, None);
+        s.neighbours("z/", 50);
+        s.db.compact_all().unwrap();
+        let l0 = s.chain(HOT, 300, Some(7));
+        s.neighbours("b/", 20);
+        s.db.flush().unwrap();
+        let mem = s.chain(HOT, 40, Some(5));
+        let shape = s.db.shape();
+        assert!(
+            shape.tables[0] >= 1 && shape.tables.iter().skip(1).any(|&n| n > 0),
+            "{ctx}: test bug: shape {:?}",
+            shape.tables
+        );
+        let by_table = s.groups_of(HOT, &ctx);
+        assert_eq!(
+            by_table.len(),
+            2,
+            "{ctx}: test bug: the chain in {} tables",
+            by_table.len()
+        );
+        for (n, m) in &by_table {
+            let g: std::collections::BTreeSet<u32> = m.values().copied().collect();
             assert!(
-                shape.tables[0] >= 1 && shape.tables.iter().skip(1).any(|&n| n > 0),
-                "{ctx}: test bug: shape {:?}",
-                shape.tables
+                g.len() >= 2,
+                "{ctx}: test bug: table {n}: the chain in {} pages",
+                g.len()
             );
-            let by_table = s.groups_of(HOT, &ctx);
-            assert_eq!(
-                by_table.len(),
-                2,
-                "{ctx}: test bug: the chain in {} tables",
-                by_table.len()
-            );
-            for (n, m) in &by_table {
-                let g: std::collections::BTreeSet<u32> = m.values().copied().collect();
-                assert!(
-                    g.len() >= 2,
-                    "{ctx}: test bug: table {n}: the chain in {} pages",
-                    g.len()
-                );
-            }
-            let mut reads = vec![{
-                let (n, sn) = &s.snaps[0];
-                (format!("{n} (below every version)"), sn.seq(), Some(sn))
-            }];
-            // Tables by number: the deeper level's (written first), then L0's.
-            for (seqs, m) in [
-                (&deep, by_table.values().next()),
-                (&l0, by_table.values().next_back()),
-            ] {
-                let m = m.unwrap();
-                for i in picks(seqs, m) {
-                    reads.push(snap_of(&s, seqs[i]));
-                }
-            }
-            for i in [0, 1, mem.len() / 2, mem.len() - 1] {
-                reads.push(snap_of(&s, mem[i]));
-            }
-            reads.push(("latest".into(), s.last, None));
-            for r in &reads {
-                check_at(&s.db, &s.vm, r, &[HOT, b"b/00000", b"a/00049"], &ctx);
-            }
-            drop(reads);
-            let Store { db, snaps, .. } = s;
-            drop(snaps);
-            db.close().unwrap();
         }
+        let mut reads = vec![{
+            let (n, sn) = &s.snaps[0];
+            (format!("{n} (below every version)"), sn.seq(), Some(sn))
+        }];
+        // Tables by number: the deeper level's (written first), then L0's.
+        for (seqs, m) in [
+            (&deep, by_table.values().next()),
+            (&l0, by_table.values().next_back()),
+        ] {
+            let m = m.unwrap();
+            for i in picks(seqs, m) {
+                reads.push(snap_of(&s, seqs[i]));
+            }
+        }
+        for i in [0, 1, mem.len() / 2, mem.len() - 1] {
+            reads.push(snap_of(&s, mem[i]));
+        }
+        reads.push(("latest".into(), s.last, None));
+        for r in &reads {
+            check_at(&s.db, &s.vm, r, &[HOT, b"b/00000", b"a/00049"], &ctx);
+        }
+        drop(reads);
+        let Store { db, snaps, .. } = s;
+        drop(snaps);
+        db.close().unwrap();
     }
 }
 
@@ -148,7 +146,7 @@ fn a_chain_at_a_tables_first_and_last_entry() {
                 "chain at a table's {} entry, cache {cache}",
                 if first { "first" } else { "last" }
             );
-            let mut s = Store::new(&chain_opts(cache, Values::Inline), &ctx);
+            let mut s = Store::new(&opts(cache), &ctx);
             s.neighbours("a/", 100);
             if first {
                 s.db.flush().unwrap();
@@ -164,9 +162,9 @@ fn a_chain_at_a_tables_first_and_last_entry() {
             assert_eq!(by_table.len(), 1, "{ctx}: test bug");
             let (&number, m) = by_table.iter().next().unwrap();
             let tables = s.tables(&ctx);
-            let (t, geo) = tables
+            let t = tables
                 .iter()
-                .find(|(t, _)| t.meta.number == number)
+                .find(|t| t.meta.number == number)
                 .expect("test bug: the chain's table");
             if first {
                 assert_eq!(
@@ -174,7 +172,7 @@ fn a_chain_at_a_tables_first_and_last_entry() {
                     HOT,
                     "{ctx}: test bug: first entry"
                 );
-                assert_eq!(geo.seek_group(HOT), Some(0), "{ctx}: test bug");
+                assert_eq!(t.table.frames[0].rows[0].key, HOT, "{ctx}: test bug");
             } else {
                 assert_eq!(
                     t.meta.largest.as_slice(),
@@ -201,14 +199,14 @@ fn a_chain_at_a_tables_first_and_last_entry() {
     }
 }
 
-/// A level of several tables in which every key is a chain across key
-/// pages: every table boundary of the level lies between two chains, and
+/// A level of several tables in which every key is a chain across
+/// frames: every table boundary of the level lies between two chains, and
 /// the reverse walk crosses each, at snapshots inside every key's run.
 #[test]
 fn chains_at_a_levels_table_boundaries() {
     for cache in rev_util::named::CACHES {
         let ctx = format!("chains at a level's table boundaries, cache {cache}");
-        let mut o = chain_opts(cache, Values::Inline);
+        let mut o = opts(cache);
         o.table_bytes = 16 << 10;
         let mut s = Store::new(&o, &ctx);
         s.snap("before the chains".into());
@@ -219,21 +217,24 @@ fn chains_at_a_levels_table_boundaries() {
         }
         s.db.compact_all().unwrap();
         let tables = s.tables(&ctx);
-        let deepest = tables.iter().map(|(t, _)| t.level).max().unwrap();
-        let level: Vec<_> = tables.iter().filter(|(t, _)| t.level == deepest).collect();
+        let deepest = tables.iter().map(|t| t.level).max().unwrap();
+        let level: Vec<_> = tables.iter().filter(|t| t.level == deepest).collect();
         assert!(
             deepest >= 1 && level.len() >= 3,
             "{ctx}: test bug: {} tables in L{deepest}",
             level.len()
         );
-        for (t, geo) in &level {
+        for t in &level {
             assert!(
                 keys.iter()
                     .any(|k| k.as_slice() == t.meta.smallest.as_slice()),
                 "{ctx}: test bug: a table starts at {}",
                 show(&t.meta.smallest)
             );
-            assert!(geo.groups() >= 2, "{ctx}: test bug: a one-page table");
+            assert!(
+                t.table.frames.len() >= 2,
+                "{ctx}: test bug: a one-page table"
+            );
         }
         let mut reads = vec![{
             let (n, sn) = &s.snaps[0];

@@ -165,22 +165,6 @@ pub fn o_prefix_u16(lens: &[u16], start: u16) -> Vec<u16> {
         .collect()
 }
 
-/// K11, `u32`.
-pub fn o_prefix_u32(lens: &[u32], start: u32) -> Vec<u32> {
-    let mut acc = start;
-    lens.iter()
-        .map(|&l| {
-            acc = acc.wrapping_add(l);
-            acc
-        })
-        .collect()
-}
-
-/// K11, the leaf position sum.
-pub fn o_leaf_sum(run: &[u8; 16], k: usize) -> u32 {
-    run[..k.min(16)].iter().map(|&b| u32::from(b)).sum()
-}
-
 /// K12.
 pub fn o_seq_column(seqs: &[u64], base: u64, width: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(seqs.len() * width);
@@ -190,32 +174,11 @@ pub fn o_seq_column(seqs: &[u64], base: u64, width: usize) -> Vec<u8> {
     out
 }
 
-/// K15 for a valid `rend` column, one entry at a time.
-pub fn o_wanted_pages(select: &[u64; 4], rend: &[u32]) -> u64 {
-    let mut want = 0u64;
-    let mut prev = 0u32;
-    for (i, &r) in rend.iter().enumerate().take(256) {
-        if select[i / 64] >> (i % 64) & 1 == 1 && r > prev {
-            for j in prev / 4096..=(r - 1) / 4096 {
-                if j < 64 {
-                    want |= 1 << j;
-                }
-            }
-        }
-        prev = r;
-    }
-    want
-}
-
-pub fn rend_bytes(rend: &[u32]) -> Vec<u8> {
-    rend.iter().flat_map(|r| r.to_le_bytes()).collect()
-}
-
-// Column positions of a GB2 key page.
+// Column positions of a GB2 page.
 pub const HINTS: usize = 0x40;
 pub const GROUPS: usize = 0x80;
 pub const GROUP: usize = 128;
-pub const G_TAGS: usize = 0x40;
+pub const G_RESERVED: usize = 0x40;
 pub const G_KEND: usize = 0x50;
 pub const G_KINDS: usize = 0x70;
 
@@ -223,8 +186,8 @@ pub fn head_at(i: usize) -> usize {
     GROUPS + GROUP * (i / 16) + 4 * (i % 16)
 }
 
-pub fn tag_at(i: usize) -> usize {
-    GROUPS + GROUP * (i / 16) + G_TAGS + i % 16
+pub fn reserved_at(i: usize) -> usize {
+    GROUPS + GROUP * (i / 16) + G_RESERVED + i % 16
 }
 
 pub fn kend_at(i: usize) -> usize {
@@ -239,9 +202,7 @@ fn rd16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-/// K4, written from `gluon_simd::page::validate_groups`'s seven rules: kind
-/// codes 2 (`PackedValue`) and 5 (`PackedRun`) are accepted beside 0, 1, 3
-/// and 4.
+/// K4, written from `gluon_simd::page::validate_groups`'s eight rules.
 pub fn o_validate_groups(b: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     let n = usize::from(p.n);
     let w = usize::from(p.seq_w);
@@ -266,8 +227,8 @@ pub fn o_validate_groups(b: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     for i in 0..n {
         let k = b[kinds_at(i)];
         let hc = usize::from((k >> 3) & 7);
-        // 1 (codes 2 and 5).
-        if !matches!(k & 7, 0..=5) || k & 0x40 != 0 || hc > 4 {
+        // 1.
+        if k & 7 != 0 || k & 0x40 != 0 || hc > 4 {
             return false;
         }
         let valid = 4 - hc;
@@ -302,12 +263,15 @@ pub fn o_validate_groups(b: &[u8; PAGE_LEN], p: &GroupCheck) -> bool {
     let g = n.div_ceil(16);
     for lane in n..16 * g {
         if b[head_at(lane)..head_at(lane) + 4] != HEAD_PAD_BYTES
-            || b[tag_at(lane)] != 0
             || usize::from(rd16(b, kend_at(lane))) != kheap
             || b[kinds_at(lane)] != 0
         {
             return false;
         }
+    }
+    // 8.
+    if (0..16 * g).any(|lane| b[reserved_at(lane)] != 0) {
+        return false;
     }
     // 7.
     for j in 0..16 {
@@ -424,18 +388,18 @@ pub fn synth(rng: &mut Rng, n: usize, seq_w: usize) -> Synth {
     }
     for i in 0..n {
         let same = i >= 1 && d[i] < d[i - 1] && rng.chance(3, 4);
-        // The packed kinds 2 and 5 too.
-        let code = rng.pick(&[0u8, 1, 2, 3, 4, 5]);
-        b[kinds_at(i)] = code | (((4 - valids[i]) as u8) << 3) | if same { 0x80 } else { 0 };
+        b[kinds_at(i)] = (((4 - valids[i]) as u8) << 3) | if same { 0x80 } else { 0 };
         if seq_w > 0 {
             let at = seq_off + i * seq_w;
             b[at..at + seq_w].copy_from_slice(&d[i].to_le_bytes()[..seq_w]);
         }
     }
+    for lane in 0..16 * g {
+        b[reserved_at(lane)] = 0;
+    }
     // Unused lanes and hints.
     for lane in n..16 * g {
         b[head_at(lane)..head_at(lane) + 4].copy_from_slice(&HEAD_PAD_BYTES);
-        b[tag_at(lane)] = 0;
         b[kend_at(lane)..kend_at(lane) + 2].copy_from_slice(&(kheap as u16).to_le_bytes());
         b[kinds_at(lane)] = 0;
     }

@@ -16,9 +16,7 @@
 //!   store's table bytes, at readers `GLUON_AIO_BENCH_READERS` (default
 //!   `1,4,8`), values `GLUON_AIO_BENCH_VALUES` (default `100,1500`). Rows:
 //!   ns/op (wall time per op per reader), p99, table reads per op, and the
-//!   gate's `T`, `B`, `g`, `P_c`, waits/op and time-averaged in flight. For
-//!   1.5 KB values also static `g` = 1 and `g` = 4 (`adaptive_io = false`,
-//!   `read_gap_pages` 1 and 4) against adaptive `g`.
+//!   gate's `T`, `B`, `P_c`, waits/op and time-averaged in flight.
 //! - `compact_all`: uncached `get`s at 4 readers while a `compact_all` runs
 //!   (each pass first overwrites a fifth of the keys and flushes, so there
 //!   is work): foreground ops/s and p99, and compaction MB/s (table bytes
@@ -113,13 +111,12 @@ fn store_path(value: usize, keys: u64, suffix: &str) -> PathBuf {
 /// The memory budget includes the block cache. The default 256 MiB budget fits its default 8 MiB
 /// cache; the bench's cache (5% of the 1.5 KB store is about 78 MB) is added on top, so every other
 /// share keeps its default size.
-fn opts(adaptive: bool, gap: u8, cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+fn opts(adaptive: bool, cache: u64) -> Options {
+    let mut o = Options::plain();
     o.background = Background::Threads;
     o.memory_budget += cache;
     o.block_cache_bytes = cache;
     o.adaptive_io = adaptive;
-    o.read_gap_pages = gap;
     o
 }
 
@@ -131,7 +128,7 @@ fn load(path: &Path, keys: u64, value_len: usize) {
     }
     let _ = std::fs::remove_dir_all(path);
     let t = Instant::now();
-    let db = Db::open(StdFs::uncached(), path, opts(true, 1, 8 << 20)).unwrap();
+    let db = Db::open(StdFs::uncached(), path, opts(true, 8 << 20)).unwrap();
     let mut order: Vec<u64> = (0..keys).collect();
     let mut rng = SimRng::new(1);
     for i in (1..order.len()).rev() {
@@ -181,7 +178,7 @@ fn print_row(pass: u64, cell: &str, mode: &str, value: usize, readers: usize, r:
     let waits = (s.fg.waits + s.bg.waits) as f64 / r.ops.max(1) as f64;
     println!(
         "aio_bench row: pass={pass} cell={cell} mode={mode} value={value} readers={readers} \
-         ops={} ns_per_op={:.0} p99_ns={} kops={:.1} reads_per_op={:.3} T={} B={} g={} Pc={} \
+         ops={} ns_per_op={:.0} p99_ns={} kops={:.1} reads_per_op={:.3} T={} B={} Pc={} \
          waits_per_op={waits:.4} in_flight_avg={:.2} mode_now={:?} xmax={:.0} lmin={}",
         r.ops,
         r.ns_per_op,
@@ -190,7 +187,6 @@ fn print_row(pass: u64, cell: &str, mode: &str, value: usize, readers: usize, r:
         r.reads_per_op,
         s.target,
         s.bg_cap,
-        s.gap,
         s.compaction_read_pages,
         s.fg.in_flight_avg,
         s.mode,
@@ -242,20 +238,17 @@ fn uncached_get(pass: u64, value_len: usize, readers: usize, modes: &[String]) -
         path.display()
     );
     let cache = table_bytes(&path) * knob("GLUON_AIO_BENCH_CACHE_PCT", 5) / 100;
-    let mut cases: Vec<(&str, bool, u8)> = vec![("off", false, 1), ("on", true, 1)];
-    if value_len >= 1500 {
-        cases.push(("off-g4", false, 4));
-    }
+    let mut cases: Vec<(&str, bool)> = vec![("off", false), ("on", true)];
     if pass.is_multiple_of(2) {
         cases.reverse();
     }
     let mut kops = BTreeMap::new();
-    for (mode, adaptive, gap) in cases {
+    for (mode, adaptive) in cases {
         if !modes.iter().any(|m| mode.starts_with(m.as_str())) {
             continue;
         }
         let cfs = CountingFs::new(StdFs::uncached());
-        let db = Arc::new(Db::open(cfs.arc(), &path, opts(adaptive, gap, cache)).unwrap());
+        let db = Arc::new(Db::open(cfs.arc(), &path, opts(adaptive, cache)).unwrap());
         // Warm-up: as many gets as the timed pass, another seed.
         gets(&db, keys, readers, ops, 0xA0 + pass);
         let before = cfs.counts.snap();
@@ -341,7 +334,7 @@ fn compact_cell(pass: u64, value_len: usize, modes: &[String]) {
             continue;
         }
         let cfs = CountingFs::new(StdFs::uncached());
-        let db = Arc::new(Db::open(cfs.arc(), &path, opts(adaptive, 1, cache)).unwrap());
+        let db = Arc::new(Db::open(cfs.arc(), &path, opts(adaptive, cache)).unwrap());
         let mut rng = SimRng::new(0xC0 + pass);
         for _ in 0..keys / 5 {
             let i = rng.below(keys);
@@ -381,14 +374,13 @@ fn compact_cell(pass: u64, value_len: usize, modes: &[String]) {
         println!(
             "aio_bench row: pass={pass} cell=compact_all mode={mode} value={value_len} \
              readers={readers} ops={n} kops={k:.1} p99_ns={} compact_s={secs:.2} \
-             compact_mb_s={:.1} written_mb={:.1} T={} B={} g={} Pc={} waits_per_op={:.4} \
+             compact_mb_s={:.1} written_mb={:.1} T={} B={} Pc={} waits_per_op={:.4} \
              promotions={}",
             p99(all),
             written as f64 / secs / 1e6,
             written as f64 / 1e6,
             s.target,
             s.bg_cap,
-            s.gap,
             s.compaction_read_pages,
             (s.fg.waits + s.bg.waits) as f64 / n.max(1) as f64,
             s.promotions,

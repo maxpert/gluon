@@ -2,11 +2,10 @@
 //! `io_align_memory`) and the Gluon cache's entry count
 //! (`cache.data_block_entries`, from `Db::cache_entries`).
 //!
-//! The cache holds table v2 pages, so an entry costs one 4 KiB page plus
-//! `ENTRY_OVERHEAD` plus at most [`HANDLE_SLACK`] bytes for the page's shared
-//! handle (the bound `tests/g3c_cache.rs` checks in `gluon-storage`), on the
-//! buffered `StdFs` and on the uncached one alike: `usage / entries` checks
-//! that end to end. (v1: at most a framed 4 KiB block plus `ENTRY_OVERHEAD`.)
+//! An entry is a value block, unpacked, with the keys of its rows. It is charged
+//! at least [`PAGE_CHARGE`] and, for the short keys and values here, at most two
+//! pages, plus `ENTRY_OVERHEAD`, on the buffered `StdFs` and on the uncached one
+//! alike: `usage / entries` checks that end to end.
 
 use std::env;
 use std::fs;
@@ -14,13 +13,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gluon_storage::cache::ENTRY_OVERHEAD;
-use gluon_storage::table2::PAGE_SIZE;
+use gluon_storage::cache::{ENTRY_OVERHEAD, PAGE_CHARGE};
+use gluon_storage::table_base::pages::PAGE_SIZE;
 
-/// Bytes an entry may charge past one page and `ENTRY_OVERHEAD`: the
-/// page's handle (an `Arc`'s two counts and the derived layout), as in
-/// `gluon-storage`'s `tests/g3c_cache.rs`.
-const HANDLE_SLACK: u64 = 128;
 use serde_json::Value;
 
 #[derive(Debug)]
@@ -136,19 +131,18 @@ fn meta_records_alignment_and_cache_entries() {
         assert!(entries > 0, "no cached block: {ctx}");
         assert!(usage <= 1 << 20, "usage above capacity: {ctx}");
         assert!(
-            usage >= entries * ENTRY_OVERHEAD,
-            "usage below the per-entry overhead: {ctx}"
+            usage >= entries * (PAGE_CHARGE + ENTRY_OVERHEAD),
+            "usage below the least charge of its entries: {ctx}"
         );
         assert!(
-            usage <= entries * (PAGE_SIZE as u64 + ENTRY_OVERHEAD + HANDLE_SLACK),
-            "{} B per entry is more than a 4 KiB page plus ENTRY_OVERHEAD and \
-             HANDLE_SLACK: {ctx}",
+            usage <= entries * (2 * PAGE_SIZE as u64 + ENTRY_OVERHEAD),
+            "{} B per entry is more than two pages plus ENTRY_OVERHEAD: {ctx}",
             usage / entries
         );
         assert!(
             cache["charge_policy"]
                 .as_str()
-                .is_some_and(|p| p.contains("payload")),
+                .is_some_and(|p| p.contains("unpacked value block")),
             "charge policy: {ctx}"
         );
     }

@@ -1,6 +1,6 @@
 //! A crash test over the failed-job path, across seeds.
 //!
-//! Per seed: a fork of the `verify_util` fixture with one flipped key-page
+//! Per seed: a fork of the `verify_util` fixture with one flipped frame
 //! byte in a seeded L1 table, at a seeded page; the mode rotates `Inline`,
 //! `Manual`, `Threads` by seed (the L0 triggers are set out of reach, so
 //! no background compaction runs beside the call). Then [`CYCLES`] cycles
@@ -44,7 +44,7 @@ use isolate_util::{
     assert_bad, assert_no_stray_tables, bad_numbers, fixture_value, is_corruption, names_table,
     open_with, seeds, write_synced,
 };
-use verify_util::{PAGE, fill, fresh, in_page, key, key_page_near, rot_in, sim_tables};
+use verify_util::{PAGE, fill, frame_near, fresh, in_page, key, rot_in, sim_tables};
 
 const CYCLES: u32 = 3;
 const DEFAULT_SEEDS: u64 = 8;
@@ -135,10 +135,10 @@ fn run_seed(seed: u64) {
     let l1: Vec<_> = ts.iter().filter(|t| t.level > 0).cloned().collect();
     let t = l1[r.below(l1.len() as u64) as usize].clone();
     let frac = 0.15 + 0.7 * (r.below(100) as f64 / 100.0);
-    let p = key_page_near(&t, frac);
+    let p = frame_near(&t, frac);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
     let base_ctx = format!(
-        "seed {seed} ({mode:?}): {rot:?}: key page {p} of {} (L{})",
+        "seed {seed} ({mode:?}): {rot:?}: frame {p} of {} (L{})",
         t.name, t.level
     );
     let mut model = Model::new();

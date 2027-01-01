@@ -3,10 +3,10 @@
 //! Each seed runs `CYCLES` crash and recover cycles on one `SimFs`
 //! timeline (`Background::Inline`, `sync_writes`, so every acknowledged
 //! write is durable). A cycle draws a plan: puts of values of 0, 100, 600,
-//! 5,000 and 70,000 bytes (at least one of each class: inline, run and
-//! large at the default `C` = 512) and deletes, then a **target**: a flush,
-//! or a compaction of L0 tables that hold large values. Both write a large
-//! region.
+//! 5,000 and 70,000 bytes (at least one of each: in a shared block, behind the
+//! frame, and cut into pieces) and deletes, then a **target**: a flush,
+//! or a compaction of L0 tables that hold large values. Both write a
+//! cut value.
 //!
 //! The plan first runs on a fork of the image (`SimFs::fork`) through a
 //! logging `Fs` that records every mutating operation with the
@@ -14,21 +14,20 @@
 //! of operations, and the position of each table write, table sync,
 //! directory sync and manifest append in it (the run is deterministic, so
 //! the real run does the same operations; nonces may differ, sizes do
-//! not). The dry run also checks that the target wrote a table v2 with a
-//! large region.
+//! not). The dry run also checks that the target wrote a cut value.
 //!
 //! Then the plan runs on the real image with power cut inside the target:
 //!
 //! - `Anywhere`: after a uniform number of the window's operations;
 //! - `BeforeEdit`: at a manifest append that follows a table's sync in the
-//!   window, so the table is written and synced but its `AddTable2` edit
+//!   window, so the table is written and synced but its `AddTable` edit
 //!   never lands (a crash between a table write and its edit);
 //! - `BeforeDirSync`: at the store directory's sync that follows a table's
 //!   sync (the table's bytes are synced, its directory entry is not).
 //!
 //! The image is a `PowerLoss` or a `Process` crash. Recovery must open,
 //! and then every key reads back as the model has it through `get`,
-//! `multi_get` and a full `scan`, and every live table is a table v2 under
+//! `multi_get` and a full `scan`, and every live table holds frames under
 //! the manifest's identity. Nonces are not assumed unique across crashes:
 //! `SimFs::nonce` restarts in every image.
 //!
@@ -54,7 +53,7 @@ use gluon_storage::{Db, Options};
 const CYCLES: u32 = 4;
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     // Large enough that only the plan's flushes flush.
     o.memtable_bytes = 4 << 20;
     o.wal_segment_bytes = 256 << 10;
@@ -298,7 +297,7 @@ fn apply(m: &mut Model, op: &Op) {
 }
 
 /// The target's window on a fork of `img`: its operations, relative to the
-/// first one. Checks that the target wrote a table v2 with a large region.
+/// first one. Checks that the target wrote a cut value.
 fn dry_run(img: &SimFs, p: &Plan, ctx: &str) -> (u64, Vec<Ev>) {
     let sim = img.fork();
     let log: Log = Arc::default();
@@ -322,10 +321,10 @@ fn dry_run(img: &SimFs, p: &Plan, ctx: &str) -> (u64, Vec<Ev>) {
             ..e.clone()
         })
         .collect();
-    let ts = assert_store_v2(&fs, &format!("{ctx}: dry run, after the target"));
+    let ts = assert_store(&fs, &format!("{ctx}: dry run, after the target"));
     assert!(
-        ts.iter().any(|t| t.table.footer().large_pages > 0),
-        "{ctx}: fixture: no live table has a large region after the target"
+        ts.iter().any(|t| t.table.has_cut_value()),
+        "{ctx}: fixture: no live table has a value cut into pieces after the target"
     );
     assert!(
         evs.iter()
@@ -365,13 +364,13 @@ fn cut_at(cut: Cut, window: u64, evs: &[Ev], rng: &mut SimRng, ctx: &str) -> u64
 }
 
 /// Recovery: the store opens, every key reads as the model has it, and
-/// every live table is a table v2.
+/// every live table holds frames.
 fn check_recovered(img: &SimFs, m: &Model, keys: &[Vec<u8>], ctx: &str) {
     let fs: Arc<dyn Fs> = Arc::new(img.clone());
     let db = Db::open(Arc::clone(&fs), dir(), opts())
         .unwrap_or_else(|e| panic!("{ctx}: recovery open: {e}"));
     check_all(&db, m, keys, ctx);
-    assert_store_v2(&fs, ctx);
+    assert_store(&fs, ctx);
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
 
@@ -445,7 +444,7 @@ fn run(seed: u64) {
 }
 
 #[test]
-fn crashes_in_v2_flushes_and_compactions_recover_every_key() {
+fn crashes_in_flushes_and_compactions_recover_every_key() {
     for seed in seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", 8) {
         run(seed);
     }

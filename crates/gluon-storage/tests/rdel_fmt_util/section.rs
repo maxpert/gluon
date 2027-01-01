@@ -1,9 +1,10 @@
 //! The reference encoder of the range-tombstone section (FORMAT.md section
-//! 5.9), independent of `table2.rs`.
+//! 5.9), which shares no code with the crate's, and tables whose section and
+//! footer fields a test chooses.
 //!
 //! ```text
-//! [ group region ][ large region ][ filter ][ section: rd_pages ][ index ][ footer ]
-//! rd_first = filter_first + planes × ppp;  index_first = rd_first + rd_pages
+//! [ frames ][ dictionary ][ filter ][ section: rd_pages ][ note ][ index ][ footer ]
+//! rd_first = filter_first + planes × ppp;  index_first = rd_first + rd_pages + note_pages
 //!
 //! section page (type 9): 0x00 u32 used (4,064 but in the last page: 1..=4,064)
 //!                        0x04 u32 0;  0x08 stream bytes, zero up to 0xFE8
@@ -15,17 +16,14 @@
 //! ```
 //!
 //! An entry-free table is the section and the footer: every field that
-//! describes entries is zero, `filter_hash` and `filter_millibits_per_key`
-//! zero, `index_first = rd_pages`, `index_pages = index_root = 0`, `tcp_len =
-//! 0`, `(C, O)` the writer's.
+//! describes entries is zero, and `index_first = rd_pages`.
 
 use std::ops::Range;
 
 use gluon_storage::manifest::{TableMeta, TableRd};
-use gluon_storage::table2::FooterRd;
 
-use crate::g3a_util::*;
 use crate::rdel_util::oracle::Frag;
+use crate::table_util::*;
 
 /// Stream bytes per section page.
 pub const USED_MAX: usize = 4064;
@@ -115,18 +113,6 @@ pub fn footer_rd(frags: &[Frag], pages: u32) -> FooterRd {
     }
 }
 
-/// The footer page of `f` at `page_no`, sealed: `g3a_util`'s reference encoder
-/// (which writes the flag and the `rd_*` fields when `f.rd` is `Some`), with
-/// `filter_hash` 0 for an entry-free table.
-pub fn encode_footer_rd(f: &Footer, page_no: u32, id: &ObjectIdentity) -> PageBuf {
-    let mut b = encode_footer_raw(f);
-    if f.entries == 0 {
-        b[F_FILTER_HASH] = 0;
-    }
-    seal_page(&mut b, id, page_no, PAGE_TYPE_FOOTER);
-    b
-}
-
 /// The extended bounds (FORMAT.md section 3.3) of a table with point keys
 /// `points` (`None`: entry-free) and fragments `frags` (non-empty).
 pub fn extended(points: Option<(&[u8], &[u8])>, frags: &[Frag]) -> (Vec<u8>, Vec<u8>, u8) {
@@ -148,7 +134,6 @@ pub fn extended(points: Option<(&[u8], &[u8])>, frags: &[Frag]) -> (Vec<u8>, Vec
 #[derive(Debug, Clone)]
 pub struct RdTable {
     pub id: ObjectIdentity,
-    pub config: BuilderConfig,
     pub model: Model,
     pub frags: Vec<Frag>,
     pub pages: Vec<PageBuf>,
@@ -166,10 +151,10 @@ impl RdTable {
         self.n_pages() - 1
     }
 
-    /// Re-encodes the footer page from `self.footer`.
+    /// Writes the footer's `rd` fields again from `self.footer`.
     pub fn reencode_footer(&mut self) {
-        let fp = self.footer_page();
-        self.pages[fp as usize] = encode_footer_rd(&self.footer, fp, &self.id);
+        let rd = self.footer.rd;
+        self.poke_footer(|b| put_rd(b, rd.as_ref()));
     }
 
     /// Reseals page `p` after a byte change.
@@ -244,145 +229,92 @@ impl RdTable {
     }
 }
 
-/// The reference table for `model` (may be empty) and `frags` (canonical;
-/// empty: no section, the plain reference table) under `o`, for `id`.
-pub fn rd_table(model: &Model, o: &Table2Options, id: ObjectIdentity, frags: &[Frag]) -> RdTable {
+/// The footer's flag and its `rd` fields.
+fn put_rd(b: &mut PageBuf, rd: Option<&FooterRd>) {
+    b[F_FLAGS] = b[F_FLAGS] & !1 | u8::from(rd.is_some());
+    b[F_RD_PAGES..F_RD_END].fill(0);
+    if let Some(rd) = rd {
+        put32(b, F_RD_PAGES, rd.pages);
+        put32(b, F_RD_FRAGMENTS, rd.fragments);
+        put32(b, F_RD_SEQS, rd.seqs);
+        put64(b, F_RD_MIN_SEQ, rd.min_seq);
+        put64(b, F_RD_MAX_SEQ, rd.max_seq);
+        put64(b, F_RD_KEY_BYTES, rd.key_bytes);
+    }
+}
+
+/// The table for `model` (may be empty) and `frags` (canonical;
+/// empty: no section), for `id`.
+pub fn rd_table(model: &Model, id: ObjectIdentity, frags: &[Frag]) -> RdTable {
     let s = stream(frags);
     let rd = (!frags.is_empty()).then(|| footer_rd(frags, pages_for(s.len())));
-    rd_table_raw(model, o, id, frags, &s, rd)
+    rd_table_raw(model, id, frags, &s, rd)
 }
 
 /// As [`rd_table`], with the section's stream bytes and the footer's `rd`
 /// fields given (a hostile table's): the section holds `ceil(stream /
 /// 4,064)` pages whatever `rd.pages` says, and the tiling follows them.
 /// `rd = None` with a non-empty stream writes the pages and a clear flag.
+///
+/// The builder writes the table with a list that takes as many pages; then the
+/// section and the footer's fields are replaced.
 pub fn rd_table_raw(
     model: &Model,
-    o: &Table2Options,
     id: ObjectIdentity,
     frags: &[Frag],
     stream: &[u8],
     rd: Option<FooterRd>,
 ) -> RdTable {
-    let c = o.groups;
-    let n_rd = pages_for(stream.len());
-    if model.is_empty() {
-        let footer = Footer {
-            object_id: id.object_id,
-            nonce: id.nonce,
-            store_uuid: id.store_uuid,
-            origin_shard: id.origin_shard,
-            key_pages: 0,
-            group_pages: 0,
-            large_first: 0,
-            large_pages: 0,
-            filter_first: 0,
-            filter_pages_per_plane: 0,
-            filter_blocks: 0,
-            filter_millibits_per_key: 0,
-            filter_planes: 0,
-            index_levels: 0,
-            index_first: n_rd,
-            index_pages: 0,
-            index_root: 0,
-            entries: 0,
-            distinct_keys: 0,
-            tombstones: 0,
-            min_seq: 0,
-            max_seq: 0,
-            raw_key_bytes: 0,
-            raw_value_bytes: 0,
-            tcp_len: 0,
-            run_value_bytes: 0,
-            large_value_bytes: 0,
-            inline_max: c.inline_max as u16,
-            old_inline_max: c.old_inline_max as u16,
-            smallest: Vec::new(),
-            largest: Vec::new(),
-            rd,
-            ilv_map_pages: 0,
-            codec: Default::default(),
-            form: Default::default(),
-        };
-        let mut pages = section_pages(stream, 0, &id);
-        let fp = pages.len() as u32;
-        pages.push(encode_footer_rd(&footer, fp, &id));
-        return RdTable {
-            id,
-            config: c,
-            model: model.clone(),
-            frags: frags.to_vec(),
-            pages,
-            footer,
-            rd: 0..n_rd,
-        };
+    let n = pages_for(stream.len());
+    let filler = |n: u32| {
+        // The record of `s` sequences and one start of one byte takes 8 s + 4 to 6 bytes.
+        let s = (u64::from(n) - 1) * USED_MAX as u64 / 8 + 1;
+        crate::rdel_fmt_util::fr(b"a", None, &(1..=s).rev().collect::<Vec<_>>())
+    };
+    let list: Vec<Frag> = (n > 0).then(|| filler(n)).into_iter().collect();
+    let (mut pages, meta) = build_rd(model, &list, id, "fixture");
+    let f = &meta.footer;
+    let first = f.index_first - f.note_pages - n;
+    assert_eq!(f.rd.map_or(0, |r| r.pages), n, "fixture: the section");
+    for (i, p) in section_pages(stream, first, &id).into_iter().enumerate() {
+        pages[first as usize + i] = p;
     }
-    let t = ref_table(model, o, id, 1);
-    let rd_first = t.footer.index_first;
-    let mut pages: Vec<PageBuf> = t.pages[..rd_first as usize].to_vec();
-    pages.extend(section_pages(stream, rd_first, &id));
-    let index_first = rd_first + n_rd;
-    let levels = ref_index(&t.region.refs, &c, index_first);
-    for lv in &levels {
-        for p in lv {
-            assert_eq!(
-                p.page_no as usize,
-                pages.len(),
-                "reference bug: index order"
-            );
-            pages.push(encode_index_page(p, &id));
-        }
-    }
-    let mut footer = t.footer.clone();
-    footer.index_first = index_first;
-    footer.index_root = index_first + footer.index_pages - 1;
-    footer.rd = rd;
-    assert_eq!(
-        pages.len() as u32,
-        index_first + footer.index_pages,
-        "reference bug: tiling"
-    );
-    let fp = pages.len() as u32;
-    pages.push(encode_footer_rd(&footer, fp, &id));
-    RdTable {
+    let mut t = RdTable {
         id,
-        config: c,
         model: model.clone(),
         frags: frags.to_vec(),
         pages,
-        footer,
-        rd: rd_first..rd_first + n_rd,
-    }
+        footer: Footer { rd, ..f.clone() },
+        rd: first..first + n,
+    };
+    t.reencode_footer();
+    t
 }
 
-/// Builds `model` and `frags` with the engine's builder at `k`: `add` of
+/// Builds `model` and `frags` with the crate's builder: `add` of
 /// every entry, `range_dels` (when `frags` is non-empty), `finish`.
 pub fn build_rd(
     model: &Model,
     frags: &[Frag],
-    o: &Table2Options,
     id: ObjectIdentity,
-    k: &'static Kernels,
     ctx: &str,
-) -> (Vec<PageBuf>, Table2Meta) {
-    let lv = k.level();
-    let mut b = Table2Builder::with_kernels(MemSink::default(), *o, id, k)
-        .unwrap_or_else(|e| panic!("{ctx}: level {lv}: with_kernels: {e}"));
+) -> (Vec<PageBuf>, BuiltTable) {
+    let mut b = TableBuilder::new(MemSink::default(), TableOptions::default(), id, None);
     for e in model.entries() {
         b.add(&e.key, e.seq, e.kind, &e.value)
-            .unwrap_or_else(|err| panic!("{ctx}: level {lv}: add: {err}"));
+            .unwrap_or_else(|err| panic!("{ctx}: add: {err}"));
     }
     if !frags.is_empty() {
         b.range_dels(std::sync::Arc::new(crate::rdel_util::build(frags)))
-            .unwrap_or_else(|err| panic!("{ctx}: level {lv}: range_dels: {err}"));
+            .unwrap_or_else(|err| panic!("{ctx}: range_dels: {err}"));
     }
     let (sink, meta) = b
         .finish()
-        .unwrap_or_else(|err| panic!("{ctx}: level {lv}: finish: {err}"));
+        .unwrap_or_else(|err| panic!("{ctx}: finish: {err}"));
     assert_eq!(
         sink.pages.len() as u64,
         u64::from(meta.pages),
-        "{ctx}: level {lv}: the sink holds meta.pages pages"
+        "{ctx}: the sink holds meta.pages pages"
     );
     (sink.pages, meta)
 }

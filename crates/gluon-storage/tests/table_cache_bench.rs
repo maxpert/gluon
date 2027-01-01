@@ -49,10 +49,9 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn options(cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 256 << 20;
     o.wal_segment_bytes = 256 << 20;
-    o.block_bytes = 4096;
     o.table_bytes = 64 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;

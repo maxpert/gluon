@@ -1,13 +1,12 @@
 //! The harness each new verification kernel is checked in. Every such kernel
 //! (an order check over the head column, `kend`/`vend` monotonicity, the kind
-//! and value-class rules as column compares) must equal its scalar reference
+//! rules as column compares) must equal its scalar reference
 //! at every level this CPU supports, on inputs of every length 0 to 256 at
 //! every start alignment (so every tail length), with ties, `FF` bytes and a
 //! single rule broken at every position.
 //!
-//! The kernels do not exist yet, so this file holds the harness
-//! ([`check_kernel`]) and the input generators ([`byte_pairs`],
-//! [`columns_u16`], [`columns_u32`]) and runs them on the kernels the verifier
+//! This file holds the harness ([`check_kernel`]) and the input generators
+//! ([`byte_pairs`], [`columns_u16`]) and runs them on the kernels the verifier
 //! calls with slices (`mismatch`, K13 `copy_slack`) and on K11's column prefix
 //! sums. A new kernel `k` adds one test of the shape
 //!
@@ -220,22 +219,6 @@ pub fn columns_u16(rng: &mut Rng) -> Vec<(String, Placed<u16>)> {
     out
 }
 
-/// `u32` columns, as [`columns_u16`].
-pub fn columns_u32(rng: &mut Rng) -> Vec<(String, Placed<u32>)> {
-    let mut out = Vec::new();
-    for len in 0..=MAX_LEN {
-        for shape in 0..6 {
-            let off = (len + shape) % 16;
-            let c = column(rng, len, shape, u64::from(u32::MAX), |v| v as u32);
-            out.push((
-                format!("len {len} shape {shape} offset {off}"),
-                Placed::new(&c, off),
-            ));
-        }
-    }
-    out
-}
-
 // ───────────────────────────── the verifier's kernels ─────────────────────────────
 
 #[test]
@@ -318,31 +301,6 @@ fn prefix_sums_every_length_shape_and_alignment() {
             |k, x| {
                 let mut out = vec![0u16; x.get().len()];
                 k.prefix_sum_u16(x.get(), start16, &mut out);
-                out
-            },
-        );
-        let start32 = rng.below(1 << 32) as u32;
-        check_kernel(
-            &format!("seed {seed}: prefix_sum_u32"),
-            &columns_u32(&mut rng),
-            |x| {
-                let mut out = vec![0u32; x.get().len()];
-                page::prefix_sum_u32(x.get(), start32, &mut out);
-                out
-            },
-            Some(&|x: &Placed<u32>| {
-                let mut acc = start32;
-                x.get()
-                    .iter()
-                    .map(|&l| {
-                        acc = acc.wrapping_add(l);
-                        acc
-                    })
-                    .collect()
-            }),
-            |k, x| {
-                let mut out = vec![0u32; x.get().len()];
-                k.prefix_sum_u32(x.get(), start32, &mut out);
                 out
             },
         );

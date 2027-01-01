@@ -36,7 +36,7 @@ pub fn dir() -> &'static Path {
 /// Options for these stores: no background work that could compact the
 /// hand-placed tables, and no reserve file.
 pub fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Inline;
     o.reserve_bytes = Some(0);
     o.memtable_bytes = 1 << 20;

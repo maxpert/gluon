@@ -65,12 +65,12 @@
 //   engine lock, and a thread waits only while holding none: the wait
 //   graph cannot cycle.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 pub use super::control::{ClassStats, IoMode, IoStats};
 #[doc(hidden)]
@@ -119,19 +119,12 @@ fn gate_limits(adaptive: bool, ctrl: &Controller) -> Limits {
     l
 }
 
-/// No forced gap.
-const NO_GAP: u16 = u16::MAX;
-
 /// In Steady, with no background op in flight, a thread
 /// samples every `FG_SAMPLE`-th foreground read (a thread-local countdown
 /// since its last sample), and the controller weighs that sample by
 /// `FG_SAMPLE`.
 #[doc(hidden)]
 pub const FG_SAMPLE: u32 = 8;
-
-/// User ops a thread batches before handing them to the controller
-/// ([`GatedFs::op_done`]); a sample of the thread's flushes them sooner.
-const OPS_BATCH: u64 = 64;
 
 /// Stripes of `ops` and `bytes` per gate: one per thread slot, modulo.
 const STRIPES: usize = 16;
@@ -151,41 +144,9 @@ struct Stripe {
 /// The next thread slot to hand out.
 static NEXT_SLOT: AtomicU32 = AtomicU32::new(0);
 
-/// The user ops of [`GatedFs::op_done`] this thread has not yet handed to
-/// its gate: flushed at `OPS_BATCH`, at the thread's next sample of that
-/// gate, when the thread turns to another gate, and at thread exit.
-struct OpBatch {
-    gate: Weak<Shared>,
-    n: u64,
-}
-
-impl OpBatch {
-    /// Hands the batch to its gate, if it is still there.
-    fn flush(&mut self) {
-        let n = std::mem::take(&mut self.n);
-        if n > 0
-            && let Some(g) = self.gate.upgrade()
-        {
-            g.ops_pending.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for OpBatch {
-    fn drop(&mut self) {
-        self.flush();
-    }
-}
-
 thread_local! {
     /// This thread's stripe slot (`u32::MAX`: none yet).
     static SLOT: Cell<u32> = const { Cell::new(u32::MAX) };
-    static OPS: RefCell<OpBatch> = const {
-        RefCell::new(OpBatch {
-            gate: Weak::new(),
-            n: 0,
-        })
-    };
 }
 
 /// This thread's stripe.
@@ -372,10 +333,6 @@ struct Inner {
     grants: [u32; 2],
     /// The clock at the last grant of each class (for `H`).
     grant_ns: [u64; 2],
-    /// The table cache's live gap, once the store attaches it.
-    gap_sink: Option<Arc<AtomicU8>>,
-    /// `Db::force_io_gap`.
-    forced_gap: Option<u8>,
 }
 
 struct Shared {
@@ -397,13 +354,8 @@ struct Shared {
     mode: AtomicU8,
     ungated: Counters,
     promotions: AtomicU64,
-    /// Foreground user ops finished since the controller last took them
-    /// ([`GatedFs::op_done`]; the climb's signal), adaptive mode only.
-    ops_pending: AtomicU64,
-    /// `P_c` and the live `g` (or the forced one), for lock-free reads.
+    /// `P_c`, for lock-free reads.
     compaction_pages: AtomicU32,
-    gap: AtomicU8,
-    forced_gap: AtomicU16,
     born_ns: u64,
 }
 
@@ -652,8 +604,8 @@ impl Shared {
         }
     }
 
-    /// After the controller may have changed: publishes its limits, `P_c`
-    /// and `g`. Mutex held.
+    /// After the controller may have changed: publishes its limits and `P_c`.
+    /// Mutex held.
     fn publish(&self, inner: &Inner) {
         self.limits.store(
             gate_limits(self.adaptive, &inner.ctrl).pack(),
@@ -663,17 +615,10 @@ impl Shared {
             .store(mode_code(inner.ctrl.mode()), Ordering::Relaxed);
         self.compaction_pages
             .store(inner.ctrl.compaction_read_pages(), Ordering::Relaxed);
-        let g = inner.forced_gap.unwrap_or(inner.ctrl.gap());
-        if self.gap.swap(g, Ordering::Relaxed) != g
-            && let Some(sink) = &inner.gap_sink
-        {
-            sink.store(g, Ordering::Relaxed);
-        }
     }
 
     /// Gives a permit back; feeds `sample` (its `n_d` filled in here),
-    /// standing for `weight` ops, to an adaptive controller, with the user
-    /// ops finished since the last sample; wakes waiters.
+    /// standing for `weight` ops, to an adaptive controller; wakes waiters.
     fn release(&self, class: IoClass, sample: Option<Sample>, weight: u32) {
         let w = self.word.fetch_sub(in_inc(class), Ordering::AcqRel);
         let feed = self.adaptive && sample.is_some();
@@ -684,36 +629,12 @@ impl Shared {
         if let Some(mut s) = sample.filter(|_| self.adaptive) {
             s.in_flight_done = in_flight(w).max(1);
             let rounds = inner.ctrl.rounds();
-            // The user ops finished since the last sample, before this
-            // read's completion (`Controller::on_op` follows the
-            // `on_complete` of an op's last read): this thread's batch
-            // first.
-            self.flush_ops_here();
-            let ops = self.ops_pending.swap(0, Ordering::Relaxed);
-            if ops > 0 {
-                inner.ctrl.on_ops(IoClass::Foreground, ops);
-            }
             inner.ctrl.on_complete_weighted(&s, weight);
             if inner.ctrl.rounds() != rounds {
                 self.publish(&inner);
             }
         }
         self.wake_locked(&mut inner);
-    }
-
-    /// Hands this thread's batch of user ops to this gate, if it is this
-    /// gate's.
-    fn flush_ops_here(&self) {
-        let _ = OPS.try_with(|b| {
-            if let Ok(mut b) = b.try_borrow_mut()
-                && std::ptr::eq(b.gate.as_ptr(), self)
-            {
-                let n = std::mem::take(&mut b.n);
-                if n > 0 {
-                    self.ops_pending.fetch_add(n, Ordering::Relaxed);
-                }
-            }
-        });
     }
 
     /// Whether this op is sampled (notes at the top, "Sampling"), and the weight
@@ -818,7 +739,7 @@ impl GatedFs {
     pub fn new(inner: Arc<dyn Fs>, cfg: ControlConfig) -> GatedFs {
         let clock = inner.io_clock();
         let adaptive = cfg.adaptive && clock.is_some();
-        let ctrl = Controller::new(ControlConfig { adaptive, ..cfg });
+        let ctrl = Controller::new(ControlConfig { adaptive });
         let mode = mode_code(ctrl.mode());
         let born_ns = clock.as_ref().map_or(0, |c| c.now_ns());
         let g = Shared {
@@ -829,14 +750,10 @@ impl GatedFs {
             stall: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             compaction_pages: AtomicU32::new(ctrl.compaction_read_pages()),
-            gap: AtomicU8::new(ctrl.gap()),
-            forced_gap: AtomicU16::new(NO_GAP),
             inner: Mutex::new(Inner {
                 ctrl,
                 grants: [0; 2],
                 grant_ns: [0; 2],
-                gap_sink: None,
-                forced_gap: None,
             }),
             cv: [Condvar::new(), Condvar::new()],
             class: [Counters::default(), Counters::default()],
@@ -844,7 +761,6 @@ impl GatedFs {
             mode: AtomicU8::new(mode),
             ungated: Counters::default(),
             promotions: AtomicU64::new(0),
-            ops_pending: AtomicU64::new(0),
             born_ns,
         };
         GatedFs {
@@ -855,13 +771,7 @@ impl GatedFs {
 
     /// The stats: the controller's and the per-class counters.
     pub fn stats(&self) -> IoStats {
-        let (mut s, forced) = {
-            let inner = lock(&self.g.inner);
-            (inner.ctrl.stats(), inner.forced_gap)
-        };
-        if let Some(gap) = forced {
-            s.gap = gap;
-        }
+        let mut s = lock(&self.g.inner).ctrl.stats();
         s.promotions = self.g.promotions.load(Ordering::Relaxed);
         let w = self.g.word.load(Ordering::Acquire);
         let span = self.g.now().saturating_sub(self.g.born_ns);
@@ -878,35 +788,6 @@ impl GatedFs {
         }
         s.ungated = self.g.ungated.stats(0, 0, 0);
         s
-    }
-
-    /// `n` user ops finished on this thread (the `g` climb counts foreground
-    /// ops per clock ns). Counted only in adaptive mode and in the foreground
-    /// class. G: batched per thread, so the controller sees them at most
-    /// `OPS_BATCH` ops late per thread: at the thread's next sample, at
-    /// `OPS_BATCH` ops, when the thread turns to another gate, or at its exit.
-    pub fn op_done(&self, n: u64) {
-        if !(self.g.adaptive && current_class() == IoClass::Foreground) {
-            return;
-        }
-        let batched = OPS.try_with(|b| {
-            let Ok(mut b) = b.try_borrow_mut() else {
-                return false;
-            };
-            if !std::ptr::eq(b.gate.as_ptr(), Arc::as_ptr(&self.g)) {
-                b.flush();
-                b.gate = Arc::downgrade(&self.g);
-            }
-            b.n = b.n.saturating_add(n);
-            if b.n >= OPS_BATCH {
-                let k = std::mem::take(&mut b.n);
-                self.g.ops_pending.fetch_add(k, Ordering::Relaxed);
-            }
-            true
-        });
-        if batched != Ok(true) {
-            self.g.ops_pending.fetch_add(n, Ordering::Relaxed);
-        }
     }
 
     /// The last 64 rounds, oldest first.
@@ -964,39 +845,6 @@ impl GatedFs {
     /// `P_c`: the compaction read size in pages, within [16, 64].
     pub(crate) fn compaction_read_pages(&self) -> u32 {
         self.g.compaction_pages.load(Ordering::Relaxed)
-    }
-
-    /// The live `g` (the forced one while forced).
-    pub(crate) fn gap(&self) -> u8 {
-        let f = self.g.forced_gap.load(Ordering::Relaxed);
-        if f == NO_GAP {
-            self.g.gap.load(Ordering::Relaxed)
-        } else {
-            f as u8
-        }
-    }
-
-    /// Makes `cell` (the table cache's gap, which every table reads per
-    /// operation) follow the live `g` from now on.
-    pub(crate) fn attach_gap(&self, cell: Arc<AtomicU8>) {
-        let mut inner = lock(&self.g.inner);
-        cell.store(self.gap(), Ordering::Relaxed);
-        inner.gap_sink = Some(cell);
-    }
-
-    /// Forces the live gap to `gap` (test hook), or lets the controller
-    /// set it again (`None`).
-    pub(crate) fn force_gap(&self, gap: Option<u8>) {
-        let mut inner = lock(&self.g.inner);
-        inner.forced_gap = gap;
-        self.g
-            .forced_gap
-            .store(gap.map_or(NO_GAP, u16::from), Ordering::Relaxed);
-        let g = gap.unwrap_or(inner.ctrl.gap());
-        self.g.gap.store(g, Ordering::Relaxed);
-        if let Some(sink) = &inner.gap_sink {
-            sink.store(g, Ordering::Relaxed);
-        }
     }
 
     fn file_name_is_table(path: &Path) -> bool {

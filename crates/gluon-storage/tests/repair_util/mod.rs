@@ -6,20 +6,19 @@
 //! closed cleanly, with a model of the newest visible value of every key:
 //!
 //! - **Deepest level (L2):** round 0, every key `0..6,000` (44-byte keys,
-//!   `verify_util::key`), values of 200, 700, 1,500 and 3,000 bytes (inline
-//!   and run values) and 70,000 bytes for `i % 997 == 13` (the large
-//!   region); a range delete `[1,000, 1,010)`; `compact_all`.
+//!   `verify_util::key`), values of 200, 700, 1,500 and 5,000 bytes and
+//!   70,000 bytes for `i % 997 == 13` (cut into pieces); a range delete `[1,000, 1,010)`; `compact_all`.
 //! - **L1:** round 1, puts `i % 4 == 1`, point deletes `i % 11 == 3`, a range
 //!   delete `[2,000, 2,100)`; `compact`.
-//! - **L0:** round 2, puts `i % 2 == 0` (200-byte values: about 200 key
-//!   pages, so an index of two levels), point deletes `i % 13 == 5`, a
+//! - **L0:** round 2, puts `i % 2 == 0` (200-byte values: about 180
+//!   frames, so an index of two levels), point deletes `i % 13 == 5`, a
 //!   range delete `[3,000, 3,050)`; `flush`.
 //! - **Live WAL only:** round 3, synced: puts `i % 50 == 0`, point deletes
 //!   `i % 97 == 1`, a range delete `[4,000, 4,010)`.
 //!
 //! [`check_fixture`] checks every property the tests need (three levels,
-//! range-delete sections in L0 and L1, a large region, run pages, an index
-//! of two levels, live WAL records), so a fixture that drifts fails loudly.
+//! range-delete sections in L0 and L1, a cut value, values that pass their
+//! page, an index of two levels, live WAL records), so a fixture that drifts fails loudly.
 //!
 //! # What the tests assume about repair
 //!
@@ -30,12 +29,12 @@
 //! - **[`KeyRange`] bounds** are both inclusive, `None` unbounded.
 //! - **Counts:** `entries_recovered` counts point entries salvaged whole
 //!   (key, seq and value); an entry whose value was lost counts in
-//!   `values_lost` only; the entries of a lost key page in neither. So for
+//!   `values_lost` only; the entries of a lost frame in neither. So for
 //!   each table `entries_recovered + values_lost + lost page entries =
 //!   footer.entries`.
 //! - **"Nothing lost":** damage to a table's index, filter or footer (the
 //!   manifest intact) loses no entry: `lost()` is false and
-//!   `possible_resurrection` empty. A run-page or large-extent loss makes
+//!   `possible_resurrection` empty. A lost value makes
 //!   tombstones, which resurrect nothing: `possible_resurrection` stays
 //!   empty, `lost()` is true.
 //! - **The output level:** one level at least 1, every other level empty;
@@ -56,13 +55,11 @@ use std::sync::{Arc, OnceLock};
 
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::page::{
-    Cutoffs, KeyPage, LargeRef, PAGE_SIZE, PageBuf, TableContext, ValueLoc, parse_key_page,
-    read_large,
-};
+use gluon_storage::page::PAGE_SIZE;
 use gluon_storage::repair::{KeyRange, RepairOptions, RepairReport, TableRepair, repair};
 use gluon_storage::{Db, Options, WriteBatch};
 
+pub use crate::verify_util::format::{Frame, Row};
 pub use crate::verify_util::{
     PAGE, TableInfo, arc, dir, fill, key, rewrite, sim_tables, state, table_name,
 };
@@ -103,7 +100,7 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 /// The fixture's options: `Inline` background, 512 KiB tables, L1 target 4 MiB
 /// (so round 0 lands in L2), no `RESERVE` file.
 pub fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 20;
     o.wal_segment_bytes = 4 << 20;
     o.table_bytes = 512 << 10;
@@ -113,27 +110,7 @@ pub fn opts() -> Options {
     o.block_cache_bytes = 1 << 20;
     o.reserve_bytes = Some(0);
     o.background = Background::Inline;
-    o.value_layout = crash_ilv_layout();
     o
-}
-
-/// `GLUON_CRASH_ILV=<max_back>` builds the fixture and repairs under
-/// `Interleaved { max_back }` (so `tests/repair_crash.rs` crashes repairs of
-/// interleaved tables); unset, `Runs`. `switch` (the other crash suites'
-/// per-cycle mode) has no cycles to switch here: it is `Interleaved {
-/// max_back: 4 }`.
-pub fn crash_ilv_layout() -> gluon_storage::db::ValueLayout {
-    use gluon_storage::db::ValueLayout;
-    match std::env::var("GLUON_CRASH_ILV") {
-        Ok(s) if s.trim() == "switch" => ValueLayout::Interleaved { max_back: 4 },
-        Ok(s) => ValueLayout::Interleaved {
-            max_back: s
-                .trim()
-                .parse()
-                .expect("GLUON_CRASH_ILV must be a max_back (1..=16) or `switch`"),
-        },
-        Err(_) => ValueLayout::Runs,
-    }
 }
 
 /// A real repair with [`opts`].
@@ -148,7 +125,9 @@ pub fn val(i: u64, round: u64) -> Vec<u8> {
     } else if round == 2 {
         200
     } else {
-        [200usize, 700, 1_500, 3_000][((i + round) % 4) as usize]
+        // Round 1 puts every fourth key.
+        let i = if round == 1 { i / 4 } else { i + round };
+        [200usize, 700, 1_500, 5_000][(i % 4) as usize]
     };
     fill(i.wrapping_mul(0x9E37) ^ (round << 40), len)
 }
@@ -301,12 +280,12 @@ pub fn check_fixture(fs: &SimFs) {
         ts.iter().any(|t| t.level == mid && t.footer.rd.is_some()),
     );
     has(
-        "mid-level table with run pages",
-        ts.iter().any(|t| t.level == mid && t.has_runs()),
+        "mid-level table with values that pass a page",
+        ts.iter().any(|t| t.level == mid && t.has_value_pages()),
     );
     has(
-        "table with a large region",
-        ts.iter().any(|t| t.footer.large_pages > 0),
+        "table with a value cut into pieces",
+        ts.iter().any(|t| !cut_values(t).is_empty()),
     );
     has(
         "table with an index of two levels",
@@ -319,7 +298,7 @@ pub fn check_fixture(fs: &SimFs) {
     has(
         "table without range deletes, with runs, above or at the deepest level",
         ts.iter()
-            .any(|t| t.level > 0 && t.footer.rd.is_none() && t.has_runs()),
+            .any(|t| t.level > 0 && t.footer.rd.is_none() && t.has_value_pages()),
     );
     let (records, _) = live_wal(fs);
     assert!(
@@ -332,13 +311,12 @@ pub fn shape(ts: &[TableInfo]) -> String {
     ts.iter()
         .map(|t| {
             format!(
-                "L{} {} ({} pages, {} entries, runs {}, large {}, rd {:?}, index levels {})",
+                "L{} {} ({} pages, {} entries, runs {}, rd {:?}, index levels {})",
                 t.level,
                 t.name,
                 t.pages(),
                 t.footer.entries,
-                t.has_runs(),
-                t.footer.large_pages,
+                t.has_value_pages(),
                 t.footer.rd.map(|r| r.fragments),
                 t.footer.index_levels
             )
@@ -683,99 +661,64 @@ pub fn inclusive(r: &KeyRange, k: &[u8]) -> bool {
 
 // ───────────────────────────── reading a table's bytes ─────────────────────────────
 
-pub fn context(t: &TableInfo) -> TableContext {
-    let f = &t.footer;
-    TableContext {
-        object_id: t.meta.number,
-        seed: t.identity().seed(),
-        cutoffs: Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max))
-            .unwrap_or_else(|e| panic!("test bug: cutoffs of {}: {e}", t.name)),
-        group_pages: f.group_pages,
-        large_pages: f.large_pages,
-        // Under `GLUON_CRASH_ILV` the fixture's tables are interleaved:
-        // `ilv_map_pages` ≥ 1 exactly with the `ILV_TABLE` flag.
-        ilv: f.ilv_map_pages > 0,
-        codec: gluon_storage::page::CodecContext::NONE,
-    }
-}
-
-/// Key page `p` of `t`, parsed from the clean bytes `t` captured.
-#[track_caller]
-pub fn parse_page(t: &TableInfo, p: u32) -> KeyPage {
-    parse_key_page(&t.page(p), p, &context(t))
-        .unwrap_or_else(|e| panic!("test bug: key page {p} of {}: {e}", t.name))
-}
-
-/// The distinct user keys of a key page, in order.
-pub fn distinct_keys(kp: &KeyPage) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for e in kp.entries() {
-        if out.last() != Some(&e.key) {
-            out.push(e.key.clone());
-        }
-    }
+/// The distinct user keys of rows, in order.
+pub fn distinct_keys(rows: &[Row]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = rows.iter().map(|r| r.key.clone()).collect();
+    out.dedup();
     out
 }
 
-/// The entries of key page `p` of `t` whose run value touches run page
-/// `j` of its group: (key, clean value).
-pub fn run_entries_on(t: &TableInfo, p: u32, j: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let kp = parse_page(t, p);
-    let run_at = (p as usize + 1) * PAGE_SIZE;
+/// The byte range of the end value of `f` in the file, checksums of its pieces
+/// included, without the list of their lengths.
+pub fn value_bytes(f: &Frame) -> Option<Range<usize>> {
+    let v = f.value.as_ref()?;
+    let start = f.page() * PAGE_SIZE + v.at;
+    let (mut end, page_end) = (start, (f.page() + 1) * PAGE_SIZE);
+    for len in &v.lens {
+        end += len + if end + len > page_end { 8 } else { 0 };
+    }
+    Some(start..end)
+}
+
+/// Frames whose last value goes on in the next page, at least 64 bytes: the
+/// frame's page, and the value's row.
+pub fn passing_values(t: &TableInfo) -> Vec<(u32, Row)> {
     let mut out = Vec::new();
-    for e in kp.entries() {
-        if let ValueLoc::Run { start, end } = e.value {
-            let (a, b) = (start as usize, end as usize);
-            let pages = a / PAGE_SIZE..b.div_ceil(PAGE_SIZE);
-            if pages.contains(&(j as usize)) {
-                out.push((e.key.clone(), t.bytes[run_at + a..run_at + b].to_vec()));
-            }
+    for mut f in t.frames() {
+        let next = (f.page() + 1) * PAGE_SIZE;
+        if value_bytes(&f).is_some_and(|b| b.end >= next + 64) {
+            out.push((f.page() as u32, f.rows.pop().unwrap()));
         }
     }
     out
 }
 
-/// One large extent of a table: its absolute pages, its key and its
-/// clean value.
+/// A value that is cut into pieces.
 #[derive(Debug, Clone)]
-pub struct Extent {
-    pub pages: Range<u32>,
+pub struct CutValue {
     pub key: Vec<u8>,
     pub value: Vec<u8>,
+    /// The bytes of its pieces, and of the list of their lengths.
+    pub pieces: Range<usize>,
+    pub list: Range<usize>,
 }
 
-fn extent_pages(r: &LargeRef) -> u32 {
-    let segments = u64::from(r.len).div_ceil(65_536);
-    let dir_pages = segments.div_ceil(509);
-    (dir_pages + u64::from(r.len).div_ceil(PAGE_SIZE as u64)) as u32
-}
-
-/// Every large extent of `t`, in key order.
-pub fn extents(t: &TableInfo) -> Vec<Extent> {
-    let f = &t.footer;
-    assert_eq!(
-        f.large_first, f.group_pages,
-        "test bug: the large region of {} does not follow the group region",
-        t.name
-    );
-    let region: Vec<PageBuf> = (f.large_first..f.large_first + f.large_pages)
-        .map(|q| t.page(q))
-        .collect();
-    let ctx = context(t);
+/// Every cut value of `t`, in key order.
+pub fn cut_values(t: &TableInfo) -> Vec<CutValue> {
     let mut out = Vec::new();
-    for (p, _) in t.key_pages() {
-        for e in parse_page(t, p).entries() {
-            if let ValueLoc::Large(r) = e.value {
-                let value = read_large(&r, &region, &ctx)
-                    .unwrap_or_else(|e| panic!("test bug: a large value of {}: {e}", t.name));
-                let first = f.large_first + r.first_page;
-                out.push(Extent {
-                    pages: first..first + extent_pages(&r),
-                    key: e.key.clone(),
-                    value,
-                });
-            }
-        }
+    for mut f in t.frames() {
+        let n = match &f.value {
+            Some(v) if v.raw > 16_384 => v.lens.len(),
+            _ => continue,
+        };
+        let pieces = value_bytes(&f).unwrap();
+        let r = f.rows.pop().unwrap();
+        out.push(CutValue {
+            key: r.key,
+            value: r.value.unwrap(),
+            pieces,
+            list: f.end - (2 * n + 8)..f.end,
+        });
     }
     out
 }

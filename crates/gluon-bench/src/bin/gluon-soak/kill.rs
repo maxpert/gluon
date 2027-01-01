@@ -470,6 +470,10 @@ impl Known {
             next = g + 1;
             it.next()?;
         }
+        // A value that could not be read: the next move returns its error.
+        if it.valid() {
+            it.next()?;
+        }
         for h in next..m.keys() {
             one(h, None)?;
         }

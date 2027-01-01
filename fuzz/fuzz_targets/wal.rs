@@ -315,7 +315,6 @@ enum Head {
     /// Verifies, with another store's key.
     Other,
     Newer,
-    V1,
     Bad,
 }
 
@@ -329,7 +328,6 @@ impl Head {
         let (version, flags) = (u32_at(b, 8), u32_at(b, 12));
         let (prev, prev_end, first_seq) = (at(0x18), at(0x20), at(0x28));
         match (version, flags) {
-            (Some(1), _) => Head::V1,
             (Some(2), Some(0)) if at(0x30) != KEY => Head::Other,
             (Some(2), Some(0)) => {
                 if at(0x10) != n
@@ -574,10 +572,8 @@ fn judge(p: &Plan) -> Judge {
     let mut j = Judge::default();
     let heads: BTreeMap<u64, Head> = (p.segs.iter()).map(|(&n, b)| (n, Head::of(b, n))).collect();
     for head in heads.values() {
-        match head {
-            Head::Newer => j.must(Refusal::Newer, "a newer segment"),
-            Head::V1 => j.must(Refusal::Old, "a version 1 segment"),
-            _ => {}
+        if let Head::Newer = head {
+            j.must(Refusal::Newer, "a newer segment");
         }
     }
     // Steps 1 and 2.
@@ -660,7 +656,7 @@ fn judge(p: &Plan) -> Judge {
                 }
                 Some(r.at)
             }
-            Head::Newer | Head::V1 => continue,
+            Head::Newer => continue,
             Head::Other | Head::Bad => None,
         };
         if usable == Some(b.len()) || b.len() < HEAD {
@@ -732,9 +728,7 @@ fn run(data: &[u8]) -> bool {
         .collect();
     let mut o = options();
     o.paranoid_checks = p.paranoid;
-    // A read-only open without the checks leaves such a segment below the tail unread.
-    let old = j.must.iter().any(|m| m.0 == Refusal::Old);
-    if p.read_only && (p.paranoid || !old) {
+    if p.read_only {
         let mut ro = o.clone();
         ro.read_only = true;
         // It cannot flush a replay.

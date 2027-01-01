@@ -13,7 +13,7 @@
 //! Variations, drawn per seed: `Inline` or `Manual`; the block cache off,
 //! 8 MiB, or 8 pages; key lengths 0..=24 and 1,024, keys that tie on their
 //! first 8 and 16 bytes, `FF` runs; a hot key written hundreds of times
-//! under a snapshot, so its versions span key pages (`CONT_NEXT` chains);
+//! under a snapshot, so its versions span frames (`CONT_NEXT` chains);
 //! tombstones at every level (deletes before flushes and compactions).
 //! `GLUON_SIMD=scalar` runs in a child process
 //! ([`scalar_simd_child`]); this process runs the native level.
@@ -370,7 +370,7 @@ fn run_seed(seed: u64) {
                 }
             }
             45..=46 => {
-                // The hot key under a snapshot: its versions span key pages.
+                // The hot key under a snapshot: its versions span frames.
                 if snaps.len() < MAX_SNAPSHOTS {
                     snaps.push(db.snapshot());
                 }

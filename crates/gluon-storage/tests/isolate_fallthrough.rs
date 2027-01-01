@@ -5,7 +5,7 @@
 //!
 //! The store: 4,000 keys merged by `compact_all` into L1 (several tables,
 //! `table_bytes` well below the data; L1's target above it). The first L1
-//! table rots one key page at rest. Reopened with L1's target below the
+//! table rots one frame at rest. Reopened with L1's target below the
 //! data (`Inline`): the first `compact` reads the bad table (the pointer
 //! starts at table 0) and isolates it; later calls move the other L1
 //! tables into L2 while the bad one stays in L1, as it is. Every key away
@@ -25,7 +25,7 @@ use isolate_util::{
     assert_bad, assert_writable, bad_numbers, is_corruption, key_index, open_with, page_keys,
     write_synced,
 };
-use verify_util::{PAGE, fill, in_page, key, key_page_near, rot_in, sim_tables, table_where};
+use verify_util::{PAGE, fill, frame_near, in_page, key, rot_in, sim_tables, table_where};
 
 const KEYS: u64 = 4_000;
 
@@ -70,13 +70,13 @@ fn bad_l1_table_leaves_its_level_compacting() {
     }
     let ts = sim_tables(&fs);
     let t = table_where(&ts, "the first L1 table", |t| t.level == 1);
-    let p = key_page_near(&t, 0.5);
+    let p = frame_near(&t, 0.5);
     let bad_keys: Vec<u64> = page_keys(&t, p)
         .iter()
         .filter_map(|k| key_index(k))
         .collect();
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("{rot:?}: key page {p} of L1 table {}", t.name);
+    let ctx = format!("{rot:?}: frame {p} of L1 table {}", t.name);
     let in_bad_table = |i: u64| {
         let k = key(i);
         t.meta.smallest.as_slice() <= k.as_slice() && k.as_slice() <= t.meta.largest.as_slice()

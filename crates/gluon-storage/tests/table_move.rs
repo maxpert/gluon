@@ -12,7 +12,7 @@
 //!   no reader needs any more;
 //! - an input was written while a table lay below it, so not in the form of the
 //!   bottom level (the bottommost codec, and for `compact_all` sequence 0);
-//! - the store was opened again with another codec or value layout.
+//! - the store was opened again with another codec.
 //!
 //! The rest checks what a moved table may break: open readers, a power loss, a
 //! reopen, a checkpoint and `gluon-fsck`.
@@ -39,7 +39,7 @@ use compact_all_util::{
 };
 use flush_drop_util::{History, V, check_reads_at, manifest};
 use gluon_storage::compress::Codec;
-use gluon_storage::db::{Background, IterOptions, ValueLayout};
+use gluon_storage::db::{Background, IterOptions};
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng, StdFs};
 use gluon_storage::{Db, Options, Snapshot};
 
@@ -52,10 +52,10 @@ const NO_TRIGGER: usize = 1000;
 /// Small tables and levels. Sequences and values are stored as written: a
 /// rewrite of clean tables gives the same entries whatever lies below.
 fn plain(mode: Background) -> Options {
-    small(Options::legacy_runs(), mode)
+    small(Options::plain(), mode)
 }
 
-/// The same sizes over the default options: interleaved and compressed values,
+/// The same sizes over the default options: compressed values,
 /// sequence 0 at the bottom.
 fn defaults(mode: Background) -> Options {
     small(Options::default(), mode)
@@ -66,6 +66,8 @@ fn small(mut o: Options, mode: Background) -> Options {
     o.table_bytes = 16 << 10;
     o.l0_compaction_trigger = NO_TRIGGER;
     o.l0_stop_trigger = NO_TRIGGER;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 512 << 20;
     o.level_base_bytes = BASE;
     o.level_multiplier = 100;
     o.sync_writes = false;
@@ -414,14 +416,14 @@ fn a_triggered_compaction_drops_what_no_snapshot_needs() {
     }
 }
 
-/// `packed` and `ilv` per table, by file name, for the tables of level `level`.
-fn layouts(db: &Db, fs: &Arc<dyn Fs>, level: usize, ctx: &str) -> BTreeMap<String, (bool, bool)> {
+/// Whether a table has packed values, by file name, for the tables of level `level`.
+fn layouts(db: &Db, fs: &Arc<dyn Fs>, level: usize, ctx: &str) -> BTreeMap<String, bool> {
     let r = db.verify().unwrap_or_else(|e| panic!("{ctx}: verify: {e}"));
     assert!(r.is_clean(), "{ctx}: {:?}", r.problems);
-    let all: BTreeMap<String, (bool, bool)> = r
+    let all: BTreeMap<String, bool> = r
         .table_reports
         .into_iter()
-        .map(|t| (t.file, (t.packed_values > 0, t.ilv)))
+        .map(|t| (t.file, t.packed_values > 0))
         .collect();
     numbers_by_level(fs)[level]
         .iter()
@@ -464,7 +466,7 @@ fn tables_written_above_others_take_the_bottom_form() {
                 let moved = call == Call::Compact;
                 assert_eq!(kept > 0, moved, "{ctx}: L2's entries with a sequence");
             } else {
-                for (f, (packed, _)) in layouts(&db, &fs, 2, &ctx) {
+                for (f, packed) in layouts(&db, &fs, 2, &ctx) {
                     assert!(packed, "{ctx}: {f} is in L2 without the bottommost codec");
                 }
             }
@@ -478,28 +480,19 @@ fn tables_written_above_others_take_the_bottom_form() {
 /// that does not compare the tables with the options.
 #[test]
 fn compact_all_after_a_reopen_converts_the_tables() {
-    let with = |packed: bool, ilv: bool, base: u64| {
+    let with = |packed: bool, base: u64| {
         let mut o = plain(Background::Inline);
         o.level_base_bytes = base;
         if packed {
             o.compression.codec = Codec::Simdlz;
         }
-        if ilv {
-            o.value_layout = ValueLayout::Interleaved { max_back: 4 };
-        }
         o
     };
-    // (packed, ilv) before and after.
-    for (from, to) in [
-        ((false, false), (true, false)),
-        ((true, false), (false, false)),
-        ((false, false), (false, true)),
-        ((false, true), (false, false)),
-    ] {
+    for (from, to) in [(false, true), (true, false)] {
         for base in [1 << 30, BASE] {
-            let ctx = format!("(packed, ilv) {from:?} to {to:?}, L1's target {base}");
+            let ctx = format!("packed {from} to {to}, L1's target {base}");
             let (_, fs) = sim();
-            let db = open(fs.clone(), dir(), &with(from.0, from.1, 1 << 30), &ctx);
+            let db = open(fs.clone(), dir(), &with(from, 1 << 30), &ctx);
             let mut h = History::default();
             put(&db, &mut h, 'k', 0..300, 0);
             db.flush().expect("flush");
@@ -507,14 +500,14 @@ fn compact_all_after_a_reopen_converts_the_tables() {
             assert_eq!(non_empty(&db.shape()), vec![1], "{ctx}: fixture");
             assert!(db.shape().bytes[1] > BASE, "{ctx}: fixture");
             let l1 = layouts(&db, &fs, 1, &ctx);
-            assert!(l1.values().all(|l| *l == from), "{ctx}: fixture: {l1:?}");
+            assert!(l1.values().all(|&l| l == from), "{ctx}: fixture: {l1:?}");
             db.close().expect("close");
 
-            let db = open(fs.clone(), dir(), &with(to.0, to.1, base), &ctx);
+            let db = open(fs.clone(), dir(), &with(to, base), &ctx);
             db.compact_all().expect("compact_all");
             assert_eq!(non_empty(&db.shape()), vec![2], "{ctx}");
             let l2 = layouts(&db, &fs, 2, &ctx);
-            assert!(l2.values().all(|l| *l == to), "{ctx}: {l2:?}");
+            assert!(l2.values().all(|&l| l == to), "{ctx}: {l2:?}");
             check_tables(&fs, dir(), &ctx);
             check_reads(&db, &h, &ctx);
         }

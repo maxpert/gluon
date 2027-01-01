@@ -1,6 +1,6 @@
 # Contributing to Gluon
 
-Bug reports, fixes and improvements are welcome. For a large change, open an issue first so that the approach can be discussed. Changes to the on-disk format always need that discussion.
+Bug reports, fixes and improvements are welcome. Open an issue first for a large change, and for any change to the on-disk format.
 
 ## Getting started
 
@@ -18,7 +18,7 @@ cargo build --release
 | `crates/gluon-simd` | SIMD code, with a scalar version of each function |
 | `crates/gluon-sys` | Low-level code that needs `unsafe` |
 | `crates/gluon-bench` | The [benchmark and soak tools](crates/gluon-bench/README.md) |
-| `crates/gluon-lab` | Experiments. The engine does not depend on it |
+| `benchmarks/ycsb` | The [comparison with RocksDB](benchmarks/ycsb/README.md), a package of its own |
 | `fuzz` | [Fuzz targets](fuzz/README.md) |
 | `vendor/simdlz` | The compression codec, vendored. Do not edit it here |
 

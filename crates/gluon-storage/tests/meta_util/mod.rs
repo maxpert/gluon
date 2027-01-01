@@ -14,7 +14,7 @@
 //! Db::cache_meta_usage() -> Vec<(u64, u64)>        (#[doc(hidden)]: per shard, (Meta charge, cap))
 //! Db::demote_table(number) -> Result<bool>         (#[doc(hidden)] hook)
 //! Db::promote_table(number) -> Result<bool>        (#[doc(hidden)] hook)
-//! cache::Priority::Meta, BlockCache::{with_shares, meta_usage}
+//! cache::Priority::Meta, BlockCache::{with_meta_page_share, meta_usage}
 //! page::canary::Canary::{ShellReloadsRegion, PromotionEvicts, FilterMissIsAbsent,
 //!     DescentSkipsSeparator, DescentSkipsLowerBound, SuccessorSkipsOrder,
 //!     MetaAdmittedNormal, ShellChargeOmitsRoot}
@@ -26,7 +26,7 @@
 //!   debug builds), `table_bytes` 2 MiB, `compact_all`: one level of about 40
 //!   tables, `index_levels` 2. Built once per test binary on a `SimFs`; each
 //!   test opens a [`SimFs::fork`] of it. (A 1 MiB table of this shape has
-//!   fewer than 256 key pages, so its index would be one page, `index_levels`
+//!   fewer than 256 frames, so its index would be one page, `index_levels`
 //!   1.)
 //! - [`long`]: the long-key variant, 1 KiB keys, `index_levels` at least 3.
 //! - `M`, [`Store::m_full`]: `metadata.live` with an unlimited share once
@@ -77,8 +77,8 @@ use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, SimRng, Wri
 #[allow(unused_imports)]
 pub use gluon_storage::fs::{SimFs as Sim, SimRng as Rng};
 use gluon_storage::key::key_hash;
+use gluon_storage::table_base::pages::{ObjectIdentity, PAGE_SIZE};
 use gluon_storage::table_cache::{TableCacheStats, TableCharge, TableForm};
-use gluon_storage::table2::{ObjectIdentity, PAGE_SIZE};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 use gluon_sys::StagingSlots;
 
@@ -194,10 +194,6 @@ pub fn key(i: u64) -> Vec<u8> {
 pub fn absent_key(i: u64) -> Vec<u8> {
     format!("k{:015}", 2 * i).into_bytes()
 }
-
-/// A key before every table ("a"), and after every table ("z").
-pub const BEFORE: &[u8] = b"a";
-pub const AFTER: &[u8] = b"z";
 
 /// A deterministic value of `len` bytes for `key` and `tag`.
 pub fn value(key: &[u8], tag: u64, len: usize) -> Vec<u8> {
@@ -484,7 +480,7 @@ impl LogFs {
             return;
         }
         let mut footer = vec![0u8; PAGE_SIZE];
-        if f.read_exact_at(len - PS, &mut footer).is_err() || &footer[..8] != b"GLUONTB2" {
+        if f.read_exact_at(len - PS, &mut footer).is_err() || &footer[..8] != b"GLUONTB3" {
             return;
         }
         let page = match which {
@@ -646,8 +642,8 @@ pub struct TableInfo {
     pub path: PathBuf,
     pub pages: u32,
     pub identity: ObjectIdentity,
-    pub key_pages: u32,
-    pub group_pages: u32,
+    pub frames: u32,
+    pub frame_pages: u32,
     pub filter_first: u32,
     pub filter_ppp: u32,
     pub filter_blocks: u32,
@@ -675,7 +671,12 @@ impl TableInfo {
         let pages = (len / PS) as u32;
         let mut b = vec![0u8; PAGE_SIZE];
         f.read_exact_at(len - PS, &mut b).unwrap();
-        assert_eq!(&b[..8], b"GLUONTB2", "{}: not a table v2", path.display());
+        assert_eq!(
+            &b[..8],
+            b"GLUONTB3",
+            "{}: not a table of frames",
+            path.display()
+        );
         let mut store_uuid = [0u8; 16];
         store_uuid.copy_from_slice(&b[0x20..0x30]);
         let sl = le16(&b, 0xA8) as usize;
@@ -690,8 +691,8 @@ impl TableInfo {
                 object_id: le64(&b, 0x10),
                 nonce: le64(&b, 0x18),
             },
-            key_pages: le32(&b, 0x34),
-            group_pages: le32(&b, 0x38),
+            frames: le32(&b, 0x34),
+            frame_pages: le32(&b, 0x38),
             filter_first: le32(&b, 0x50),
             filter_ppp: le32(&b, 0x54),
             filter_blocks: le32(&b, 0x58),
@@ -752,51 +753,6 @@ impl TableInfo {
     /// (B, "Bound per get on a shell").
     pub fn meta_pages_per_get(&self) -> u64 {
         u64::from(self.index_levels) - 1 + u64::from(self.planes)
-    }
-
-    /// The Full charge the footer implies before the region is read
-    /// (`Table2::implied_bytes`), plus the footer's keys: what the rule for
-    /// loading Full compares with the free room, less the fixed per-table
-    /// overhead.
-    pub fn implied(&self) -> u64 {
-        let f = gluon_storage::table2::Footer {
-            object_id: 0,
-            nonce: 0,
-            store_uuid: [0; 16],
-            origin_shard: 0,
-            key_pages: self.key_pages,
-            group_pages: self.group_pages,
-            large_first: 0,
-            large_pages: 0,
-            filter_first: self.filter_first,
-            filter_pages_per_plane: self.filter_ppp,
-            filter_blocks: self.filter_blocks,
-            filter_millibits_per_key: 0,
-            filter_planes: self.planes,
-            index_levels: self.index_levels,
-            index_first: self.index_first,
-            index_pages: self.index_pages,
-            index_root: self.index_root,
-            entries: 0,
-            distinct_keys: 0,
-            tombstones: 0,
-            min_seq: 0,
-            max_seq: 0,
-            raw_key_bytes: 0,
-            raw_value_bytes: 0,
-            tcp_len: 0,
-            run_value_bytes: 0,
-            large_value_bytes: 0,
-            inline_max: 0,
-            old_inline_max: 0,
-            smallest: Vec::new(),
-            largest: Vec::new(),
-            rd: None,
-            ilv_map_pages: 0,
-            codec: Default::default(),
-            form: Default::default(),
-        };
-        gluon_storage::table2::Table2::implied_bytes(&f, self.pages) + self.key_bytes()
     }
 }
 
@@ -925,7 +881,7 @@ pub const CACHES: [Cache; 3] = [Cache::Off, Cache::Cold, Cache::Warm];
 /// memtables, 1 MiB tables, the static I/O path (count-exact), entry cache
 /// off.
 pub fn base_options() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 4 << 20;
     o.table_bytes = 1 << 20;
     o.background = Background::Inline;
@@ -972,23 +928,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// A store of `n` keys `key(i)` of 100 B values, its `m_full` 0 until
-    /// the caller sets it.
-    pub fn from_parts(name: &'static str, sim: SimFs, n: u64, tables: Vec<TableInfo>) -> Store {
-        Store {
-            name,
-            sim,
-            n,
-            key_of: key,
-            value_len: 100,
-            deletes: false,
-            tables,
-            m_full: 0,
-            full: OnceLock::new(),
-            shell: OnceLock::new(),
-        }
-    }
-
     pub fn key(&self, i: u64) -> Vec<u8> {
         (self.key_of)(i)
     }
@@ -1169,16 +1108,20 @@ pub fn build(
     }
 }
 
-/// `M` of an open store with cache `cache` and every table loaded at an
-/// unlimited share: `metadata.live` less the staging slots.
+/// The most the buffers of one thread's gets hold, charged to metadata beside the
+/// tables: the pages of a frame, and its blocks unpacked.
+pub const READER: u64 = 16 * KIB;
+
+/// `M` of an open store with cache `cache` and every table loaded at an unlimited
+/// share: the charges of its tables.
 pub fn m_of(db: &Db, cache: Cache, name: &str) -> u64 {
+    let m = db.table_charges().iter().map(|c| c.charge).sum();
     let live = db.memory_usage().metadata.live;
-    live.checked_sub(cache.staging()).unwrap_or_else(|| {
-        panic!(
-            "{name}: metadata.live {live} B is below the staging slots {} B",
-            cache.staging()
-        )
-    })
+    assert!(
+        live >= cache.staging() + m,
+        "{name}: metadata.live {live} B is below the tables' {m} B and the staging slots"
+    );
+    m
 }
 
 /// The keys a fixture with deletes deletes: `i % 10 == 3`.

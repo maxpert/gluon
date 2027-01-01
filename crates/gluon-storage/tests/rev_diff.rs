@@ -17,9 +17,9 @@
 //! Variations, drawn per seed: `Inline` or `Manual`; the block cache off, 8
 //! MiB or 8 pages; the keys of `iter_diff` (key lengths 0..=24 and 1,024, 8-
 //! and 16-byte prefix ties, `FF` runs); a hot key written hundreds of times
-//! under a snapshot, so its versions span key pages; tombstones at every level
-//! (deletes before flushes and compactions); inline, run and `LargeValue`
-//! values (65,537 B). `GLUON_SIMD=scalar` runs in a child process
+//! under a snapshot, so its versions span frames; tombstones at every level
+//! (deletes before flushes and compactions); short, long and
+//! large values (65,537 B). `GLUON_SIMD=scalar` runs in a child process
 //! ([`scalar_simd_child`]); this process runs the native level.
 //!
 //! Seeds: `GLUON_REV_DIFF_SEEDS` (default 50; Medium 1,000),
@@ -204,7 +204,7 @@ fn run_seed(seed: u64) {
                 }
             }
             62..=63 => {
-                // The hot key under a snapshot: its versions span key pages,
+                // The hot key under a snapshot: its versions span frames,
                 // the newest sometimes a tombstone.
                 if snaps.len() < MAX_SNAPSHOTS {
                     snaps.push(db.snapshot());

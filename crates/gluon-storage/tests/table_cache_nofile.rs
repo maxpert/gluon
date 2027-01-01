@@ -57,9 +57,8 @@ fn raise_child() {
     // A store at the raised limit: more tables than 256 descriptors allow if
     // every table stayed open.
     let tmp = TempDir::new("raise");
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 8 << 10;
-    o.block_bytes = 512;
     o.table_bytes = 2 << 10;
     o.l0_compaction_trigger = 2;
     o.level_base_bytes = 64 << 10;

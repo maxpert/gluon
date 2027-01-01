@@ -1,4 +1,4 @@
-//! A counting `GlobalAlloc` for the MEM-2 tests that measure the real heap.
+//! A counting `GlobalAlloc` for the tests that measure the real heap.
 //! A binary that wants it declares
 //! `#[global_allocator] static A: mem2_util::heap::Counting = ...`; in the
 //! others the counters stay 0.

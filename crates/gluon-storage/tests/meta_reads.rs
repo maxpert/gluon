@@ -101,9 +101,9 @@ fn absent_keys_two_x_warm() {
 #[test]
 fn fixture_shape() {
     let s = big();
-    let one: u64 = s.tables.iter().map(TableInfo::implied).max().unwrap();
+    let one = *full_charges(s).values().max().unwrap();
     eprintln!(
-        "big: {} keys, {} tables, M = {} B ({} B a table at most implied)",
+        "big: {} keys, {} tables, M = {} B ({} B a table at most)",
         s.n,
         s.tables.len(),
         s.m_full,

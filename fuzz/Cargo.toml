@@ -9,16 +9,9 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-[features]
-# Planted bugs, all in this crate's own code, that prove a target can find one (README.md).
-plant = []
-plant-alloc = []
-
 [dependencies]
-gluon-simd = { path = "../crates/gluon-simd" }
 gluon-storage = { path = "../crates/gluon-storage" }
 libfuzzer-sys = "0.4"
-simdlz = { path = "../vendor/simdlz" }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.release]
@@ -26,41 +19,6 @@ debug = 1
 debug-assertions = true
 overflow-checks = true
 codegen-units = 4
-
-[[bin]]
-name = "packed"
-path = "fuzz_targets/packed.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "key_pages"
-path = "fuzz_targets/key_pages.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "footer"
-path = "fuzz_targets/footer.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "index_pages"
-path = "fuzz_targets/index_pages.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "get_map"
-path = "fuzz_targets/get_map.rs"
-test = false
-doc = false
-bench = false
 
 [[bin]]
 name = "wal"

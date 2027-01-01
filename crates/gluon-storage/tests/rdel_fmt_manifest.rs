@@ -1,5 +1,5 @@
-//! Manifest tag 8, `AddTable3`: a table with range tombstones (`AddTableRd` in
-//! FORMAT.md section 3.3).
+//! Manifest tag 8, `AddTableRd`: a table with range tombstones (FORMAT.md
+//! section 3.3).
 //!
 //! - Round trip: tag 8 records with each `bound_flags`, `entries = 0`,
 //!   `rd_covered` 0, 1 and `u64::MAX`, through the writer and `recover`,
@@ -15,12 +15,10 @@
 //! `manifest_crash.rs` covers tag 8 in its random edits
 //! (`crash_cycles_with_tag8`) and in `tag8_records_round_trip`.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_fmt_util;
 mod rdel_util;
+mod table_util;
 
 use std::sync::Arc;
 
@@ -374,7 +372,7 @@ fn recover_refuses_invalid_tag8() {
     assert_eq!(all(&v), vec![(1, good)], "control");
     for (what, m) in invalid_tag8() {
         let fs = spec_store(tag8::tag8_raw(1, &m, rd8(&m)));
-        let r = g3a_util::no_panic(|| recover(&dynfs(&fs), dir()))
+        let r = table_util::no_panic(|| recover(&dynfs(&fs), dir()))
             .unwrap_or_else(|p| panic!("{what}: recover panicked: {p}"));
         match r {
             Err(Error::Corruption(_)) => {}
@@ -385,7 +383,7 @@ fn recover_refuses_invalid_tag8() {
     let full = tag8::tag8(1, &t8(301, 2, 0, u64::MAX));
     for cut in full.len() - 29..full.len() {
         let fs = spec_store(full[..cut].to_vec());
-        match g3a_util::no_panic(|| recover(&dynfs(&fs), dir())).unwrap() {
+        match table_util::no_panic(|| recover(&dynfs(&fs), dir())).unwrap() {
             Err(Error::Corruption(_)) => {}
             other => panic!(
                 "tag 8 cut at {cut}: expected Corruption, got {:?}",

@@ -12,10 +12,9 @@
 //! |---|---|
 //! | `page::S3fifoNeverPromotes`: small never moves an entry to main | `s3fifo_replay::a_hot_set_survives_a_one_hit_stream_replay` (the hot-set case); `s3fifo_policy::a_hit_entry_moves_from_small_to_main` |
 //!
-//! Not named: `s3fifo_replay::ycsb_c_replay_meets_the_s3fifo_model`. On the
-//! YCSB C trace the model without promotion misses 267,843, within 0.1% of the
-//! `s3fifo` model's 267,601 and inside the limit, so the bug may pass it
-//! (`s3fifo_replay.rs` explains why); the hot-set case is there for this bug.
+//! Not named: `s3fifo_replay::ycsb_c_replay_meets_the_s3fifo_model`. On YCSB C
+//! hot pages reach main through the ghost without promotion, so the bug may pass
+//! it (`s3fifo_replay.rs` explains why); the hot-set case is there for this bug.
 
 #![cfg(gluon_canary)]
 
@@ -54,7 +53,7 @@ fn canary(c: Canary, name: &str, f: &dyn Fn()) {
 /// `s3fifo_policy::a_hit_entry_moves_from_small_to_main`, as a case.
 fn promotion_case() {
     const C: u64 = PAGE_CHARGE + ENTRY_OVERHEAD;
-    let c: BlockCache<u64> = BlockCache::with_shares(20 * C + C / 2, 1, 100, 50);
+    let c: BlockCache<u64> = BlockCache::with_shards(20 * C + C / 2, 1);
     c.insert_with(1, 0, Arc::new(0), PAGE_CHARGE, Priority::Normal);
     assert!(c.get(1, 0).is_some());
     for k in 0..200 {

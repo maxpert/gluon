@@ -1,8 +1,8 @@
 //! Reads of an isolated table. After `compact_all` isolated an L1 table
-//! with one flipped key-page byte:
+//! with one flipped frame byte:
 //!
 //! - a get of a key on the bad page returns `Corruption`;
-//! - gets of keys elsewhere in that table (its first and last key pages),
+//! - gets of keys elsewhere in that table (its first and last frames),
 //!   and in other tables (another L1 table, the L0 tables, the replayed
 //!   memtable's flush), return their values;
 //! - a scan across the bad page returns `Corruption` (`Db::scan`), and an
@@ -10,8 +10,8 @@
 //!   then `Corruption` at that point, never a key past the page;
 //! - each such error fails only that read: the store is still writable.
 //!
-//! The keys of a page come from its bytes before the rot
-//! (`isolate_util::page_keys`, `page::parse_key_page`).
+//! The keys of a page are those of the frame that starts in it, from its bytes
+//! before the rot (`isolate_util::page_keys`).
 
 mod audit_util;
 mod bg_util;
@@ -24,7 +24,7 @@ use isolate_util::{
     assert_fixture_get, assert_writable, fixture_value, is_corruption, key_index, page_live_indices,
 };
 use verify_util::{
-    PAGE, fresh, in_page, key, key_page_near, open_rw, rot_in, sim_tables, table_where,
+    PAGE, frame_near, fresh, in_page, key, open_rw, rot_in, sim_tables, table_where,
 };
 
 #[test]
@@ -35,12 +35,9 @@ fn reads_of_an_isolated_table() {
     let other = table_where(&ts, "a second L1+ table", |x| {
         x.level > 0 && x.meta.number != t.meta.number
     });
-    let kp = t.key_pages();
-    let p = key_page_near(&t, 0.4);
-    let at = kp
-        .iter()
-        .position(|&(q, _)| q == p)
-        .expect("p is a key page");
+    let kp = t.frame_list();
+    let p = frame_near(&t, 0.4);
+    let at = kp.iter().position(|&(q, _)| q == p).expect("p is a frame");
     let bad = page_live_indices(&t, p);
     assert!(!bad.is_empty(), "test bug: no live key on page {p}");
     let first_bad = isolate_util::page_keys(&t, p)[0].clone();
@@ -53,14 +50,14 @@ fn reads_of_an_isolated_table() {
                 .take(3),
         )
         .collect();
-    let others: Vec<u64> = page_live_indices(&other, other.key_pages()[1].0)
+    let others: Vec<u64> = page_live_indices(&other, other.frame_list()[1].0)
         .into_iter()
         .take(3)
         .chain([3_001, 4_001, 5_001, 5_055])
         .collect();
     assert!(elsewhere.len() >= 2, "test bug: {elsewhere:?}");
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: frame {p} of {} (L{})", t.name, t.level);
 
     let db = open_rw(&fs);
     let e = db.compact_all().expect_err(&format!(
@@ -78,7 +75,7 @@ fn reads_of_an_isolated_table() {
         assert_fixture_get(&db, i, &format!("{ctx}: away from the bad page"));
     }
 
-    // A scan from the key page before the bad one, across it.
+    // A scan from the frame before the bad one, across it.
     let start = isolate_util::page_keys(&t, kp[at - 1].0)[0].clone();
     match db.scan(&start, None, 1 << 20) {
         Err(e) if is_corruption(&e) => {}

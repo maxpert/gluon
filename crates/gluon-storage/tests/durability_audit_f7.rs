@@ -22,7 +22,7 @@ use gluon_storage::{Db, Options, WriteBatch};
 const NESTED: &str = "/a/b/db";
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.block_cache_bytes = 0;
     o

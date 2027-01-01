@@ -43,7 +43,7 @@ fn arc(fs: &SimFs) -> Arc<dyn Fs> {
 /// Nothing flushes or compacts unless the test asks. `lean_pages` as by
 /// default: a bottom compaction rewrites sequence numbers to 0.
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.lean_pages = true;
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;

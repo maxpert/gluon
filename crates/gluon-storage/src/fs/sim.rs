@@ -207,9 +207,8 @@
 //! before the first crash of the chain that made it, and its synced length
 //! then (`SimFs::synced_len`: the durable length less anything a failed
 //! sync lost). `SimFs::crash_tail_only` tells whether every byte the
-//! crashes changed lies at or past that length, which the harness's WAL
-//! v1 tail rule needs. `SimFs::rot` marks a file, so it never is. This draws
-//! nothing and changes no byte.
+//! crashes changed lies at or past that length. A file that `SimFs::rot`
+//! changed never passes. This draws nothing and changes no byte.
 //!
 //! # Zero runs
 //!
@@ -3754,13 +3753,13 @@ mod tests {
     /// fixed. The fingerprint pins the knobs-off model, in which a sector
     /// keeps a prefix of its write history.
     #[test]
-    fn slice_031_knobs_off_change_no_draw_and_no_byte() {
+    fn knobs_off_change_no_draw_and_no_byte() {
         assert_eq!(knobs_off_fingerprint(), 0x53ba_c685_f9d8_af26);
     }
 
     /// Every opt-in knob set and cleared again is off.
     #[test]
-    fn slice_031_knobs_cleared_are_off() {
+    fn knobs_cleared_are_off() {
         let fs = SimFs::new();
         fs.set_reorder_dir_ops(true);
         fs.set_stale_reads(true);
@@ -4203,7 +4202,7 @@ mod tests {
 
     /// The four knobs carry over to crash images and forks.
     #[test]
-    fn slice_031_knobs_carry_over() {
+    fn knobs_carry_over() {
         let fs = durable_db();
         fs.set_reorder_dir_ops(true);
         fs.set_stale_reads(true);

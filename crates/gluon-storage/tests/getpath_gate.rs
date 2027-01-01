@@ -18,11 +18,9 @@
 //!   same `IoRound` trace and stats (`SimFs` with a jittered device,
 //!   `Background::Manual`), each run on a fresh thread.
 //!
-//! # Weights, the admission guard and batched ops
+//! # Weights and the admission guard
 //!
-//! Observed through two hooks: `ClassStats::weight` (the sum of the samples'
-//! weights) and `IoStats::user_ops` (the user ops `Controller::on_ops` has
-//! counted).
+//! Observed through `ClassStats::weight`, the sum of the samples' weights.
 //!
 //! - **Two gates** ([`two_gates_in_turn`]): two gates in Steady read in strict
 //!   alternation on one thread each get samples and rounds, and each
@@ -41,9 +39,6 @@
 //!   [`no_overtaking_a_promoted_background_waiter`]): with a foreground waiter
 //!   present, or a promoted background waiter while stalled, a new foreground
 //!   read does not enter the file system ahead of it.
-//! - **`op_done`** ([`op_done_flushes_at_a_sample_and_at_thread_exit`]):
-//!   batched user ops reach the controller at the thread's next sample and
-//!   after its exit.
 //!
 //! # Notes
 //!
@@ -56,10 +51,6 @@
 //!   do not share it. Each replay runs on a fresh thread.
 //! - **Static mode** is "not Steady", so the literal rule samples every
 //!   read there; nothing here depends on it.
-//! - **`op_done` batching** is observed through `IoStats::user_ops`. A thread's
-//!   batch is not lost when it exits; it reaches the controller by the gate's
-//!   next sample. The test checks it after such a sample, so a flush straight
-//!   to the controller at exit passes too.
 //! - **The admission guard's test** freezes a grant's clock read (the
 //!   scripted clock blocks on one marked thread), holding the gate's lock
 //!   with one waiter left. A read that rightly does not overtake blocks on
@@ -237,9 +228,4 @@ fn no_overtaking_a_foreground_waiter() {
 #[test]
 fn no_overtaking_a_promoted_background_waiter() {
     a_new_read_does_not_overtake_a_promoted_background_waiter();
-}
-
-#[test]
-fn op_done_flushes_at_a_sample_and_at_thread_exit() {
-    op_done_reaches_the_controller_at_a_sample_and_at_thread_exit();
 }

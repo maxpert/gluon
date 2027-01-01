@@ -12,17 +12,14 @@
 //!   [`concurrent_cold_gets_keep_the_charge_exact`]: the single
 //!   `Arc::get_mut` on admission keeps the existing-key check: a key
 //!   inserted twice is charged once, and 8 threads missing on the same
-//!   pages keep the charge exact.
+//!   blocks keep the charge exact.
 //!
 //! The canary `CacheInsertSkipsExisting` must fail the two cache tests.
 //!
 //! Run: `cargo test -p gluon-storage --release --test getpath_race`.
 
 mod g3c_util;
-mod g3d_util;
 mod g4_util;
-mod g5_util;
-mod getcpu_util;
 mod getpath_util;
 
 use getpath_util::{knob, named, seeds};

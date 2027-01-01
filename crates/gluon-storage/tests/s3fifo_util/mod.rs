@@ -1,91 +1,207 @@
-//! Shared helpers: the recorded YCSB C trace, the replay of the real
-//! `BlockCache` over a trace, and the cases that both `s3fifo_replay.rs` and
-//! `s3fifo_canary.rs` run.
-//!
-//! # The fixture `ycsb-c-1m-8m.gets`
-//!
-//! The block cache gets of a YCSB C benchmark run, recorded with `gluon-bench
-//! run --cache-trace` and reduced to the gets alone:
-//!
-//! ```sh
-//! gluon-bench load --dir s --keys 1000000 --key-size 16 --value-size 100 --seed 1 \
-//!   --order random --uncached --block-cache 8M --gluon-background threads --settle compact
-//! gluon-bench run ycsb-c --dir s --ops 600000 --dist zipf --uncached --block-cache 8M \
-//!   --gluon-background threads --warmup-scan --scan-len 100 --readers 1 --writers 0 \
-//!   --cache-trace c.trace
-//! ```
-//!
-//! The record has 969,059 events. `cache_replay` gives on it: CLOCK (the
-//! cache's policy when the trace was recorded) 306,312 timed misses, equal to
-//! the run's `query_read_ops`; `s3fifo` 267,601 (-12.64%); `s3fifo-1` 268,300
-//! (-12.41%). Every insert in it is a `Normal` insert after a missed get (a
-//! key page with no run), so the gets alone are the trace: the replay gets
-//! each key and inserts it `Normal` on a miss, as the engine does.
-//!
-//! Layout (little-endian): `b"g055gets"`; `u32` version 1; `u32` file
-//! count `n` (at most 2); `n` × `u64` table file numbers, ascending; `u32`
-//! gets in the warm-up (the full scan, before the recorder's mark); `u32`
-//! gets in all; then one `u16` per get, `slot << 15 | page`: the key is
-//! `(files[slot], page << 2)` (class 0, a key page). 1,263,030 bytes.
+//! Shared helpers: YCSB C's block requests, the replay of the real
+//! `BlockCache` over a trace, simple models of CLOCK and S3-FIFO to compare it
+//! with, and the cases that both `s3fifo_replay.rs` and `s3fifo_canary.rs` run.
 
 #![allow(dead_code)]
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use gluon_storage::cache::{BlockCache, PAGE_CHARGE, Priority};
+use gluon_storage::fs::SimRng;
 
-/// The fixture's bytes.
-pub const YCSB_C: &[u8] = include_bytes!("ycsb-c-1m-8m.gets");
-
-/// XXH3-64 (seed 0) of [`YCSB_C`]: the fixture is the one calibrated.
-pub const YCSB_C_XXH3: u64 = 0xa361_880e_5027_e0be;
-
-/// The recorded run's cache: 8 MiB in 16 shards of 512 KiB (121 pages each), the
-/// default shares (`key_page_share` 100, `meta_page_share` 50).
+/// The YCSB C cache: 8 MiB in 16 shards of 512 KiB (121 pages each), the
+/// default shares (100 for frames, `meta_page_share` 50).
 pub const H2H_CAPACITY: u64 = 8 << 20;
 pub const H2H_SHARDS: usize = 16;
+/// Pages that fit one 512 KiB shard, entry overhead included.
+pub const SHARD_PAGES: usize = 121;
 
-/// A parsed trace: every get's key, and where the timed run starts.
+type Key = (u64, u64);
+
+/// Every get's key, and where the timed run starts.
 pub struct Trace {
-    pub keys: Vec<(u64, u64)>,
+    pub keys: Vec<Key>,
     pub timed_from: usize,
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
-}
+/// YCSB C: 1M keys, 32 to a page.
+pub const YCSB_KEYS: u64 = 1_000_000;
+pub const YCSB_PAGES: u64 = YCSB_KEYS / 32;
+pub const YCSB_GETS: usize = 600_000;
+const YCSB_SEED: u64 = 1;
 
-/// Parses the fixture (panics on a malformed one: it is a test input).
+/// The block requests of YCSB C: one pass over all pages, then gets of keys
+/// drawn Zipf 0.99 (YCSB's `ZipfianGenerator`), the ranks scattered over the
+/// key space by FNV-1a as YCSB does. The same requests on every call.
 pub fn ycsb_c() -> Trace {
-    let b = YCSB_C;
-    assert_eq!(&b[..8], b"g055gets", "fixture magic");
-    assert_eq!(u32_at(b, 8), 1, "fixture version");
-    let n = u32_at(b, 12) as usize;
-    assert!((1..=2).contains(&n), "fixture: {n} files");
-    let mut at = 16;
-    let files: Vec<u64> = (0..n)
-        .map(|i| u64::from_le_bytes(b[at + 8 * i..at + 8 * i + 8].try_into().expect("8 bytes")))
-        .collect();
-    at += 8 * n;
-    let warm = u32_at(b, at) as usize;
-    let total = u32_at(b, at + 4) as usize;
-    at += 8;
-    assert_eq!(b.len(), at + 2 * total, "fixture length");
-    let (words, rest) = b[at..].as_chunks::<2>();
-    assert!(rest.is_empty(), "fixture: a trailing byte");
-    let keys = words
-        .iter()
-        .map(|&w| {
-            let v = u16::from_le_bytes(w);
-            let slot = usize::from(v >> 15);
-            assert!(slot < n, "fixture: file slot {slot}");
-            (files[slot], u64::from(v & 0x7FFF) << 2)
-        })
-        .collect();
+    const THETA: f64 = 0.99;
+    let n = YCSB_KEYS as f64;
+    let zeta2 = 1.0 + 0.5f64.powf(THETA);
+    let zetan: f64 = (1..=YCSB_KEYS).map(|i| (i as f64).powf(-THETA)).sum();
+    let eta = (1.0 - (2.0 / n).powf(1.0 - THETA)) / (1.0 - zeta2 / zetan);
+    let mut rng = SimRng::new(YCSB_SEED);
+    let mut page = || {
+        let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        let rank = if u * zetan < 1.0 {
+            0
+        } else if u * zetan < zeta2 {
+            1
+        } else {
+            (n * (eta * u - eta + 1.0).powf(1.0 / (1.0 - THETA))) as u64
+        };
+        let hash = rank
+            .to_le_bytes()
+            .iter()
+            .fold(0xCBF2_9CE4_8422_2325, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
+            });
+        hash % YCSB_KEYS / 32
+    };
+    let mut keys: Vec<Key> = (0..YCSB_PAGES).map(|p| (1, p << 2)).collect();
+    keys.extend((0..YCSB_GETS).map(|_| (1, page() << 2)));
     Trace {
         keys,
-        timed_from: warm,
+        timed_from: YCSB_PAGES as usize,
     }
+}
+
+// ---------------------------------------------------------------------------
+// The models: one shard of `cap` pages; `access` says whether the page was held
+// and admits it if not.
+
+pub trait Model {
+    fn access(&mut self, k: Key) -> bool;
+}
+
+/// CLOCK: a FIFO in which a page hit since its last turn gets another.
+pub struct Clock {
+    cap: usize,
+    queue: VecDeque<Key>,
+    hit: HashMap<Key, bool>,
+}
+
+impl Clock {
+    pub fn new(cap: usize) -> Clock {
+        Clock {
+            cap,
+            queue: VecDeque::new(),
+            hit: HashMap::new(),
+        }
+    }
+}
+
+impl Model for Clock {
+    fn access(&mut self, k: Key) -> bool {
+        if let Some(h) = self.hit.get_mut(&k) {
+            *h = true;
+            return true;
+        }
+        while self.queue.len() >= self.cap {
+            let t = self.queue.pop_front().expect("a full queue");
+            if std::mem::take(self.hit.get_mut(&t).expect("a held page")) {
+                self.queue.push_back(t);
+            } else {
+                self.hit.remove(&t);
+            }
+        }
+        self.queue.push_back(k);
+        self.hit.insert(k, false);
+        false
+    }
+}
+
+/// S3-FIFO (Yang et al., SOSP 2023): 10% small, 90% main, a ghost the size of
+/// main. A page leaves small for main when its count is above `threshold`: 1
+/// in the paper, 0 in `BlockCache`. The ghost takes no room here.
+pub struct S3Fifo {
+    cap: usize,
+    main_cap: usize,
+    threshold: u8,
+    small: VecDeque<Key>,
+    main: VecDeque<Key>,
+    ghost: VecDeque<Key>,
+    freq: HashMap<Key, u8>,
+}
+
+impl S3Fifo {
+    pub fn new(cap: usize, threshold: u8) -> S3Fifo {
+        S3Fifo {
+            cap,
+            main_cap: cap - cap / 10,
+            threshold,
+            small: VecDeque::new(),
+            main: VecDeque::new(),
+            ghost: VecDeque::new(),
+            freq: HashMap::new(),
+        }
+    }
+
+    fn evict_small(&mut self) {
+        while let Some(t) = self.small.pop_front() {
+            if self.freq[&t] > self.threshold {
+                self.main.push_back(t);
+                if self.main.len() >= self.main_cap {
+                    self.evict_main();
+                }
+            } else {
+                self.freq.remove(&t);
+                self.ghost.push_back(t);
+                if self.ghost.len() > self.main_cap {
+                    self.ghost.pop_front();
+                }
+                return;
+            }
+        }
+    }
+
+    fn evict_main(&mut self) {
+        while let Some(t) = self.main.pop_front() {
+            let f = self.freq.get_mut(&t).expect("a held page");
+            if *f == 0 {
+                self.freq.remove(&t);
+                return;
+            }
+            *f -= 1;
+            self.main.push_back(t);
+        }
+    }
+}
+
+impl Model for S3Fifo {
+    fn access(&mut self, k: Key) -> bool {
+        if let Some(f) = self.freq.get_mut(&k) {
+            *f = (*f + 1).min(3);
+            return true;
+        }
+        while self.small.len() + self.main.len() >= self.cap {
+            if self.small.len() >= self.cap - self.main_cap || self.main.is_empty() {
+                self.evict_small();
+            } else {
+                self.evict_main();
+            }
+        }
+        if let Some(i) = self.ghost.iter().position(|g| *g == k) {
+            self.ghost.remove(i);
+            self.main.push_back(k);
+        } else {
+            self.small.push_back(k);
+        }
+        self.freq.insert(k, 0);
+        false
+    }
+}
+
+/// The timed misses of a model over `t`, its keys on the shards of `cache`.
+pub fn model_misses<M: Model>(cache: &ReplayCache, t: &Trace, make: impl Fn() -> M) -> u64 {
+    let mut shards: Vec<M> = (0..cache.shards()).map(|_| make()).collect();
+    let mut misses = 0;
+    for (i, &(f, k)) in t.keys.iter().enumerate() {
+        if !shards[cache.shard_of(f, k)].access((f, k)) && i >= t.timed_from {
+            misses += 1;
+        }
+    }
+    misses
 }
 
 /// The value the replay caches: the policy is all that is measured.
@@ -108,28 +224,25 @@ pub fn replay(cache: &ReplayCache, t: &Trace) -> u64 {
     misses
 }
 
-/// The cache of the recorded run, made as the engine's (16 shards, default shares).
+/// The YCSB C cache, made as the engine's (16 shards, default shares).
 pub fn h2h_cache() -> ReplayCache {
-    let c = ReplayCache::with_shares(H2H_CAPACITY, H2H_SHARDS, 100, 50);
+    let c = ReplayCache::with_shards(H2H_CAPACITY, H2H_SHARDS);
     assert_eq!(c.shards(), H2H_SHARDS);
     assert_eq!(c.shard_capacity(), 512 << 10);
     c
 }
 
 // ---------------------------------------------------------------------------
-// Case (a): the recorded YCSB C trace.
+// Case (a): YCSB C.
 
-/// CLOCK's misses on the fixture, from `cache_replay`: the baseline S3-FIFO
-/// must beat.
-pub const C_OLD_MISSES: u64 = 306_312;
-/// `cache_replay`'s `s3fifo` model (promotion when the count is above 1)
-/// on the fixture, 121 pages per shard, ghost uncharged.
-pub const C_S3FIFO_MODEL: u64 = 267_601;
-/// `cache_replay`'s `s3fifo-1` model (promotion when the count is above 0, as
-/// `BlockCache` does) on the fixture.
-pub const C_S3FIFO_1_MODEL: u64 = 268_300;
+/// [`Clock`]'s misses on [`ycsb_c`]: the baseline S3-FIFO must beat.
+pub const C_OLD_MISSES: u64 = 311_494;
+/// [`S3Fifo`]'s with threshold 1.
+pub const C_S3FIFO_MODEL: u64 = 273_496;
+/// [`S3Fifo`]'s with threshold 0.
+pub const C_S3FIFO_1_MODEL: u64 = 274_155;
 
-/// Checks the misses of the real cache on the fixture against the limits: at
+/// Checks the misses of the real cache on [`ycsb_c`] against the limits: at
 /// most the `s3fifo` model + 1%, and at most 0.90 × CLOCK's.
 pub fn check_c_gate(misses: u64) -> Result<(), String> {
     let model_gate = C_S3FIFO_MODEL * 101 / 100;
@@ -147,8 +260,7 @@ pub fn check_c_gate(misses: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Case (a): the fixture through a cache of the recorded run's size meets the
-/// limits; then the shards' S3-FIFO state is consistent.
+/// Case (a): [`ycsb_c`] through the cache meets the limits; then the shards' S3-FIFO state is consistent.
 pub fn ycsb_c_case() {
     let t = ycsb_c();
     let c = h2h_cache();
@@ -199,12 +311,11 @@ pub fn hot_set_trace() -> Trace {
 
 /// The timed one-hit pages: compulsory misses under any policy.
 pub const HOT_COMPULSORY: u64 = HOT_ROUNDS * HOT_PAGES * HOT_FRESH;
-/// `cache_replay`'s `s3fifo` and `s3fifo-1` models on this trace (121 pages;
-/// also at 120): 12,000, the compulsory misses alone. With promotion out of
+/// [`S3Fifo`]'s misses on this trace, with either threshold: 12,000, the compulsory misses alone. With promotion out of
 /// the small FIFO removed (the canary `S3fifoNeverPromotes`) the model gives
 /// 13,350.
 pub const HOT_S3FIFO_MODEL: u64 = 12_000;
-/// CLOCK's misses on this trace: 14,365 (of the 2,400 timed hot gets, 2,365
+/// [`Clock`]'s misses on this trace: 14,365 (of the 2,400 timed hot gets, 2,365
 /// miss).
 pub const HOT_OLD_MISSES: u64 = 14_365;
 
@@ -225,7 +336,7 @@ pub fn check_hot_gate(misses: u64) -> Result<(), String> {
 /// Case (b).
 pub fn hot_set_case() {
     let t = hot_set_trace();
-    let c = ReplayCache::with_shares(HOT_CAPACITY, 1, 100, 50);
+    let c = ReplayCache::with_shards(HOT_CAPACITY, 1);
     let misses = replay(&c, &t);
     if let Err(e) = check_hot_gate(misses) {
         panic!("{e}");

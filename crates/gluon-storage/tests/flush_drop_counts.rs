@@ -30,8 +30,9 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::{Kind, Seq};
 use gluon_storage::manifest::TableMeta;
-use gluon_storage::page::BuilderConfig;
-use gluon_storage::table2::{MemSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Options};
+use gluon_storage::table::{TableBuilder, TableOptions};
+use gluon_storage::table_base::pages::ObjectIdentity;
+use gluon_storage::table_base::sink::MemSink;
 use gluon_storage::{Db, Options, Snapshot, WriteBatch};
 
 const DIR: &str = "/db";
@@ -44,13 +45,14 @@ fn dir() -> &'static Path {
 /// Nothing seals or compacts by itself.
 fn opts(mode: Background) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 8 << 20;
         o.wal_segment_bytes = 64 << 20;
-        o.block_bytes = 512;
         o.table_bytes = 1 << 20;
         o.l0_compaction_trigger = 1000;
         o.l0_stop_trigger = 1000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 512 << 20;
         o.level_base_bytes = 1 << 40;
         o.level_multiplier = 10;
         o.sync_writes = false;
@@ -468,35 +470,31 @@ fn identity(m: &TableMeta) -> ObjectIdentity {
     }
 }
 
-/// The bytes `Table2Builder` writes for `entries` under the identity the
-/// manifest records for `m`, with the writer numbers of `o` (`S` and `R` at
-/// their defaults).
-fn builder_bytes(entries: &[V], m: &TableMeta, o: &Options) -> Vec<u8> {
-    let options = Table2Options {
-        groups: BuilderConfig {
-            inline_max: o.inline_value_max as usize,
-            old_inline_max: o.old_version_inline_max as usize,
-            tie_min_fill: o.tie_min_fill,
-            ..BuilderConfig::default()
-        },
-        ..Table2Options::default()
+/// The bytes `TableBuilder` writes for `entries` under the identity the
+/// manifest records for `m`, with the codec of these stores; they hold too little for
+/// a dictionary.
+fn builder_bytes(entries: &[V], m: &TableMeta) -> Vec<u8> {
+    let options = TableOptions {
+        codec: opts(Background::Inline).compression.codec,
+        ..TableOptions::default()
     };
-    let mut b = Table2Builder::new(MemSink::default(), options, identity(m)).unwrap();
+    let mut b = TableBuilder::new(MemSink::default(), options, identity(m), None);
     for v in entries {
-        b.add(&v.key, v.seq, v.kind(), v.value.as_deref().unwrap_or(b""))
+        let kind = match v.value {
+            Some(_) => Kind::Value,
+            None => Kind::Tombstone,
+        };
+        b.add(&v.key, v.seq, kind, v.value.as_deref().unwrap_or(b""))
             .unwrap();
     }
     let (sink, _) = b.finish().unwrap();
     sink.pages.as_flattened().to_vec()
 }
 
-/// A memtable with nothing to drop flushes to exactly the bytes `Table2Builder`
-/// writes for its entries (whose bytes `tests/g3a_golden.rs` pins), and to the
-/// golden [`GOLDEN_V2`], but for the footer's version ([`as_version_2`]).
-/// Without a golden the test prints `(number, length, xxh3)`. (`SimFs` nonces
-/// are deterministic, so the identity is too.)
+/// A memtable with nothing to drop flushes to exactly the bytes `TableBuilder`
+/// writes for its entries. `frame_format` pins the bytes of that builder.
 #[test]
-fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
+fn a_flush_with_nothing_to_drop_writes_the_builders_bytes() {
     for mode in MODES {
         let ctx = format!("{mode:?}");
         let mut s = Store::new(mode);
@@ -512,52 +510,14 @@ fn a_flush_with_nothing_to_drop_writes_the_same_bytes_as_before() {
         assert_eq!(entries.len(), 303, "{ctx}");
         let bytes = file_bytes(&s.fs, &table_path(dir(), m.number));
         assert!(
-            bytes == builder_bytes(&entries, &m, &opts(mode)),
+            bytes == builder_bytes(&entries, &m),
             "{ctx}: the flushed table ({} B) is not the builder's bytes for its entries",
             bytes.len()
         );
-        let old = as_version_2(bytes, &m);
-        let got = (m.number, old.len(), xxhash_rust::xxh3::xxh3_64(&old));
-        eprintln!("{ctx}: flushed table (number, length, xxh3) = {got:?}");
-        if let Some(want) = golden_v2() {
-            assert_eq!(
-                got, want,
-                "{ctx}: the flushed table's (number, length, xxh3) changed"
-            );
-        }
     }
 }
 
-/// The table file `b` with its footer's version put back to 2, which it was
-/// when the goldens were recorded, under a right checksum.
-fn as_version_2(mut b: Vec<u8>, m: &TableMeta) -> Vec<u8> {
-    let f = b.len() - PAGE_SIZE;
-    b[f + 0x08] = 2;
-    let sum = xxhash_rust::xxh3::xxh3_64_with_seed(&b[f..f + 0xFF8], identity(m).seed());
-    b[f + 0xFF8..].copy_from_slice(&sum.to_le_bytes());
-    b
-}
-
-/// The table's golden `(number, length, xxh3)` at 10,000 filter millibits per
-/// key.
-const GOLDEN_V2: Option<(u64, usize, u64)> = Some((4, 28672, 13850219813105750639));
-/// [`GOLDEN_V2`] at the default filter density, 11,000 millibits per key: only
-/// the filter bytes differ (same page count).
-const GOLDEN_V2_11_BITS: Option<(u64, usize, u64)> = Some((4, 28672, 13228219001729235757));
-
-/// The golden of the default filter density. A flush takes
-/// `Table2Options::default()` and `Options` carries no filter density, so
-/// it cannot be pinned here: each density this file knows has its pinned
-/// bytes, and any other is a failure.
-fn golden_v2() -> Option<(u64, usize, u64)> {
-    match Table2Options::default().filter_millibits_per_key {
-        10_000 => GOLDEN_V2,
-        11_000 => GOLDEN_V2_11_BITS,
-        mb => panic!("no golden for the default filter density {mb}"),
-    }
-}
-
-/// A flush that drops versions writes exactly the bytes a `Table2Builder`
+/// A flush that drops versions writes exactly the bytes a `TableBuilder`
 /// writes for the kept versions, with the same identity and options.
 #[test]
 fn a_flush_that_drops_writes_the_table_of_the_kept_versions() {
@@ -579,7 +539,7 @@ fn a_flush_that_drops_writes_the_table_of_the_kept_versions() {
         let dropped = check_table(&entries, &s.h.versions_in(0, s.h.last), snap.seq(), &ctx);
         assert!(dropped > 0, "{ctx}: nothing was dropped");
         // The same entries through the builder.
-        let built = builder_bytes(&entries, &m, &opts(mode));
+        let built = builder_bytes(&entries, &m);
         let flushed = file_bytes(&s.fs, &table_path(dir(), m.number));
         assert!(
             built == flushed,

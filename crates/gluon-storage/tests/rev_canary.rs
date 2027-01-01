@@ -16,11 +16,9 @@
 //! | Planted bug (`page::canary::Canary`) | Named scenario |
 //! |---|---|
 //! | `RevKeepsOldest`: the resolver keeps the oldest visible version | `rev_util::named::newest_visible_version_wins` |
-//! | `RevIgnoresContPrev`: a key is decided at a key-page boundary without the previous page | `rev_util/pages.rs::versions_cross_key_pages` |
+//! | `RevIgnoresContPrev`: a key is decided at a page boundary without the previous page | `rev_util/pages.rs::versions_cross_frames` |
 //! | `RevMergeIgnoresSeq`: the reverse merge orders equal keys by source alone | `rev_util::named::versions_in_three_sources` |
 //! | `RevSwitchNoSkip`: a direction switch does not skip the current key | `rev_util::named::switch_moves_one_key` |
-//! | `RevSpanStartsAtGroup`: the reverse span read starts at the needed group | `rev_util/table.rs::reverse_reads_end_at_the_needed_group` |
-//! | `RevSkipsContCheck`: the reverse walk skips the `CONT_NEXT` = `CONT_PREV` check | `rev_util/table.rs::reverse_cont_next_cleared_is_corruption` |
 //!
 //! `MemRevInclusive` (the reverse memtable refill restarts at its position
 //! inclusive, so the cursor yields the boundary entry twice) has no case
@@ -33,16 +31,10 @@
 #![cfg(gluon_canary)]
 
 mod bg_util;
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3c_util;
-mod g3d_util;
 mod iter_util;
 #[path = "rev_util/pages.rs"]
 mod rev_pages_util;
-#[path = "rev_util/table.rs"]
-mod rev_table_util;
 mod rev_util;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -87,8 +79,8 @@ fn rev_keeps_oldest() {
 fn rev_ignores_cont_prev() {
     canary(
         Canary::RevIgnoresContPrev,
-        "versions_cross_key_pages",
-        &rev_pages_util::versions_cross_key_pages,
+        "versions_cross_frames",
+        &rev_pages_util::versions_cross_frames,
     );
 }
 
@@ -107,23 +99,5 @@ fn rev_switch_no_skip() {
         Canary::RevSwitchNoSkip,
         "switch_moves_one_key",
         &named::switch_moves_one_key,
-    );
-}
-
-#[test]
-fn rev_span_starts_at_group() {
-    canary(
-        Canary::RevSpanStartsAtGroup,
-        "reverse_reads_end_at_the_needed_group",
-        &rev_table_util::reverse_reads_end_at_the_needed_group,
-    );
-}
-
-#[test]
-fn rev_skips_cont_check() {
-    canary(
-        Canary::RevSkipsContCheck,
-        "reverse_cont_next_cleared_is_corruption",
-        &rev_table_util::reverse_cont_next_cleared_is_corruption,
     );
 }

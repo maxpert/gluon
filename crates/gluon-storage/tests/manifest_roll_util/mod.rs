@@ -57,7 +57,7 @@
 //!   appended only to the manifest `CURRENT` names. A rolled manifest, when
 //!   first synced, holds a valid header with its own number and a snapshot in
 //!   the pinned order (`Identity` first, then `LogNumber`, `NextFile`,
-//!   `LastSeq`, then `AddTable2` by `(level, number)`), and at most a carried
+//!   `LastSeq`, then `AddTable` by `(level, number)`), and at most a carried
 //!   proof after it ([`check_rolled_records`]). The snapshot equals the
 //!   acknowledged version: same tables (level and metadata), `log_number` and
 //!   `last_seq`, and a `next_file` at least the acknowledged one and above its
@@ -125,7 +125,7 @@ pub struct Meta {
     pub min_seq: u64,
     pub max_seq: u64,
     pub entries: u64,
-    /// Tag 7: the table's nonce, uuid and shard (zero for a tag 4 table).
+    /// The table's nonce, uuid and shard.
     pub nonce: u64,
     pub store_uuid: [u8; 16],
     pub origin_shard: u32,
@@ -137,14 +137,11 @@ pub enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(u64),
-    /// Tag 7 `AddTable2`; `size` is `pages * 4096`.
+    /// Tag 7 `AddTable`; `size` is `pages * 4096`.
     Add(u8, Meta),
     Remove(u8, u64),
     /// Tag 6 `Identity`.
     Ident(Identity),
-    /// Tag 4, `AddTable`: replayed as an add, but no snapshot or carry may hold
-    /// it.
-    Add4(u8, Meta),
 }
 
 struct Rd<'a> {
@@ -201,31 +198,6 @@ pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
             1 => Tag::LogNumber(r.u64()?),
             2 => Tag::NextFile(r.u64()?),
             3 => Tag::LastSeq(r.u64()?),
-            4 => {
-                let level = r.u8()?;
-                let number = r.u64()?;
-                let size = r.u64()?;
-                let smallest = r.bytes()?;
-                let largest = r.bytes()?;
-                let min_seq = r.u64()?;
-                let max_seq = r.u64()?;
-                let entries = r.u64()?;
-                Tag::Add4(
-                    level,
-                    Meta {
-                        number,
-                        size,
-                        smallest,
-                        largest,
-                        min_seq,
-                        max_seq,
-                        entries,
-                        nonce: 0,
-                        store_uuid: [0; 16],
-                        origin_shard: 0,
-                    },
-                )
-            }
             5 => {
                 let level = r.u8()?;
                 Tag::Remove(level, r.u64()?)
@@ -427,7 +399,7 @@ pub fn is_manifest(p: &Path) -> bool {
 }
 
 /// The pinned order of a snapshot: `Identity`, `LogNumber`, `NextFile`,
-/// `LastSeq`, then `AddTable2` by strictly rising `(level, number)`.
+/// `LastSeq`, then `AddTable` by strictly rising `(level, number)`.
 pub fn check_snapshot_order(tags: &[Tag]) -> Result<(), String> {
     match tags {
         [
@@ -525,7 +497,7 @@ impl Ver {
                     self.last_seq = *v;
                 }
                 Tag::Ident(id) => self.identity = *id,
-                Tag::Add(l, m) | Tag::Add4(l, m) => {
+                Tag::Add(l, m) => {
                     if self.tables.contains_key(&m.number) {
                         return Err(format!("AddTable of existing table {}", m.number));
                     }
@@ -1009,10 +981,6 @@ impl TapFs {
     pub fn current_len(&self) -> Option<usize> {
         let cur = self.current_path()?;
         lock(&self.st).files.get(&cur).map(|f| f.bytes.len())
-    }
-
-    pub fn reset_reads(&self) {
-        lock(&self.st).reads.clear();
     }
 
     /// Bytes read from files whose path `pred` accepts.
@@ -1551,10 +1519,9 @@ impl Fs for TapFs {
 /// Small tables and levels so that flushes and compactions are frequent;
 /// a memtable large enough that only `Db::flush` flushes; no reserve file.
 pub fn roll_opts(background: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 512;
     o.table_bytes = 4096;
     o.l0_compaction_trigger = 3;
     o.level_base_bytes = 16 << 10;

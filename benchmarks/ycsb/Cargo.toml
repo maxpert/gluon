@@ -1,0 +1,28 @@
+[package]
+name = "gluon-ycsb"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+description = "YCSB core workloads on Gluon and RocksDB"
+publish = false
+
+[dependencies]
+gluon-bench = { path = "../../crates/gluon-bench" }
+gluon-storage = { path = "../../crates/gluon-storage" }
+libc = "0.2"
+# RocksDB 11.8.1, built from source.
+librocksdb-sys = { version = "=0.19.0", default-features = false, features = ["bindgen-runtime", "lz4", "zstd"] }
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Not part of the main workspace: it compiles RocksDB, which takes minutes.
+[workspace]

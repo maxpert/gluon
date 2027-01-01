@@ -32,21 +32,16 @@ pub(crate) static SSE42: Kernels = Kernels {
     match16_u8: sse42::match16_u8,
     mismatch: sse42::mismatch,
     xxh3_4088: crate::page::x86::sse42::xxh3_4088,
-    xxh3_4096: crate::page::x86::sse42::xxh3_4096,
     validate_groups: crate::page::x86::sse42::validate_groups,
     heads16: crate::page::x86::sse42::heads16,
     prefix_sum_u16: crate::page::x86::sse42::prefix_sum_u16,
-    prefix_sum_u32: crate::page::x86::sse42::prefix_sum_u32,
-    leaf_position_sum: crate::page::x86::sse42::leaf_position_sum,
     seq_column: crate::page::x86::sse42::seq_column,
     copy_slack: crate::page::x86::sse42::copy_slack,
-    wanted_pages: crate::page::x86::sse42::wanted_pages,
     order_heads: crate::page::x86::sse42::order_heads,
     value_rules: crate::page::x86::sse42::value_rules,
-    value_rules_plain: crate::page::x86::sse42::value_rules_plain,
-    value_rules_packed: crate::page::x86::sse42::value_rules_packed,
     rank16_u64: sse42::rank16_u64,
     first_le_u64: sse42::first_le_u64,
+    rank_planes: sse42::rank_planes,
 };
 
 pub(crate) static AVX2: Kernels = Kernels {
@@ -55,21 +50,16 @@ pub(crate) static AVX2: Kernels = Kernels {
     match16_u8: avx2::match16_u8,
     mismatch: avx2::mismatch,
     xxh3_4088: crate::page::x86::avx2::xxh3_4088,
-    xxh3_4096: crate::page::x86::avx2::xxh3_4096,
     validate_groups: crate::page::x86::avx2::validate_groups,
     heads16: crate::page::x86::avx2::heads16,
     prefix_sum_u16: crate::page::x86::avx2::prefix_sum_u16,
-    prefix_sum_u32: crate::page::x86::avx2::prefix_sum_u32,
-    leaf_position_sum: crate::page::x86::avx2::leaf_position_sum,
     seq_column: crate::page::x86::avx2::seq_column,
     copy_slack: crate::page::x86::avx2::copy_slack,
-    wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
-    value_rules_plain: crate::page::x86::avx2::value_rules_plain,
-    value_rules_packed: crate::page::x86::avx2::value_rules_packed,
     rank16_u64: avx2::rank16_u64,
     first_le_u64: avx2::first_le_u64,
+    rank_planes: avx2::rank_planes,
 };
 
 pub(crate) static AVX512: Kernels = Kernels {
@@ -79,21 +69,17 @@ pub(crate) static AVX512: Kernels = Kernels {
     mismatch: avx512::mismatch,
     // GB2 page kernels: the AVX2 ones.
     xxh3_4088: crate::page::x86::avx2::xxh3_4088,
-    xxh3_4096: crate::page::x86::avx2::xxh3_4096,
     validate_groups: crate::page::x86::avx2::validate_groups,
     heads16: crate::page::x86::avx2::heads16,
     prefix_sum_u16: crate::page::x86::avx2::prefix_sum_u16,
-    prefix_sum_u32: crate::page::x86::avx2::prefix_sum_u32,
-    leaf_position_sum: crate::page::x86::avx2::leaf_position_sum,
     seq_column: crate::page::x86::avx2::seq_column,
     copy_slack: crate::page::x86::avx2::copy_slack,
-    wanted_pages: crate::page::x86::avx2::wanted_pages,
     order_heads: crate::page::x86::avx2::order_heads,
     value_rules: crate::page::x86::avx2::value_rules,
-    value_rules_plain: crate::page::x86::avx2::value_rules_plain,
-    value_rules_packed: crate::page::x86::avx2::value_rules_packed,
     rank16_u64: avx512::rank16_u64,
     first_le_u64: avx512::first_le_u64,
+    // Half of a frame's keys fill one vector of 32 bytes.
+    rank_planes: avx2::rank_planes,
 };
 
 /// Flips the top bit of each `u64` lane: `pcmpgtq` compares signed, and
@@ -196,6 +182,34 @@ mod sse42 {
         }
         i + crate::scalar::mismatch(&a[i..n], &b[i..n])
     }
+
+    /// 16 keys at once, plane by plane, until none of them is equal so far.
+    /// A byte is below `c` if the smaller of both is not `c`. Lanes behind the
+    /// last key start as not equal, so they count nowhere.
+    #[target_feature(enable = "sse4.2,popcnt")]
+    pub(super) unsafe fn rank_planes(planes: &[u8], n: usize, needle: &[u8]) -> (usize, usize) {
+        let (mut below, mut equal) = (0, 0);
+        for i in (0..n).step_by(16) {
+            let mut eq = u32::MAX >> (32 - (n - i).min(16));
+            let mut lt = 0;
+            for (b, &c) in needle.iter().enumerate() {
+                let lanes: [u8; 16] = crate::scalar::lanes_at(planes, b * n + i);
+                // SAFETY: the array is 16 bytes; the load is unaligned.
+                let v = unsafe { _mm_loadu_si128(lanes.as_ptr().cast()) };
+                let c = _mm_set1_epi8(c as i8);
+                let same = _mm_movemask_epi8(_mm_cmpeq_epi8(v, c)) as u32;
+                let above = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(v, c), c)) as u32;
+                lt |= eq & !above;
+                eq &= same;
+                if eq == 0 {
+                    break;
+                }
+            }
+            below += lt.count_ones() as usize;
+            equal += eq.count_ones() as usize;
+        }
+        (below, equal)
+    }
 }
 
 mod avx2 {
@@ -284,6 +298,35 @@ mod avx2 {
             i += 32;
         }
         i + crate::scalar::mismatch(&a[i..n], &b[i..n])
+    }
+
+    /// 32 keys at once, plane by plane, until none of them is equal so far.
+    /// A byte is below `c` if the smaller of both is not `c`. Lanes behind the
+    /// last key start as not equal, so they count nowhere.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn rank_planes(planes: &[u8], n: usize, needle: &[u8]) -> (usize, usize) {
+        let (mut below, mut equal) = (0, 0);
+        for i in (0..n).step_by(32) {
+            let mut eq = u32::MAX >> (32 - (n - i).min(32));
+            let mut lt = 0;
+            for (b, &c) in needle.iter().enumerate() {
+                let lanes: [u8; 32] = crate::scalar::lanes_at(planes, b * n + i);
+                // SAFETY: the array is 32 bytes; the load is unaligned.
+                let v = unsafe { _mm256_loadu_si256(lanes.as_ptr().cast()) };
+                let c = _mm256_set1_epi8(c as i8);
+                let same = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, c)) as u32;
+                let above =
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(v, c), c)) as u32;
+                lt |= eq & !above;
+                eq &= same;
+                if eq == 0 {
+                    break;
+                }
+            }
+            below += lt.count_ones() as usize;
+            equal += eq.count_ones() as usize;
+        }
+        (below, equal)
     }
 }
 

@@ -36,10 +36,10 @@
 //! 4. A power loss, a process crash, or a process crash then a power loss
 //!    of its image; reopen and check.
 //!
-//! The aimed cuts at or after the manifest append also check rule 3 from
-//! the hook's log: the flush's table was synced, then the store directory,
-//! before the edit was appended; and the edit was synced before any WAL
-//! segment was removed.
+//! The aimed cuts at or after the manifest append also check the order of the
+//! hook's log: the flush's table was synced, then the store directory, before
+//! the edit was appended; and the edit was synced before any WAL segment was
+//! removed.
 //!
 //! Modes rotate by seed: `Manual`, `Inline`, `Threads` (where the flush
 //! runs on the worker and `flush()` returns its error).
@@ -75,11 +75,10 @@
 //! Not honoured: `evict`: no sync fails in this suite, so a process image
 //! never holds a lost write to evict (its firing counter stays 0).
 //!
-//! Not honoured: `faults`, `rot`, `full`. The suite's faults are aimed
-//! power cuts inside one flush, checked against rule 3 through the hook's
-//! log; a one-off fault of any op kind, a flipped bit or a full disk needs
-//! the oracles `crash.rs` and `table_cache_crash.rs` carry for the same
-//! flush path.
+//! Not honoured: `faults`, `rot`, `full`. The suite's faults are aimed power
+//! cuts inside one flush, checked through the hook's log; a one-off fault of
+//! any op kind, a flipped bit or a full disk needs the oracles `crash.rs` and
+//! `table_cache_crash.rs` carry for the same flush path.
 
 mod audit_util;
 mod bg_util;
@@ -119,7 +118,7 @@ fn mode_of(seed: u64) -> Background {
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0022_C4A5);
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         // Only `flush()` seals: the memtable never fills by itself.
         o.memtable_bytes = 8 << 20;
         o.wal_segment_bytes = if r.chance(1, 2) {
@@ -127,10 +126,12 @@ fn options(seed: u64) -> Options {
         } else {
             64 << 20
         };
-        o.block_bytes = 64 + r.below(512) as usize;
+        let _ = 64 + r.below(512) as usize; // keeps the draws after it
         o.table_bytes = 1024 + r.below(4096);
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 4 << 30;
         o.level_base_bytes = 1 << 40;
         o.level_multiplier = 10;
         o.sync_writes = false;

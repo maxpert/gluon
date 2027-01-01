@@ -1,5 +1,5 @@
-//! Shared support for the `ce_*` tests. Binaries that include this module also include `cc_util`,
-//! `cd_util`, `verify_util` and `audit_util`.
+//! Shared support for the `ce_*` tests. Binaries that include this module also include `cc_util`
+//! and `verify_util`.
 //!
 //! # The interface under test
 //!
@@ -18,20 +18,9 @@
 //!
 //! Everything else is observed through the engine: `Db` with
 //! `Options::compression` set writes packed tables at flush and at every
-//! compaction, and the tests read the table files back (`verify_util`'s
-//! `TableInfo`, `Table2::iter`: kinds 2 and 5 lend their stored bytes and
-//! dictionary slot).
-//!
-//! # Exact predictions ([`predict`])
-//!
-//! A table whose candidates (values above `min_value_bytes`) sum to less than 256 KiB gets slot 0
-//! (`compress::train` keeps nothing under [`MIN_TRAIN_BYTES`]), and with no batch in skip mode
-//! (every group with at least one value in 16 that packs) each value's stored form is a function of
-//! the value alone: `ValueEncoder::pack(v, None, min_value_bytes)`, placed by its stored length.
-//! Those tests compare every entry with that prediction, byte for byte. Tables with a dictionary
-//! are checked by decoding with the table's own dictionary instead (the trained `EncoderDict`'s
-//! index is not rebuilt from its bytes, so its stored bytes cannot be predicted from the bytes
-//! alone).
+//! compaction, and the tests read the table files back with a decoder of
+//! their own (`verify_util`'s `TableInfo`). A table whose values above
+//! `min_value_bytes` sum to less than 256 KiB gets no dictionary.
 
 #![allow(dead_code, unused_imports)]
 
@@ -41,22 +30,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gluon_storage::compress::{Codec, MIN_TRAIN_BYTES, Packed, TableEncDict, ValueEncoder};
-use gluon_storage::db::{Background, ValueLayout};
+use gluon_storage::compress::{Codec, MIN_TRAIN_BYTES, Packed, ValueEncoder};
+use gluon_storage::db::Background;
 use gluon_storage::fs::{FileLock, Fs, ReadableFile, SimFs, SimRng, StdFs, WritableFile};
 use gluon_storage::key::Seq;
-use gluon_storage::page::{PAGE_SIZE, ValueKind};
-use gluon_storage::table2::Table2;
+use gluon_storage::page::PAGE_SIZE;
 use gluon_storage::{Db, Options, WriteBatch};
 
 use crate::cc_util;
 use crate::verify_util::{self, TableInfo};
 
-/// The cutoff `C` (`inline_value_max`) of the `ce_*` stores: 1,024, the engine's default.
-pub const C: u32 = 1_024;
 /// `compression.min_value_bytes` of these stores (`cc_util::opts` sets it).
 pub const MIN: usize = cc_util::MIN_VALUE;
-/// The largest raw length a packed value may have (F6).
+/// A length above that of a piece of a cut value.
 pub const MAX_RAW: usize = 65_536;
 
 /// Compressible JSON-ish text (`cc_util::text`).
@@ -76,35 +62,23 @@ pub fn third(r: &mut SimRng, n: usize) -> Vec<u8> {
     u.iter().copied().cycle().take(n).collect()
 }
 
-/// The `ce_*` store options on `layout`: `cc_util::opts` (an `Inline`
+/// The `ce_*` store options: `cc_util::opts` (an `Inline`
 /// background, compactions only when asked, an 8 MiB memtable, no
-/// `RESERVE`) with `inline_value_max` [`C`] and `codec`.
-pub fn opts(layout: ValueLayout, codec: Codec) -> Options {
-    let mut o = cc_util::opts(layout);
-    o.inline_value_max = C;
+/// `RESERVE`) with `codec`.
+pub fn opts(codec: Codec) -> Options {
+    let mut o = cc_util::opts();
     o.compression.codec = codec;
     o
 }
 
 /// The same options with compression on (simdlz at every level).
-pub fn on(layout: ValueLayout) -> Options {
-    opts(layout, Codec::Simdlz)
+pub fn on() -> Options {
+    opts(Codec::Simdlz)
 }
 
 /// The same options with both codecs off.
-pub fn off(layout: ValueLayout) -> Options {
-    opts(layout, Codec::None)
-}
-
-pub fn layouts() -> [ValueLayout; 2] {
-    [ValueLayout::Runs, cc_util::ilv4()]
-}
-
-pub fn lname(l: ValueLayout) -> String {
-    match l {
-        ValueLayout::Runs => "runs".to_owned(),
-        ValueLayout::Interleaved { max_back } => format!("ilv{max_back}"),
-    }
+pub fn off() -> Options {
+    opts(Codec::None)
 }
 
 /// Key `i` of a `ce_*` store (16 B, ordered).
@@ -147,124 +121,12 @@ pub fn tables(fs: &SimFs) -> Vec<TableInfo> {
     verify_util::sim_tables(fs)
 }
 
-/// One entry of a table file as stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stored {
-    pub key: Vec<u8>,
-    pub seq: Seq,
-    pub kind: ValueKind,
-    /// The value's bytes; a packed value's stored bytes (kinds 2 and 5).
-    pub bytes: Vec<u8>,
-    /// A packed value's dictionary slot (0 otherwise).
-    pub dict: u16,
-}
-
-impl Stored {
-    pub fn packed(&self) -> bool {
-        matches!(self.kind, ValueKind::PackedValue | ValueKind::PackedRun)
-    }
-}
-
-/// Every entry of table `t` (on `fs`), in internal order.
-pub fn entries(fs: &Arc<dyn Fs>, t: &TableInfo, what: &str) -> Vec<Stored> {
-    let table = Table2::open(fs, &t.path, t.pages(), t.identity())
-        .unwrap_or_else(|e| panic!("{what}: open table {}: {e}", t.name));
-    let mut out = Vec::new();
-    let mut it = table.iter();
-    while let Some(e) = it
-        .next()
-        .unwrap_or_else(|e| panic!("{what}: read table {}: {e}", t.name))
-    {
-        out.push(Stored {
-            key: e.key.to_vec(),
-            seq: e.seq,
-            kind: e.kind,
-            bytes: e.value.to_vec(),
-            dict: e.dict,
-        });
-    }
-    out
-}
-
-/// Table `t`'s dictionary of slot `slot` (1-based), from its directory.
-pub fn dict_bytes(t: &TableInfo, slot: u16) -> Option<Vec<u8>> {
-    let c = &t.footer.codec;
-    let d = c.dicts.get(usize::from(slot).checked_sub(1)?)?;
-    let at = (c.dict_first as usize + d.first as usize) * PAGE_SIZE;
-    Some(t.bytes[at..at + d.len as usize].to_vec())
-}
-
-/// Decodes `s` (a packed entry of `t`) with `t`'s dictionary of its slot.
-pub fn decode(t: &TableInfo, s: &Stored, what: &str) -> Vec<u8> {
-    let d = if s.dict == 0 {
-        None
-    } else {
-        Some(dict_bytes(t, s.dict).unwrap_or_else(|| {
-            panic!(
-                "{what}: table {}: slot {} past its directory",
-                t.name, s.dict
-            )
-        }))
-    };
-    crate::cd_util::unpack(&s.bytes, d.as_deref()).unwrap_or_else(|e| {
-        panic!(
-            "{what}: table {}: the packed value of {} does not decode: {e}",
-            t.name,
-            cc_util::show(&s.key)
-        )
-    })
-}
-
-/// The value an entry holds (packed values decoded); `None` for a
-/// tombstone.
-pub fn value_of(t: &TableInfo, s: &Stored, what: &str) -> Option<Vec<u8>> {
-    match s.kind {
-        ValueKind::Tombstone => None,
-        _ if s.packed() => Some(decode(t, s, what)),
-        _ => Some(s.bytes.clone()),
-    }
-}
-
-/// `(key, seq, value)` of every entry, packed values decoded: what an
-/// uncompressed table of the same entries holds.
-pub fn logical(
-    fs: &Arc<dyn Fs>,
-    t: &TableInfo,
-    what: &str,
-) -> Vec<(Vec<u8>, Seq, Option<Vec<u8>>)> {
-    entries(fs, t, what)
-        .iter()
-        .map(|s| (s.key.clone(), s.seq, value_of(t, s, what)))
-        .collect()
-}
-
-/// The expected kind and stored bytes of `v` written with no dictionary (or with `dict`), cutoff
-/// `c`, `min` (above 65,536 B raw the large region, whatever the stored length; then by stored
-/// length).
-pub fn predict(v: &[u8], dict: Option<&TableEncDict>, min: usize, c: u32) -> (ValueKind, Vec<u8>) {
-    if v.len() > MAX_RAW {
-        return (ValueKind::Large, v.to_vec());
-    }
+/// The bytes that `v` packs to by itself, without a dictionary, or its length.
+pub fn packed_len(v: &[u8]) -> usize {
     let mut enc = ValueEncoder::new().expect("encoder");
-    let mut out = Vec::new();
-    match enc.pack(v, dict, min, &mut out) {
-        Packed::Stored(n) => {
-            assert_eq!(n, out.len());
-            let k = if n <= c as usize {
-                ValueKind::PackedValue
-            } else {
-                ValueKind::PackedRun
-            };
-            (k, out)
-        }
-        Packed::Raw => {
-            let k = if v.len() <= c as usize {
-                ValueKind::Inline
-            } else {
-                ValueKind::Run
-            };
-            (k, v.to_vec())
-        }
+    match enc.pack(v, None, MIN, &mut Vec::new()) {
+        Packed::Stored(n) => n,
+        Packed::Raw => v.len(),
     }
 }
 
@@ -305,9 +167,9 @@ pub fn without_form(t: &TableInfo) -> Vec<u8> {
     b
 }
 
-/// `codec_mask` bit 4 alone: some key page holds a packed value.
+/// `codec_mask` bit 5 alone: some frame holds a packed value.
 pub fn is_packed(t: &TableInfo) -> bool {
-    t.footer.codec.codec_mask == 1 << 4
+    t.footer.codec.codec_mask == 1 << 5
 }
 
 /// A one-line description of each table: level, name, pages, codec mask,

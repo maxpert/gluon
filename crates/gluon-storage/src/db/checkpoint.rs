@@ -54,7 +54,7 @@ use crate::error::{Error, Result};
 use crate::fs::gate::{IoClass, with_class};
 use crate::fs::{FileLock, Fs};
 use crate::manifest::{ManifestWriter, VersionState, manifest_path, page_rounded};
-use crate::table::table_path;
+use crate::table_base::table_path;
 use crate::wal::{self, StoreKey, WalWriter};
 
 /// Keeps the tables of a version on disk until it drops, and no memtable.

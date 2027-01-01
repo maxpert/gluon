@@ -303,8 +303,9 @@ fn own_l0_tables_are_not_a_transient_shortage() {
         const LEN: usize = 200;
         let ctx = name;
         let mut o = small(Background::Manual);
-        o.memtable_bytes = 2 << 20;
-        o.memtable_range_del_bytes = 256 << 10;
+        o.memtable_bytes = 4 << 20;
+        o.memtable_range_del_bytes = 512 << 10;
+        o.memory_budget = 1 << 30;
         o.wal_segment_bytes = 8 << 20;
         // Every memtable stays sealed until the steps below.
         o.max_imms = 64;

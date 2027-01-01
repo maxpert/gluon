@@ -36,8 +36,10 @@ pub(crate) struct Kernels {
     pub(crate) isa: Isa,
     /// Encodes a block without a dictionary into `dst` (`cap` bytes); see `enc::encode_plain`.
     pub(crate) encode_plain: EncodePlainFn,
-    /// Encodes a block with a dictionary; see `enc::encode_dict`.
+    /// Encodes one block with a dictionary; see `enc::encode_dict`.
     pub(crate) encode_dict: EncodeDictFn,
+    /// Encodes one part of a block that is written in several; see `enc::encode_part`.
+    pub(crate) encode_part: EncodePartFn,
     /// Decodes the ops of a block with 16-bit offsets; see `dec::ops_wide`.
     pub(crate) ops_wide: OpsWideFn,
     /// The same with the dictionary in any place; see `dec::ops_in_place` and `dec::BEHIND_SEAM`.
@@ -53,6 +55,8 @@ pub(crate) struct Kernels {
 
 pub(crate) type EncodePlainFn =
     unsafe fn(&mut EncScratch, &[u8], *mut u8, usize) -> Result<usize, Error>;
+pub(crate) type EncodePartFn =
+    unsafe fn(&mut EncScratch, &[u8], usize, *mut u8, usize) -> Result<usize, Error>;
 pub(crate) type EncodeDictFn =
     unsafe fn(&mut EncScratch, &[u8], &IndexRef<'_>, *mut u8, usize) -> Result<usize, Error>;
 pub(crate) type OpsWideFn = unsafe fn(&[u8], usize, *mut u8, usize, usize, usize) -> bool;
@@ -215,6 +219,25 @@ macro_rules! level_entries {
         }
         #[inline(never)]
         $(#[target_feature(enable = $feat)])?
+        unsafe fn part_loop<const WEAK: bool, const BITS: u32>(e: &mut $crate::enc::EncScratch, src: &[u8], from: usize, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
+            // SAFETY: forwarded caller contract.
+            unsafe { $crate::enc::encode_part::<$S, WEAK, BITS, { $crate::enc::PLAIN_AT }>(e, src, from, dst, cap) }
+        }
+        pub(crate) unsafe fn encode_part(e: &mut $crate::enc::EncScratch, src: &[u8], from: usize, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
+            // SAFETY: forwarded caller contract.
+            unsafe {
+                match (e.before.bits, e.before.weak) {
+                    // In small blocks both loops find the same but for a few matches behind raw parts, so
+                    // there is only one.
+                    ($crate::enc::BITS_1K, _) => part_loop::<true, { $crate::enc::BITS_1K }>(e, src, from, dst, cap),
+                    ($crate::enc::BITS_4K, _) => part_loop::<true, { $crate::enc::BITS_4K }>(e, src, from, dst, cap),
+                    (_, true) => part_loop::<true, { $crate::enc::BITS_64K }>(e, src, from, dst, cap),
+                    (_, false) => part_loop::<false, { $crate::enc::BITS_64K }>(e, src, from, dst, cap),
+                }
+            }
+        }
+        #[inline(never)]
+        $(#[target_feature(enable = $feat)])?
         unsafe fn dict_loop<const BITS: u32, const UNDO: bool>(e: &mut $crate::enc::EncScratch, src: &[u8], ix: &$crate::enc::IndexRef<'_>, dst: *mut u8, cap: usize) -> Result<usize, $crate::Error> {
             // SAFETY: forwarded caller contract.
             unsafe { $crate::enc::encode_dict::<$S, BITS, UNDO>(e, src, ix, dst, cap) }
@@ -272,6 +295,7 @@ macro_rules! kernels_of {
             isa: $isa,
             encode_plain: $m::encode_plain,
             encode_dict: $m::encode_dict,
+            encode_part: $m::encode_part,
             ops_wide: $m::ops_wide,
             ops_behind_seam: $m::ops_behind_seam,
             ops_apart: $m::ops_apart,

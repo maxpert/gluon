@@ -1,82 +1,46 @@
-//! An engine scan sizes each level's first read from its limit.
+//! What scans over several tables read of them.
 //!
-//! The rule ([`g3d_util::hint_groups`], [`g3d_util::ReadAhead::hinted`]):
-//! the first read of each table iterator an engine `Db::scan(start, end,
-//! limit)` seeks holds at most `ceil(limit * key_pages / entries) + 1`
-//! groups (the table's footer counts) and at most 64 pages, then the size
-//! doubles as before. Table-level iterators take no hint.
-//!
-//! - [`a_paginated_full_scan_reads_each_table_byte_about_once`]: the bench's
-//!   `scanall` shape. A store of bench-shaped pairs (16-byte keys, the
-//!   bench's `key(i)`; 100-byte values), settled into one level by
-//!   `compact_all` (the bench's `--settle compact`), is scanned whole as
-//!   successive `db.scan(start, None, 4096)` pages, each starting just
-//!   after the last key returned (that key plus a zero byte, as the bench's
-//!   runner does), on a cold cache: 8 MiB, and no block cache. The bytes
-//!   read from table files (`*.gtb`, counted by [`g3d_util::LogFs`] from
-//!   the first page on, after the store is open and every table loaded)
-//!   are at most 1.05 times the table files' total length. Without the hint,
-//!   the last read of each page would be mostly unreached, unreached groups are
-//!   not kept, and the next page would read them again: about 1.47 times.
-//!
-//!   The test prints two models beside the measure (not asserted): the rule in
-//!   force, where every read is bounded by `hint_groups(entries, key_pages,
-//!   limit - entries yielded)`, and one where only the first read is bounded
-//!   and later ones double. The second can miss the bound: at 32 entries per
-//!   group a page spans exactly 128 groups and the merge's peek lands in the
-//!   129th, which costs a third 64-page read (1.473 times with no cache).
-//!   `GLUON_G3D_PAGED_VALUE` changes the value length and so the entries per
-//!   group.
-//! - [`an_e_shaped_cold_scan_reads_once_per_level_it_touches`]: a seek plus
-//!   100 entries on a cold cache, over a store with an L0 table (a quarter
-//!   of the keys), an L1 (a quarter) and an L2 of several tables (half),
-//!   interleaved, reads each table it touches once, when the groups it
-//!   reaches in that table fit in the hinted first read (checked by the
-//!   model; starts where they do not are skipped: none of the 40 here). Without
-//!   the hint, a level whose part of the 100 entries spans two groups would be
-//!   read twice.
+//! - [`a_paginated_full_scan_reads_each_table_byte_about_once`]: a store read whole
+//!   in pages of 4,096 rows, each from just behind the last key, reads at most 1.05
+//!   times the bytes of its tables.
+//! - [`a_short_cold_scan_reads_each_level_once`]: a seek and 100 rows make one read
+//!   in each table they touch.
+//! - [`a_scan_past_dead_rows_reads_them_once`]: 50,000 deleted keys in front of the
+//!   100 rows a scan returns. Its limit is spent on the first dead rows; from there
+//!   its reads double up to 64 pages, and go on so in the next table of the level.
+//! - [`a_walk_keeps_the_size_of_its_reads_from_table_to_table`]: an iterator over a
+//!   level of small tables, forward and in reverse, reads each table at once as soon
+//!   as its reads have grown.
+//! - [`grown_reads_end_at_the_bound_and_a_seek_starts_small`]: the same walk to a
+//!   bound in a later table reads no page past it, a seek after it starts with a
+//!   small read, and ten rows across the end of a table take two small reads.
 //!
 //! Every failure message names the cache size and the scan's start.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3c_util;
-mod g3d_util;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 
-use g3d_util::*;
+use g3c_util::{IoFs, LiveTable, TableRead};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::{Db, Options, WriteBatch};
+use gluon_storage::{Db, IterOptions, Options, WriteBatch};
 
-/// The bench's page size (`gluon-bench`'s `SCAN_PAGE`).
-const SCAN_PAGE: usize = 4096;
+const PAGE: u64 = 4096;
+/// The most pages of one read.
+const MOST: u64 = 64;
+const CACHES: [u64; 2] = [8 << 20, 0];
 
-/// The most a paginated full scan may read, in table-file bytes per byte
-/// of the table files.
-const PAGED_READ_RATIO: f64 = 1.05;
-
-/// The bench's `key(i)`: `2i` as 8 big-endian bytes, zero-padded to 16.
+/// `2i` as 8 big-endian bytes, zero-padded to 16.
 fn key(i: u64) -> Vec<u8> {
     let mut k = vec![0u8; 16];
     k[..8].copy_from_slice(&(2 * i).to_be_bytes());
     k
 }
 
-/// The values' length: 100, the bench's default (`GLUON_G3D_PAGED_VALUE`
-/// changes it, to probe other entries-per-group shapes).
-fn value_len() -> usize {
-    static LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LEN.get_or_init(|| knob("GLUON_G3D_PAGED_VALUE", 100) as usize)
-}
-
-/// A fixed value of [`value_len`] bytes for key `i`.
+/// 100 bytes that do not pack.
 fn value(i: u64) -> Vec<u8> {
-    let mut v = vec![0u8; value_len()];
+    let mut v = vec![0u8; 100];
     let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     for b in v.iter_mut() {
         x ^= x << 13;
@@ -87,257 +51,26 @@ fn value(i: u64) -> Vec<u8> {
     v
 }
 
-fn put_keys(db: &Db, keys: impl Iterator<Item = u64>) {
+fn write(db: &Db, ops: impl Iterator<Item = (u64, bool)>) {
     let mut b = WriteBatch::new();
-    for i in keys {
-        b.put(&key(i), &value(i));
+    for (i, live) in ops {
+        if live {
+            b.put(&key(i), &value(i));
+        } else {
+            b.delete(&key(i));
+        }
         if b.len() == 256 {
             db.write(&b, false).unwrap();
             b = WriteBatch::new();
         }
     }
-    if !b.is_empty() {
-        db.write(&b, false).unwrap();
-    }
+    db.write(&b, false).unwrap();
 }
 
-fn dir() -> &'static Path {
-    g3c_util::dir()
-}
-
-/// The store's live tables, by file name: level, geometry, smallest and
-/// largest user key, file length.
-struct Tables {
-    by_file: BTreeMap<String, TableInfo>,
-}
-
-struct TableInfo {
-    level: usize,
-    geo: Geometry,
-    smallest: Vec<u8>,
-    largest: Vec<u8>,
-    len: u64,
-}
-
-impl Tables {
-    fn of(sim: &SimFs, ctx: &str) -> Tables {
-        let fs: Arc<dyn Fs> = Arc::new(sim.clone());
-        let mut by_file = BTreeMap::new();
-        for t in g3c_util::assert_store_v2(&fs, ctx) {
-            let file = table_file(t.meta.number);
-            let len = fs
-                .open(&dir().join(&file))
-                .unwrap_or_else(|e| panic!("{ctx}: open {file}: {e}"))
-                .len();
-            let f = t.table.footer();
-            by_file.insert(
-                file,
-                TableInfo {
-                    level: t.level,
-                    geo: Geometry::of(&t.table),
-                    smallest: f.smallest.clone(),
-                    largest: f.largest.clone(),
-                    len,
-                },
-            );
-        }
-        Tables { by_file }
-    }
-
-    fn total_len(&self) -> u64 {
-        self.by_file.values().map(|t| t.len).sum()
-    }
-
-    /// The tables of level `level`, in key order.
-    fn level(&self, level: usize) -> Vec<(&String, &TableInfo)> {
-        let mut v: Vec<_> = self.by_file.iter().filter(|t| t.1.level == level).collect();
-        v.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
-        v
-    }
-}
-
-// ───────────────────────────── paginated full scan ─────────────────────────────
-
-fn paged_opts(cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
-    o.block_cache_bytes = cache;
-    o.background = Background::Inline;
-    o
-}
-
-/// What the read-ahead rule (with the hint) reads, in pages, for one page
-/// of a paginated scan over one level, from `(table, group)` `start` to
-/// `end`, given the groups a warm cache holds. A model of the rule,
-/// printed beside the measure (not asserted).
-///
-/// `yielded(t, g)` is how many of the page's entries lie before group `g`
-/// of table `t`. With `remaining_cap`, the rule in force
-/// ([`ReadAhead::load_yielded`]: every read holds at most `hint_groups(entries,
-/// key_pages, limit - yielded)` groups, and a read with none of the limit left
-/// restarts at one group and doubles uncapped); without, only the first read is
-/// bounded by the hint.
-fn model_page_reads(
-    level: &[(&String, &TableInfo)],
-    start: (usize, u32),
-    end: (usize, u32),
-    cached: &BTreeSet<(usize, u32)>,
-    yielded: impl Fn(usize, u32) -> usize,
-    remaining_cap: bool,
-) -> u64 {
-    let mut pages = 0;
-    let mut prev: Option<ReadAhead<'_>> = None;
-    for (t, (_, info)) in level.iter().enumerate().take(end.0 + 1).skip(start.0) {
-        let geo = &info.geo;
-        let mut ra = match &prev {
-            None => ReadAhead::hinted(geo, SCAN_PAGE),
-            Some(p) => p.next_table(geo, Handoff::ENGINE),
-        };
-        let lo = if t == start.0 { start.1 } else { 0 };
-        let hi = if t == end.0 { end.1 } else { geo.groups() - 1 };
-        for g in lo..=hi {
-            if !cached.contains(&(t, g)) {
-                if remaining_cap {
-                    ra.load_yielded(g, yielded(t, g) as u64);
-                } else {
-                    ra.load(g);
-                }
-            }
-        }
-        pages += ra.pages();
-        prev = Some(ra);
-    }
-    pages
-}
-
-/// A store of `n` bench-shaped pairs in one level, scanned
-/// whole in pages of 4,096 on a cold cache (8 MiB, and none), reads at
-/// most 1.05 times the table files' bytes.
-#[test]
-fn a_paginated_full_scan_reads_each_table_byte_about_once() {
-    let n = knob("GLUON_G3D_PAGED_KEYS", 1_000_000);
-    let sim = SimFs::new();
-    {
-        let db = Db::open(Arc::new(sim.clone()), dir(), paged_opts(8 << 20)).expect("open");
-        put_keys(&db, 0..n);
-        db.compact_all().unwrap();
-        let s = db.shape();
-        assert!(
-            s.tables.first().copied().unwrap_or(0) == 0
-                && s.tables.iter().filter(|&&t| t > 0).count() == 1
-                && s.imms == 0,
-            "test bug: one level of tables, L0 empty: {s:?}"
-        );
-        db.close().unwrap();
-    }
-    let tables = Tables::of(&sim, "paged");
-    let level_no = tables.by_file.values().next().expect("a table").level;
-    let level = tables.level(level_no);
-    let total = tables.total_len();
-    let all_keys: Vec<Vec<u8>> = (0..n).map(key).collect();
-    // (table index in the level, group) of each key.
-    let loc: Vec<(usize, u32)> = {
-        let mut t = 0;
-        all_keys
-            .iter()
-            .map(|k| {
-                while level[t].1.largest.as_slice() < k.as_slice() {
-                    t += 1;
-                }
-                (t, level[t].1.geo.seek_group(k).expect("a key's group"))
-            })
-            .collect()
-    };
-
-    let mut failures = Vec::new();
-    for cache in [8u64 << 20, 0] {
-        let ctx = format!("paginated full scan of {n} keys, cache {} KiB", cache >> 10);
-        let log = LogFs::over(Arc::new(sim.clone()));
-        let db = Db::open(log.arc(), dir(), paged_opts(cache)).expect("reopen");
-        db.check_table_cache().unwrap();
-        log.take();
-
-        let mut start: Vec<u8> = Vec::new();
-        let (mut seen, mut pages_n) = (0usize, 0u64);
-        let (mut model_pages, mut capped_pages) = (0u64, 0u64);
-        let mut prev_reached: BTreeSet<(usize, u32)> = BTreeSet::new();
-        loop {
-            let page = db
-                .scan(&start, None, SCAN_PAGE)
-                .unwrap_or_else(|e| panic!("{ctx}: page {pages_n} from entry {seen}: {e}"));
-            for (i, (k, v)) in page.iter().enumerate() {
-                let j = seen + i;
-                assert!(
-                    j < all_keys.len() && *k == all_keys[j] && *v == value(j as u64),
-                    "{ctx}: page {pages_n}: pair {i} (entry {j}) is not the model's"
-                );
-            }
-            if !page.is_empty() {
-                // The model: the page reaches its entries' groups and the
-                // group of the entry after them (the merge's peek).
-                let first = seen;
-                let last = (seen + page.len()).min(all_keys.len() - 1);
-                // `start` lies between the previous page's last key and
-                // this page's first: the seek lands on the first's group.
-                let cached = if cache > 0 {
-                    prev_reached.clone()
-                } else {
-                    BTreeSet::new()
-                };
-                let page_locs = &loc[first..seen + page.len()];
-                let yielded = |t: usize, g: u32| page_locs.partition_point(|&l| l < (t, g));
-                model_pages +=
-                    model_page_reads(&level, loc[first], loc[last], &cached, yielded, false);
-                capped_pages +=
-                    model_page_reads(&level, loc[first], loc[last], &cached, yielded, true);
-                prev_reached = (first..=last).map(|j| loc[j]).collect();
-            }
-            seen += page.len();
-            pages_n += 1;
-            match page.last() {
-                Some((last, _)) if page.len() == SCAN_PAGE => {
-                    start.clear();
-                    start.extend_from_slice(last);
-                    start.push(0);
-                }
-                _ => break,
-            }
-        }
-        assert_eq!(seen as u64, n, "{ctx}: pairs");
-        let reads = log.take();
-        let read_bytes: u64 = reads.iter().map(|r| r.len).sum();
-        let ratio = read_bytes as f64 / total as f64;
-        let group_bytes: u64 = tables
-            .by_file
-            .values()
-            .map(|t| u64::from(t.geo.group_pages) * PS)
-            .sum();
-        let model_ratio = (model_pages * PS) as f64 / total as f64;
-        let capped_ratio = (capped_pages * PS) as f64 / total as f64;
-        let line = format!(
-            "{ctx}: {pages_n} pages over {} tables: {} reads, {read_bytes} B read of {total} B of \
-             table files ({group_bytes} B of groups): {ratio:.3}x (at most {PAGED_READ_RATIO}x); \
-             the model with only the first read bounded: \
-             {model_ratio:.3}x; the rule in force (every read bounded by the limit left, \
-             restarting once none is left): {capped_ratio:.3}x (value {} B)",
-            level.len(),
-            reads.len(),
-            value_len()
-        );
-        println!("{line}");
-        if ratio > PAGED_READ_RATIO {
-            failures.push(line);
-        }
-        db.close().unwrap();
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-// ───────────────────────────── E-shaped guard ─────────────────────────────
-
-fn levels_opts(cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+fn opts(table_bytes: u64, cache: u64) -> Options {
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 20;
-    o.table_bytes = 512 << 10;
+    o.table_bytes = table_bytes;
     o.level_base_bytes = 2 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -346,158 +79,278 @@ fn levels_opts(cache: u64) -> Options {
     o
 }
 
-/// A seek plus 100 entries on a cold cache reads each table it
-/// touches once (one read per level whose first table it touches), when
-/// the groups it reaches there fit in the hinted first read: that read
-/// starts at the seek's group and holds every group the scan reaches in
-/// the table (with the merge's peek). Its exact size is pinned by
-/// `g3d_short_scan`'s engine tests, not here.
-#[test]
-fn an_e_shaped_cold_scan_reads_once_per_level_it_touches() {
-    let n = 40_000u64;
+fn build(o: Options, fill: impl FnOnce(&Db)) -> SimFs {
     let sim = SimFs::new();
-    {
-        let db = Db::open(Arc::new(sim.clone()), dir(), levels_opts(8 << 20)).expect("open");
-        // Half the keys into the deepest level, a quarter into L1, a
-        // quarter in an L0 table: interleaved, so every scan meets all
-        // three.
-        put_keys(&db, (0..n).filter(|i| i % 4 < 2));
+    let db = Db::open(Arc::new(sim.clone()), g3c_util::dir(), o).expect("open");
+    fill(&db);
+    db.close().unwrap();
+    sim
+}
+
+/// The store opened again, its tables loaded and nothing cached.
+fn open(sim: &SimFs, o: Options) -> (IoFs, Db) {
+    let io = IoFs::logging(Arc::new(sim.clone()));
+    let db = Db::open(io.arc(), g3c_util::dir(), o).expect("reopen");
+    db.check_table_cache().unwrap();
+    io.take_log();
+    (io, db)
+}
+
+fn tables(sim: &SimFs) -> Vec<LiveTable> {
+    let fs: Arc<dyn Fs> = Arc::new(sim.clone());
+    let mut ts = g3c_util::assert_store(&fs, "tables");
+    ts.sort_by(|a, b| (a.level, &a.meta.smallest).cmp(&(b.level, &b.meta.smallest)));
+    ts
+}
+
+fn pages(reads: &[TableRead]) -> u64 {
+    reads.iter().map(|r| r.len.div_ceil(PAGE)).sum()
+}
+
+#[test]
+fn a_paginated_full_scan_reads_each_table_byte_about_once() {
+    const N: u64 = 1_000_000;
+    let mut o = Options::plain();
+    o.background = Background::Inline;
+    let sim = build(o.clone(), |db| {
+        write(db, (0..N).map(|i| (i, true)));
         db.compact_all().unwrap();
-        put_keys(&db, (0..n).filter(|i| i % 4 == 2));
+        let s = db.shape();
+        assert!(
+            s.tables[0] == 0 && s.tables.iter().filter(|&&t| t > 0).count() == 1,
+            "test bug: one level of tables: {s:?}"
+        );
+    });
+    let total: u64 = tables(&sim).iter().map(|t| t.meta.size).sum();
+    for cache in CACHES {
+        o.block_cache_bytes = cache;
+        let (io, db) = open(&sim, o.clone());
+        let (mut start, mut seen) = (Vec::new(), 0u64);
+        loop {
+            let page = db.scan(&start, None, 4_096).unwrap();
+            for (k, v) in &page {
+                assert!(
+                    *k == key(seen) && *v == value(seen),
+                    "cache {cache}: row {seen}"
+                );
+                seen += 1;
+            }
+            match page.last() {
+                Some((last, _)) if page.len() == 4_096 => start = [&last[..], b"\0"].concat(),
+                _ => break,
+            }
+        }
+        assert_eq!(seen, N, "cache {cache}: rows");
+        let read: u64 = io.take_log().iter().map(|r| r.len).sum();
+        let ratio = read as f64 / total as f64;
+        println!("cache {cache}: {read} B read of {total} B of tables: {ratio:.3}");
+        assert!(ratio <= 1.05, "cache {cache}: {ratio:.3} times the tables");
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn a_short_cold_scan_reads_each_level_once() {
+    const N: u64 = 40_000;
+    let o = |cache| opts(512 << 10, cache);
+    // Half of the keys in the deepest level, a quarter in L1 and a quarter in L0:
+    // every scan meets all three.
+    let sim = build(o(8 << 20), |db| {
+        write(db, (0..N).filter(|i| i % 4 < 2).map(|i| (i, true)));
+        db.compact_all().unwrap();
+        write(db, (0..N).filter(|i| i % 4 == 2).map(|i| (i, true)));
         db.flush().unwrap();
         db.compact().unwrap();
-        put_keys(&db, (0..n).filter(|i| i % 4 == 3));
+        write(db, (0..N).filter(|i| i % 4 == 3).map(|i| (i, true)));
         db.flush().unwrap();
         let s = db.shape();
         assert!(
-            s.tables.first().copied() == Some(1)
-                && s.tables.iter().skip(1).filter(|&&t| t > 0).count() == 2
-                && s.imms == 0,
+            s.tables[0] == 1 && s.tables[1..].iter().filter(|&&t| t > 0).count() == 2,
             "test bug: an L0 table and two levels: {s:?}"
         );
-        db.close().unwrap();
-    }
-    let tables = Tables::of(&sim, "levels");
-    let levels: BTreeSet<usize> = tables.by_file.values().map(|t| t.level).collect();
-    assert!(
-        tables.level(*levels.iter().last().unwrap()).len() >= 3,
-        "test bug: the deepest level should hold several tables"
-    );
-    let all: Vec<u64> = (0..n).collect();
-
+    });
+    let ts = tables(&sim);
     let mut checked = 0;
-    let mut failures = Vec::new();
-    for cache in [8u64 << 20, 0] {
-        for p in (0..n as usize - 200).step_by(997) {
-            let ctx = format!("seek to key {p} plus 100, cache {} KiB", cache >> 10);
-            let start = key(all[p]);
-            let got_end = p + 100;
-            // The keys the merge may reach: the 100 returned and the one
-            // after (its peek).
-            let reach_last = key(all[got_end]);
-            // Per touched table: the groups reached; the hinted model
-            // must read them in one read, or this start is skipped.
-            let mut touched = BTreeMap::new();
-            let mut fits = true;
-            for lv in &levels {
-                let lt = tables.level(*lv);
-                let Some(&(file, t)) = lt
-                    .iter()
-                    .find(|(_, t)| t.largest.as_slice() >= start.as_slice())
-                else {
-                    continue;
-                };
-                let g0 = t.geo.seek_group(&start).expect("seek group");
-                // The last group reached: that of this table's first key
-                // past the 100th entry's peek, or the table's last group.
-                let g1 = t.geo.seek_group(&reach_last).unwrap_or(t.geo.groups() - 1);
-                let in_next_table = t.largest.as_slice() < reach_last.as_slice();
-                let mut ra = ReadAhead::hinted(&t.geo, 100);
-                ra.seek(g0);
-                ra.run(g0 + 1, g1);
-                if ra.reads.len() != 1 || in_next_table {
-                    fits = false;
-                }
-                touched.insert(file.clone(), (g0, g1, ra.reads.clone()));
-            }
-            if !fits {
+    for cache in CACHES {
+        for p in (0..N - 500).step_by(997) {
+            // A source may have to give all of the 100 rows: 400 keys further, as
+            // the thinnest has every fourth. No table ends before.
+            let (a, z) = (key(p), key(p + 404));
+            if ts.iter().any(|t| (&a..&z).contains(&&t.meta.largest)) {
                 continue;
             }
             checked += 1;
-            let log = LogFs::over(Arc::new(sim.clone()));
-            let db = Db::open(log.arc(), dir(), levels_opts(cache)).expect("reopen");
-            db.check_table_cache().unwrap();
-            log.take();
-            let got = db
-                .scan(&start, None, 100)
-                .unwrap_or_else(|e| panic!("{ctx}: {e}"));
-            assert_eq!(got.len(), 100, "{ctx}: pairs");
-            for (i, (k, v)) in got.iter().enumerate() {
-                assert!(
-                    *k == key(all[p + i]) && *v == value(all[p + i]),
-                    "{ctx}: pair {i} is not the model's"
-                );
-            }
-            let mut per_file: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
-            for r in log.take() {
-                per_file.entry(r.file).or_default().push((r.offset, r.len));
-            }
-            // One read per touched table, from the seek's group through
-            // every group the scan reaches there.
-            let read_once = per_file.iter().all(|(f, r)| {
-                let (Some(&(g0, g1, _)), [(off, len)]) = (touched.get(f), r.as_slice()) else {
-                    return false;
-                };
-                let geo = &tables.by_file[f].geo;
-                let reach_end = u64::from(geo.page[g1 as usize]) + geo.len[g1 as usize];
-                *off == u64::from(geo.page[g0 as usize]) * PS && off + len >= reach_end * PS
-            });
-            let same_tables = per_file.keys().eq(touched.keys());
-            if !read_once || !same_tables {
-                let got: Vec<String> = per_file
-                    .iter()
-                    .map(|(f, r)| {
-                        let geo = &tables.by_file[f].geo;
-                        format!(
-                            "{f} (L{}): {} reads (first page, pages) {:?}",
-                            tables.by_file[f].level,
-                            r.len(),
-                            group_reads(r, geo, &ctx)
-                        )
-                    })
-                    .collect();
-                let want: Vec<String> = touched
-                    .iter()
-                    .map(|(f, (g0, g1, reads))| {
-                        format!(
-                            "{f} (L{}): groups {g0}..={g1}, hint {} groups: one read {reads:?}",
-                            tables.by_file[f].level,
-                            hint_groups(
-                                tables.by_file[f].geo.entries,
-                                tables.by_file[f].geo.groups(),
-                                100
-                            )
-                        )
-                    })
-                    .collect();
-                failures.push(format!(
-                    "{ctx}:\n      got  {}\n      want {}",
-                    got.join("\n           "),
-                    want.join("\n           ")
-                ));
-            }
+            let what = format!("cache {cache}, from key {p}");
+            let (io, db) = open(&sim, o(cache));
+            let got = db.scan(&a, None, 100).unwrap();
+            let want = (p..p + 100).map(|i| (key(i), value(i)));
+            assert!(got.into_iter().eq(want), "{what}: other rows");
+            let reads = io.take_log();
+            assert_eq!(reads.len(), 3, "{what}: {reads:?}");
             db.close().unwrap();
         }
     }
+    assert!(checked >= 40, "test bug: only {checked} starts");
+}
+
+#[test]
+fn a_scan_past_dead_rows_reads_them_once() {
+    const N: u64 = 50_500;
+    const DEAD: u64 = 50_000;
+    let o = |cache| opts(512 << 10, cache);
+    let sim = build(o(8 << 20), |db| {
+        write(db, (0..N).map(|i| (i, true)));
+        db.compact_all().unwrap();
+        write(db, (0..DEAD).map(|i| (i, false)));
+        db.flush().unwrap();
+    });
+    let ts = tables(&sim);
+    let end = key(DEAD + 100);
+    // For the tombstones and for the rows under them: tables, and pages up to the end.
+    let mut sources = [(0u64, 0u64); 2];
+    for t in &ts {
+        let s = &mut sources[usize::from(t.level > 0)];
+        let frames = t.table.frames.iter();
+        s.0 += 1;
+        s.1 += frames.filter(|f| f.rows[0].key <= end).count() as u64;
+    }
+    assert!(sources[0].0 == 1 && sources[1].0 >= 3, "{sources:?}");
+    let needed: u64 = sources.iter().map(|s| s.1).sum();
+    // The read of the limit, 1 to 32 pages, then full ones; a table ends a read.
+    let most: u64 = sources.iter().map(|s| 8 + s.1.div_ceil(MOST) + s.0).sum();
+    for cache in CACHES {
+        let (io, db) = open(&sim, o(cache));
+        let got = db.scan(&key(0), None, 100).unwrap();
+        let want = (DEAD..DEAD + 100).map(|i| (key(i), value(i)));
+        assert!(got.into_iter().eq(want), "cache {cache}: other rows");
+        let reads = io.take_log();
+        let n = reads.len() as u64;
+        println!(
+            "cache {cache}: {n} reads of {} pages, {needed} needed",
+            pages(&reads)
+        );
+        assert!(n <= most, "cache {cache}: {n} reads, want at most {most}");
+        // A source may read one read too far.
+        let far = needed + 2 * MOST;
+        assert!(
+            pages(&reads) <= far,
+            "cache {cache}: {} pages of {far}",
+            pages(&reads)
+        );
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn a_walk_keeps_the_size_of_its_reads_from_table_to_table() {
+    const N: u64 = 24_000;
+    let o = |cache| opts(64 << 10, cache);
+    let sim = build(o(8 << 20), |db| {
+        write(db, (0..N).map(|i| (i, true)));
+        db.compact_all().unwrap();
+    });
+    let ts = tables(&sim);
+    let widest = ts.iter().map(|t| t.table.frames.len()).max().unwrap();
     assert!(
-        checked >= 40,
-        "test bug: only {checked} starts fit the hinted read"
+        ts.len() >= 20 && widest <= 32,
+        "{} tables, {widest}",
+        ts.len()
     );
-    assert!(
-        failures.is_empty(),
-        "{} of {checked} cold E-shaped scans read a table more than once (or another \
-         table):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+    let frames: usize = ts.iter().map(|t| t.table.frames.len()).sum();
+    for cache in CACHES {
+        for back in [false, true] {
+            let what = format!("cache {cache}, in reverse: {back}");
+            let (io, db) = open(&sim, o(cache));
+            let mut it = db.iter(IterOptions::default()).unwrap();
+            if back {
+                it.seek_to_last().unwrap();
+            } else {
+                it.seek_to_first().unwrap();
+            }
+            for i in 0..N {
+                let i = if back { N - 1 - i } else { i };
+                assert_eq!(it.key(), Some(&key(i)[..]), "{what}: row {i}");
+                if back { it.prev() } else { it.next() }.unwrap();
+            }
+            assert!(!it.valid(), "{what}");
+            drop(it);
+            let reads = io.take_log();
+            assert_eq!(pages(&reads), frames as u64, "{what}: {reads:?}");
+            // 1, 2, 4, 8 and 16 pages, then a table each.
+            let most = ts.len() + 5;
+            assert!(
+                reads.len() <= most,
+                "{what}: {} reads, not {most}",
+                reads.len()
+            );
+            db.close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn grown_reads_end_at_the_bound_and_a_seek_starts_small() {
+    const N: u64 = 24_000;
+    let o = opts(64 << 10, 0);
+    let sim = build(o.clone(), |db| {
+        write(db, (0..N).map(|i| (i, true)));
+        db.compact_all().unwrap();
+    });
+    let ts = tables(&sim);
+    let (io, db) = open(&sim, o);
+    let len = |t: &LiveTable| t.table.frames.len() as u64;
+    for back in [false, true] {
+        // Three tables, and in the fourth the frames up to the one of the bound.
+        let (bound, frames) = if back {
+            let (f, t) = (&ts[ts.len() - 4].table.frames, &ts[ts.len() - 3..]);
+            (&f[f.len() - 2].rows[1].key, t.iter().map(len).sum::<u64>())
+        } else {
+            let f = &ts[3].table.frames;
+            (&f[1].rows[1].key, ts[..3].iter().map(len).sum::<u64>())
+        };
+        let range = IterOptions::default();
+        let mut it = db
+            .iter(if back {
+                range.lower_bound(bound)
+            } else {
+                range.upper_bound(bound)
+            })
+            .unwrap();
+        let start = |it: &mut gluon_storage::DbIter<'_>| {
+            if back {
+                it.seek_to_last()
+            } else {
+                it.seek_to_first()
+            }
+        };
+        start(&mut it).unwrap();
+        while it.valid() {
+            if back { it.prev() } else { it.next() }.unwrap();
+        }
+        let reads = io.take_log();
+        println!("in reverse: {back}: {} reads", reads.len());
+        assert_eq!(pages(&reads), frames + 2, "in reverse: {back}: {reads:?}");
+        // 1, 2, 4, 8 and 16 pages, then a table each.
+        assert!(reads.len() <= 4 + 5, "in reverse: {back}: {reads:?}");
+
+        start(&mut it).unwrap();
+        let reads = io.take_log();
+        let first = if back { 3 } else { 1 };
+        assert_eq!(
+            (reads.len(), pages(&reads)),
+            (1, first),
+            "in reverse: {back}"
+        );
+    }
+    // The last five rows of a table and five of the next.
+    let last = ts[0].table.frames.last().unwrap();
+    let from = &last.rows[last.rows.len() - 5].key;
+    let mut it = db.iter(IterOptions::default()).unwrap();
+    it.seek(from).unwrap();
+    for _ in 1..10 {
+        it.next().unwrap();
+    }
+    let reads = io.take_log();
+    println!("ten rows: {} reads, {} pages", reads.len(), pages(&reads));
+    assert!(reads.len() == 2 && pages(&reads) <= 1 + 2, "{reads:?}");
 }

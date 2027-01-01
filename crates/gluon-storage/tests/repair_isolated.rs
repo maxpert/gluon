@@ -2,7 +2,7 @@
 //! and repair then fixes it offline.
 //!
 //! The store is the one of `isolate_review1_util`: 4,000 keys in several L1
-//! tables, `Inline`, L0 triggers 2 and 4, with one key page of the middle L1
+//! tables, `Inline`, L0 triggers 2 and 4, with one frame of the middle L1
 //! table rotted at rest. Writes and flushes go on until L0 is at its stop
 //! trigger and a write is refused with `Corruption` (the L0 pick includes the
 //! isolated table). Then the store is closed, repaired and reopened with the
@@ -29,7 +29,7 @@ use gluon_storage::{Db, Error};
 
 use isolate_review1_util::{KEYS, STOP, fresh, l0, l1_tables, opts, round_value, value};
 use isolate_util::{guarded, is_corruption, key_index, open_with, page_keys, write_synced};
-use verify_util::{PAGE, arc, dir, in_page, key, key_page_near, rot_in};
+use verify_util::{PAGE, arc, dir, frame_near, in_page, key, rot_in};
 
 type Model = BTreeMap<u64, Vec<u8>>;
 
@@ -64,14 +64,14 @@ fn body() {
     let ts = l1_tables(&fs);
     assert!(ts.len() >= 5, "test bug: {} L1 tables", ts.len());
     let t = ts[ts.len() / 2].clone();
-    let p = key_page_near(&t, 0.5);
+    let p = frame_near(&t, 0.5);
     let page: BTreeSet<u64> = page_keys(&t, p)
         .iter()
         .filter_map(|k| key_index(k))
         .collect();
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
     let ctx = format!(
-        "repair after isolation: {rot:?}: key page {p} of L1 table {}",
+        "repair after isolation: {rot:?}: frame {p} of L1 table {}",
         t.name
     );
     let o = opts(Background::Inline);
@@ -118,7 +118,7 @@ fn body() {
     assert_eq!(
         tr.lost_ranges.len(),
         1,
-        "{show}: one key page lost, one lost range"
+        "{show}: one frame lost, one lost range"
     );
     for &i in &page {
         let k = key(i);
@@ -135,7 +135,7 @@ fn body() {
             "{show}: key {i} of the rotted page is in no possible_resurrection range"
         );
     }
-    assert!(r.lost(), "{show}: lost() after a lost key page");
+    assert!(r.lost(), "{show}: lost() after a lost frame");
 
     // Reopened: writes go through, compact_all succeeds.
     let db = open_with(&fs, o.clone()).unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));

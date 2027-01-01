@@ -604,6 +604,8 @@ fn tables_deleted_window_trial(seed: u64, knobs: &Knobs, end: End) {
     // Only the test's `compact` compacts, and no write stalls.
     o.l0_compaction_trigger = 500;
     o.l0_stop_trigger = 1000;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 512 << 20;
     let sim = knobs.sim();
     let tap = TapFs::over(&sim, Path::new(DIR), o.max_manifest_bytes);
     let hook = HookFs::new(tap.fs());

@@ -58,6 +58,9 @@
 //! many inputs) and `rdel_split_crash.rs` (range deletes that do not fit); here only by
 //! [`tombstones_over_deeper_data_survive_a_cut_between_steps`].
 //!
+//! The same harness runs with packed values (20 seeds). Every recovered store must also verify
+//! clean (`Db::verify`, which decodes every packed value).
+//!
 //! Seeds: `GLUON_CRASH_SEEDS` (default 100), `GLUON_CRASH_SEED=n` replays
 //! one. A failure names its seed.
 //!
@@ -90,6 +93,7 @@ mod compact_all_util;
 mod flush_drop_util;
 mod rdel_e2e_util;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +102,7 @@ use std::sync::{Arc, Mutex};
 use bg_util::HookFs;
 use compact_all_util::*;
 use flush_drop_util::{Model, diff, panic_text, rand_value, seeds, show};
+use gluon_storage::compress::Codec;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimRng};
 use gluon_storage::key::Seq;
@@ -115,11 +120,17 @@ fn mode_of(seed: u64) -> Background {
     }
 }
 
-/// `cycle` picks the layout under `GLUON_CRASH_ILV=switch` ([`ilv_layout`]).
+thread_local! {
+    /// Three in four of the stores of this thread's runs pack their values, and one value in
+    /// four is text that packs.
+    static PACKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `cycle` picks the codec under `GLUON_CRASH_CODEC=switch`.
 fn options(seed: u64, cycle: u32) -> Options {
     let mut r = SimRng::new(seed ^ 0x0023_C4A5);
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         // Only `flush()` and `compact_all()` seal: the memtable never
         // fills by itself.
         o.memtable_bytes = 8 << 20;
@@ -128,57 +139,30 @@ fn options(seed: u64, cycle: u32) -> Options {
         } else {
             64 << 20
         };
-        o.block_bytes = 128 + r.below(512) as usize;
+        let _ = 128 + r.below(512) as usize; // keeps the draws after it
         o.table_bytes = 1024 + r.below(2048);
         // L0 never triggers; level targets small, so `compact()` spreads
         // the data over L1 and L2.
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 4 << 30;
         o.level_base_bytes = (8 << 10) + r.below(8 << 10);
         o.level_multiplier = 8 + r.below(8);
         o.sync_writes = false;
         o.block_cache_bytes = if r.chance(1, 2) { 0 } else { 32 << 10 };
         o.background = mode_of(seed);
         o.max_imms = 8;
-        o.value_layout = ilv_layout(seed, cycle);
         codec_knob::apply(&mut o, cycle);
+        if PACKED.get() && !seed.is_multiple_of(4) {
+            o.compression.codec = Codec::Simdlz;
+        }
         o
     }
 }
 
-/// `GLUON_CRASH_ILV=<max_back>` runs the harness with `value_layout: Interleaved { max_back }`, and
-/// every recovered store must then also verify clean (`Db::verify`); unset, `Runs` and no verify.
-///
-/// `GLUON_CRASH_ILV=switch`, as in `crash.rs`: every open of cycle `c` uses `Runs` when `c` is even
-/// and `Interleaved { max_back }` when it is odd, `max_back` = 1 + seed mod 16, so a store holds
-/// both kinds of table and compactions convert them; every recovered store verifies clean.
-fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
-    match std::env::var("GLUON_CRASH_ILV") {
-        Ok(s) if s.trim() == "switch" => {
-            if cycle.is_multiple_of(2) {
-                gluon_storage::db::ValueLayout::Runs
-            } else {
-                gluon_storage::db::ValueLayout::Interleaved {
-                    max_back: 1 + (seed % 16) as u8,
-                }
-            }
-        }
-        Ok(s) => gluon_storage::db::ValueLayout::Interleaved {
-            max_back: s
-                .trim()
-                .parse()
-                .expect("GLUON_CRASH_ILV must be a max_back (1..=16) or `switch`"),
-        },
-        Err(_) => gluon_storage::db::ValueLayout::Runs,
-    }
-}
-
-/// With `GLUON_CRASH_ILV` set, `db` must verify clean; so it must with `GLUON_CRASH_CODEC` set
-/// (every packed value decodes).
-fn verify_if_ilv(db: &Db, ctx: &str) {
-    if std::env::var_os("GLUON_CRASH_ILV").is_none() && !codec_knob::on() {
-        return;
-    }
+/// `db` must verify clean (every packed value decodes).
+fn verify_clean(db: &Db, ctx: &str) {
     let r = db
         .verify()
         .unwrap_or_else(|e| panic!("{ctx}: verify after reopen: {e}"));
@@ -448,7 +432,7 @@ impl Run {
                 show(key)
             );
         }
-        verify_if_ilv(&db, &self.ctx());
+        verify_clean(&db, &self.ctx());
         let floor = self.seqs[k];
         let model = self.states[k].clone();
         self.states = vec![model];
@@ -508,7 +492,11 @@ impl Run {
             let k = self.u[self.rng.below(self.u.len() as u64) as usize].clone();
             if self.rng.chance(3, 4) {
                 // `GLUON_CRASH_CODEC` adds compressible candidates.
-                let v = codec_knob::value(&mut self.rng, rand_value);
+                let v = if PACKED.get() && self.rng.chance(1, 4) {
+                    codec_knob::text(&mut self.rng)
+                } else {
+                    codec_knob::value(&mut self.rng, rand_value)
+                };
                 b.put(&k, &v);
                 after.insert(k, v);
             } else {
@@ -954,7 +942,18 @@ fn pairs_of(m: &Model) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[test]
 fn power_loss_at_every_point_of_compact_all() {
-    let seeds = seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", 100);
+    every_point(100);
+}
+
+/// The same with packed values.
+#[test]
+fn power_loss_at_every_point_of_a_merge_of_packed_frames() {
+    PACKED.set(true);
+    every_point(20);
+}
+
+fn every_point(count: u64) {
+    let seeds = seeds("GLUON_CRASH_SEEDS", "GLUON_CRASH_SEED", count);
     let mut total = Counters::default();
     codec_knob::begin();
     for &seed in &seeds {
@@ -993,6 +992,10 @@ fn power_loss_at_every_point_of_compact_all() {
     }
     assert!(total.completed > 0, "no compact_all completed: {total:?}");
     codec_knob::end("power_loss_at_every_point_of_compact_all");
+    if seeds.len() >= SEEDS_FOR_COUNTERS && !codec_knob::on() {
+        let packed = codec_knob::packed();
+        assert_eq!(packed > 0, PACKED.get(), "{packed} packed values");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,12 +1015,13 @@ fn tombstones_over_deeper_data_survive_a_cut_between_steps() {
             let sim = SimFs::new();
             let hook = HookFs::over(&sim);
             let opts = {
-                let mut o = Options::legacy_runs();
+                let mut o = Options::plain();
                 o.memtable_bytes = 8 << 20;
-                o.block_bytes = 256;
                 o.table_bytes = 1024;
                 o.l0_compaction_trigger = 10_000;
                 o.l0_stop_trigger = 10_000;
+                // A merge of that many tables has a large reserve.
+                o.memory_budget = 4 << 30;
                 // 4 outputs, and 12 in L2: with `table_bytes` 1 KiB an output is a 16 KiB file (a
                 // table has at least four pages).
                 o.level_base_bytes = 64 << 10;

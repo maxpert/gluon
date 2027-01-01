@@ -53,7 +53,7 @@ pub fn pick(rng: &mut SimRng, u: &[Vec<u8>]) -> Vec<u8> {
     u[rng.below(u.len() as u64) as usize].clone()
 }
 
-/// A value of 0 to 600 bytes (some above the 512-byte inline cutoff).
+/// A value of 0 to 600 bytes.
 pub fn value(rng: &mut SimRng, tag: u64) -> Vec<u8> {
     let n = match rng.below(30) {
         0 => 0,

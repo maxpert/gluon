@@ -30,8 +30,7 @@
 // A version holds one `TableHandle` per table: what the manifest
 // records (number, key range, size, seqs, entries, nonce and origin) and
 // a slot for the table's contents, a `LoadedTable` (an open
-// table v2, `Table2`: its filter and index pages, index level 0 and the
-// fence), loaded on first use through [`Fs`] (the footer page, then the
+// table, [`Table`]: its filter, index and note), loaded on first use through [`Fs`] (the footer page, then the
 // filter and index pages: 2 reads) and dropped when the cache evicts it.
 // A table has one handle for the life of the store session (an L0 table
 // two, below): versions share it by `Arc`.
@@ -55,7 +54,7 @@
 //   waiter always gets a place: no read ever fails or exceeds the bound
 //   for want of a descriptor.
 // - **Metadata bytes (soft).** Every loaded table is charged to the metadata
-//   share (`LoadedTable::metadata_bytes`). (a table v2 builder charges
+//   share (`LoadedTable::metadata_bytes`). (a table builder charges
 //   everything it buffers, the index entries and filter hashes included, to
 //   the background share.) Every charge that grows goes through
 //   `MetaCharge::set`, which first evicts the least recently used unpinned
@@ -136,11 +135,10 @@
 // loaded again by the next gets. (Only L0 past its trigger, or tables with more
 // metadata per byte than the estimate, can still do that.) A store whose
 // metadata fits the share less the reserve and the shells' part pins every
-// table; a larger one pins what loaded first and pages the rest. (a get through an unpinned
-// table's `ArcSwap` guard costs about 85 instructions more, and about 2% of a
-// cached get's time, `tests/table_cache_pin_bench.rs`. A reserve without the
-// compaction's outputs let `live` pass the share in `table_cache_metadata`'s
-// `Threads` run.)
+// table; a larger one pins what loaded first and pages the rest. The reserve
+// counts a compaction's outputs too: without them `live` can pass the share. A
+// get through an unpinned table's `ArcSwap` guard costs about 85 instructions
+// more (`tests/table_cache_pin_bench.rs`).
 //
 // # Two handles for an L0 table
 //
@@ -215,7 +213,7 @@
 // # Deleting tables
 //
 // A compaction deletes its inputs only after the manifest edit that drops
-// them is synced (unchanged), and only once no reader holds them: no
+// them is synced, and only once no reader holds them: no
 // version and no read holds a handle of theirs. A reader of an older
 // version (a scan, a get that pinned the version before the install)
 // holds the handles through that version, so the files it may still have
@@ -233,7 +231,7 @@
 //   them. Transient readers never wait for a compaction, so the wait ends.
 //   It also ends when the store is poisoned or shuts down: the compaction then
 //   leaves its inputs on disk, and the next open deletes them, since the
-//   synced edit names them in a `RemoveTable` (rule (a)).
+//   synced edit names them in a `RemoveTable`.
 // - **A long-lived pin live when the wait starts, or taken during it**:
 //   the compaction stops waiting and hands its inputs (their numbers and
 //   `Weak` handles) to the store's `DeferredTables`, then returns. The
@@ -250,7 +248,7 @@
 //   flush and compaction, in `run_background_once`, on the compaction worker
 //   (`Threads`, below), and in `close`. Dropping a pin does no I/O. A poisoned
 //   store purges nothing, and a crash or a `Drop` without `close` leaves the
-//   deferred inputs to the next open (rule (a)).
+//   deferred inputs to the next open, which deletes them.
 // - **No pin left, but a call in progress still holds an input** (a get; the
 //   flush that wrote the input, until it returns): that purge takes nothing.
 //   In `Threads` the compaction worker is asked to purge when a pin drops, and
@@ -279,7 +277,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use arc_swap::ArcSwapOption;
@@ -290,10 +288,14 @@ use crate::error::{Error, Result};
 use crate::fs::{BlockBuf, Fs, ReadableFile};
 use crate::key::{Kind, Seq};
 use crate::manifest::TableMeta;
-use crate::page::{Canary, planted};
+use crate::pinned::Slot;
+use crate::pipeline::point::ReadScratch;
+use crate::planted::{Canary, planted};
 use crate::range_del::FragList;
-use crate::table::table_path;
-use crate::table2::{MetaPageStats, ObjectIdentity, PAGE_SIZE, Table2, Table2Cache, ValueKind};
+use crate::table::{Ask, Dicts as _, Got, Table};
+use crate::table_base::cached::{MetaPageStats, ReadCache};
+use crate::table_base::pages::{ObjectIdentity, PAGE_SIZE};
+use crate::table_base::{self, table_path};
 
 /// Tables loaded while the metadata share's live bytes are at most
 /// `limit / PIN_FRACTION` are pinned (see "Pinned tables" in the notes
@@ -360,8 +362,7 @@ impl Drop for Promoting<'_> {
 /// outputs, held until they are installed, as many as all its inputs; the
 /// sealed memtables' flushes and one more; and two tables a compaction
 /// builds. Each L0 table is taken as a memtable's bytes. An estimate, not
-/// a bound: a store past it sets `memory_usage().over`, as with pinned
-/// tables alone.
+/// a bound: a store past it sets `memory_usage().over`.
 pub(crate) fn pin_reserve(
     memtable_bytes: usize,
     max_imms: usize,
@@ -432,13 +433,13 @@ pub struct TableCacheStats {
     pub promote_failures: u64,
 }
 
-/// The form a loaded table takes (A).
+/// The form a loaded table takes.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableForm {
     /// The filter pages, index level 0 decoded and the fence.
     Full,
-    /// The footer, the cutoffs, the seed and the root index page.
+    /// The footer, the seed and the root index page.
     Shell,
 }
 
@@ -484,24 +485,6 @@ pub(crate) fn max_open_files(option: Option<usize>) -> u64 {
             Err(_) => DERIVED_MIN,
         },
     }
-}
-
-// ---------------------------------------------------------------------------
-// Test hook: the global dictionary map's lookups
-
-thread_local! {
-    /// [`dict_map_lookups`] of this thread.
-    static DICT_MAP_LOOKUPS: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Test hook: lookups of a dictionary entry made on this thread so far other
-/// than through the table's own handle: one per packed read that found the
-/// table's [`TableDicts`] entry not yet made. Each entry is kept in its
-/// [`LoadedTable`], so a packed read of a table whose dictionaries are loaded
-/// makes none.
-#[doc(hidden)]
-pub fn dict_map_lookups() -> u64 {
-    DICT_MAP_LOOKUPS.with(Cell::get)
 }
 
 // ---------------------------------------------------------------------------
@@ -600,15 +583,6 @@ pub(crate) struct TableCache {
     /// rule leaves room for; 0 until set.
     l0_reserve: AtomicU64,
 
-    /// The reader gap `g` its tables' point reads use
-    /// (`Options::read_gap_pages`). Live; each table holds this cell and reads
-    /// it per operation, and the I/O gate stores the online `g` into it
-    /// (`GatedFs::attach_gap`).
-    read_gap: Arc<AtomicU8>,
-    /// The most pages an ILV table's cold get reads in one read
-    /// (`Options::interleave_get_pages`), set on each table it loads.
-    ilv_get_pages: AtomicU8,
-
     /// Bytes of tables evicted while held, still charged until their last
     /// holder drops them (see [`TableCache::evict_shell`]).
     pending: AtomicU64,
@@ -643,7 +617,7 @@ pub(crate) struct TableCache {
     loads: Mutex<std::collections::BTreeMap<u64, u64>>,
     /// For `Db::stats`: the store's read counters since the open, per reader
     /// thread; its tables' cold gets and scans count into them.
-    read_stats: Arc<crate::table2::ReadCounters>,
+    read_stats: Arc<table_base::counters::ReadCounters>,
     /// The readers' codec scratch not in use, each charged to the metadata
     /// share while the store keeps it. A packed read takes one and gives it
     /// back. In [`THREAD_SHARDS`] shards, one per reader thread (see
@@ -691,13 +665,9 @@ impl TableCache {
             pinned_tables: AtomicU64::new(0),
             pin_reserve: AtomicU64::new(u64::MAX),
             l0_reserve: AtomicU64::new(0),
-            read_gap: Arc::new(AtomicU8::new(
-                crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
-            )),
-            ilv_get_pages: AtomicU8::new(crate::table2::DEFAULT_ILV_GET_PAGES),
             waiters: AtomicU64::new(0),
             loads: Mutex::new(std::collections::BTreeMap::new()),
-            read_stats: Arc::new(crate::table2::ReadCounters::default()),
+            read_stats: Arc::new(table_base::counters::ReadCounters::default()),
             scratch: (0..THREAD_SHARDS)
                 .map(|_| ScratchShard::default())
                 .collect(),
@@ -717,7 +687,7 @@ impl TableCache {
     /// leave that thread to take a third's, and so on. So a shard keeps at
     /// most as many as packed reads ever ran at once on its threads: one while
     /// they read one at a time, so 16 (about 1 MiB, charged) for a store whose
-    /// threads come and go, where one list kept as many as ran at once.
+    /// threads come and go.
     fn take_scratch(&self) -> CodecScratch {
         count_scratch(|c| c.takes += 1);
         let free = match self.scratch[thread_shard()].try_pop() {
@@ -768,25 +738,8 @@ impl TableCache {
     }
 
     /// For `Db::stats`: the store's read counters.
-    pub(crate) fn read_stats(&self) -> &Arc<crate::table2::ReadCounters> {
+    pub(crate) fn read_stats(&self) -> &Arc<table_base::counters::ReadCounters> {
         &self.read_stats
-    }
-
-    /// Sets the reader gap of the point reads of tables loaded from now on:
-    /// the store sets it once, before any table loads.
-    pub(crate) fn set_read_gap(&self, gap: u8) {
-        self.read_gap.store(gap, Ordering::Relaxed);
-    }
-
-    /// Sets `Options::interleave_get_pages` for the tables loaded from now on
-    /// (the store sets it once, before any table loads).
-    pub(crate) fn set_ilv_get_pages(&self, pages: u8) {
-        self.ilv_get_pages.store(pages, Ordering::Relaxed);
-    }
-
-    /// The live gap's cell, shared with every table loaded.
-    pub(crate) fn read_gap_cell(&self) -> Arc<AtomicU8> {
-        Arc::clone(&self.read_gap)
     }
 
     /// Whether `t` (`h`'s table, just loaded and charged) is pinned (see
@@ -940,7 +893,7 @@ impl TableCache {
     }
 
     /// A handle for a table just written (a flush's in L0, a compaction's
-    /// below), loaded: what `Table2::open` verifies (the footer, every
+    /// below), loaded: what an open of the table verifies (the footer, every
     /// filter and index page, and the whole-tree rules) is verified here
     /// whatever form F1 then holds it in (a shell keeps none of the bytes),
     /// and the table is in the cache for its first reads. A damaged page is
@@ -1232,7 +1185,6 @@ impl TableCache {
     /// the lock and then finds the shell.
     fn demote_locked(self: &Arc<Self>, h: &TableHandle, t: Arc<LoadedTable>) {
         let shell = t.table.demoted(Arc::clone(&self.meta_pages), t.charged());
-        let gap = Arc::clone(&t.gap);
         drop(t);
         if let Some(old) = h.slot.swap(None) {
             self.count_out(&old);
@@ -1247,7 +1199,7 @@ impl TableCache {
         }
         match shell {
             Ok(table) => {
-                let s = Arc::new(LoadedTable::around(self, table, &gap));
+                let s = Arc::new(LoadedTable::around(self, table));
                 self.forms.demotions.fetch_add(1, Ordering::Relaxed);
                 self.count_in(&s);
                 h.slot.store(Some(s));
@@ -1560,7 +1512,7 @@ impl TableCache {
     /// may (the store-wide flag taken, the slot still holding `shell`, and
     /// F2's fit decided and charged in one compare-and-swap,
     /// [`MetaCharge::try_grow`]): charges its Full charge with no eviction,
-    /// reads and verifies its region ([`Table2::promoted`]), charges the
+    /// reads and verifies its region, charges the
     /// exact bytes (never evicting), and swaps the slot if it still holds
     /// `shell` and the exact charge fits with the margin (else the bytes are
     /// dropped and the shell's `wanted` becomes the exact charge). Readers
@@ -1616,10 +1568,9 @@ impl TableCache {
         self.forms.full_loads.fetch_add(1, Ordering::Relaxed);
         self.forms.region_bytes.fetch_add(bytes, Ordering::Relaxed);
         let mut t = LoadedTable {
-            table,
+            table: Box::new(table),
             used: AtomicBool::new(true),
             charge: None,
-            gap: Arc::clone(&shell.gap),
             dicts: OnceLock::new(),
         };
         let exact = t.metadata_bytes();
@@ -2095,9 +2046,9 @@ impl Drop for FileToken {
 }
 
 // ---------------------------------------------------------------------------
-// Loaded tables (table v2)
+// Loaded tables
 
-/// Bytes a loaded table holds besides [`Table2::resident_bytes`] and its
+/// Bytes a loaded table holds besides those it reports and its
 /// footer's two keys ([`LoadedTable::metadata_bytes`]): the table and its
 /// engine wrapper, the engine's `TableHandle`, the file slot, the open
 /// file and the slot reader with their `Arc` counts, and the file handle,
@@ -2110,22 +2061,12 @@ pub(crate) const TABLE_OVERHEAD: usize = size_of::<LoadedTable>()
     + 4 * 2 * size_of::<usize>()
     + 64;
 
-/// The kind of entry a [`ValueKind`] is, as the engine's merge and drop
-/// rules see it.
-#[inline]
-pub(crate) fn kind_of(k: ValueKind) -> Kind {
-    match k {
-        ValueKind::Tombstone => Kind::Tombstone,
-        _ => Kind::Value,
-    }
-}
-
-/// An open table v2 as the table cache holds it: the table, read through its
+/// An open table as the table cache holds it: the table, read through its
 /// file slot (opened and closed by the cache within `max_open_files`), its
 /// CLOCK reference bit and its metadata charge.
 #[derive(Debug)]
 pub(crate) struct LoadedTable {
-    table: Table2,
+    table: Box<Table>,
     /// The table cache's reference bit: set on access, cleared by the CLOCK
     /// hand.
     used: AtomicBool,
@@ -2133,15 +2074,11 @@ pub(crate) struct LoadedTable {
     /// share while the table lives, so a table a compaction removed counts
     /// until its last reader drops it.
     charge: Option<MetaCharge>,
-    /// The reader gap `g` of its point reads, the table cache's when it
-    /// loaded.
-    gap: Arc<AtomicU8>,
     /// The table's dictionaries, made on its first packed read (each slot
-    /// loaded, F14 checked, on its first packed read) and charged to the
+    /// loaded and checked on its first packed read) and charged to the
     /// metadata share until the table drops (eviction, demotion, removal).
-    /// A packed read takes no lock once they are made. The handle grows
-    /// `TABLE_OVERHEAD` by `size_of::<OnceLock<Box<TableDicts>>>()` (16 B) on
-    /// every table.
+    /// A packed read takes no lock once they are made.
+    /// [`TABLE_OVERHEAD`] counts the cell itself (16 B).
     dicts: OnceLock<Box<TableDicts>>,
 }
 
@@ -2157,7 +2094,7 @@ struct TableDicts {
 }
 
 /// One directory slot's dictionary, charged to the metadata share while kept,
-/// or why it failed F14.
+/// or why it failed its check.
 #[derive(Debug)]
 enum SlotDict {
     Loaded {
@@ -2231,7 +2168,7 @@ impl ScratchShard {
     }
 }
 
-/// The next thread number [`scratch_shard`] hands out.
+/// The next thread number [`thread_shard`] hands out.
 static SCRATCH_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 thread_local! {
@@ -2296,124 +2233,25 @@ fn count_scratch(f: impl FnOnce(&mut ScratchLocks)) {
     });
 }
 
-/// One reader's codec scratch: the buffer a stored value that crosses pages is
-/// gathered into before its decode (65,536 B from its first use, so it never
-/// grows), and the slot-0 decoder (made on its first use). Taken from the
-/// store's list for one packed read and given back after; its bytes are
-/// charged to the metadata share (reader-held) for as long as the store keeps
-/// it. A table opened outside a store has no charge.
+/// One reader's buffers for tables, kept by the store between packed reads. The
+/// struct itself is charged here, the reader has a charge of its own. A table
+/// opened outside a store has no charge.
 #[derive(Debug)]
 pub(crate) struct CodecScratch {
-    gather: Vec<u8>,
-    zero: Option<crate::compress::ZeroDecoder>,
-    charge: Option<MetaCharge>,
+    /// Held until the store lets go of the buffers.
+    _charge: Option<MetaCharge>,
+    /// Made on the first packed read.
+    reader: Option<Box<crate::table::Reader>>,
 }
 
 impl CodecScratch {
-    fn new(charge: Option<MetaCharge>) -> CodecScratch {
-        let mut sc = CodecScratch {
-            gather: Vec::new(),
-            zero: None,
-            charge,
-        };
-        sc.recharge();
-        sc
-    }
-
-    /// Charges what it holds now, if that changed.
-    fn recharge(&mut self) {
-        let bytes = (size_of::<CodecScratch>()
-            + self.gather.capacity()
-            + self.zero.as_ref().map_or(0, |z| z.memory_bytes())) as u64;
-        if let Some(c) = self.charge.as_mut()
-            && c.bytes() != bytes
-        {
-            c.set(bytes);
+    fn new(mut charge: Option<MetaCharge>) -> CodecScratch {
+        if let Some(c) = &mut charge {
+            c.set(size_of::<CodecScratch>() as u64);
         }
-    }
-
-    /// The gather buffer, empty, at its full size.
-    fn gather(&mut self) -> &mut Vec<u8> {
-        self.gather.clear();
-        if self.gather.capacity() < crate::compress::MAX_RAW_LEN {
-            self.gather.reserve_exact(crate::compress::MAX_RAW_LEN);
-            self.recharge();
-        }
-        &mut self.gather
-    }
-
-    /// The slot-0 decoder, made on the first use, and beside it the gathered
-    /// bytes it may decode. Both stay in place: a buffer moved out here would
-    /// be missing from the charge taken as the decoder is made.
-    fn zero(&mut self) -> Result<(&mut crate::compress::ZeroDecoder, &[u8])> {
-        if self.zero.is_none() {
-            self.zero = Some(crate::compress::ZeroDecoder::new()?);
-            self.recharge();
-        }
-        match self.zero.as_mut() {
-            Some(z) => Ok((z, &self.gather)),
-            None => Err(Error::corruption("a slot-0 decoder left unset")),
-        }
-    }
-}
-
-/// A point read's decode hook ([`crate::table2::Unpack`]): a packed value is
-/// decoded straight from its frame or cached page into the result, with the
-/// table's dictionary or by the reader's slot-0 decoder; a value
-/// that crosses pages is gathered into the reader's scratch first. The scratch
-/// is taken on first use and given back as the hook drops.
-struct PointUnpack<'t> {
-    table: &'t LoadedTable,
-    scratch: Option<CodecScratch>,
-    /// A packed value was decoded into the result.
-    decoded: bool,
-}
-
-impl PointUnpack<'_> {
-    /// The reader's codec scratch, taken on first use.
-    fn scratch(&mut self) -> &mut CodecScratch {
-        let table = self.table;
-        self.scratch.get_or_insert_with(|| table.take_scratch())
-    }
-}
-
-impl crate::table2::Unpack for PointUnpack<'_> {
-    fn unpack(&mut self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let table = self.table;
-        let r = if slot == 0 {
-            table.unpack_zero(Some(stored), out, self.scratch())
-        } else {
-            table.unpack(slot, stored, out)
-        };
-        self.decoded = r.is_ok();
-        r
-    }
-
-    fn gather(&mut self) -> &mut Vec<u8> {
-        self.scratch().gather()
-    }
-
-    fn read_stats(&self) -> Option<&crate::table2::ReadCounters> {
-        self.table.read_stats().map(|s| &**s)
-    }
-
-    fn unpack_gathered(&mut self, slot: u16, out: &mut Vec<u8>) -> Result<()> {
-        let table = self.table;
-        let sc = self.scratch();
-        let r = if slot == 0 {
-            table.unpack_zero(None, out, sc)
-        } else {
-            table.unpack(slot, &sc.gather, out)
-        };
-        self.decoded = r.is_ok();
-        r
-    }
-}
-
-impl Drop for PointUnpack<'_> {
-    fn drop(&mut self) {
-        if let Some(sc) = self.scratch.take() {
-            self.table.give_scratch(sc);
+        CodecScratch {
+            _charge: charge,
+            reader: None,
         }
     }
 }
@@ -2427,49 +2265,23 @@ const DICT_ENTRY_BYTES: u64 = (size_of::<usize>()
     + crate::page::MAX_DICTS * size_of::<OnceLock<SlotDict>>())
     as u64;
 
-/// **F1's estimate of a table's Full charge**, from its footer: what its pages
-/// `[filter_first, footer)` and index level 0's per-entry columns imply
-/// ([`Table2::implied_bytes`]), its footer's two keys, [`TABLE_OVERHEAD`], and
-/// the two parts only the index pages size: level 0's keys, taken as
-/// `key_pages` keys of the table's mean key length (`raw_key_bytes / entries`)
-/// in a buffer grown by doubling (the next power of two), and the fence, at 8
-/// bytes a key page and 128 more. An estimate: a table whose separators are
-/// longer than its mean key charges more once Full, and the growth makes room
-/// as any charge does.
-pub(crate) fn full_estimate(f: &crate::table2::Footer, pages: u32) -> u64 {
-    let kp = u64::from(f.key_pages);
-    let mean = f.raw_key_bytes.checked_div(f.entries).unwrap_or(0);
-    let keys = kp
-        .saturating_mul(mean)
-        .checked_next_power_of_two()
-        .unwrap_or(u64::MAX);
-    Table2::implied_bytes(f, pages)
-        .saturating_add((f.smallest.capacity() + f.largest.capacity()) as u64)
-        .saturating_add(TABLE_OVERHEAD as u64)
-        .saturating_add(keys)
-        .saturating_add(kp.saturating_mul(8) + 128)
-}
-
 /// [`LoadedTable::metadata_bytes`] of `table`.
-fn metadata_bytes_of(table: &Table2) -> u64 {
-    let f = table.footer();
-    table.resident_bytes()
-        + (f.smallest.capacity() + f.largest.capacity()) as u64
-        + TABLE_OVERHEAD as u64
+fn metadata_bytes_of(table: &Table) -> u64 {
+    (table.resident_bytes() + TABLE_OVERHEAD) as u64
 }
 
-/// What a shell of a table whose footer is `f` charges (A): its root frame,
-/// its footer's two keys and `SHELL_OVERHEAD` ([`TABLE_OVERHEAD`] and the
-/// shell's box). A flagged footer adds its range-tombstone list's columns
+/// What a shell of a table whose footer is `f` charges: its root frame, its
+/// footer's two keys, [`TABLE_OVERHEAD`] and the sizes of `Table` and `Shell`. A
+/// flagged footer adds its range-tombstone list's columns
 /// ([`FragList::column_bytes`] of its totals; the exact charge, once decoded,
 /// is the list's `memory_bytes`).
-pub(crate) fn shell_charge(f: &crate::table2::Footer) -> u64 {
+pub(crate) fn shell_charge(f: &table_base::footer::Footer) -> u64 {
     let rd = f.rd.as_ref().map_or(0, |rd| {
         FragList::column_bytes(u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes)
     });
     crate::cache::PAGE_CHARGE
         + (f.smallest.capacity() + f.largest.capacity()) as u64
-        + (TABLE_OVERHEAD + size_of::<crate::table2::Shell>()) as u64
+        + (TABLE_OVERHEAD + size_of::<Table>() + size_of::<table_base::cached::Shell>()) as u64
         + rd
 }
 
@@ -2477,7 +2289,7 @@ pub(crate) fn shell_charge(f: &crate::table2::Footer) -> u64 {
 /// sequence numbers and, for a table without range tombstones, the bounds (one
 /// with them: [`check_record_bounds`]). A record with narrower bounds would
 /// make `get` miss a key `scan` returns.
-fn check_record(meta: &TableMeta, f: &crate::table2::Footer) -> Result<()> {
+fn check_record(meta: &TableMeta, f: &table_base::footer::Footer) -> Result<()> {
     let n = meta.number;
     if (meta.entries, meta.min_seq, meta.max_seq) != (f.entries, f.min_seq, f.max_seq) {
         return Err(Error::corruption(format!(
@@ -2498,7 +2310,7 @@ fn check_record(meta: &TableMeta, f: &crate::table2::Footer) -> Result<()> {
 /// footer `f` is flagged, and tag 8's `rd_fragments`, `rd_min_seq` and
 /// `rd_max_seq` are the footer's (which the section's decode checks against
 /// the stream).
-fn check_record_rd(meta: &TableMeta, f: &crate::table2::Footer) -> Result<()> {
+fn check_record_rd(meta: &TableMeta, f: &table_base::footer::Footer) -> Result<()> {
     let n = meta.number;
     match (&meta.rd, &f.rd) {
         (None, None) => Ok(()),
@@ -2524,8 +2336,8 @@ fn check_record_rd(meta: &TableMeta, f: &crate::table2::Footer) -> Result<()> {
 
 /// Once the list is decoded: a tag 8 record's `smallest`, `largest` and
 /// `bound_flags` are the table's extended bounds
-/// ([`crate::table2::extended_bounds`]).
-fn check_record_bounds(meta: &TableMeta, table: &Table2) -> Result<()> {
+/// ([`table_base::footer::extended_bounds`]).
+fn check_record_bounds(meta: &TableMeta, table: &Table) -> Result<()> {
     let Some(rd) = &meta.rd else {
         return Ok(());
     };
@@ -2533,7 +2345,7 @@ fn check_record_bounds(meta: &TableMeta, table: &Table2) -> Result<()> {
         return Ok(());
     }
     let (smallest, largest, flags) =
-        crate::table2::extended_bounds(table.footer(), table.range_dels().map(|l| &**l));
+        table_base::footer::extended_bounds(table.footer(), table.range_dels().map(|l| &**l));
     if (smallest.as_slice(), largest.as_slice(), flags)
         != (
             meta.smallest.as_slice(),
@@ -2552,14 +2364,14 @@ fn check_record_bounds(meta: &TableMeta, table: &Table2) -> Result<()> {
 impl LoadedTable {
     /// Loads table `meta` through `cache`: its file within `max_open_files`
     /// (the slot opens it to learn its length), then its last two pages in one
-    /// read ([`Table2::read_tail`]: the footer and the root index page,
+    /// read (`read_last`: the footer and the root index page,
     /// verified under the identity the manifest records, with the page count
     /// it records). Then:
     ///
     /// - **Full** if the table is in L0 (charged making room), or if
     ///   [`full_estimate`] fits the share's free room now with no eviction
     ///   (charged as it is), and then its exact charge does too: the region
-    ///   `[filter_first, footer)` is read and verified ([`Table2::full_of`])
+    ///   `[filter_first, footer)` is read and verified
     ///   first;
     /// - **else a shell**: with no further read, charged making room (F3);
     ///   or, if the region was read (the estimate fit and the exact charge
@@ -2594,10 +2406,10 @@ impl LoadedTable {
             )));
         }
         let kernels = gluon_simd::kernels();
-        let mut tail = Table2::read_tail(&*file, pages, &identity(meta), kernels)?;
+        let mut tail = read_tail(&*file, pages, &identity(meta), kernels)?;
         check_record_rd(meta, tail.footer())?;
         check_record(meta, tail.footer())?;
-        let est = full_estimate(tail.footer(), pages);
+        let est = full_estimate(tail.footer());
         let mut charge = MetaCharge::in_cache(cache);
         // F1 keeps room for every other table not loaded yet to load as a
         // shell (this one's shell charge each), so that loading them never
@@ -2624,7 +2436,7 @@ impl LoadedTable {
             charge.set_raw(0);
         }
         let table = if fits || whole {
-            let (table, bytes) = Table2::full_of(tail, file, kernels)?;
+            let (table, bytes) = Table::full_of(tail, file, kernels)?;
             if planted_after {
                 charge.set_raw(held_before);
             }
@@ -2647,19 +2459,16 @@ impl LoadedTable {
             if tail.footer().rd.is_some() && !planted_after {
                 charge.set(shell_charge(tail.footer()));
             }
-            Table2::read_section(&*file, &mut tail, kernels)?;
-            let table = Table2::shell_of(tail, file, kernels, Arc::clone(&cache.meta_pages), est)?;
+            tail.read_section(&*file, kernels)?;
+            let table = Table::shell_of(tail, file, kernels, Arc::clone(&cache.meta_pages), est)?;
             cache.forms.shell_loads.fetch_add(1, Ordering::Relaxed);
             table
         };
         check_record_bounds(meta, &table)?;
-        let mut table = table;
-        table.set_ilv_get_pages(cache.ilv_get_pages.load(Ordering::Relaxed));
         let mut t = LoadedTable {
-            table,
+            table: Box::new(table),
             used: AtomicBool::new(false),
             charge: None,
-            gap: cache.read_gap_cell(),
             dicts: OnceLock::new(),
         };
         charge.set(t.metadata_bytes());
@@ -2673,13 +2482,11 @@ impl LoadedTable {
     /// `table` (a demotion's shell, F3) charged to `cache` as it is, with
     /// no room made (the caller holds the lock, is making room, and has
     /// already released the Full table's charge or made it pending).
-    /// `gap` is its reader gap.
-    fn around(cache: &Arc<TableCache>, table: Table2, gap: &Arc<AtomicU8>) -> LoadedTable {
+    fn around(cache: &Arc<TableCache>, table: Table) -> LoadedTable {
         let mut t = LoadedTable {
-            table,
+            table: Box::new(table),
             used: AtomicBool::new(false),
             charge: None,
-            gap: Arc::clone(gap),
             dicts: OnceLock::new(),
         };
         let mut charge = MetaCharge::in_cache(cache);
@@ -2705,20 +2512,6 @@ impl LoadedTable {
         }
     }
 
-    /// `table` around a table opened outside a store (tests): not charged.
-    #[cfg(test)]
-    pub(crate) fn fixed(table: Table2) -> LoadedTable {
-        LoadedTable {
-            table,
-            used: AtomicBool::new(false),
-            charge: None,
-            gap: Arc::new(AtomicU8::new(
-                crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
-            )),
-            dicts: OnceLock::new(),
-        }
-    }
-
     /// The cache this table is charged to (none for a table opened outside a
     /// store).
     fn cache(&self) -> Option<&Arc<TableCache>> {
@@ -2728,7 +2521,7 @@ impl LoadedTable {
     /// For `Db::stats`: the read counters of the store the table is charged to
     /// (none for a table opened outside a store).
     #[inline]
-    pub(crate) fn read_stats(&self) -> Option<&Arc<crate::table2::ReadCounters>> {
+    pub(crate) fn read_stats(&self) -> Option<&Arc<table_base::counters::ReadCounters>> {
         self.cache().map(|c| &c.read_stats)
     }
 
@@ -2757,7 +2550,6 @@ impl LoadedTable {
     #[inline(never)]
     fn make_dict_entry(&self) -> Option<&TableDicts> {
         let cache = self.cache()?;
-        DICT_MAP_LOOKUPS.with(|c| c.set(c.get() + 1));
         let n = self.table.footer().codec.dicts.len();
         let mut charge = MetaCharge::in_cache(cache);
         charge.set(DICT_ENTRY_BYTES);
@@ -2772,9 +2564,9 @@ impl LoadedTable {
     }
 
     /// Slot `slot`'s dictionary in `entry`, loaded on the slot's first packed
-    /// read: read and checked (F14) outside any lock, charged with room made,
-    /// then kept unless another reader won the race. A slot that fails F14
-    /// keeps its failure: later reads are `Corruption` with no read. An I/O
+    /// read: read and checked outside any lock, charged with room made,
+    /// then kept unless another reader won the race. A slot that fails
+    /// the check keeps its failure: later reads are `Corruption` with no read. An I/O
     /// error keeps nothing (the next read tries again).
     fn slot_dict<'e>(
         &self,
@@ -2816,74 +2608,12 @@ impl LoadedTable {
         }
     }
 
-    /// Decodes `stored`, a packed value of dictionary slot `slot` read from
-    /// this table's pages, into `out` (replaced: exactly the value on success,
-    /// empty on an error). The slot's dictionary, loaded on its first packed
-    /// read, is read where this table keeps it: `self` is borrowed for the
-    /// decode, and a table lets go of its dictionaries only as it drops.
-    /// `Corruption` when the value fails F6, F7 or F9 or its slot's dictionary
-    /// failed F14.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn unpack(&self, slot: u16, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        out.clear();
-        if slot == 0 {
-            // No dictionary: the reader's slot-0 decoder, borrowed for this
-            // decode.
-            let mut sc = self.take_scratch();
-            let r = self.unpack_zero(Some(stored), out, &mut sc);
-            self.give_scratch(sc);
-            return r;
-        }
-        self.count_decode();
-        let id = self.table.footer().object_id;
-        let r = match self.dict_entry() {
-            Some(entry) => {
-                crate::compress::unpack_append(stored, self.slot_dict(entry, slot)?, out)
-            }
-            // A table opened outside a store: its dictionary read per value.
-            None => crate::compress::unpack_append(stored, &self.table.load_dict(slot)?, out),
-        };
-        r.map_err(|e| match e {
-            Error::Corruption(m) => Error::Corruption(format!(
-                "table {id}: a packed value of dictionary slot {slot}: {m}"
-            )),
-            e => e,
-        })
-    }
-
     /// Counts one decode of a packed value ([`crate::Db::value_decodes`]).
     #[inline]
     fn count_decode(&self) {
         if let Some(s) = self.read_stats() {
-            s.add(crate::table2::ReadCounter::Decodes, 1);
+            s.add(table_base::counters::ReadCounter::Decodes, 1);
         }
-    }
-
-    /// A slot-0 packed value `stored` (`None`: the bytes gathered in `sc`)
-    /// appended to `out` (empty) by the reader's slot-0 decoder in `sc`
-    /// (`decompress_block_append`: no zero-fill, no copy). `Corruption` when it
-    /// fails F6, F7 or F9.
-    #[cold]
-    #[inline(never)]
-    fn unpack_zero(
-        &self,
-        stored: Option<&[u8]>,
-        out: &mut Vec<u8>,
-        sc: &mut CodecScratch,
-    ) -> Result<()> {
-        out.clear();
-        self.count_decode();
-        let r = sc
-            .zero()
-            .and_then(|(z, gathered)| z.unpack_append(stored.unwrap_or(gathered), out));
-        r.map_err(|e| match e {
-            Error::Corruption(m) => Error::Corruption(format!(
-                "table {}: a packed value of dictionary slot 0: {m}",
-                self.table.footer().object_id
-            )),
-            e => e,
-        })
     }
 
     /// A reader's codec scratch: the store's (charged), or for a table opened
@@ -2902,18 +2632,30 @@ impl LoadedTable {
         }
     }
 
-    /// The open table v2.
+    /// The open table.
     #[inline]
-    pub(crate) fn table(&self) -> &Table2 {
+    pub(crate) fn table(&self) -> &Table {
         &self.table
     }
 
+    /// The dictionaries of `t`, this table.
+    pub(crate) fn frame_dicts<'t>(&'t self, t: &'t Table) -> StoreDicts<'t> {
+        StoreDicts(self, t)
+    }
+
+    /// The bytes of its first dictionary, if it has one: read if they are not at hand.
+    pub(crate) fn frame_dict(&self) -> Result<Option<Vec<u8>>> {
+        let t = &*self.table;
+        if t.footer().codec.dicts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.frame_dicts(t).dict(1)?.as_bytes().to_vec()))
+    }
+
     /// The bytes the table holds in memory, charged to the metadata share:
-    /// [`Table2::resident_bytes`] (Full: filter and index pages, index
-    /// level 0, the fence; a shell: its root page's frame), the footer's two
-    /// keys and [`TABLE_OVERHEAD`]. A shell's charge is `PAGE_CHARGE`, its
-    /// keys and `SHELL_OVERHEAD`, a constant ([`Table2::resident_bytes`] plus
-    /// `TABLE_OVERHEAD`).
+    /// what the table reports (Full: filter, index and note; a shell: its
+    /// root page's frame), the footer's two
+    /// keys and [`TABLE_OVERHEAD`].
     pub(crate) fn metadata_bytes(&self) -> u64 {
         metadata_bytes_of(&self.table)
     }
@@ -2943,70 +2685,63 @@ impl LoadedTable {
         self.used.swap(false, Ordering::Relaxed)
     }
 
-    /// The newest version of `key` at `snapshot` in this table: the filter
-    /// (`hash` is `key_hash(key)`; a shell's filter page is probed through the
-    /// cache inside the walk), the fence (a shell's descent), then
-    /// `Table2::get_value_gap` at the store's reader gap through the block
-    /// cache view `cache` (a miss reads and verifies what the read needs and
-    /// caches it; a hit verifies nothing; a large value is read from the file,
-    /// bypassing the cache). The value goes to `out` (cleared first, then
-    /// reserved to the value's length); its kind and seq (an entry cache fill
-    /// records it) are returned, `None` if the table holds no version of `key`
-    /// visible at `snapshot`.
+    /// The newest version of `key` at `snapshot` in this table, read through the
+    /// block cache view `cache`. The value goes to `out` (cleared first); its kind and
+    /// seq (an entry cache fill records it) are returned, `None` if the table holds no
+    /// version of `key` visible at `snapshot`. `hash` is `key_hash(key)`. It reads
+    /// through `sc`, which a `multi_get` keeps for all its keys of the table.
     #[inline]
-    pub(crate) fn get<C: Table2Cache>(
+    pub(crate) fn get_in<C: ReadCache>(
         &self,
         key: &[u8],
         hash: u64,
         snapshot: Seq,
         cache: &mut C,
         out: &mut Vec<u8>,
-    ) -> Result<Option<(ValueKind, Seq)>> {
-        if !self.table.may_contain(hash) {
-            return Ok(None);
-        }
-        // The filter's hash is reused by the page search. A packed value is
-        // decoded by the hook straight into `out`, from its frame or cached
-        // page.
-        let mut up = PointUnpack {
-            table: self,
-            scratch: None,
-            decoded: false,
-        };
-        let Some(f) = self.table.get_value_unpacked(
+        sc: &mut ReadScratch<'_>,
+    ) -> Result<Option<(Kind, Seq)>> {
+        let ask = Ask {
             key,
             hash,
             snapshot,
-            cache,
-            out,
-            self.gap.load(Ordering::Relaxed),
-            &mut up,
-        )?
-        else {
-            return Ok(None);
+            range: 0..usize::MAX,
         };
-        if crate::table2::is_packed(f.kind) && !up.decoded {
-            return Err(self.packed_unread(out));
-        }
-        Ok(Some((f.kind, f.seq)))
+        let got = self.get_frames(&ask, cache, out, sc)?;
+        Ok(got.map(|(kind, seq, _)| (kind, seq)))
     }
 
-    /// A get found a packed value that no read path decoded (none does so):
-    /// `out` is cleared, never lent as the value.
-    #[cold]
-    #[inline(never)]
-    fn packed_unread(&self, out: &mut Vec<u8>) -> Error {
-        out.clear();
-        Error::corruption(format!(
-            "table {}: a packed value the read did not decode",
-            self.table.footer().object_id
-        ))
+    /// [`LoadedTable::get_in`] of the bytes `range` of the value, as far as it has
+    /// them; also the length of the whole value.
+    pub(crate) fn get_part<C: ReadCache>(
+        &self,
+        ask: &Ask<'_>,
+        cache: &mut C,
+        pin: &mut Slot,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(Kind, Seq, usize)>> {
+        let mut sc = ReadScratch::new();
+        sc.pin = std::mem::take(pin);
+        let r = self.get_frames(ask, cache, out, &mut sc);
+        *pin = std::mem::take(&mut sc.pin);
+        r
     }
 
-    /// prefetches the filter block `hash` probes.
-    #[inline]
-    pub(crate) fn prefetch_filter(&self, hash: u64) {
-        self.table.prefetch_filter(hash);
+    /// A point read.
+    fn get_frames<C: ReadCache>(
+        &self,
+        ask: &Ask<'_>,
+        cache: &mut C,
+        out: &mut Vec<u8>,
+        sc: &mut ReadScratch<'_>,
+    ) -> Result<Option<(Kind, Seq, usize)>> {
+        let t = &*self.table;
+        let (dicts, mut buffers) = (StoreDicts(self, t), Borrowed::new(self));
+        let got = t.read(ask, &dicts, cache, sc, &mut buffers, out)?;
+        Ok(match got {
+            Got::Absent => None,
+            Got::Tombstone { seq } => Some((Kind::Tombstone, seq, 0)),
+            Got::Value { seq, len } => Some((Kind::Value, seq, len)),
+        })
     }
 }
 
@@ -3021,7 +2756,7 @@ pub(crate) fn identity(meta: &TableMeta) -> ObjectIdentity {
     }
 }
 
-/// A table file as `Table2` reads it: every read goes through the table's
+/// A table file as its table reads it: every read goes through the table's
 /// [`FileSlot`], so the file is open only within `max_open_files`.
 #[derive(Debug)]
 struct SlotFile {
@@ -3031,7 +2766,7 @@ struct SlotFile {
     len: u64,
 }
 
-/// An engine error as the `io::Error` a `ReadableFile` returns; `Table2`
+/// An engine error as the `io::Error` a `ReadableFile` returns; the table
 /// turns it back with `Error::from`, so an I/O error keeps its kind.
 fn to_io(e: Error) -> io::Error {
     match e {
@@ -3054,7 +2789,7 @@ impl ReadableFile for SlotFile {
         // it is large enough (the file decides), so a scan allocates its
         // buffer only while its read size grows, and not again for a
         // shorter read at a table's end or in the next table of a level. The
-        // buffer is at most `READAHEAD_PAGES` pages, or one longer group.
+        // buffer is at most `READAHEAD_PAGES` pages, or one longer frame.
         self.slot
             .read(&self.cache, |f| f.read_block(offset, len, spare))
             .map_err(to_io)
@@ -3172,6 +2907,19 @@ impl Drop for TableHandle {
             }
             self.loaded_once(c);
             c.wake();
+        }
+    }
+}
+
+#[cfg(test)]
+impl LoadedTable {
+    /// A table opened outside a store: not charged.
+    pub(crate) fn fixed(table: Table) -> LoadedTable {
+        LoadedTable {
+            table: Box::new(table),
+            used: AtomicBool::new(false),
+            charge: None,
+            dicts: OnceLock::new(),
         }
     }
 }
@@ -3317,17 +3065,6 @@ impl TableHandle {
         self.home().slot.load_full()
     }
 
-    /// [`LoadedTable::prefetch_filter`] if the table is loaded; nothing (no
-    /// load, no reference bit) if it is not.
-    #[inline]
-    pub(crate) fn prefetch_filter(&self, hash: u64) {
-        if let Some(t) = self.pin.get() {
-            t.prefetch_filter(hash);
-        } else if let Some(t) = self.slot.load().as_ref() {
-            t.prefetch_filter(hash);
-        }
-    }
-
     /// The table's form and charges, if it is loaded (tests).
     pub(crate) fn charge_info(&self) -> Option<TableCharge> {
         let t = self.home().slot.load_full()?;
@@ -3396,19 +3133,6 @@ impl TableHandle {
         let t = self.is_pinned().then(|| self.loaded()).flatten();
         t.map_or(0, |t| t.charged())
     }
-
-    /// [`LoadedTable::get`] through [`TableHandle::with`].
-    #[inline]
-    pub(crate) fn get<C: Table2Cache>(
-        self: &Arc<Self>,
-        key: &[u8],
-        hash: u64,
-        snapshot: Seq,
-        cache: &mut C,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<(ValueKind, Seq)>> {
-        self.with(|t| t.get(key, hash, snapshot, cache, out))
-    }
 }
 
 /// The fit checks against a lock-free growth. A fit check decides under the
@@ -3418,6 +3142,10 @@ impl TableHandle {
 /// test runs that growth by hand at [`budget::seam`], which the check must
 /// reach between its decision and its charge (or inside a compare-and-swap
 /// that makes them one step).
+mod reads;
+
+use reads::{Borrowed, StoreDicts, full_estimate, read_tail};
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -3427,7 +3155,8 @@ mod tests {
     use super::*;
     use crate::budget::Limits;
     use crate::fs::SimFs;
-    use crate::table2::{FileSink, Footer, Table2Builder, Table2Options};
+    use crate::table::{TableBuilder, TableOptions};
+    use crate::table_base::sink::FileSink;
 
     fn cache_with(limit: u64) -> (Arc<Ledger>, Arc<TableCache>) {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
@@ -3524,23 +3253,23 @@ mod tests {
         drop(charge);
     }
 
-    /// Case 1, the load's estimate (`LoadedTable::load`): a fresh charge,
+    /// The load's estimate (`LoadedTable::load`): a fresh charge,
     /// with a reserve for the tables not loaded yet.
     #[test]
     fn charge_if_fits_refuses_room_a_lock_free_growth_took() {
         race_charge_if_fits(0, 400, 100, 300, 350);
     }
 
-    /// Case 1, the load's exact charge: the charge already holds the estimate
+    /// The load's exact charge: the charge already holds the estimate
     /// and grows to the exact bytes.
     #[test]
     fn charge_if_fits_exact_refuses_room_a_lock_free_growth_took() {
         race_charge_if_fits(200, 500, 0, 300, 300);
     }
 
-    /// A table v2 of `n` keys written to `/t` on `fs`: its manifest
-    /// record, page count and footer.
-    fn write_table(fs: &Arc<dyn Fs>, number: u64, n: u64) -> (TableMeta, u32, Footer) {
+    /// A table of `n` keys written to `/t` on `fs`: its manifest record, and
+    /// what the cache expects it to charge Full before it has read it.
+    fn write_table(fs: &Arc<dyn Fs>, number: u64, n: u64) -> (TableMeta, u64) {
         let identity = ObjectIdentity {
             store_uuid: [0x50; 16],
             origin_shard: 0,
@@ -3548,7 +3277,7 @@ mod tests {
             nonce: 0x0050_0050,
         };
         let sink = FileSink::create(fs, &table_path(Path::new("/t"), number)).unwrap();
-        let mut b = Table2Builder::new(sink, Table2Options::default(), identity).unwrap();
+        let mut b = TableBuilder::new(sink, TableOptions::default(), identity, None);
         for i in 0..n {
             b.add(
                 format!("key{i:08}").as_bytes(),
@@ -3559,13 +3288,14 @@ mod tests {
             .unwrap();
         }
         let (_, meta) = b.finish().unwrap();
-        let f = meta.footer.clone();
+        let estimate = full_estimate(&meta.footer);
+        let f = meta.footer;
         (
             TableMeta {
                 number,
                 size: u64::from(meta.pages) * PAGE_SIZE as u64,
-                smallest: f.smallest.clone(),
-                largest: f.largest.clone(),
+                smallest: f.smallest,
+                largest: f.largest,
                 min_seq: f.min_seq,
                 max_seq: f.max_seq,
                 entries: f.entries,
@@ -3574,12 +3304,11 @@ mod tests {
                 origin_shard: identity.origin_shard,
                 rd: None,
             },
-            meta.pages,
-            f,
+            estimate,
         )
     }
 
-    /// Case 2, F2's promotion: `promotion_fits` decides under the lock,
+    /// F2's promotion: `promotion_fits` decides under the lock,
     /// then the shell's `wanted` is charged. A lock-free growth that lands
     /// between them takes the room the decision counted on; the promotion
     /// then charges its estimate on top and reads the region with the
@@ -3591,8 +3320,7 @@ mod tests {
         // The limit from the table's own estimate: twice it.
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, pages, footer) = write_table(&fs, 7, 5_000);
-        let wanted = full_estimate(&footer, pages);
+        let (meta, wanted) = write_table(&fs, 7, 5_000);
         let limit = 2 * wanted;
         let (ledger, cache) = cache_on(fs, limit);
         // Loaded as a shell: the share is full while it loads.
@@ -3648,10 +3376,10 @@ mod tests {
     fn demotion_never_shows_the_share_over_its_limit() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, pages, _) = write_table(&fs, 9, 5_000);
+        let (meta, est) = write_table(&fs, 9, 5_000);
         // A probe at an unlimited share: the Full charge, its estimate,
         // and what a demotion's shell of it charges.
-        let (est, exact, shell) = {
+        let (exact, shell) = {
             let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
             let h = probe.handle(meta.clone(), false);
             let t = h.table().unwrap();
@@ -3660,11 +3388,7 @@ mod tests {
                 .table
                 .demoted(Arc::clone(&probe.meta_pages), t.charged())
                 .unwrap();
-            (
-                full_estimate(t.table.footer(), pages),
-                t.charged(),
-                metadata_bytes_of(&s),
-            )
+            (t.charged(), metadata_bytes_of(&s))
         };
         let limit = est + shell / 2;
         assert!(exact <= limit, "fixture: Full fits ({exact} of {limit})");
@@ -3708,7 +3432,7 @@ mod tests {
         drop(grow);
     }
 
-    /// Fix round (the other `around`-style charge): a promotion charges the
+    /// A promotion charges the
     /// Full table while its shell is still charged (the shell serves reads
     /// until the swap, so it cannot be released first). F2's fit counts the
     /// shell's charge as free, so with a shell charge above `limit / 16` the
@@ -3719,8 +3443,7 @@ mod tests {
     fn promotion_never_shows_the_share_over_its_limit() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, pages, footer) = write_table(&fs, 11, 5_000);
-        let wanted = full_estimate(&footer, pages);
+        let (meta, wanted) = write_table(&fs, 11, 5_000);
         let (exact, shell) = {
             let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
             let h = probe.handle(meta.clone(), false);
@@ -3766,7 +3489,7 @@ mod tests {
         assert!(ledger.live().2 <= limit, "the share ends over its limit");
     }
 
-    /// Fix round: a demotion of a Full table a reader still holds releases
+    /// A demotion of a Full table a reader still holds releases
     /// nothing while it is held. Its bytes stay live and are counted as
     /// pending (so room-making does not evict more in their place) until the
     /// last holder drops it, then they leave both counts.
@@ -3774,8 +3497,8 @@ mod tests {
     fn demotion_of_a_held_table_keeps_its_bytes_pending() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, pages, _) = write_table(&fs, 13, 5_000);
-        let (est, exact, shell) = {
+        let (meta, est) = write_table(&fs, 13, 5_000);
+        let (exact, shell) = {
             let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
             let h = probe.handle(meta.clone(), false);
             let t = h.table().unwrap();
@@ -3783,11 +3506,7 @@ mod tests {
                 .table
                 .demoted(Arc::clone(&probe.meta_pages), t.charged())
                 .unwrap();
-            (
-                full_estimate(t.table.footer(), pages),
-                t.charged(),
-                metadata_bytes_of(&s),
-            )
+            (t.charged(), metadata_bytes_of(&s))
         };
         let limit = est + shell / 2;
         let (ledger, cache) = cache_on(fs, limit);
@@ -3830,8 +3549,8 @@ mod tests {
     fn carry_borrow_evicts_only_idle_unpinned_tables() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, pages, _) = write_table(&fs, 15, 5_000);
-        let (est, exact, shell) = {
+        let (meta, est) = write_table(&fs, 15, 5_000);
+        let (exact, shell) = {
             let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
             let h = probe.handle(meta.clone(), false);
             let t = h.table().unwrap();
@@ -3839,11 +3558,7 @@ mod tests {
                 .table
                 .demoted(Arc::clone(&probe.meta_pages), t.charged())
                 .unwrap();
-            (
-                full_estimate(t.table.footer(), pages),
-                t.charged(),
-                metadata_bytes_of(&s),
-            )
+            (t.charged(), metadata_bytes_of(&s))
         };
         let limit = est + shell / 2;
         assert!(exact <= limit, "fixture: Full fits ({exact} of {limit})");
@@ -3906,7 +3621,7 @@ mod tests {
     fn idle_bytes_counts_a_resident_once_its_reader_lets_go() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, pages, _) = write_table(&fs, 19, 5_000);
+        let (meta, est) = write_table(&fs, 19, 5_000);
         // A share the table loads into Full but not pinned (as in
         // `carry_borrow_evicts_only_idle_unpinned_tables`).
         let limit = {
@@ -3917,7 +3632,7 @@ mod tests {
                 .table
                 .demoted(Arc::clone(&probe.meta_pages), t.charged())
                 .unwrap();
-            full_estimate(t.table.footer(), pages) + metadata_bytes_of(&s) / 2
+            est + metadata_bytes_of(&s) / 2
         };
         let (_, cache) = cache_on(Arc::clone(&fs), limit);
         let h = cache.handle(meta.clone(), false);
@@ -3957,7 +3672,7 @@ mod tests {
     fn carry_borrow_never_counts_pending_as_freed() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, _, _) = write_table(&fs, 17, 5_000);
+        let (meta, _) = write_table(&fs, 17, 5_000);
         let (exact, shell) = {
             let (_, probe) = cache_on(Arc::clone(&fs), 1 << 40);
             let h = probe.handle(meta.clone(), false);
@@ -4048,7 +3763,7 @@ mod tests {
     fn a_replaced_table_is_evicted_under_an_old_reader() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, _, _) = write_table(&fs, 21, 5_000);
+        let (meta, _) = write_table(&fs, 21, 5_000);
         // Roomy: a table below L0 would be pinned as it loads.
         let limit = 64 << 20;
         let (ledger, cache) = cache_on(fs, limit);
@@ -4089,7 +3804,7 @@ mod tests {
     fn a_shell_evicted_under_a_guard_is_pending() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, _, _) = write_table(&fs, 23, 5_000);
+        let (meta, _) = write_table(&fs, 23, 5_000);
         let (ledger, cache) = cache_on(fs, 1);
         let h = cache.handle(meta, false);
         let bytes = h.table().unwrap().charged();
@@ -4111,7 +3826,7 @@ mod tests {
     fn a_dictionary_counts_toward_the_shells_part() {
         let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
         fs.create_dir_all(Path::new("/t")).unwrap();
-        let (meta, _, _) = write_table(&fs, 15, 5_000);
+        let (meta, _) = write_table(&fs, 15, 5_000);
         let shell = {
             let (_, probe) = cache_on(Arc::clone(&fs), 1);
             let h = probe.handle(meta.clone(), false);

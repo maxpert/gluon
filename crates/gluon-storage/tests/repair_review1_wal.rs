@@ -19,7 +19,7 @@
 //!   `sync_file` that a failed sync made a no-op for those bytes.
 //! - **The WAL's range tombstones**
 //!   ([`wal_range_tombstones_count_in_the_budget`]): a store whose live WAL
-//!   holds 3,000 range tombstones with bounds of 1 KiB each (over 6 MB of
+//!   holds 5,200 range tombstones with bounds of 1 KiB each (over 10 MB of
 //!   bounds) and one small table. Repaired with options whose background share
 //!   fits the cursors many times over but not the WAL's range tombstones,
 //!   repair returns `OverBudget` and writes nothing; with a share well above
@@ -259,13 +259,15 @@ fn an_unsynced_tail_is_sealed_before_the_commit() {
 
 // ───────────────────────────── the WAL's range tombstones ─────────────────────────────
 
-const RANGES: u64 = 3_000;
+/// Their bounds take 5,200 × 2 × 1,024 = 10,649,600 B: over one and a half times the
+/// share of [`small_opts`] (7,030,368 B, with the builder of a table).
+const RANGES: u64 = 5_200;
 const BOUND: usize = 1_024;
 
-/// Options whose background share is near its floor (about 3.2 MiB), as
+/// Options whose background share is near its floor (about 6.7 MiB), as
 /// `repair_refusals` uses.
 fn small_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 1;
     o.l0_compaction_trigger = 1;
@@ -291,8 +293,8 @@ fn bounds(i: u64) -> (Vec<u8>, Vec<u8>) {
 fn wal_ranges_store() -> SimFs {
     let fs = SimFs::new();
     let mut w = small_opts();
-    w.memtable_bytes = 64 << 20;
-    w.memtable_range_del_bytes = 8 << 20;
+    w.memtable_bytes = 128 << 20;
+    w.memtable_range_del_bytes = 16 << 20;
     w.memory_budget = 1 << 30;
     let db = Db::open(arc(&fs), dir(), w).expect("test: open");
     db.put(&key(1), &[1u8; 100]).expect("test: put");
@@ -329,7 +331,7 @@ fn wal_range_tombstones_count_in_the_budget() {
     let twin = fs.fork();
     let small = small_opts();
     let share = background_reserve(&small);
-    // Each cursor holds one group at most; the table's group windows,
+    // Each cursor holds one frame at most; the table's frame windows,
     // generously: 64 pages.
     let cursors = sim_tables(&fs).len() as u64 * 64 * 4096;
     let bound_bytes = RANGES * 2 * BOUND as u64;

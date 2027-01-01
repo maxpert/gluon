@@ -18,7 +18,7 @@
 //!   (tag 8's `bound_flags`: inclusive, exclusive or unbounded end).
 //! - **What the store holds** ([`entries`], [`table_versions`],
 //!   [`check_sections`]): the manifest's entry counts, each table's
-//!   versions read with `Table2::iter`, and each output's section against
+//!   versions read with a decoder of its own (`tests/frame_util`), and each output's section against
 //!   `clip(want, cut[i-1], cut[i])`.
 //! - **A counting file system** ([`CountingFs`]): opens and reads per file
 //!   name, over a `SimFs`, to show that a skipped input is never read.
@@ -40,6 +40,9 @@
 
 #![allow(dead_code, unused_imports)]
 
+#[path = "../frame_util/mod.rs"]
+mod format;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -52,7 +55,7 @@ use gluon_storage::budget::MemoryUsage;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, IoClock, ReadableFile, SimFs, WritableFile};
 use gluon_storage::key::Seq;
 use gluon_storage::manifest::TableMeta;
-use gluon_storage::page::ValueKind;
+use gluon_storage::page::ObjectIdentity;
 use gluon_storage::{Db, Options};
 
 use crate::rdel_e2e_util::disk;
@@ -315,19 +318,20 @@ pub fn entries(fs: &SimFs) -> u64 {
     disk::tables(fs).iter().map(|(_, t)| t.entries).sum()
 }
 
-/// One table's versions read with `Table2::iter`: `(key, seq, is a point
+/// One table's versions read with a decoder of its own (`tests/frame_util`): `(key, seq, is a point
 /// tombstone)`, in the table's order.
 pub fn table_versions(fs: &SimFs, t: &TableMeta) -> Vec<(Vec<u8>, Seq, bool)> {
-    let table = disk::open_table(fs, t);
-    let mut it = table.iter();
-    let mut out = Vec::new();
-    while let Some(e) = it
-        .next()
-        .unwrap_or_else(|e| panic!("table {}: iter: {e}", t.number))
-    {
-        out.push((e.key.to_vec(), e.seq, e.kind == ValueKind::Tombstone));
-    }
-    out
+    let id = ObjectIdentity {
+        store_uuid: t.store_uuid,
+        origin_shard: t.origin_shard,
+        object_id: t.number,
+        nonce: t.nonce,
+    };
+    let b = fs.read_all(&disk::table_path(t.number)).unwrap();
+    let table =
+        format::TableFile::read(&b, &id).unwrap_or_else(|e| panic!("table {}: {e}", t.number));
+    let row = |r: &format::Row| (r.key.clone(), r.seq, r.value.is_none());
+    table.rows().map(row).collect()
 }
 
 /// Every version every table of the manifest holds, per key, newest

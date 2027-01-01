@@ -37,9 +37,9 @@ use crate::bg_util::{Ev, HookFs};
 
 pub const KIB: u64 = 1 << 10;
 pub const MIB: u64 = 1 << 20;
-/// A segment of a large value: 64 KiB, hashed whole.
+/// The longest value that is not cut into pieces.
 pub const SEGMENT: usize = 65_536;
-/// The segments one directory page names (`page::DIR_ENTRIES`).
+/// Pieces of that size, for the long lengths of [`EDGES`].
 pub const DIR_ENTRIES: usize = 509;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,8 +83,8 @@ pub fn check_gets(db: &Db, m: &Model, ctx: &str) {
 
 // ───────────────────────────── stores ─────────────────────────────
 
-/// The scaled store: 8 MiB memtables and tables, so a table's large region
-/// is above the background share (about 6 MiB with no codec), as it is at
+/// The scaled store: 8 MiB memtables and tables, so a table's values
+/// are above the background share (about 6 MiB with no codec), as it is at
 /// the defaults (64 MiB against 37.1). `Manual`, so that each job runs on a
 /// thread the test chooses; no block cache; no `RESERVE`.
 pub fn opts() -> Options {
@@ -335,9 +335,8 @@ pub fn check_job(
     );
 }
 
-/// The value lengths at the edges of the large region: the longest run
-/// value, the shortest large one, one directory page full, two directory
-/// pages, and the longest value (three directory pages).
+/// Value lengths: the longest value that is not cut, the shortest that is, two
+/// of about 32 MiB, and the longest value.
 pub const EDGES: [usize; 5] = [
     SEGMENT,
     SEGMENT + 1,

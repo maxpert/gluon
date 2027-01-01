@@ -38,7 +38,7 @@ fn dir() -> &'static Path {
 
 /// Large memtables (nothing is flushed), no reserve file, Inline.
 fn opts(wal_segment_bytes: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 160 << 20;
     o.max_imms = 1;
     o.memory_budget = 1 << 30;

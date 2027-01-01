@@ -6,18 +6,21 @@
 //! above the baseline at every read, and come back to the baseline after a
 //! final eviction (no charge leaked or doubled).
 //!
+//! A dictionary that is damaged is read once and remembered as damaged; one that the
+//! device did not give is read again: `ce_folded`.
+//!
 //! Seeds: `GLUON_CC_SEEDS` (default 4), `GLUON_CC_SEED=n` replays one.
 //!
 //! Run: `cargo test -p gluon-storage --release --test cc_dict_charge`.
 
 mod audit_util;
+mod bg_util;
 mod cc_util;
 mod verify_util;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::SimRng;
 use gluon_storage::{Db, Options};
 
@@ -32,7 +35,7 @@ fn unpinned(fx: &Fixture) -> Options {
     let n = fx.table.meta.number;
     let dict_len = u64::from(fx.table.footer.codec.dicts[0].len);
     let (other, full) = {
-        let db = fx.open_ok();
+        let db = fx.open(&fx.opts);
         db.check_table_cache().expect("load every table");
         let cs = db.table_charges();
         let t = cs
@@ -47,7 +50,7 @@ fn unpinned(fx: &Fixture) -> Options {
     };
     let mut o = fx.opts.clone();
     o.metadata_limit = Some(other + 4 * (full + dict_len));
-    let db = Db::open(fx.dyn_fs(), verify_util::dir(), o.clone()).expect("open");
+    let db = fx.open(&o);
     db.check_table_cache().expect("load every table");
     let c = db
         .table_charges()
@@ -73,51 +76,32 @@ fn charge_of(db: &Db, n: u64) -> Option<u64> {
 /// value under the slot, once; a raw read does not load it; freed when the table is evicted.
 #[test]
 fn dictionary_is_metadata_charged_at_packed_page_in_and_freed_on_eviction() {
-    let fx = packed_store(&Spec::new(Shape::L1, ValueLayout::Runs, true));
+    let fx = packed_store();
     let dict_len = fx.table.footer.codec.dicts[0].len as u64;
     let n = fx.table.meta.number;
-    let db = Db::open(fx.dyn_fs(), verify_util::dir(), unpinned(&fx)).expect("open");
+    let db = fx.open(&unpinned(&fx));
     db.empty_table_cache();
     assert_eq!(charge_of(&db, n), None, "fixture: the L1 table unloaded");
-    let raw = fx.raw_keys();
-    let packed = fx.packed_keys();
-    check_get(&db, &raw[0], fx.model[&raw[0]].as_ref(), false, "raw read");
+    let (raw, packed) = (&fx.raw, &fx.packed);
+    fx.check(&db, &raw[0], "raw read");
     let c1 = charge_of(&db, n).expect("loaded by the raw read");
-    check_get(&db, &raw[1], fx.model[&raw[1]].as_ref(), false, "raw read");
+    fx.check(&db, &raw[1], "raw read");
     assert_eq!(
         charge_of(&db, n),
         Some(c1),
         "a raw read loads no dictionary"
     );
-    check_get(
-        &db,
-        &packed[0],
-        fx.model[&packed[0]].as_ref(),
-        false,
-        "packed read",
-    );
+    fx.check(&db, &packed[0], "packed read");
     let c2 = charge_of(&db, n).expect("still loaded");
     assert!(
         c2 >= c1 + dict_len,
         "the first packed read charges the dictionary ({dict_len} B): {c1} → {c2}"
     );
-    check_get(
-        &db,
-        &packed[1],
-        fx.model[&packed[1]].as_ref(),
-        false,
-        "packed read",
-    );
+    fx.check(&db, &packed[1], "packed read");
     assert_eq!(charge_of(&db, n), Some(c2), "charged once");
     assert!(db.empty_table_cache() >= 1, "evicted");
     assert_eq!(charge_of(&db, n), None, "released with the table");
-    check_get(
-        &db,
-        &raw[0],
-        fx.model[&raw[0]].as_ref(),
-        false,
-        "raw read again",
-    );
+    fx.check(&db, &raw[0], "raw read again");
     assert_eq!(
         charge_of(&db, n),
         Some(c1),
@@ -134,17 +118,11 @@ fn dictionary_is_metadata_charged_at_packed_page_in_and_freed_on_eviction() {
 #[test]
 fn dictionary_charges_balance_under_8_threads() {
     for seed in seeds(4) {
-        let fx = packed_store(&Spec::new(Shape::L1, ValueLayout::Runs, true));
-        let db = Arc::new(Db::open(fx.dyn_fs(), verify_util::dir(), unpinned(&fx)).expect("open"));
+        let fx = packed_store();
+        let db = Arc::new(fx.open(&unpinned(&fx)));
         // One load with the dictionary: its charge.
-        let pk = fx.packed_keys()[0].clone();
-        check_get(
-            &db,
-            &pk,
-            fx.model[&pk].as_ref(),
-            false,
-            "fixture: packed read",
-        );
+        let pk = fx.packed[0].clone();
+        fx.check(&db, &pk, "fixture: packed read");
         let full = charge_of(&db, fx.table.meta.number).expect("fixture: loaded");
         db.empty_table_cache();
         assert!(
@@ -181,7 +159,7 @@ fn dictionary_charges_balance_under_8_threads() {
                     for _ in 0..150 {
                         let k = &keys[r.below(keys.len() as u64) as usize];
                         match db.get(k) {
-                            Ok(v) if v.as_ref() == model[k].as_ref() => {}
+                            Ok(v) if v.as_ref() == model.get(k) => {}
                             _ => {
                                 bad.fetch_add(1, Ordering::Relaxed);
                             }
@@ -214,4 +192,48 @@ fn dictionary_charges_balance_under_8_threads() {
         );
         Arc::into_inner(db).expect("sole owner").close().unwrap();
     }
+}
+
+/// A damaged dictionary is read once: later reads of its values are `Corruption`
+/// without a read of its pages, and values that do not need it read as before.
+#[test]
+fn a_damaged_dictionary_is_read_once() {
+    let fx = packed_store();
+    let mut bytes = fx.table.bytes.clone();
+    bytes[fx.dict_range().start as usize + 100] ^= 1;
+    verify_util::rewrite(&fx.fs, &fx.table.path, &bytes);
+    let hook = bg_util::HookFs::over(&fx.fs);
+    let (at, reads) = (fx.dict_range(), Arc::new(AtomicU64::new(0)));
+    let (path, seen) = (fx.table.path.clone(), Arc::clone(&reads));
+    hook.set_hook(move |e| {
+        if let bg_util::Ev::Read {
+            path: p,
+            offset,
+            len,
+        } = *e
+            && p == path
+            && offset < at.end
+            && at.start < offset + len as u64
+        {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let db = Db::open(hook, verify_util::dir(), fx.opts.clone()).expect("open");
+    for _ in 0..2 {
+        for k in fx.packed.iter().step_by(37) {
+            let got = db.get(k);
+            assert!(
+                matches!(got, Err(gluon_storage::Error::Corruption(_))),
+                "{}: {:?}",
+                show(k),
+                got.map(|v| v.map(|v| v.len()))
+            );
+        }
+        for k in fx.raw.iter().step_by(11) {
+            fx.check(&db, k, "a value without the dictionary");
+        }
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "reads of the dictionary");
+    db.close().expect("close");
 }

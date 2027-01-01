@@ -1,6 +1,6 @@
 //! Crashes around zeroing bottom compactions, on `SimFs`.
 //!
-//! Each seed runs several cycles on one lean store (`lean_pages`, `C` = 0,
+//! Each seed runs several cycles on one lean store (`lean_pages`,
 //! synced writes, so every acknowledged op is durable and the store after
 //! a crash must equal the model of every acknowledged op):
 //!

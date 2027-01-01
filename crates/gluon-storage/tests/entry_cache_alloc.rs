@@ -361,8 +361,10 @@ fn a_put_allocates_the_same_with_the_cache_on_as_off() {
     );
 }
 
+/// With the cache on the value is copied out of the block that was read, without the
+/// buffer that a read with the cache off fills first. So it may take less, never more.
 #[test]
-fn a_filling_get_allocates_the_same_with_the_cache_on_as_off() {
+fn a_filling_get_allocates_no_more_with_the_cache_on_than_off() {
     let mut counts = Vec::new();
     for opts in [off(Background::Inline), on(Background::Inline)] {
         let (_fs, db) = steady_db(opts);
@@ -381,8 +383,8 @@ fn a_filling_get_allocates_the_same_with_the_cache_on_as_off() {
         );
         counts.push(n.allocs);
     }
-    assert_eq!(
-        counts[0], counts[1],
+    assert!(
+        counts[1] <= counts[0],
         "first get allocations off vs on: {counts:?}"
     );
 }

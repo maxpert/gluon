@@ -152,8 +152,6 @@ impl Deref for BlockBuf {
     }
 }
 
-// A compaction input's iterator moves a carried page next to its user's own
-// pages in the buffer it read (`table2.rs`, `Table2Iter::load_ilv_span`).
 impl DerefMut for BlockBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
         // In range, as `deref`.

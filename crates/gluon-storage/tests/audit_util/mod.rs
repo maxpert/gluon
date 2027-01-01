@@ -861,23 +861,6 @@ pub fn wal_v2_record(
     (h, link)
 }
 
-/// Whether the v2 record header at `at` in `seg`, the bytes of the
-/// segment file at `path`, has a `head_check` that verifies under the
-/// seed of the segment's number (from the file name) and of the key its
-/// header holds.
-pub fn wal_head_check_ok(path: &Path, seg: &[u8], at: usize) -> bool {
-    seg.len() >= at + WAL_RECORD_HEADER_LEN
-        && wal_xxh3(
-            &seg[at..at + WAL_HEAD_CHECK_AT],
-            WAL_HEAD_SEED ^ wal_segment_number(path) ^ wal_header_key(seg),
-        ) as u32
-            == u32::from_le_bytes(
-                seg[at + WAL_HEAD_CHECK_AT..at + WAL_HEAD_CHECK_AT + 4]
-                    .try_into()
-                    .unwrap(),
-            )
-}
-
 /// Whether rot at byte `off` of the WAL segment `seg` (its bytes before the rot) may lose synced
 /// writes without an error. In the segment header, yes (see `crash.rs`). In a record D at `d`, only
 /// if no later record proves that D had been synced: no record after D has a `synced_end` above
@@ -925,24 +908,54 @@ pub fn wal_records(seg: &[u8]) -> Vec<(usize, usize)> {
 // ---------------------------------------------------------------------------
 // Tables
 
-/// A table v2's page size.
+/// A table's page size.
 pub const TABLE_PAGE: usize = 4096;
 
 /// A table's bytes without what binds them to one object, so two tables built from the same entries
-/// under different numbers (and nonces) are equal here: in every 4 KiB page the trailer's
-/// `object_id` (`0xFE8..0xFF0`) and checksum (`0xFF8..0x1000`, seeded by the object), and in the
-/// footer (the last page) `object_id` and `nonce` (`0x10..0x20`), are zeroed. A file that is not
-/// whole pages is kept as it is.
+/// under different numbers (and nonces) are equal here. Zeroed are:
+///
+/// - in every 4 KiB page behind the frames and the dictionaries, the trailer's `object_id`
+///   (`0xFE8..0xFF0`) and checksum (`0xFF8..0x1000`, seeded by the object);
+/// - in the footer (the last page), `object_id` and `nonce` (`0x10..0x20`);
+/// - the checksum in front of each frame, which is found where it verifies: a frame starts at a
+///   multiple of 16.
+///
+/// The checksums of the pieces of a value over 16 KiB stay. A file that is not whole pages is kept
+/// as it is.
 pub fn table_content(b: &[u8]) -> Vec<u8> {
     let mut v = b.to_vec();
     if v.is_empty() || !v.len().is_multiple_of(TABLE_PAGE) {
         return v;
     }
-    for p in v.chunks_mut(TABLE_PAGE) {
-        p[0xFE8..0xFF0].fill(0);
-        p[0xFF8..0x1000].fill(0);
-    }
     let f = v.len() - TABLE_PAGE;
+    let u32_of = |at: usize| u32::from_le_bytes(v[f + at..f + at + 4].try_into().unwrap());
+    let u64_of = |at: usize| u64::from_le_bytes(v[f + at..f + at + 8].try_into().unwrap());
+    let seed = gluon_storage::page::ObjectIdentity {
+        store_uuid: v[f + 0x20..f + 0x30].try_into().unwrap(),
+        origin_shard: u32_of(0x30),
+        object_id: u64_of(0x10),
+        nonce: u64_of(0x18),
+    }
+    .seed();
+    // `frame_pages`, then the filter's first page: the dictionaries lie between.
+    let (frames, trailers) = (u32_of(0x38) as usize, u32_of(0x50) as usize);
+    for (no, p) in v.chunks_mut(TABLE_PAGE).enumerate() {
+        if no >= trailers {
+            p[0xFE8..0xFF0].fill(0);
+            p[0xFF8..0x1000].fill(0);
+        } else if no < frames {
+            let sum = |at: usize| {
+                let seed = seed ^ ((no * TABLE_PAGE + at) / 16) as u64;
+                xxhash_rust::xxh3::xxh3_64_with_seed(&p[at + 8..], seed).to_le_bytes()
+            };
+            let start = (0..TABLE_PAGE - 16)
+                .step_by(16)
+                .find(|&at| p[at..at + 8] == sum(at));
+            if let Some(at) = start {
+                p[at..at + 8].fill(0);
+            }
+        }
+    }
     v[f + 0x10..f + 0x20].fill(0);
     v
 }

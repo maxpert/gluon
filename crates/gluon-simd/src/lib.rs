@@ -133,6 +133,8 @@ impl fmt::Display for SimdError {
 
 impl std::error::Error for SimdError {}
 
+type RankPlanes = unsafe fn(&[u8], usize, &[u8]) -> (usize, usize);
+
 /// A table of kernel entry points for one [`SimdLevel`].
 ///
 /// Safety invariant: a `Kernels` value whose level is not available on the
@@ -146,24 +148,19 @@ pub struct Kernels {
     mismatch: unsafe fn(&[u8], &[u8]) -> usize,
     // `GB2` page kernels; semantics in [`page`].
     xxh3_4088: unsafe fn(&[u8; page::CHECKSUM_LEN], u64) -> u64,
-    xxh3_4096: unsafe fn(&[u8; page::PAGE_LEN], u64) -> u64,
     validate_groups: unsafe fn(&[u8; page::PAGE_LEN], &page::GroupCheck) -> bool,
     heads16: unsafe fn(&[u8; 64], &[u8; 16], usize) -> [u8; 64],
     prefix_sum_u16: unsafe fn(&[u16], u16, &mut [u16]),
-    prefix_sum_u32: unsafe fn(&[u32], u32, &mut [u32]),
-    leaf_position_sum: unsafe fn(&[u8; 16], usize) -> u32,
     seq_column: unsafe fn(&[u64], u64, usize, &mut [u8]),
     copy_slack: unsafe fn(&mut [u8], usize, &[u8]),
-    wanted_pages: unsafe fn(&[u64; 4], &[u8]) -> u64,
     // Page verification kernels; semantics in [`page`].
     order_heads: unsafe fn(&[u8; page::PAGE_LEN], usize) -> page::HeadOrder,
-    value_rules: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
-    // K17 split by the page's trailer codec.
-    value_rules_plain: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
-    value_rules_packed: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> page::ValueSummary,
+    value_rules: unsafe fn(&[u8; page::PAGE_LEN], &page::ValueCheck) -> bool,
     // Range-tombstone kernels; semantics in [`scalar`].
     rank16_u64: unsafe fn(&[u64; 16], usize, u64) -> (u32, u32),
     first_le_u64: unsafe fn(&[u64], u64) -> usize,
+    // The search in the keys of a frame; semantics in [`scalar`].
+    rank_planes: RankPlanes,
 }
 
 impl fmt::Debug for Kernels {
@@ -180,21 +177,16 @@ static SCALAR: Kernels = Kernels {
     match16_u8: scalar::match16_u8_unsafe,
     mismatch: scalar::mismatch_unsafe,
     xxh3_4088: page::xxh3_4088_unsafe,
-    xxh3_4096: page::xxh3_4096_unsafe,
     validate_groups: page::validate_groups_unsafe,
     heads16: page::heads16_unsafe,
     prefix_sum_u16: page::prefix_sum_u16_unsafe,
-    prefix_sum_u32: page::prefix_sum_u32_unsafe,
-    leaf_position_sum: page::leaf_position_sum_unsafe,
     seq_column: page::seq_column_unsafe,
     copy_slack: page::copy_slack_unsafe,
-    wanted_pages: page::wanted_pages_unsafe,
     order_heads: page::order_heads_unsafe,
     value_rules: page::value_rules_unsafe,
-    value_rules_plain: page::value_rules_plain_unsafe,
-    value_rules_packed: page::value_rules_unsafe,
     rank16_u64: scalar::rank16_u64_unsafe,
     first_le_u64: scalar::first_le_u64_unsafe,
+    rank_planes: scalar::rank_planes_unsafe,
 };
 
 impl Kernels {
@@ -271,16 +263,7 @@ impl Kernels {
         unsafe { (self.xxh3_4088)(data, seed) }
     }
 
-    /// K1: XXH3-64 of one page ([`page::xxh3_4096`]).
-    #[inline]
-    pub fn xxh3_4096(&self, data: &[u8; page::PAGE_LEN], seed: u64) -> u64 {
-        let planted = page::hook_k1(self.level, data);
-        let data = planted.as_ref().unwrap_or(data);
-        // SAFETY: tables are only handed out for available levels (see type docs).
-        unsafe { (self.xxh3_4096)(data, seed) }
-    }
-
-    /// K4: the column rules of a key page ([`page::validate_groups`]).
+    /// K4: the column rules of a page ([`page::validate_groups`]).
     #[inline]
     pub fn validate_groups(&self, page: &[u8; page::PAGE_LEN], p: &page::GroupCheck) -> bool {
         let planted = page::hook_k4(page, p);
@@ -309,27 +292,6 @@ impl Kernels {
         // SAFETY: tables are only handed out for available levels (see type
         // docs); the lengths were checked above.
         unsafe { (self.prefix_sum_u16)(lens, start, out) }
-    }
-
-    /// K11: inclusive `u32` prefix sum, `rend` ([`page::prefix_sum_u32`]).
-    ///
-    /// # Panics
-    ///
-    /// When `out.len() != lens.len()`.
-    #[inline]
-    pub fn prefix_sum_u32(&self, lens: &[u32], start: u32, out: &mut [u32]) {
-        assert_eq!(out.len(), lens.len(), "prefix_sum_u32: out and lens differ");
-        // SAFETY: tables are only handed out for available levels (see type
-        // docs); the lengths were checked above.
-        unsafe { (self.prefix_sum_u32)(lens, start, out) };
-        page::hook_k11_rend(lens, out);
-    }
-
-    /// K11: the fence-leaf position sum ([`page::leaf_position_sum`]).
-    #[inline]
-    pub fn leaf_position_sum(&self, run: &[u8; 16], k: usize) -> u32 {
-        // SAFETY: tables are only handed out for available levels (see type docs).
-        unsafe { (self.leaf_position_sum)(run, k) }
     }
 
     /// K12: the seq column ([`page::seq_column`]).
@@ -373,15 +335,6 @@ impl Kernels {
         page::hook_k13_post(dst, at, src, saved);
     }
 
-    /// K15: the wanted-page bitmap ([`page::wanted_pages`]).
-    #[inline]
-    pub fn wanted_pages(&self, select: &[u64; 4], rend: &[u8]) -> u64 {
-        let planted = page::hook_k15(select, rend);
-        let select = planted.as_ref().unwrap_or(select);
-        // SAFETY: tables are only handed out for available levels (see type docs).
-        unsafe { (self.wanted_pages)(select, rend) }
-    }
-
     /// K16: the key order on the head column ([`page::order_heads`]).
     #[inline]
     pub fn order_heads(&self, page: &[u8; page::PAGE_LEN], n: usize) -> page::HeadOrder {
@@ -389,37 +342,11 @@ impl Kernels {
         unsafe { (self.order_heads)(page, n) }
     }
 
-    /// K17: the value columns of a key or index page
-    /// ([`page::value_rules`]).
+    /// K17: the value column of a page ([`page::value_rules`]).
     #[inline]
-    pub fn value_rules(
-        &self,
-        page: &[u8; page::PAGE_LEN],
-        p: &page::ValueCheck,
-    ) -> page::ValueSummary {
+    pub fn value_rules(&self, page: &[u8; page::PAGE_LEN], p: &page::ValueCheck) -> bool {
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.value_rules)(page, p) }
-    }
-
-    /// K17 on a page whose trailer codec is known: `packed` false (codec 0,
-    /// and every index page) is [`page::value_rules_plain`], which rejects
-    /// kinds 2 and 5; `packed` true (codec 4) is [`page::value_rules`]. The
-    /// same verdicts as [`Kernels::value_rules`] followed by "codec 0 has no
-    /// packed kind", with no per-page look for the packed codes.
-    #[inline]
-    pub fn value_rules_codec(
-        &self,
-        page: &[u8; page::PAGE_LEN],
-        p: &page::ValueCheck,
-        packed: bool,
-    ) -> page::ValueSummary {
-        let f = if packed {
-            self.value_rules_packed
-        } else {
-            self.value_rules_plain
-        };
-        // SAFETY: tables are only handed out for available levels (see type docs).
-        unsafe { f(page, p) }
     }
 
     /// `(lt, le)`, how many of `heads[..n]` are `< needle` and `<= needle`,
@@ -444,6 +371,25 @@ impl Kernels {
     pub fn first_le_u64(&self, seqs: &[u64], snapshot: u64) -> usize {
         // SAFETY: tables are only handed out for available levels (see type docs).
         unsafe { (self.first_le_u64)(seqs, snapshot) }
+    }
+
+    /// `(below, equal)`: how many of `n` keys are below `needle`, and how many
+    /// are equal to it ([`scalar::rank_planes`]). `planes` has byte 0 of every
+    /// key, then byte 1 of every key, and so on.
+    ///
+    /// # Panics
+    ///
+    /// When `planes.len() != n × needle.len()`.
+    #[inline]
+    pub fn rank_planes(&self, planes: &[u8], n: usize, needle: &[u8]) -> (usize, usize) {
+        assert_eq!(
+            Some(planes.len()),
+            n.checked_mul(needle.len()),
+            "rank_planes: planes is not n x needle.len() bytes"
+        );
+        // SAFETY: tables are only handed out for available levels (see type
+        // docs); the length was checked above.
+        unsafe { (self.rank_planes)(planes, n, needle) }
     }
 }
 

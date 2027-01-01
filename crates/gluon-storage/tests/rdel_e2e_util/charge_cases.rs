@@ -221,8 +221,13 @@ pub fn charged_before_decode(ev: &[Ev], number: u64, totals: (u64, u64, u64), wh
         region.live
     );
     let (bytes, largest) = region.allocs;
+    // The buffer that the read fills is there before it; the list is not.
+    let other = match largest == region.len as u64 {
+        true => bytes - largest,
+        false => largest,
+    };
     assert!(
-        bytes < col && largest < key_bytes,
+        bytes < col && other < key_bytes,
         "{what}: table {number}: {bytes} B allocated (largest {largest}) before the region \
          read: the list ({col} column bytes, a key block of {key_bytes}) exists before its \
          read"

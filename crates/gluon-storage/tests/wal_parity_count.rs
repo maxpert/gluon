@@ -221,7 +221,7 @@ impl Fs for CountingFs {
 /// Large enough that no write flushes the memtable or rolls the WAL.
 fn roomy() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 256 << 20;
         o.wal_segment_bytes = 256 << 20;
         o.sync_writes = false;
@@ -424,10 +424,9 @@ fn a_synced_write_is_one_os_write_and_one_sync() {
 fn nothing_stays_in_the_process_across_rollovers_and_flushes() {
     let fs = CountingFs::new(SimFs::new());
     let opts = {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 4096;
         o.wal_segment_bytes = 2048;
-        o.block_bytes = 256;
         o.table_bytes = 4096;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 16 << 10;

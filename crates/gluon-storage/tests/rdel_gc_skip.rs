@@ -12,14 +12,12 @@
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_gc_skip`.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_e2e_util;
 mod rdel_fmt_util;
 mod rdel_gc_util;
 mod rdel_util;
+mod table_util;
 
 #[path = "rdel_e2e_util/built.rs"]
 mod built;

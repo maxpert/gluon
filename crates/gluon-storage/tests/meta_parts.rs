@@ -3,7 +3,7 @@
 //!
 //! **The shape:** one table of 500K keys of 16 + 100 B (as in a 10M-key store of
 //! 20 tables; 50K in debug builds), built by the engine (`compact_all` into one
-//! table) on a `SimFs`, opened with `Table2::open`.
+//! table) on a `SimFs`, opened with `Table::open`.
 //!
 //! - `per_part_breakdown` prints the filter pages, the index pages, and the
 //!   decoded part (`resident_bytes` less the pages read at open: level 0's
@@ -17,7 +17,7 @@ mod meta_util;
 use std::sync::{Arc, OnceLock};
 
 use gluon_storage::fs::Fs;
-use gluon_storage::table2::Table2;
+use gluon_storage::table::Table;
 
 use meta_util::*;
 
@@ -37,12 +37,13 @@ fn parts() -> &'static Parts {
         assert_eq!(s.tables.len(), 1, "fixture: one table");
         let t = s.tables[0].clone();
         let fs: Arc<dyn Fs> = Arc::new(s.fork());
-        let table = Table2::open(&fs, &t.path, t.pages, t.identity).unwrap();
+        let file = fs.open(&t.path).unwrap();
+        let table = Table::open(file, t.pages, &t.identity).unwrap();
         let filter = u64::from(t.planes) * u64::from(t.filter_ppp) * PS;
         let index = u64::from(t.index_pages) * PS;
         let region = u64::from(t.pages - 1 - t.filter_first) * PS;
         Parts {
-            resident: table.resident_bytes(),
+            resident: table.resident_bytes() as u64,
             t,
             filter,
             index,
@@ -57,8 +58,8 @@ fn per_part_breakdown() {
     let t = &p.t;
     let pct = |b: u64| 100.0 * b as f64 / p.resident as f64;
     eprintln!(
-        "10M shape, one table: {} pages, {} key pages, index_levels {}, planes {}",
-        t.pages, t.key_pages, t.index_levels, t.planes
+        "10M shape, one table: {} pages, {} frames, index_levels {}, planes {}",
+        t.pages, t.frames, t.index_levels, t.planes
     );
     eprintln!("  resident_bytes (Full)   {:>10} B", p.resident);
     eprintln!(

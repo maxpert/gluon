@@ -1,18 +1,13 @@
 //! The default filter density is 11,000 millibits per key (11 bits).
 //!
 //! The density is stored per table (`F_FILTER_MILLIBITS`), so changing the
-//! default is no format change: tables written at 10 bits keep theirs, and
-//! goldens built with an explicit density are unchanged.
+//! default is no format change: tables written at 10 bits keep theirs.
 //!
-//! - **Unit.** 200K keys' `key_hash`, a filter at the default density
-//!   (`Table2Options::default()`, what a flush or a compaction writes
-//!   with), 2M absent probes: false positives at most 0.90% (10 bits give
-//!   about 1.27%). Its bytes at most the 11-bit size plus the header and
-//!   block rounding (`GF1`), and a default table's `GF2` filter pages at
-//!   most the 11-bit size rounded up to whole pages.
-//! - **Engine.** A store over `SimFs` with a read-counting `Fs`, block
-//!   cache and entry cache off, 200K keys compacted into tables, 1M absent
-//!   gets between them: table reads per get at most 0.009.
+//! - **Size.** A default table's filter pages take at most the 11-bit size rounded up
+//!   to whole pages.
+//! - **Engine.** A store of frame tables over `SimFs` with a read-counting
+//!   `Fs`, block cache and entry cache off, 200K keys flushed into one table,
+//!   1M absent gets between them: table reads per get at most 0.009.
 //!
 //! Keys are `key{i:013}` (16 bytes): the even `i` are written, the odd
 //! ones are the absent probes, so every probe falls inside the tables'
@@ -22,8 +17,8 @@
 //!
 //! Built with `RUSTFLAGS='--cfg gluon_canary'` (in a target directory of
 //! its own), `entry_cache::Canary::Density10Bits` planted (the default
-//! density back at 10,000) must fail both guards, which pass with nothing
-//! planted.
+//! density back at 10,000) must fail the engine guard, which passes with
+//! nothing planted.
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test filter_density
@@ -37,32 +32,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bg_util::{Ev, HookFs, is_table};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::key::{Kind, key_hash};
-use gluon_storage::table2::{
-    DEFAULT_FILTER_MILLIBITS_PER_KEY, FILTER_SLOTS_PER_PLANE, MemSink, ObjectIdentity,
-    Table2Builder, Table2Options,
-};
-use gluon_storage::testing::{DEFAULT_MILLIBITS_PER_KEY, FilterReader, build_filter};
+use gluon_storage::key::Kind;
+use gluon_storage::table::{TableBuilder, TableOptions};
+use gluon_storage::table_base::filter::{DEFAULT_FILTER_MILLIBITS_PER_KEY, FILTER_SLOTS_PER_PLANE};
+use gluon_storage::table_base::pages::ObjectIdentity;
+use gluon_storage::table_base::sink::MemSink;
 use gluon_storage::{Db, Options, WriteBatch};
 
 const KEYS: u64 = 200_000;
-const PROBES: u64 = 2_000_000;
 const ENGINE_PROBES: u64 = 1_000_000;
-/// The guard: 0.90% false positives.
-const FP_MAX_PER_10K: u64 = 90;
 const PAGE: u64 = 4096;
-/// Bytes of a `GF1` filter's header.
-const GF1_HEADER: u64 = 64;
 
 fn key(i: u64) -> Vec<u8> {
     let k = format!("key{i:013}").into_bytes();
     assert_eq!(k.len(), 16);
     k
-}
-
-/// The written keys' hashes: even `i` below `2 × KEYS`.
-fn present() -> Vec<u64> {
-    (0..KEYS).map(|j| key_hash(&key(2 * j))).collect()
 }
 
 /// The 11-bit size of a filter over `n` keys, in bytes.
@@ -74,60 +58,26 @@ fn bytes_at_11_bits(n: u64) -> u64 {
 fn the_default_filter_density_is_11_bits_per_key() {
     assert_eq!(
         DEFAULT_FILTER_MILLIBITS_PER_KEY, 11_000,
-        "table v2's default is 11 bits per key"
+        "a table's default is 11 bits per key"
     );
     assert_eq!(
-        DEFAULT_MILLIBITS_PER_KEY, 11_000,
-        "GF1's default is 11 bits per key"
-    );
-    assert_eq!(
-        Table2Options::default().filter_millibits_per_key,
+        TableOptions::default().filter_millibits_per_key,
         DEFAULT_FILTER_MILLIBITS_PER_KEY
     );
 }
 
-/// False positives at the default density.
-#[test]
-fn false_positives_at_the_default_density_are_at_most_0_90_percent() {
-    let mb = Table2Options::default().filter_millibits_per_key;
-    let hashes = present();
-    let f = build_filter(&hashes, mb);
-    let r = FilterReader::parse(&f).expect("a filter it built");
-    for (j, &h) in hashes.iter().enumerate() {
-        assert!(r.may_contain(h), "key {} was added", 2 * j);
-    }
-    // Bytes: the 11-bit size, the header, and at most one block of
-    // rounding.
-    let max = GF1_HEADER + bytes_at_11_bits(KEYS) + 31;
-    assert!(
-        f.len() as u64 <= max,
-        "{} filter bytes for {KEYS} keys at {mb} millibits: above the 11-bit size {max}",
-        f.len()
-    );
-    let fp = (0..PROBES)
-        .filter(|&j| r.may_contain(key_hash(&key(2 * j + 1))))
-        .count() as u64;
-    let pct = fp as f64 * 100.0 / PROBES as f64;
-    eprintln!("{mb} millibits per key: {fp} false positives in {PROBES} absent probes ({pct:.4}%)");
-    assert!(
-        fp * 10_000 <= FP_MAX_PER_10K * PROBES,
-        "{fp} false positives in {PROBES} absent probes ({pct:.4}%) at the default density \
-         {mb}: above 0.90%"
-    );
-}
-
-/// A default table's `GF2` filter pages are at most the 11-bit size rounded up
+/// A default table's filter pages are at most the 11-bit size rounded up
 /// to whole pages (each page holds 126 blocks of 32 bytes in one plane).
 #[test]
 fn a_default_tables_filter_is_at_most_11_bits_per_key_plus_page_overhead() {
-    let opts = Table2Options::default();
+    let opts = TableOptions::default();
     let id = ObjectIdentity {
         store_uuid: [0x51; 16],
         origin_shard: 0,
         object_id: 51,
         nonce: 0x0051_0051,
     };
-    let mut b = Table2Builder::new(MemSink::default(), opts, id).expect("builder");
+    let mut b = TableBuilder::new(MemSink::default(), opts, id, None);
     for j in 0..KEYS {
         b.add(&key(2 * j), 1 + j, Kind::Value, b"v").expect("add");
     }
@@ -168,7 +118,7 @@ fn absent_gets_read_at_most_0_009_times_per_get() {
         }
         Ok(())
     });
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.block_cache_bytes = 0;
     o.entry_cache_share = 0;
     o.background = Background::Inline;
@@ -190,7 +140,11 @@ fn absent_gets_read_at_most_0_009_times_per_get() {
         db.write(&wb, false).unwrap();
     }
     db.flush().unwrap();
-    db.compact_all().unwrap();
+    assert_eq!(
+        db.shape().tables.iter().sum::<usize>(),
+        1,
+        "fixture: one table"
+    );
     // Fixture: the keys are in tables, and a present key reads one.
     let before = reads.load(Ordering::Relaxed);
     assert_eq!(
@@ -250,15 +204,6 @@ mod canaries {
             Ok(()) => panic!("canary {c:?}: the planted bug must fail {name}, but it passed"),
             Err(e) => eprintln!("canary {c:?} caught by {name}: {e}"),
         }
-    }
-
-    #[test]
-    fn canary_density_10_bits_fails_the_false_positive_guard() {
-        canary(
-            Canary::Density10Bits,
-            "false_positives_at_the_default_density_are_at_most_0_90_percent",
-            super::false_positives_at_the_default_density_are_at_most_0_90_percent,
-        );
     }
 
     #[test]

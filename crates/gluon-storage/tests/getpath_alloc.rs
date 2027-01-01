@@ -2,13 +2,15 @@
 //! page that was verified before allocate nothing.
 //!
 //! - **Engine** ([`full_cache_adaptive`], [`cache_off_adaptive`],
-//!   [`full_cache_static`], [`cache_off_static`]): with a full 64-page cache
-//!   and with the cache off, 1,000 cold single-page `get`s of values
-//!   allocate exactly 1,000 times (the results), and cold tombstone and
-//!   absent misses allocate 0. Each runs two sweeps of the same keys: the
-//!   first reads each key page for the first time (the full check), the
-//!   second re-reads the same bytes after the cache let them go (V's
-//!   identity check). "Adaptive" is `SimFs` with a device (the gate
+//!   [`full_cache_static`], [`cache_off_static`]): two sweeps of the same keys,
+//!   each of cold single-page `get`s, 1,000 of them of values. With the cache
+//!   off the second sweep allocates exactly the 1,000 results, and nothing for a
+//!   tombstone or an absent key: a frame that was checked before allocates
+//!   nothing. The first sweep reads each frame for the first time, which builds
+//!   its last key once, to compare it with the index: 1 allocation more. With a
+//!   full 64-page cache a read makes at most 2 more, the entry of its block and
+//!   its place in the cache's tables, and one read of a sweep may have to let
+//!   a table of the cache grow. "Adaptive" is `SimFs` with a device (the gate
 //!   adaptive, warmed into Steady before the sweeps, so most reads take
 //!   the unsampled path); "static" is `SimFs` with none.
 //! - **A full memtable** ([`full_memtable_adaptive`]): the same with keys
@@ -20,7 +22,7 @@
 //!
 //! The store is `getcpu_alloc`'s (one L0 table of 91,000 keys of 8 B,
 //! 100 B values, every tenth key a tombstone and every tenth absent at a
-//! snapshot; a key-page miss is one 4 KiB read).
+//! snapshot; a miss is one 4 KiB read).
 //!
 //! The counting allocator is `getcpu_alloc`'s: it forwards to `System`,
 //! counting on the armed thread; the tests run one at a time.
@@ -275,7 +277,7 @@ struct AllocStore {
 }
 
 fn opts(cache_bytes: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -387,7 +389,7 @@ impl AllocStore {
     }
 
     /// Reads the keys above the sweep, cold, `rounds` times over (the
-    /// 148 key pages there cycle through the 64-page cache, so each round
+    /// 148 frames there cycle through the 64-page cache, so each round
     /// misses), filling the cache, giving the thread its spare frames and
     /// moving an adaptive gate out of Startup.
     fn warm(&self, rounds: usize) {
@@ -437,10 +439,12 @@ fn sweep() -> Vec<usize> {
     out
 }
 
-/// One measured sweep: each read is one cold read of one page and
-/// allocates exactly its result.
-fn measured_sweep(s: &AllocStore, pass: &str) {
+/// One measured sweep: each read is one cold read of one page and allocates its
+/// result, `check` for the check of its frame, and at most `more` for the cache; in
+/// one read a table of the cache may have to grow, at most `more` besides.
+fn measured_sweep(s: &AllocStore, pass: &str, check: u64, more: u64) {
     let mut totals = [(0u64, 0u64); 3];
+    let mut over = Vec::new();
     for (n, i) in sweep().into_iter().enumerate() {
         let c = class(i);
         let ctx = format!("{}: {pass}, measured read {n}, key {i} ({c:?})", s.name);
@@ -454,19 +458,24 @@ fn measured_sweep(s: &AllocStore, pass: &str) {
             "{ctx}: test bug: not one cold read of one page"
         );
         assert!(got == AllocStore::want(i), "{ctx}: a wrong answer");
-        let want_allocs = u64::from(c == Class::Value);
-        assert_eq!(
-            allocs, want_allocs,
-            "{ctx}: {allocs} allocations ({bytes} B), want {want_allocs} (the result only)"
+        let want = u64::from(c == Class::Value) + check;
+        if allocs > want + more {
+            over.push((n, allocs));
+        }
+        assert!(
+            (want..=want + 2 * more).contains(&allocs),
+            "{ctx}: {allocs} allocations ({bytes} B), want {want} for the result and the \
+             check, and at most {more} for the cache"
         );
         let t = &mut totals[c as usize];
         t.0 += 1;
         t.1 += allocs;
         black_box(got);
     }
+    assert!(over.len() <= 1, "{}: {pass}: over {more}: {over:?}", s.name);
     assert_eq!(
-        totals[Class::Value as usize],
-        (VALUE_GETS as u64, VALUE_GETS as u64),
+        totals[Class::Value as usize].0,
+        VALUE_GETS as u64,
         "{}: {pass}",
         s.name
     );
@@ -484,39 +493,10 @@ fn only_results(gate: Gate, cache_bytes: u64, memtable: bool, name: &str) {
         let s = AllocStore::new(gate, cache_bytes, memtable, name);
         s.warm(if gate == Gate::Adaptive { 10 } else { 1 });
         if cache_bytes > 0 {
-            // The ghost's keys are charged against the shard, so a full cache
-            // holds its capacity less the ghost's charge, in whole pages.
-            let pages = s.db().page_cache().expect("a block cache");
-            assert_eq!(
-                pages.shards(),
-                1,
-                "{}: test bug: more than one shard",
-                s.name
-            );
-            assert_eq!(
-                pages.shard_capacity(),
-                cache_bytes,
-                "{}: test bug: shard capacity",
-                s.name
-            );
-            let ghost = pages.s3fifo_stats(0).ghost_bytes;
+            let used = s.db().cache_usage();
             assert!(
-                ghost <= cache_bytes,
-                "{}: the ghost is charged {ghost} B of {cache_bytes} B",
-                s.name
-            );
-            let want = (cache_bytes - ghost) / (PAGE_CHARGE + ENTRY_OVERHEAD);
-            assert!(
-                want > CACHE_PAGES / 2,
-                "{}: test bug: the ghost ({ghost} B) leaves room for {want} of {CACHE_PAGES} \
-                 pages",
-                s.name
-            );
-            assert_eq!(
-                s.db().cache_entries(),
-                want,
-                "{}: test bug: the cache is not full after the warm-up: {want} pages fit in \
-                 {cache_bytes} B beside a ghost charged {ghost} B",
+                used * 2 >= cache_bytes,
+                "{}: test bug: {used} B in the cache after the warm-up",
                 s.name
             );
         }
@@ -530,8 +510,9 @@ fn only_results(gate: Gate, cache_bytes: u64, memtable: bool, name: &str) {
             "{}: test bug: the gate's mode after the warm-up",
             s.name
         );
-        measured_sweep(&s, "first reads");
-        measured_sweep(&s, "re-reads of verified pages");
+        let more = if cache_bytes > 0 { 2 } else { 0 };
+        measured_sweep(&s, "first reads", 1, more);
+        measured_sweep(&s, "re-reads of checked frames", 0, more);
     });
 }
 

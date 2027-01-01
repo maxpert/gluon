@@ -1,7 +1,7 @@
-//! Compression for small blocks, with optional shared dictionaries.
+//! Compression for blocks of up to 1 MiB, with optional shared dictionaries for small ones.
 //!
-//! Each block holds 1 to 65,536 bytes of input and can be decompressed on its own. The block
-//! format is specified in [FORMAT.md](https://github.com/maxpert/simdlz/blob/main/FORMAT.md). It
+//! Each block holds 1 byte to 1 MiB of input, or up to 65,536 bytes with a dictionary, and can be
+//! decompressed on its own. The block format is specified in [FORMAT.md](https://github.com/maxpert/simdlz/blob/main/FORMAT.md). It
 //! is not compatible with LZ4 or any other format.
 //!
 //! ```
@@ -22,8 +22,9 @@
 //!   calls. Use one of each per thread.
 //! - [`EncoderDict`] and [`DictDecompressor`]: for blocks that share a dictionary.
 //! - [`MultiDictDecompressor`]: to decompress blocks when the dictionary changes often.
-//! - `simdlz::frame` (feature `frame`): for data of any length. A frame stores the lengths and, by
-//!   default, a check of each block.
+//! - `simdlz::frame` (feature `frame`): for data of any length, in memory or as a stream. A frame
+//!   stores the lengths and, by default, a check of each part of up to 64 KiB. It can be read from any position.
+//!   Several threads can compress and decompress it.
 //!
 //! # Dictionaries
 //!
@@ -95,8 +96,10 @@ pub use dict::{Dict, EncoderDict};
 pub use train::TrainParams;
 
 use dec::{APART, BEHIND_SEAM, BTAIL, COPY_MAX, SEAM, ZPAD};
-use enc::{EncScratch, DIRECT_ROOM};
-use format::check_raw_len;
+#[cfg(any(feature = "frame", test))]
+use enc::table_bits;
+use enc::{Before, EncScratch, DIRECT_ROOM};
+use format::{check_raw_len, check_raw_len_with_dict, PART, PART_HEAD};
 
 /// Spare capacity [`Decompressor::decompress_block_append`] reserves past `raw_len`.
 #[cfg(feature = "frame")]
@@ -105,16 +108,26 @@ use simd::Kernels;
 
 // ------------------------------------------------------------------ limits
 
-/// The largest input of one block, in bytes.
-pub const MAX_BLOCK_SIZE: usize = 65_536;
+/// The largest input of one block, in bytes: 1 MiB. With a dictionary, it is
+/// [`MAX_BLOCK_SIZE_WITH_DICT`].
+pub const MAX_BLOCK_SIZE: usize = 1 << 20;
+
+/// The largest input of one block that is compressed with a dictionary, in bytes.
+///
+/// A longer block has enough earlier data of its own to refer back to. Compress it without a
+/// dictionary.
+pub const MAX_BLOCK_SIZE_WITH_DICT: usize = 65_536;
 
 /// The largest dictionary, in bytes.
 pub const MAX_DICT_SIZE: usize = 65_535;
 
 /// The length of the longest block that `raw_len` bytes of input can compress to.
 ///
-/// It is `raw_len`: input that hardly gets smaller is stored as it is. A destination of this size is
-/// always large enough for [`Compressor::compress_block_into`].
+/// Input that hardly gets smaller is stored as it is. So this is `raw_len` for up to 65,536 bytes. A
+/// longer block has parts of 65,536 bytes with a length of 3 bytes in front of each: they come on top.
+/// A destination of this size is always large enough for [`Compressor::compress_block_into`].
+///
+/// Saturates at `usize::MAX`.
 ///
 /// ```
 /// let data = [7u8; 1000];
@@ -125,7 +138,11 @@ pub const MAX_DICT_SIZE: usize = 65_535;
 /// # Ok::<(), simdlz::Error>(())
 /// ```
 pub const fn max_compressed_len(raw_len: usize) -> usize {
-    raw_len
+    if raw_len <= PART {
+        raw_len
+    } else {
+        raw_len.saturating_add(PART_HEAD * raw_len.div_ceil(PART))
+    }
 }
 
 /// The destination size at which [`Compressor::compress_block_into`] is fastest for `src_len`
@@ -137,7 +154,7 @@ pub const fn max_compressed_len(raw_len: usize) -> usize {
 ///
 /// Saturates at `usize::MAX`.
 pub const fn compressed_buffer_len(src_len: usize) -> usize {
-    src_len.saturating_add(DIRECT_ROOM)
+    max_compressed_len(src_len).saturating_add(DIRECT_ROOM)
 }
 
 /// The destination size at which [`Decompressor::decompress_block_into`] is fastest for a block of
@@ -164,6 +181,11 @@ pub const fn decompressed_buffer_len(raw_len: usize) -> usize {
     raw_len.saturating_add(ZPAD)
 }
 
+/// The examples of the README, as tests.
+#[cfg(all(doctest, feature = "frame"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 // ------------------------------------------------------------------ errors
 
 /// The errors of this crate.
@@ -175,15 +197,16 @@ pub const fn decompressed_buffer_len(raw_len: usize) -> usize {
 pub enum Error {
     /// The input to compress is empty, or `raw_len` is 0. A block holds at least one byte.
     EmptyInput,
-    /// The input, `raw_len` or the length to reserve is more than [`MAX_BLOCK_SIZE`], or a block is
-    /// longer than `raw_len`.
+    /// The input, `raw_len` or the length to reserve is more than [`MAX_BLOCK_SIZE`], or more than
+    /// [`MAX_BLOCK_SIZE_WITH_DICT`] with a dictionary. Or a block is longer than its content allows.
     InputTooLarge,
     /// A dictionary, or the size requested for one, is more than [`MAX_DICT_SIZE`].
     DictTooLarge,
     /// The destination is too small: for the block when compressing, or for `raw_len` bytes when
     /// decompressing.
     OutputTooSmall,
-    /// A training parameter or a frame option is out of range.
+    /// A training parameter or a frame option is out of range. Or the block size of a frame is more than
+    /// [`MAX_BLOCK_SIZE_WITH_DICT`], and there is a dictionary.
     InvalidParams,
     /// This CPU, or this build, does not support the requested instruction set.
     IsaUnavailable(Isa),
@@ -216,12 +239,22 @@ pub enum Error {
     /// A part of the frame does not match its check: it is damaged, or in the wrong place.
     #[cfg(feature = "frame")]
     ChecksumMismatch,
-    /// The content is larger than the caller's limit, or larger than can be allocated.
+    /// The content or the block size of a frame is larger than the caller's limit, or the content is
+    /// larger than can be allocated.
     #[cfg(feature = "frame")]
     LimitExceeded,
     /// The input ends before the frame does.
     #[cfg(feature = "frame")]
     Truncated,
+    /// The content of a frame is longer or shorter than the size that was declared for it.
+    #[cfg(feature = "frame")]
+    ContentSizeMismatch,
+    /// The call is not possible at this point of a stream. It changed nothing.
+    #[cfg(feature = "frame")]
+    InvalidState,
+    /// The data does not end with the index of a frame, so [`frame::Seekable::open`] cannot open it.
+    #[cfg(feature = "frame")]
+    NoIndex,
 }
 
 impl fmt::Display for Error {
@@ -250,9 +283,15 @@ impl fmt::Display for Error {
             #[cfg(feature = "frame")]
             Error::ChecksumMismatch => f.write_str("frame does not match its checksum"),
             #[cfg(feature = "frame")]
-            Error::LimitExceeded => f.write_str("frame content larger than the limit"),
+            Error::LimitExceeded => f.write_str("frame larger than the limit"),
             #[cfg(feature = "frame")]
             Error::Truncated => f.write_str("frame is cut short"),
+            #[cfg(feature = "frame")]
+            Error::ContentSizeMismatch => f.write_str("content does not have the declared size"),
+            #[cfg(feature = "frame")]
+            Error::InvalidState => f.write_str("call not possible at this point of the stream"),
+            #[cfg(feature = "frame")]
+            Error::NoIndex => f.write_str("frame has no index"),
         }
     }
 }
@@ -396,11 +435,12 @@ pub fn train_encoder_dictionary_with(
 /// Compresses blocks, with or without a dictionary.
 ///
 /// It keeps its working memory between calls, so reuse one for many blocks. The memory grows to fit
-/// the largest block so far, and the largest dictionary, of which it holds a copy. A block does not
-/// depend on the blocks before it.
+/// the largest block so far, up to 65,536 bytes: a longer one needs no more. A block does not depend on
+/// the blocks before it.
 ///
-/// Changing the dictionary copies the new one, so with several dictionaries and small blocks, use a
-/// compressor for each or group the blocks by dictionary.
+/// A dictionary is read where it is. But for blocks of up to 1,024 bytes, a new dictionary has its
+/// index of 16 KiB copied. So with several dictionaries and such blocks, use a compressor for each or
+/// group the blocks by dictionary.
 ///
 /// ```
 /// use simdlz::Compressor;
@@ -452,8 +492,10 @@ impl Compressor {
     /// Allocates the working memory for blocks of up to `max_raw_len` bytes of input. Later calls for
     /// such blocks allocate nothing, except to grow the output of
     /// [`Compressor::compress_block_append`], and for a dictionary: the first block that uses one
-    /// allocates its tables and room for its bytes and a block, and the first with a longer one
-    /// allocates that room again.
+    /// allocates a larger table, and the first of up to 1,024 bytes allocates 20 KiB.
+    ///
+    /// Without it, the memory for a destination of less than [`compressed_buffer_len`] bytes, which is
+    /// as large as a block, but at most 65,552 bytes, is allocated for the first one.
     ///
     /// # Errors
     ///
@@ -462,7 +504,10 @@ impl Compressor {
         if max_raw_len > MAX_BLOCK_SIZE {
             return Err(Error::InputTooLarge);
         }
-        self.s.reserve(max_raw_len);
+        // A longer block is compressed in parts.
+        let max = max_raw_len.min(PART);
+        self.s.reserve(max);
+        self.s.reserve_buf(max);
         Ok(())
     }
     /// Compresses `src` into one block at the start of `dst`, and returns the length of the block.
@@ -474,7 +519,8 @@ impl Compressor {
     /// # Errors
     ///
     /// - [`Error::EmptyInput`] if `src` is empty.
-    /// - [`Error::InputTooLarge`] if `src` is longer than [`MAX_BLOCK_SIZE`].
+    /// - [`Error::InputTooLarge`] if `src` is longer than [`MAX_BLOCK_SIZE`], or than
+    ///   [`MAX_BLOCK_SIZE_WITH_DICT`] with a `dict`.
     /// - [`Error::OutputTooSmall`] if the block does not fit in `dst`.
     ///
     /// ```
@@ -493,17 +539,31 @@ impl Compressor {
         dict: Option<&EncoderDict>,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        check_raw_len(src.len())?;
-        self.s.reserve(src.len());
+        self.prepare(src.len(), dict)?;
+        if dst.len() < compressed_buffer_len(src.len()) {
+            self.s.reserve_buf(src.len().min(PART));
+        }
         // SAFETY: the scratch holds blocks of src.len(); dst has dst.len() writable, initialised
         // bytes.
         unsafe { self.encode(src, dict, dst.as_mut_ptr(), dst.len()) }
     }
+    /// Checks the length of a block and reserves the scratch for it, but for
+    /// [`EncScratch::reserve_buf`].
+    #[inline(always)]
+    fn prepare(&mut self, len: usize, dict: Option<&EncoderDict>) -> Result<(), Error> {
+        match dict {
+            None => check_raw_len(len)?,
+            Some(_) => check_raw_len_with_dict(len)?,
+        }
+        self.s.reserve(len.min(PART));
+        Ok(())
+    }
     /// Encodes `src` (its length checked) into the `cap` bytes at `dst`.
     ///
     /// # Safety
-    /// The scratch is reserved for `src.len()`; `cap` writable bytes at `dst`, initialised if
-    /// `cap < src.len() + DIRECT_ROOM`.
+    /// The scratch is reserved ([`Compressor::prepare`]); `cap` writable bytes at `dst`. If `cap` is less
+    /// than [`compressed_buffer_len`]`(src.len())`, they are initialised, and
+    /// [`EncScratch::reserve_buf`] has been called.
     #[inline(always)]
     unsafe fn encode(
         &mut self,
@@ -512,17 +572,113 @@ impl Compressor {
         dst: *mut u8,
         cap: usize,
     ) -> Result<usize, Error> {
+        // The table is no longer that of the parts of a block.
+        self.s.before = Before::default();
         // SAFETY: the table's level is available (Kernels::for_isa); forwarded caller contract.
         unsafe {
             match dict {
                 // An empty dictionary has no matches: the loop without one is the faster way.
                 Some(d) if !d.as_bytes().is_empty() => {
                     let ix = d.index();
-                    self.s.load_dict(&ix);
+                    self.s.load_dict(&ix, src.len());
                     (self.k.encode_dict)(&mut self.s, src, &ix, dst, cap)
                 }
+                _ if src.len() > PART => self.encode_parts(src, dst, cap),
                 _ => (self.k.encode_plain)(&mut self.s, src, dst, cap),
             }
+        }
+    }
+    /// [`Compressor::encode`] for a block of more than [`PART`] bytes, without a dictionary.
+    ///
+    /// # Safety
+    /// As [`Compressor::encode`].
+    #[inline(never)]
+    unsafe fn encode_parts(
+        &mut self,
+        src: &[u8],
+        dst: *mut u8,
+        cap: usize,
+    ) -> Result<usize, Error> {
+        let mut at = 0;
+        for from in (0..src.len()).step_by(PART) {
+            let room = cap
+                .checked_sub(at + PART_HEAD)
+                .ok_or(Error::OutputTooSmall)?;
+            // SAFETY: the table's level is available. There are PART_HEAD + room bytes at `at`. With
+            // compressed_buffer_len bytes in all, each part has DIRECT_ROOM bytes more than its content:
+            // no part before took more than its share. Otherwise `buf` is reserved. The scratch is used
+            // for these parts only, in order.
+            unsafe {
+                let head = dst.add(at);
+                let k = (self.k.encode_part)(&mut self.s, src, from, head.add(PART_HEAD), room)?;
+                let len = (k as u32).to_le_bytes();
+                core::ptr::copy_nonoverlapping(len.as_ptr(), head, PART_HEAD);
+                at += PART_HEAD + k;
+            }
+        }
+        Ok(at)
+    }
+    /// Compresses the next part of a block to the start of `dst`, without the length in front of it,
+    /// and returns the length of the part. It is `src[from..]`, 1 to [`PART`] bytes, and it does not go over
+    /// a multiple of [`PART`] in the block. For the first part of a block, `from` is 0. For the others,
+    /// `src[..from]` is the last [`PART`] bytes of the block before it, or all if there are fewer. The block
+    /// has at most `block` bytes, the same number for all its parts.
+    ///
+    /// The search goes on where the part before has left it, whatever the lengths are. If all parts but the
+    /// last have [`PART`] bytes, they are those of [`Compressor::compress_block_into`]. If this compressor
+    /// has compressed something else in between, a part refers to nothing before it.
+    #[cfg(any(feature = "frame", test))]
+    pub(crate) fn compress_part(
+        &mut self,
+        src: &[u8],
+        from: usize,
+        block: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, Error> {
+        let len = self.prepare_part(src, from, block);
+        if dst.len() < len + DIRECT_ROOM {
+            self.s.reserve_buf(len);
+        }
+        // SAFETY: the table's level is available; the scratch holds a part; dst has dst.len() writable,
+        // initialised bytes; `before` is what the last part left, with the table of the same size, or says
+        // that there was none.
+        unsafe { (self.k.encode_part)(&mut self.s, src, from, dst.as_mut_ptr(), dst.len()) }
+    }
+    /// The checks of [`Compressor::compress_part`], and the scratch for it but for
+    /// [`EncScratch::reserve_buf`]. Returns the length of the part.
+    #[cfg(any(feature = "frame", test))]
+    fn prepare_part(&mut self, src: &[u8], from: usize, block: usize) -> usize {
+        let len = src.len() - from;
+        assert!((1..=PART.min(block)).contains(&len));
+        // The size of the table is that of the block, because it stays for the parts to come.
+        let bits = table_bits(block);
+        self.s.reserve_table(bits);
+        self.s.reserve(len.next_power_of_two());
+        if from == 0 || self.s.before.bits != bits {
+            self.s.before = Before::default();
+            self.s.before.bits = bits;
+        }
+        len
+    }
+    /// [`Compressor::compress_part`] to the end of `out`. After an error `out` is unchanged.
+    #[cfg(feature = "frame")]
+    pub(crate) fn compress_part_append(
+        &mut self,
+        src: &[u8],
+        from: usize,
+        block: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<usize, Error> {
+        let need = self.prepare_part(src, from, block) + DIRECT_ROOM;
+        out.reserve(need);
+        let len = out.len();
+        // SAFETY: as in compress_part, but into the spare capacity, which has at least `need` bytes: with
+        // so many, the encoder only writes. On Ok the first k <= need of them are initialised.
+        unsafe {
+            let dst = out.as_mut_ptr().add(len);
+            let k = (self.k.encode_part)(&mut self.s, src, from, dst, need)?;
+            out.set_len(len + k);
+            Ok(k)
         }
     }
     /// Compresses `src` into one block, appends it to `out` and returns the length of the block.
@@ -532,20 +688,20 @@ impl Compressor {
     /// # Errors
     ///
     /// - [`Error::EmptyInput`] if `src` is empty.
-    /// - [`Error::InputTooLarge`] if `src` is longer than [`MAX_BLOCK_SIZE`].
+    /// - [`Error::InputTooLarge`] if `src` is longer than [`MAX_BLOCK_SIZE`], or than
+    ///   [`MAX_BLOCK_SIZE_WITH_DICT`] with a `dict`.
     pub fn compress_block_append(
         &mut self,
         src: &[u8],
         dict: Option<&EncoderDict>,
         out: &mut Vec<u8>,
     ) -> Result<usize, Error> {
-        check_raw_len(src.len())?;
-        self.s.reserve(src.len());
-        out.reserve(src.len() + DIRECT_ROOM);
+        self.prepare(src.len(), dict)?;
+        out.reserve(compressed_buffer_len(src.len()));
         let len = out.len();
         let spare = out.capacity() - len;
-        // SAFETY: as compress_block_into, into the spare capacity (>= src.len() + DIRECT_ROOM,
-        // so the direct path, which only writes); on Ok the first k bytes are initialised.
+        // SAFETY: as compress_block_into, into the spare capacity (>= compressed_buffer_len, so
+        // the direct path, which only writes); on Ok the first k bytes are initialised.
         let k = unsafe { self.encode(src, dict, out.as_mut_ptr().add(len), spare) }?;
         // SAFETY: the encoder wrote k <= spare bytes at len.
         unsafe { out.set_len(len + k) };
@@ -562,10 +718,14 @@ impl Compressor {
 }
 
 /// The argument checks of the slice decode entries: `raw_len` in range, then `dst` at least
-/// `raw_len` bytes.
+/// `raw_len` bytes. `dict`: the entry is for blocks with a dictionary.
 #[inline(always)]
-fn check_dst(raw_len: usize, dst: &[u8]) -> Result<(), Error> {
-    check_raw_len(raw_len)?;
+fn check_dst(raw_len: usize, dst: &[u8], dict: bool) -> Result<(), Error> {
+    if dict {
+        check_raw_len_with_dict(raw_len)?;
+    } else {
+        check_raw_len(raw_len)?;
+    }
     if dst.len() < raw_len {
         return Err(Error::OutputTooSmall);
     }
@@ -628,7 +788,7 @@ fn dec_slice<P: PathSink>(
         n
     };
     // SAFETY: the table's level is available; dst has cap >= n bytes; no dictionary.
-    unsafe { dec::decode(k, src, dst.as_mut_ptr(), 0, n, cap) }
+    unsafe { dec::decode_plain(k, src, dst.as_mut_ptr(), n, cap) }
 }
 
 /// Decompresses blocks that were compressed without a dictionary.
@@ -724,7 +884,7 @@ impl Decompressor {
         dst: &mut [u8],
         path: &mut P,
     ) -> Result<usize, Error> {
-        check_dst(raw_len, dst)?;
+        check_dst(raw_len, dst, false)?;
         if exact_room(raw_len) > 0 && dst.len() - raw_len < ZPAD {
             self.ensure(raw_len);
         }
@@ -753,7 +913,8 @@ impl Decompressor {
     ) -> Result<(), Error> {
         check_raw_len(raw_len)?;
         let len = out.len();
-        if src.len() == raw_len {
+        // A longer block has parts, also if it is as long as its content.
+        if src.len() == raw_len && raw_len <= PART {
             // A raw block needs no working room.
             out.extend_from_slice(src);
             return Ok(());
@@ -764,7 +925,96 @@ impl Decompressor {
         // has written the first raw_len bytes, with initialised ones.
         unsafe {
             let dst = out.as_mut_ptr().add(len);
-            dec::decode(self.k, src, dst, 0, raw_len, raw_len + ZPAD)?;
+            dec::decode_plain(self.k, src, dst, raw_len, raw_len + ZPAD)?;
+            out.set_len(len + raw_len);
+        }
+        Ok(())
+    }
+    #[cfg(feature = "frame")]
+    pub(crate) fn kernels(&self) -> &'static Kernels {
+        self.k
+    }
+    /// Whether [`Decompressor::decompress_to`] can write `block`, of `n` decompressed bytes, to `room`
+    /// bytes at full speed. If not, it needs `n` + [`APPEND_ROOM`] bytes.
+    #[cfg(feature = "frame")]
+    #[inline(always)]
+    pub(crate) fn fits(block: &[u8], n: usize, room: usize) -> bool {
+        room >= n && (room - n >= ZPAD || n > COPY_MAX || block.len() == n)
+    }
+    /// Decompresses the block `src` into `dst[..raw_len]`, always without a copy. It reads `dict` where
+    /// it is. What `dst` holds behind, and all of it after an error, is unspecified.
+    #[cfg(feature = "frame")]
+    #[inline]
+    pub(crate) fn decompress_to(
+        &self,
+        src: &[u8],
+        raw_len: usize,
+        dict: Option<&Dict>,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        check_dst(raw_len, dst, dict.is_some())?;
+        let cap = if dst.len() - raw_len >= ZPAD {
+            raw_len + ZPAD
+        } else {
+            raw_len
+        };
+        let dst = dst.as_mut_ptr();
+        // SAFETY: the table's level is available; dst has cap >= raw_len initialised bytes; APART asks
+        // for nothing before them, and `with_seam` has the bytes behind the dictionary that it asks for.
+        unsafe {
+            match dict {
+                None => dec::decode_plain(self.k, src, dst, raw_len, cap),
+                Some(d) => {
+                    dec::decode_in_place::<APART>(self.k, src, dst, d.with_seam(), raw_len, cap)
+                }
+            }
+        }
+    }
+    /// Decompresses `src`, of up to [`PART`] bytes of content, to `out[at..at + raw_len]`. It can refer to
+    /// the `before` bytes in front of that, at most 65,535. What `out` holds behind, and all from `at` on
+    /// after an error, is unspecified.
+    #[cfg(feature = "frame")]
+    #[inline]
+    pub(crate) fn decompress_behind(
+        &self,
+        src: &[u8],
+        raw_len: usize,
+        before: usize,
+        out: &mut [u8],
+        at: usize,
+    ) -> Result<(), Error> {
+        assert!((1..=PART).contains(&raw_len) && before <= at.min(MAX_DICT_SIZE));
+        let dst = &mut out[at..];
+        if dst.len() < raw_len {
+            return Err(Error::OutputTooSmall);
+        }
+        let cap = dst.len().min(raw_len + ZPAD);
+        // SAFETY: the table's level is available; there are cap >= raw_len bytes at `at`, and `before`
+        // bytes in front of them in the same slice.
+        unsafe { dec::decode(self.k, src, out.as_mut_ptr().add(at), before, raw_len, cap) }
+    }
+    /// The same to the end of `out`, which has at least `before` bytes. After an error it is unchanged.
+    #[cfg(feature = "frame")]
+    pub(crate) fn decompress_behind_append(
+        &self,
+        src: &[u8],
+        raw_len: usize,
+        before: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let len = out.len();
+        assert!((1..=PART).contains(&raw_len) && before <= len.min(MAX_DICT_SIZE));
+        if src.len() == raw_len {
+            out.extend_from_slice(src);
+            return Ok(());
+        }
+        out.reserve(raw_len + ZPAD);
+        // SAFETY: the table's level is available; the spare capacity has raw_len + ZPAD bytes, which may be
+        // uninitialised, and `before` initialised bytes are in front of it. On Ok, the decoder has written
+        // the first raw_len bytes, with initialised ones.
+        unsafe {
+            let dst = out.as_mut_ptr().add(len);
+            dec::decode(self.k, src, dst, before, raw_len, raw_len + ZPAD)?;
             out.set_len(len + raw_len);
         }
         Ok(())
@@ -795,7 +1045,8 @@ const BLOCK_LINE_OFFSET: usize = 32;
 /// Decompresses blocks that were compressed with a dictionary.
 ///
 /// It holds a copy of one dictionary, which [`DictDecompressor::rebind`] replaces. Reuse one for
-/// many blocks. Blocks compressed without a dictionary decompress correctly too.
+/// many blocks. Blocks compressed without a dictionary decompress correctly too, if they have at most
+/// [`MAX_BLOCK_SIZE_WITH_DICT`] bytes.
 ///
 /// This is the fastest way to decompress many blocks with one dictionary. If the dictionary changes
 /// every few blocks, use a [`MultiDictDecompressor`], which does not copy it.
@@ -895,9 +1146,9 @@ impl DictDecompressor {
     ///
     /// # Errors
     ///
-    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE`].
+    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE_WITH_DICT`].
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
-        if max_raw_len > MAX_BLOCK_SIZE {
+        if max_raw_len > MAX_BLOCK_SIZE_WITH_DICT {
             return Err(Error::InputTooLarge);
         }
         self.ensure(max_raw_len);
@@ -920,7 +1171,7 @@ impl DictDecompressor {
     /// # Errors
     ///
     /// - [`Error::EmptyInput`] if `raw_len` is 0, and [`Error::InputTooLarge`] if it is more than
-    ///   [`MAX_BLOCK_SIZE`].
+    ///   [`MAX_BLOCK_SIZE_WITH_DICT`].
     /// - [`Error::OutputTooSmall`] if `dst` is shorter than `raw_len`.
     /// - Another [`Error`] if `src` is not a valid block of `raw_len` bytes.
     #[inline]
@@ -941,7 +1192,7 @@ impl DictDecompressor {
         dst: &mut [u8],
         path: &mut P,
     ) -> Result<usize, Error> {
-        check_dst(raw_len, dst)?;
+        check_dst(raw_len, dst, true)?;
         self.ensure(raw_len);
         if self.dn == 0 {
             let buf = &mut self.buf[self.lead..];
@@ -977,10 +1228,10 @@ impl DictDecompressor {
     /// # Errors
     ///
     /// - [`Error::EmptyInput`] if `raw_len` is 0, and [`Error::InputTooLarge`] if it is more than
-    ///   [`MAX_BLOCK_SIZE`].
+    ///   [`MAX_BLOCK_SIZE_WITH_DICT`].
     /// - Another [`Error`] if `src` is not a valid block of `raw_len` bytes.
     pub fn decompress_block_ref(&mut self, src: &[u8], raw_len: usize) -> Result<&[u8], Error> {
-        check_raw_len(raw_len)?;
+        check_raw_len_with_dict(raw_len)?;
         self.decode(src, raw_len)?;
         Ok(self.block(raw_len))
     }
@@ -1024,7 +1275,8 @@ fn dec_behind_seam(
 /// the same one, a [`DictDecompressor`] is a few percent faster.
 ///
 /// Reuse one for many blocks: it keeps its working memory between calls. Blocks compressed without a
-/// dictionary decompress correctly with any. To get the result in a `Vec`,
+/// dictionary decompress correctly with any, if they have at most [`MAX_BLOCK_SIZE_WITH_DICT`] bytes. To
+/// get the result in a `Vec`,
 /// [`MultiDictDecompressor::decompress_block_append`] writes straight into it.
 ///
 /// A block does not record its dictionary. With the wrong one, the result can be wrong bytes
@@ -1095,9 +1347,9 @@ impl MultiDictDecompressor {
     ///
     /// # Errors
     ///
-    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE`].
+    /// [`Error::InputTooLarge`] if `max_raw_len` is more than [`MAX_BLOCK_SIZE_WITH_DICT`].
     pub fn reserve(&mut self, max_raw_len: usize) -> Result<(), Error> {
-        if max_raw_len > MAX_BLOCK_SIZE {
+        if max_raw_len > MAX_BLOCK_SIZE_WITH_DICT {
             return Err(Error::InputTooLarge);
         }
         if max_raw_len > self.n_max {
@@ -1124,7 +1376,7 @@ impl MultiDictDecompressor {
         dict: &Dict,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        check_dst(raw_len, dst)?;
+        check_dst(raw_len, dst, true)?;
         dst[..raw_len].copy_from_slice(self.decompress_block_ref(src, raw_len, dict)?);
         Ok(raw_len)
     }
@@ -1143,7 +1395,7 @@ impl MultiDictDecompressor {
         raw_len: usize,
         dict: &Dict,
     ) -> Result<&[u8], Error> {
-        check_raw_len(raw_len)?;
+        check_raw_len_with_dict(raw_len)?;
         if raw_len > self.n_max {
             self.grow(raw_len);
         }
@@ -1163,7 +1415,7 @@ impl MultiDictDecompressor {
     ///
     /// # Errors
     ///
-    /// As [`Decompressor::decompress_block_append`].
+    /// As [`DictDecompressor::decompress_block_ref`].
     pub fn decompress_block_append(
         &mut self,
         src: &[u8],
@@ -1171,7 +1423,7 @@ impl MultiDictDecompressor {
         dict: &Dict,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        check_raw_len(raw_len)?;
+        check_raw_len_with_dict(raw_len)?;
         let len = out.len();
         if src.len() == raw_len {
             // A raw block needs no working room.
@@ -1185,7 +1437,7 @@ impl MultiDictDecompressor {
         unsafe {
             let dst = out.as_mut_ptr().add(len);
             let cap = raw_len + ZPAD;
-            dec::decode_in_place::<APART>(self.k, src, dst, dict.as_bytes(), raw_len, cap)?;
+            dec::decode_in_place::<APART>(self.k, src, dst, dict.with_seam(), raw_len, cap)?;
             out.set_len(len + raw_len);
         }
         Ok(())
@@ -1444,7 +1696,7 @@ pub mod __internal {
         n: usize,
         buf: &mut [u8],
     ) -> Result<(), Error> {
-        crate::check_raw_len(n)?;
+        crate::check_raw_len_with_dict(n)?;
         if dict.len() > crate::MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }
@@ -1459,12 +1711,14 @@ pub mod __internal {
         n: usize,
         dst: &mut [u8],
     ) -> Result<(), Error> {
-        crate::check_dst(n, dst)?;
+        crate::check_dst(n, dst, true)?;
         if dict.len() > crate::MAX_DICT_SIZE {
             return Err(Error::DictTooLarge);
         }
         let (k, cap) = (table(k)?, dst.len());
-        // SAFETY: the table's level is available; dst has cap >= n bytes.
+        let dict = &Dict::followed(dict)[..];
+        // SAFETY: the table's level is available; dst has cap >= n bytes; SEAM bytes are behind the
+        // dictionary.
         unsafe {
             crate::dec::decode_in_place::<{ crate::APART }>(k, src, dst.as_mut_ptr(), dict, n, cap)
         }

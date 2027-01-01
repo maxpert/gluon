@@ -5,7 +5,7 @@
 //! it and pass without it.
 //!
 //! Both run `verify` on the open fixture store (`verify_util::base`: L0
-//! and L1+ tables, value and run pages, range deletes, a live WAL) opened
+//! and L1+ tables, value and value pages, range deletes, a live WAL) opened
 //! over a [`WatchFs`].
 
 use std::sync::Arc;

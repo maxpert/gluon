@@ -10,7 +10,7 @@ use core::hint::cold_path;
 use std::borrow::Cow;
 
 use crate::enc::hmul;
-use crate::{Error, MAX_BLOCK_SIZE, MAX_DICT_SIZE};
+use crate::{Error, MAX_BLOCK_SIZE_WITH_DICT, MAX_DICT_SIZE};
 
 /// Counter table bits.
 const F: u32 = 16;
@@ -76,7 +76,7 @@ impl TrainParams {
     /// [`Error::InvalidParams`] if `bytes` is more than 65,536 or less than the current
     /// [`TrainParams::kmer`] length. For segments of less than 7 bytes, set that first.
     pub fn segment(mut self, bytes: usize) -> Result<TrainParams, Error> {
-        if bytes < self.d || bytes > MAX_BLOCK_SIZE {
+        if bytes < self.d || bytes > MAX_BLOCK_SIZE_WITH_DICT {
             return Err(Error::InvalidParams);
         }
         self.k = bytes;
@@ -102,7 +102,7 @@ impl TrainParams {
     ///
     /// [`Error::InvalidParams`] if `c` is not in 1 to 65,536.
     pub fn step(mut self, c: usize) -> Result<TrainParams, Error> {
-        if c == 0 || c > MAX_BLOCK_SIZE {
+        if c == 0 || c > MAX_BLOCK_SIZE_WITH_DICT {
             return Err(Error::InvalidParams);
         }
         self.cstep = c;
@@ -382,7 +382,7 @@ mod tests {
             for d in 1..=4 {
                 let c = TrainParams::new(MAX_DICT_SIZE)
                     .unwrap()
-                    .segment(MAX_BLOCK_SIZE)
+                    .segment(MAX_BLOCK_SIZE_WITH_DICT)
                     .unwrap()
                     .kmer(d)
                     .unwrap();

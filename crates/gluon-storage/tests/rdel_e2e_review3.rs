@@ -7,7 +7,7 @@
 //!   `m1_transient_refusal_*`. L1 holds 3,000,000 small keys whose tables'
 //!   Full metadata is about three times a 10 MiB metadata share; an iterator
 //!   positioned in every L1 table holds its resident, so the carry's borrow
-//!   can evict none. Disjoint range deletes, a flush every 3,000, until L0
+//!   can evict none. Disjoint range deletes, a flush every 5,500, until L0
 //!   reaches its stop trigger (8) and the L0 pick is refused for lack of
 //!   room: a write then returns `OverBudget`, whose text must not say the
 //!   store holds more fragments than one compaction can carry (the shortage
@@ -301,7 +301,7 @@ fn open_probed(fs: &SimFs, probe: &Arc<Probe>, o: &Options, ctx: &str) -> Arc<Db
 /// tables, L0's trigger and stop at 8, everything below in L1, a 10 MiB
 /// metadata share, no reserve file.
 fn m1_opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = mode;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;
@@ -309,7 +309,8 @@ fn m1_opts(mode: Background) -> Options {
     o.l0_compaction_trigger = 8;
     o.l0_stop_trigger = 8;
     o.level_base_bytes = 1 << 40;
-    o.memtable_range_del_bytes = 256 << 10;
+    // Room for `M1_FLUSH` deletes in one memtable.
+    o.memtable_range_del_bytes = 512 << 10;
     o.table_range_del_bytes = 16 << 10;
     o.metadata_limit = Some(10 * MIB);
     o.reserve_bytes = Some(0);
@@ -318,6 +319,10 @@ fn m1_opts(mode: Background) -> Options {
 
 /// Keys in L1.
 const M1_L1: u64 = 3_000_000;
+/// Deletes of one L0 table. A delete takes 69.3 B of the carried list, so 8 tables take
+/// 3,049,432 B: more than the fallback (2,911,024 B), what the background share has besides the
+/// compaction's own term.
+const M1_FLUSH: u64 = 5_500;
 
 /// The transient-refusal case (see the module docs). `Manual` runs the
 /// retried pick with `run_background_once` (the worker's step, not a
@@ -388,7 +393,7 @@ fn m1_case(mode: Background) {
                 refused = Some((j, "delete_range", e));
                 break;
             }
-            if j % 3_000 == 2_999
+            if j % M1_FLUSH == M1_FLUSH - 1
                 && let Err(e) = db.flush()
             {
                 refused = Some((j, "flush", e));
@@ -519,15 +524,16 @@ fn m1_transient_refusal_ends_when_readers_drop_threads() {
 // ---------------------------------------------------------------------------
 // The borrow cap leaves the flush term's range tombstone part
 
-/// `Manual`; L0 holds up to 64 tables, so `compact()` is the only
+/// `Manual`; L0 holds up to 14 tables, so `compact()` is the only
 /// compaction; 256 KiB tables (a smaller compaction term, so a smaller
 /// borrow cap); an explicit 1 MiB list cap; 64 KiB sections; no reserve
 /// file.
 fn gap1_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Manual;
-    o.l0_compaction_trigger = 64;
-    o.l0_stop_trigger = 64;
+    o.l0_compaction_trigger = 14;
+    o.l0_stop_trigger = 14;
+    o.max_imms = 1;
     o.table_bytes = 256 << 10;
     o.memtable_range_del_bytes = 1 << 20;
     // A smaller piece room (`piece_bound`), so the carry fits the cap plus
@@ -538,7 +544,10 @@ fn gap1_opts() -> Options {
 }
 
 /// Disjoint deletes in L0.
-const GAP1_N: u64 = 61_000;
+///
+/// A delete takes 75.3 B of the carried list (15,955,488 B for 212,000), so these take 11.1 MB: more
+/// than the borrow cap (10,917,472 B), and less than that and the fallback (2,911,024 B).
+const GAP1_N: u64 = 148_000;
 const GAP1_SEED: u64 = 49_051;
 
 /// The borrow cap (see the module docs).
@@ -562,7 +571,7 @@ fn gap1_carry_borrow_capped_with_explicit_list_cap() {
         step.at("L0 tables of disjoint deletes");
         for (j, &i) in shuffled(GAP1_N, GAP1_SEED).iter().enumerate() {
             ddel(&db, i).unwrap_or_else(|e| panic!("{ctx} (seed {GAP1_SEED}): delete {j}: {e}"));
-            if j % 3_000 == 2_999 {
+            if j % 12_000 == 11_999 {
                 db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
             }
         }
@@ -654,7 +663,7 @@ fn gap2_flush_charges_range_delete_work_up_front() {
     let name = "a flush's range tombstone work charged up front (replay flush)";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = Background::Manual;
         o.memtable_range_del_bytes = 1 << 20;
         o.reserve_bytes = Some(0);

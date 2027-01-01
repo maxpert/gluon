@@ -66,7 +66,7 @@ fn put(c: &Cache, f: u64, i: u64) {
 #[test]
 fn a_hit_takes_no_write_lock_and_raises_the_frequency() {
     for shards in [1usize, 16] {
-        let c = Cache::with_shares(64 * C * shards as u64, shards, 100, 50);
+        let c = Cache::with_shards(64 * C * shards as u64, shards);
         for k in 0..32 {
             put(&c, 1, k);
         }
@@ -101,7 +101,7 @@ fn a_hit_takes_no_write_lock_and_raises_the_frequency() {
 #[test]
 fn eight_threads_of_hits_take_no_write_lock() {
     const THREADS: usize = 8;
-    let c = Cache::with_shares(4 * 128 * C, 4, 100, 50);
+    let c = Cache::with_shards(4 * 128 * C, 4);
     for k in 0..64 {
         put(&c, 1, k);
     }
@@ -184,7 +184,7 @@ fn eight_threads_lose_no_entries_and_keep_the_charge_exact() {
     for seed in seeds() {
         let ctx = format!("seed {seed} (replay with GLUON_S3FIFO_SEED={seed})");
         // 4 shards of 64 entries: 256 entries for 2,400 keys.
-        let c = Cache::with_shares(4 * (64 * C + C / 2), 4, 100, 50);
+        let c = Cache::with_shards(4 * (64 * C + C / 2), 4);
         let hits = AtomicU64::new(0);
         let start = Barrier::new(THREADS as usize);
         std::thread::scope(|s| {

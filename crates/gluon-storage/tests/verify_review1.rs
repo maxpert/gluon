@@ -2,11 +2,8 @@
 //! (`tests/verify_mem_wal.rs`) and `gluon-fsck`'s budget
 //! (`tests/verify_fsck_budget.rs`):
 //!
-//! - **Decoded metadata:** a verify charges index level 0 as decoded
-//!   (`Level0::memory_bytes`, as `Table2::open` does) and the decoded
-//!   range-delete `FragList`, not twice the bytes of their pages. Keys that
-//!   share a 1,000-byte prefix make the decoded structures far larger than
-//!   their pages.
+//! - **Metadata:** a verify charges the index it holds, and the decoded
+//!   range-delete `FragList`, beside its scratch.
 //! - **I/O class and charges:** verify's reads are background I/O, and its
 //!   charges are seen, bounded and released (the named tests in
 //!   `verify_mem_util/named.rs`, which `tests/verify_canary_review1.rs` plants
@@ -34,7 +31,7 @@ use gluon_storage::{Db, Options, WriteBatch};
 
 use review1_named as named;
 use verify_mem_util::WatchFs;
-use verify_util::{arc, dir, fresh, open_rw, sim_tables};
+use verify_util::{arc, dir, fill, fresh, open_rw, sim_tables};
 
 // ───────────────────────────── decoded metadata ─────────────────────────────
 
@@ -50,7 +47,7 @@ fn long_key(i: u64) -> Vec<u8> {
 }
 
 fn m2_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 256 << 20;
     o.max_imms = 1;
     o.memory_budget = 1 << 30;
@@ -79,22 +76,16 @@ fn one_table(fill: impl FnOnce(&Db)) -> (SimFs, Arc<Db>, Arc<verify_mem_util::Wa
     (fs, db, watch)
 }
 
-/// A table of 200,000 keys sharing a 1,000-byte prefix (8-byte values), so
-/// index level 0 outweighs the scratch plus twice the index pages: a verify
-/// that charges only the pages fails whether or not the scratch counts in the
-/// peak. Index level 0 holds each key page's last key whole: at least
-/// `key_pages × (1,008 + 22)` bytes (the key, and its `ends`, `seqs`,
-/// `pages`, `runs` and `fronts` columns), a lower bound of
-/// `Level0::memory_bytes()`. While the key pages are checked against it,
-/// the verify holds it beside its scratch, so the peak charge is at least
-/// [`SCRATCH_BYTES`] plus that bound.
+/// A table of 60,000 keys of 1,008 bytes and values that do not pack, a few to a frame. A verify holds the pages of the index as the
+/// file has them, beside its scratch, while it checks the frames against them, so the
+/// peak charge is at least [`SCRATCH_BYTES`] plus those pages.
 #[test]
-fn m2_index_level0_charged_as_decoded() {
-    const N: u64 = 200_000;
+fn m2_the_index_is_charged() {
+    const N: u64 = 60_000;
     let (fs, db, watch) = one_table(|db| {
         let mut b = WriteBatch::new();
         for i in 0..N {
-            b.put(&long_key(i), &i.to_le_bytes());
+            b.put(&long_key(i), &fill(i, 1_000));
             if b.len() >= 1_000 {
                 db.write(&b, false).expect("write");
                 b = WriteBatch::new();
@@ -106,17 +97,13 @@ fn m2_index_level0_charged_as_decoded() {
     });
     let t = sim_tables(&fs).pop().expect("one table");
     let f = &t.footer;
-    let key_len = (PREFIX + 8) as u64;
-    let level0_lb = u64::from(f.key_pages) * (key_len + 22);
-    let meta_pages = u64::from(f.index_pages) + u64::from(f.rd.map_or(0, |r| r.pages));
+    let index = u64::from(f.index_pages) * 4096;
     let (r, o) = watch.verify(&db);
     eprintln!(
-        "level 0: {} key pages, {} index pages, {} pages in all; level 0 >= {level0_lb} B, \
-         2 x index pages = {} B; verify charge: base {} peak {} (delta {}), after {}",
-        f.key_pages,
-        f.index_pages,
+        "{} frames, {index} B of index, {} pages in all; verify charge: base {} peak {} \
+         (delta {}), after {}",
+        f.frames,
         t.pages(),
-        2 * meta_pages * 4096,
         o.base,
         o.peak,
         o.delta(),
@@ -125,18 +112,15 @@ fn m2_index_level0_charged_as_decoded() {
     assert!(r.is_clean(), "the table verifies clean: {:?}", r.problems);
     assert_eq!(r.tables, 1);
     assert!(
-        level0_lb > 2 * meta_pages * 4096,
-        "test bug: index level 0 ({level0_lb} B) must outweigh twice its pages \
-         ({meta_pages} pages)"
+        index > SCRATCH_BYTES / 4,
+        "test bug: an index of {index} B is lost in the scratch"
     );
     assert!(
-        o.delta() >= SCRATCH_BYTES + level0_lb,
+        o.delta() >= SCRATCH_BYTES + index,
         "verify's peak background charge is {} B above the {} B before it; it holds its \
-         scratch ({SCRATCH_BYTES} B) and index level 0, at least {level0_lb} B ({} key pages \
-         of {key_len}-byte keys), at once",
+         scratch ({SCRATCH_BYTES} B) and {index} B of index at once",
         o.delta(),
-        o.base,
-        f.key_pages
+        o.base
     );
     assert_eq!(o.after, o.base, "verify released its charges");
 }

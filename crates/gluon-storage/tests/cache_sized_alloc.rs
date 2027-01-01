@@ -3,8 +3,8 @@
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, counts allocations (`alloc`,
-//! `alloc_zeroed`, `realloc`), logs their sizes, and tracks the net bytes
-//! allocated minus freed. Tests run on their own threads.
+//! `alloc_zeroed`, `realloc`) and logs their sizes. Tests run on their own
+//! threads.
 //!
 //! # Bounds
 //!
@@ -18,14 +18,10 @@
 //! - **Exact fill.** Under an exact-size `Fs` (`SimFs`), nothing more: at most 2, and exactly one
 //!   allocation of page size, the page that is read.
 //! - **Hit.** Exactly one allocation, the value.
-//! - **Retained memory.** Filling a large cache with N blocks read into oversized buffers leaves at
-//!   most the payloads, their slack and `ENTRY_OVERHEAD` each allocated, not the read buffers (the
-//!   cache never retains the aligned read buffer).
 //! - **No fill, no copy.** With the cache off, and through a table with no cache, every block-sized
 //!   allocation is the `Fs`'s own read buffer.
 //!
-//! A point read uses `read_exact_at` into the engine's own page buffer; `SizedFs` can only oversize
-//! `read_block` buffers, which scans use.
+//! What a filled cache keeps allocated is tested in `cache_sized_charge.rs`.
 //!
 //! The steady-eviction fixture is the one of `tests/get_alloc_counts.rs` (see its "Warm-up" notes):
 //! 8,000 keys of 501-byte values, a 1 MiB cache, warmed by three passes, and about 1,200 blocks
@@ -39,9 +35,8 @@ use std::hint::black_box;
 use std::path::Path;
 use std::sync::Arc;
 
-use cache_sized_util::{Mode, Model, SizedFs, load, model, only_table_blocks, opts, pages, slack};
-use gluon_storage::cache::ENTRY_OVERHEAD;
-use gluon_storage::fs::{Fs, SimFs};
+use cache_sized_util::{Mode, SizedFs, load, model};
+use gluon_storage::fs::SimFs;
 use gluon_storage::{Db, Options, WriteBatch};
 
 // ---------------------------------------------------------------------------
@@ -57,7 +52,6 @@ thread_local! {
     // allocates, so the allocator can use them.
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
-    static NET: Cell<i64> = const { Cell::new(0) };
     static SIZES: [Cell<usize>; LOG] = const { [const { Cell::new(0) }; LOG] };
 }
 
@@ -77,40 +71,30 @@ fn count(size: usize) {
     }
 }
 
-fn net(delta: i64) {
-    if armed() {
-        let _ = NET.try_with(|c| c.set(c.get() + delta));
-    }
-}
-
 // SAFETY: every method forwards to `System` with the caller's arguments
 // unchanged, so `System`'s guarantees carry over. The counters only touch
 // thread-locals with `const` initialisers, which never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(layout.size());
-        net(layout.size() as i64);
         // SAFETY: forwarded unchanged; the caller upholds `alloc`'s contract.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count(layout.size());
-        net(layout.size() as i64);
         // SAFETY: forwarded unchanged; the caller upholds the contract.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         count(new_size);
-        net(new_size as i64 - layout.size() as i64);
         // SAFETY: forwarded unchanged; `ptr` came from this allocator, which
         // is `System`'s.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        net(-(layout.size() as i64));
         // SAFETY: forwarded unchanged; `ptr` came from `System`.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -123,8 +107,6 @@ static GLOBAL: Counting = Counting;
 #[derive(Debug)]
 struct Allocs {
     total: usize,
-    /// Bytes allocated minus bytes freed.
-    net: i64,
     /// Sizes of the first [`LOG`] of them.
     sizes: Vec<usize>,
 }
@@ -146,14 +128,12 @@ impl Allocs {
 
 fn measure<R>(f: impl FnOnce() -> R) -> (Allocs, R) {
     ALLOCS.with(|c| c.set(0));
-    NET.with(|c| c.set(0));
     ARMED.with(|a| a.set(true));
     let r = f();
     ARMED.with(|a| a.set(false));
     let total = ALLOCS.with(Cell::get);
-    let net = NET.with(Cell::get);
     let sizes = SIZES.with(|s| s[..total.min(LOG)].iter().map(Cell::get).collect());
-    (Allocs { total, net, sizes }, r)
+    (Allocs { total, sizes }, r)
 }
 
 /// `f` twice unmeasured, then measured.
@@ -166,8 +146,8 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 // ---------------------------------------------------------------------------
 // Fixtures
 
-/// Value length of the steady-eviction fixture: about 7 entries per 4 KiB page, inline at the
-/// default `C` = 512, so a miss reads one page.
+/// Value length of the steady-eviction fixture: about 7 entries per 4 KiB page, so a miss
+/// reads one page.
 const VLEN_BIG: usize = 501;
 /// Allocations this large are block buffers or block copies: a block of
 /// the fixture holds at least 3 KiB. Nothing else on a `get` is near it.
@@ -202,7 +182,7 @@ impl Steady {
     fn new(mode: Mode, cache: u64) -> Steady {
         let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
         let db = Db::open(fs.arc(), Path::new(DIR), {
-            let mut o = Options::legacy_runs();
+            let mut o = Options::plain();
             o.block_cache_bytes = cache;
             o.l0_compaction_trigger = 64;
             o
@@ -282,8 +262,8 @@ fn oversized_filling_miss_adds_at_most_the_copy() {
     }
 }
 
-/// A filling miss under an exact-size `Fs` adds nothing: the base bound, and no page-sized
-/// allocation (the page is read into a recycled frame, so only the value is allocated).
+/// A filling miss under an exact-size `Fs` adds nothing: the base bound, and one
+/// allocation of a block's size, the block that the cache keeps.
 #[test]
 fn exact_filling_miss_adds_nothing() {
     let s = Steady::new(Mode::Forward, 1 << 20);
@@ -297,11 +277,10 @@ fn exact_filling_miss_adds_nothing() {
              cache entry ({BLOCK_ALLOCS}); sizes {:?}",
             a.sizes
         );
-        assert_eq!(
-            a.big().len(),
-            0,
-            "{ctx}: block-sized allocations {:?}: none expected (the page is read into a \
-             recycled frame); no copy",
+        assert!(
+            a.big().len() <= 1,
+            "{ctx}: block-sized allocations {:?}: the block the cache keeps is expected (its \
+             page is read into a buffer that is there); no copy",
             a.big()
         );
     }
@@ -333,211 +312,8 @@ fn hit_allocates_only_the_value() {
     }
 }
 
-/// After filling a large cache with blocks read into oversized buffers, what stays allocated is
-/// about the payloads plus `ENTRY_OVERHEAD` each, not the read buffers, and the charge matches it.
-///
-/// Two cases. Boxed frames (`wire_frames = false`): the heap held is bounded directly. Wired frames
-/// (the default options): the frame arena holds heap lazily, one slab at a time, so the heap held
-/// is measured from the open through the warm-up and the window, less what an open of the same
-/// store without the arena leaves live. It covers the frames handed out (`FrameStats::frames_out` ×
-/// 4096, less the slabs opened before the measured warm-up), and stays within the right-sized bound
-/// plus the slabs in use, each at most [`SLAB_HEAP`]. No read buffer is retained beyond the slabs.
-#[test]
-fn cache_does_not_retain_the_read_buffers() {
-    let m = model(21, 3000, 100, true, false);
-    for wire in [false, true] {
-        for mode in [Mode::Forward, Mode::Aligned, Mode::Wide] {
-            retained_case(&m, mode, wire);
-        }
-    }
-}
-
-/// Bytes per arena frame.
-const ARENA_FRAME: u64 = 4096;
-/// Frames of a whole slab (a slab is at most 1 MiB of frames).
-const SLAB_FRAMES: u64 = (1 << 20) / ARENA_FRAME;
-/// The most heap one slab of the arena may hold: its 1 MiB of frames, its side table (4 bytes per
-/// frame), and one 16 KiB VM page of alignment slack.
-const SLAB_HEAP: u64 = (1 << 20) + 4 * SLAB_FRAMES + (16 << 10);
-/// The block cache of [`retained_case`].
-const RETAIN_CACHE: u64 = 64 << 20;
-
-/// [`cache_sized_util::opts`] with `wire_frames`.
-fn retain_opts(wire: bool) -> Options {
-    let mut o = opts(RETAIN_CACHE);
-    o.wire_frames = wire;
-    o
-}
-
-/// [`cache_sized_util::load`] with [`retain_opts`]: the open is measured.
-fn load_measured(fs: Arc<dyn Fs>, m: &Model, wire: bool) -> (Allocs, Db) {
-    let (o, db) = measure(|| Db::open(fs, Path::new(DIR), retain_opts(wire)).unwrap());
-    let mut b = WriteBatch::new();
-    for (k, v) in m {
-        b.put(k, v);
-        if b.len() >= 256 {
-            db.write(&b, false).unwrap();
-            b = WriteBatch::new();
-        }
-    }
-    if !b.is_empty() {
-        db.write(&b, false).unwrap();
-    }
-    db.flush().unwrap();
-    (o, db)
-}
-
-/// The net heap bytes an open of the store of [`retained_case`] leaves
-/// live, without the arena, on a fresh `fs` in `mode`.
-fn unwired_open_net(mode: Mode) -> i64 {
-    let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
-    let (o, db) = measure(|| Db::open(fs.arc(), Path::new(DIR), retain_opts(false)).unwrap());
-    drop(db);
-    o.net
-}
-
-fn retained_case(m: &Model, mode: Mode, wire: bool) {
-    let ctx = format!("{mode:?}, wire_frames {wire}");
-    // Warm this thread's one-time allocations of an open, unmeasured, then
-    // the open without the arena that the wired case is measured against.
-    let _ = unwired_open_net(mode);
-    let open0 = unwired_open_net(mode);
-    let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
-    let (opened, db) = load_measured(fs.arc(), m, wire);
-    // The slabs the load opened (unmeasured): the frames they hold are not
-    // in what is measured.
-    let loaded = db.frame_stats();
-    let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
-    assert!(blocks.len() > 60, "{ctx}: {} blocks", blocks.len());
-    // Warm the thread (epoch and version pins) and the cache's first
-    // entry: measured for the wired case only (it may open the arena's
-    // first slab).
-    let (warm, ()) = measure(|| {
-        black_box(db.get(&blocks[0].last_key).unwrap());
-        black_box(db.get(b"absent").unwrap());
-    });
-    let rest = &blocks[1..];
-    // The arena before the window.
-    let warmed = db.frame_stats();
-    let usage0 = db.cache_usage();
-    let reads = fs.ctl.reads();
-    let (a, ()) = measure(|| {
-        for b in rest {
-            black_box(db.get(&b.last_key).unwrap());
-        }
-    });
-    let frames = db.frame_stats();
-    assert_eq!(
-        fs.ctl.reads() - reads,
-        pages(rest),
-        "{ctx}: premise: each get read its pages"
-    );
-    let charged = db.cache_usage() - usage0;
-    let payload: u64 = rest.iter().map(|b| b.len).sum();
-    let bound: u64 = rest
-        .iter()
-        .map(|b| b.len + slack(b.len) + ENTRY_OVERHEAD)
-        .sum::<u64>()
-        + 4096;
-    if !wire {
-        // Boxed frames.
-        assert_eq!(
-            frames.arena_frames, 0,
-            "{ctx}: no arena without wire_frames"
-        );
-        let held = a.net;
-        eprintln!(
-            "{ctx}: {} blocks, payload {payload} B, net allocated {held} B, charged {charged} B",
-            rest.len()
-        );
-        assert!(
-            held >= payload as i64,
-            "{ctx}: only {held} B stay allocated for {payload} B of cached payload"
-        );
-        assert!(
-            held <= bound as i64,
-            "{ctx}: {held} B stay allocated after caching {} blocks of {payload} B payload; \
-             right-sized is at most {bound} B: the cache keeps the read buffers",
-            rest.len()
-        );
-        assert!(
-            charged + 4096 >= held as u64,
-            "{ctx}: the charge {charged} B is below what is held ({held} B)"
-        );
-        return;
-    }
-    // Wired: the frames are the arena's, its slabs allocated as the cache fills.
-    assert!(
-        frames.arena_frames > 0,
-        "{ctx}: premise: the default options give the cache a frame arena: {frames:?}"
-    );
-    assert_eq!(
-        frames.fallbacks, 0,
-        "{ctx}: premise: every frame came from the arena: {frames:?}"
-    );
-    // What the open allocated beyond an open without the arena, plus what
-    // the warm-up and the window left.
-    let held = opened.net - open0 + warm.net + a.net;
-    // Frames of slabs the unmeasured load opened are not in `held`.
-    let covered = frames.frames_out.saturating_sub(loaded.slabs * SLAB_FRAMES) * ARENA_FRAME;
-    let slabs = frames.slabs * SLAB_HEAP;
-    eprintln!(
-        "{ctx}: {} blocks, payload {payload} B, open {} B (without the arena {open0} B), \
-         warm-up {} B, window {} B, held {held} B, frames handed out {covered} B, slabs {} \
-         ({slabs} B at most; {frames:?}, after the load {loaded:?}), charged {charged} B",
-        rest.len(),
-        opened.net,
-        warm.net,
-        a.net,
-        frames.slabs
-    );
-    assert!(
-        held >= payload as i64,
-        "{ctx}: only {held} B stay allocated for {payload} B of cached payload"
-    );
-    assert!(
-        held <= (bound + slabs) as i64,
-        "{ctx}: {held} B stay allocated from the open on after caching {} blocks of \
-         {payload} B payload; right-sized plus the {} slabs in use ({slabs} B) is at most {} B: \
-         the arena holds heap beyond its slabs in use, or the cache keeps read buffers",
-        rest.len(),
-        frames.slabs,
-        bound + slabs
-    );
-    assert!(
-        frames.frames_out >= rest.len() as u64,
-        "{ctx}: {} frames of the arena handed out after caching {} blocks: each cached page \
-         holds one ({frames:?})",
-        frames.frames_out,
-        rest.len()
-    );
-    assert!(
-        frames.slabs * SLAB_FRAMES >= frames.frames_out,
-        "{ctx}: {} slabs cannot hold the {} frames handed out ({frames:?})",
-        frames.slabs,
-        frames.frames_out
-    );
-    assert!(
-        held >= covered as i64,
-        "{ctx}: only {held} B held from the open on; the {} frames handed out are \
-         {covered} B of heap ({frames:?})",
-        frames.frames_out
-    );
-    // The charge covers the window's heap but for the slabs it opened, of which only the frames
-    // handed out are charged.
-    let opened_slabs = frames.slabs.saturating_sub(warmed.slabs);
-    assert!(
-        charged + 4096 + opened_slabs * SLAB_HEAP >= a.net as u64,
-        "{ctx}: the charge {charged} B is below what the window holds ({} B), less the {} \
-         slabs it opened ({} B at most)",
-        a.net,
-        opened_slabs,
-        opened_slabs * SLAB_HEAP
-    );
-}
-
 /// With the cache off, nothing is copied: a point read makes at most one page-sized allocation, the
-/// page it reads (with `read_exact_at`, into the engine's own buffer).
+/// page it reads.
 #[test]
 fn reads_that_do_not_fill_copy_nothing() {
     let m = model(22, 1500, 200, false, false);
@@ -546,15 +322,14 @@ fn reads_that_do_not_fill_copy_nothing() {
         let ctx = format!("{mode:?}, cache off");
         let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
         let db = load(fs.arc(), Path::new(DIR), &m, 0);
-        let blocks = only_table_blocks(&fs.inner, Path::new(DIR));
-        for b in blocks.iter().step_by(9) {
+        for (k, v) in m.iter().step_by(300) {
             // Twice unmeasured (thread registration), then measured.
             for _ in 0..2 {
-                black_box(db.get(&b.last_key).unwrap());
+                black_box(db.get(k).unwrap());
             }
             let reads = fs.ctl.reads();
-            let (a, got) = measure(|| db.get(&b.last_key).unwrap());
-            assert_eq!(got.as_ref(), m.get(&b.last_key), "{ctx}");
+            let (a, got) = measure(|| db.get(k).unwrap());
+            assert_eq!(got.as_ref(), Some(v), "{ctx}");
             assert!(
                 fs.ctl.reads() > reads,
                 "{ctx}: premise: a point read with the cache off reads"

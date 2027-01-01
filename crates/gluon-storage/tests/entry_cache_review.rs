@@ -1,7 +1,7 @@
 //! What the entry cache holds and charges: values too large to cache, the memory it reports, the
 //! S3-FIFO frequencies, and snapshot reads that it serves.
 //!
-//! - **Large values.** A value over 65,536 bytes (`page::RUN_VALUE_MAX`) is never cached, even when
+//! - **Large values.** A value over 65,536 bytes is never cached, even when
 //!   the entry limit and ring S would admit it; a value of exactly 65,536 bytes is. The share is
 //!   large enough that ring S of every stripe holds a 70,000-byte entry, so only the size rule
 //!   keeps it out (the test checks this on a cache of the same share).
@@ -32,10 +32,11 @@ use gluon_storage::db::Background;
 use gluon_storage::entry_cache::{EntryCache, Fill, MAX_FREQ, Ring, entry_bytes};
 use gluon_storage::fs::{Fs, SimFs};
 use gluon_storage::key::key_hash;
-use gluon_storage::page::RUN_VALUE_MAX;
 use gluon_storage::{Db, Options};
 
 const MIB: u64 = 1 << 20;
+/// The longest value the cache takes.
+const MAX_CACHED: usize = 65_536;
 
 // ---------------------------------------------------------------------------
 // A value over 65,536 bytes is never cached
@@ -52,15 +53,14 @@ fn big_share() -> Options {
 
 /// The keys of the size cases, all 12 bytes: (key, value length, cached).
 const SIZES: [(&[u8], usize, bool); 4] = [
-    (b"mem-at-limit", RUN_VALUE_MAX, true),
-    (b"mem-over-001", RUN_VALUE_MAX + 1, false),
+    (b"mem-at-limit", MAX_CACHED, true),
+    (b"mem-over-001", MAX_CACHED + 1, false),
     (b"mem-over-70k", 70_000, false),
     (b"mem-small-01", 600, true),
 ];
 
 #[test]
 fn values_over_65536_bytes_are_never_cached_and_65536_is() {
-    assert_eq!(RUN_VALUE_MAX, 65_536);
     let opts = big_share();
     // Fixture: a cache of this share would hold a 70,000-byte value. Its entry fits the entry limit
     // and ring S of every stripe, so nothing but the size rule keeps it out of the `Db`'s cache.
@@ -75,7 +75,7 @@ fn values_over_65536_bytes_are_never_cached_and_65536_is() {
             l.stripes
         );
         assert!(probe.admits(12, 70_000), "fixture: {l:?}");
-        assert!(probe.admits(12, RUN_VALUE_MAX + 1), "fixture: {l:?}");
+        assert!(probe.admits(12, MAX_CACHED + 1), "fixture: {l:?}");
     }
     let db = open(Arc::new(SimFs::new()), opts).unwrap();
     assert_eq!(db.entry_cache_stats().unwrap().share_bytes, share);
@@ -93,18 +93,25 @@ fn values_over_65536_bytes_are_never_cached_and_65536_is() {
         assert_eq!(db.get(k).unwrap(), Some(v), "{len} B, again");
     }
 
-    // From tables a compaction wrote: the large region and run values.
+    // From tables a compaction wrote. A long value has an entry of its own in the block
+    // cache, so this cache does not keep the same bytes once more. A short one, which
+    // shares its block with others, it keeps.
     let table_keys: Vec<(Vec<u8>, usize, bool)> = SIZES
         .iter()
         .map(|(k, len, c)| {
             let mut t = k.to_vec();
             t[..3].copy_from_slice(b"tbl");
-            (t, *len, *c)
+            (t, *len, *c && *len < MAX_CACHED)
         })
         .collect();
     for (k, len, _) in &table_keys {
         db.put(k, &value(&String::from_utf8_lossy(k), *len))
             .unwrap();
+    }
+    // The short one's neighbours in its block.
+    for i in 2..6 {
+        let k = format!("tbl-small-{i:02}");
+        db.put(k.as_bytes(), &value(&k, 600)).unwrap();
     }
     db.flush().unwrap();
     db.compact_all().unwrap();
@@ -118,10 +125,15 @@ fn values_over_65536_bytes_are_never_cached_and_65536_is() {
         );
         assert_eq!(db.get(k).unwrap(), Some(v), "table {len} B, again");
     }
-    // The cached one is served whole.
-    let (k, len, _) = &table_keys[0];
-    let e = db.entry_cache_peek(k).unwrap();
-    assert_eq!(e.value.map(|v| v.len()), Some(*len));
+    // The cached ones are served whole: the longest from the write path, the short one
+    // from a table.
+    for (k, len) in [
+        (SIZES[0].0, SIZES[0].1),
+        (&table_keys[3].0, table_keys[3].1),
+    ] {
+        let e = db.entry_cache_peek(k).unwrap();
+        assert_eq!(e.value.map(|v| v.len()), Some(len));
+    }
 }
 
 // ---------------------------------------------------------------------------

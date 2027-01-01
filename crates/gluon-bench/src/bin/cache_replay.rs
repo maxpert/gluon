@@ -4,7 +4,7 @@
 //! would have done.
 //!
 //! ```text
-//! cache_replay [--device-rate R] [--key-page-share P] [--meta-page-share P] [--one-shard] FILE...
+//! cache_replay [--device-rate R] [--meta-page-share P] [--one-shard] FILE...
 //! ```
 //!
 //! Each `FILE` is a trace and `FILE.json` its head (the run's ops, queries
@@ -110,7 +110,6 @@ type Key = (u64, u64);
 
 fn prio_of(code: u8) -> Result<Priority, String> {
     Ok(match code {
-        0 => Priority::Protected,
         1 => Priority::Normal,
         2 => Priority::Low,
         3 => Priority::Meta,
@@ -160,13 +159,23 @@ fn parse_events(bytes: &[u8]) -> Result<Vec<Ev>, String> {
         .collect()
 }
 
-/// A page's class from its key's second word (`page << 2 | class`): 0 key,
-/// 1 run, 2 index, 3 filter.
+/// An entry's class, a place in [`CLASS_NAMES`], from its key's second word. The top
+/// two bits say what an unpacked block is (`BlockId`); they are 0 for a metadata
+/// page, which has 2 (index) or 3 (filter) in its low bits.
 fn class_of(key: Key) -> usize {
-    (key.1 & 3) as usize
+    match key.1 >> 62 {
+        0 if key.1 & 3 == 3 => 1,
+        0 => 0,
+        1 => 2,
+        2 => 3,
+        _ if key.1 >> 32 & 1 == 0 => 4,
+        _ => 5,
+    }
 }
 
-const CLASS_NAMES: [&str; 4] = ["key", "run", "index", "filter"];
+/// An index or filter page of a table held as a shell; a value block; a piece of a
+/// long value; a long value whole; the keys of a frame.
+const CLASS_NAMES: [&str; 6] = ["index", "filter", "block", "piece", "value", "keys"];
 
 // ---------------------------------------------------------------------------
 // Ordered sets: the lists every policy is made of.
@@ -578,7 +587,7 @@ impl Policy for Arc_ {
 /// Misses in the timed run, by class, and in all.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Misses {
-    by_class: [u64; 4],
+    by_class: [u64; CLASS_NAMES.len()],
 }
 
 impl Misses {
@@ -591,7 +600,7 @@ impl Misses {
     }
 
     fn meta(&self) -> u64 {
-        self.by_class[2] + self.by_class[3]
+        self.by_class[0] + self.by_class[1]
     }
 }
 
@@ -734,14 +743,13 @@ fn ev_of(e: &TraceEvent) -> Ev {
 /// Drives the engine's own `BlockCache`, configured as the run's, with the
 /// recorded gets and inserts in order, recording it as the engine's was
 /// recorded, and compares the two records event by event.
-fn replay_today(events: &[Ev], head: &Head, key_page_share: u8, meta_page_share: u8) -> TodayCheck {
+fn replay_today(events: &[Ev], head: &Head, meta_page_share: u8) -> TodayCheck {
     // Sized for the engine's pages, as `BlockCache::for_pages` sizes the
     // engine's (its S3-FIFO ghost is allocated, and charged, at creation).
     let cache: BlockCache<(), Arc<()>> = BlockCache::sized_for(
         head.capacity,
         head.shards as usize,
         head.page_charge,
-        key_page_share,
         meta_page_share,
     );
     let unit = Arc::new(());
@@ -827,7 +835,6 @@ struct Row {
 struct Args {
     files: Vec<PathBuf>,
     device_rate: f64,
-    key_page_share: u8,
     meta_page_share: u8,
     one_shard: bool,
 }
@@ -836,8 +843,7 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         files: Vec::new(),
         device_rate: 243_000.0,
-        // Follow the engine's default (50).
-        key_page_share: gluon_storage::Options::default().key_page_share,
+        // The engine's.
         meta_page_share: 50,
         one_shard: false,
     };
@@ -850,11 +856,6 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("--device-rate: {e}"))?;
             }
-            "--key-page-share" => {
-                a.key_page_share = val("--key-page-share")?
-                    .parse()
-                    .map_err(|e| format!("--key-page-share: {e}"))?;
-            }
             "--meta-page-share" => {
                 a.meta_page_share = val("--meta-page-share")?
                     .parse()
@@ -866,11 +867,9 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     if a.files.is_empty() {
-        return Err(
-            "usage: cache_replay [--device-rate R] [--key-page-share P] \
+        return Err("usage: cache_replay [--device-rate R] \
                     [--meta-page-share P] [--one-shard] FILE..."
-                .to_string(),
-        );
+            .to_string());
     }
     Ok(a)
 }
@@ -953,7 +952,7 @@ fn report(path: &Path, a: &Args) -> Result<String, String> {
     }
 
     // Validation.
-    let today = replay_today(&events, &head, a.key_page_share, a.meta_page_share);
+    let today = replay_today(&events, &head, a.meta_page_share);
     let rec = today.recorded.total();
     let rep = today.replayed.total();
     let _ = writeln!(
@@ -995,12 +994,12 @@ fn report(path: &Path, a: &Args) -> Result<String, String> {
         refs: r.refs.iter().map(|&(k, _)| (k, 0)).collect(),
         timed_from: r.timed_from,
     };
-    let layouts: Vec<(&Refs, usize, usize, &str)> = if a.one_shard {
+    let shapes: Vec<(&Refs, usize, usize, &str)> = if a.one_shard {
         vec![(&r, shards, cap, ""), (&one, 1, cap * shards, " (1 shard)")]
     } else {
         vec![(&r, shards, cap, "")]
     };
-    for (r, shards, cap, tag) in layouts {
+    for (r, shards, cap, tag) in shapes {
         for (name, make) in &makes {
             rows.push(Row {
                 name: format!("{name}{tag}"),
@@ -1047,8 +1046,10 @@ fn report(path: &Path, a: &Args) -> Result<String, String> {
             }
         );
     }
-    let classes: Vec<String> = (0..4)
-        .map(|c| format!("{} {}", CLASS_NAMES[c], today.replayed.by_class[c]))
+    let classes: Vec<String> = CLASS_NAMES
+        .iter()
+        .zip(today.replayed.by_class)
+        .map(|(name, n)| format!("{name} {n}"))
         .collect();
     let _ = writeln!(
         w,
@@ -1104,6 +1105,25 @@ mod tests {
             refs: keys.iter().map(|&k| (k, 0)).collect(),
             timed_from: 0,
         }
+    }
+
+    /// The second word of each kind of cache key, as the engine makes it for page 7.
+    #[test]
+    fn the_class_is_that_of_the_cache_key() {
+        let words = [
+            ("index", 7 << 2 | 2),
+            ("filter", 7 << 2 | 3),
+            ("block", 1 << 62 | 7 << 4 | 15),
+            ("piece", 1 << 63 | 7 << 12 | 4095),
+            ("value", 3 << 62 | 7),
+            ("keys", 3 << 62 | 1 << 32 | 7),
+        ];
+        let mut m = Misses::default();
+        for (name, w) in words {
+            assert_eq!(CLASS_NAMES[class_of((1, w))], name);
+            m.add((1, w));
+        }
+        assert_eq!((m.meta(), m.total()), (2, 6));
     }
 
     #[test]
@@ -1170,11 +1190,12 @@ mod tests {
 
     /// The recorder and the `today` replay agree on a run of gets and inserts
     /// at mixed priorities over several shards, driven the engine's way (get,
-    /// and insert on a miss).
+    /// and insert on a miss). The metadata may fill a shard: only then is an insert
+    /// of another class bypassed.
     #[test]
     fn today_replays_a_recorded_trace_exactly() {
         let charge = 4160;
-        let cache: BlockCache<(), Arc<()>> = BlockCache::with_shares(1 << 20, 4, 100, 50);
+        let cache: BlockCache<(), Arc<()>> = BlockCache::with_meta_page_share(1 << 20, 4, 100);
         let unit = Arc::new(());
         cache.trace_start();
         let keys = refs(30_000, 3_000, 7);
@@ -1186,8 +1207,7 @@ mod tests {
             let key = (f, w | class);
             if cache.get(key.0, key.1).is_none() {
                 let prio = match i % 5 {
-                    0 => Priority::Protected,
-                    1 => Priority::Low,
+                    0 | 1 => Priority::Low,
                     2 => Priority::Meta,
                     _ => Priority::Normal,
                 };
@@ -1199,8 +1219,7 @@ mod tests {
         // Through the file format.
         let mut bytes = Vec::new();
         let code = |p: Priority| match p {
-            Priority::Protected => 0u8,
-            Priority::Normal => 1,
+            Priority::Normal => 1u8,
             Priority::Low => 2,
             Priority::Meta => 3,
         };
@@ -1236,7 +1255,7 @@ mod tests {
             entry_overhead: gluon_storage::cache::ENTRY_OVERHEAD,
             events: events.len() as u64,
         };
-        let c = replay_today(&events, &head, 100, 50);
+        let c = replay_today(&events, &head, 100);
         assert_eq!(c.get_mismatches, 0);
         assert_eq!(c.insert_mismatches, 0);
         assert_eq!(c.shard_mismatches, 0);

@@ -42,13 +42,11 @@
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_e2e_review1`.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_e2e_util;
 mod rdel_fmt_util;
 mod rdel_util;
+mod table_util;
 
 #[path = "rdel_e2e_util/built.rs"]
 mod built;
@@ -609,7 +607,7 @@ fn refusal_ended_by_snapshot_drop_wakes_worker() {
 /// The L1 store: 1 MiB memtables, `max_imms` 2 (a 3 MiB share), a 128 KiB
 /// list cap; no compaction.
 fn l1_opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = mode;
     o.reserve_bytes = Some(0);
     o.memtable_bytes = MIB as usize;
@@ -1106,7 +1104,7 @@ fn carry_borrows_unused_headroom_at_defaults() {
     watch(name, Duration::from_secs(120), move |step| {
         let ctx = name;
         const N: u64 = 50_000;
-        let o = Options::legacy_runs();
+        let o = Options::plain();
         let fs = SimFs::new();
         let probe = Arc::new(Probe::default());
         let db = open_probed(&fs, &probe, &o, ctx);

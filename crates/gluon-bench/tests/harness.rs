@@ -68,10 +68,9 @@ fn first_seed() -> u64 {
 /// Small engine sizes, so loads flush and compact into several tables.
 fn small() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 2048;
         o.wal_segment_bytes = 4096;
-        o.block_bytes = 256;
         o.table_bytes = 2048;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 8192;
@@ -1312,7 +1311,7 @@ fn cpu_time_advances_with_work() {
 
 fn sample_record() -> RunRecord {
     RunRecord {
-        engine: "gluon-m0".into(),
+        engine: "gluon".into(),
         io_mode: "buffered".into(),
         workload: "ycsb-e".into(),
         seed: u64::MAX,
@@ -1361,7 +1360,7 @@ fn record_round_trips() {
     let line = b.to_json_line();
     assert_eq!(RunRecord::from_json_line(&line), Ok(b));
 
-    for bad in ["", "{", "[]", "{\"engine\":\"gluon-m0\"}", "null"] {
+    for bad in ["", "{", "[]", "{\"engine\":\"gluon\"}", "null"] {
         assert!(RunRecord::from_json_line(bad).is_err(), "{bad:?} parsed");
     }
 }
@@ -1434,7 +1433,7 @@ fn record_from_a_run_report() {
     let r = run(&db, generate(Workload::YcsbB, &spec), &io).expect("run");
     let rec = RunRecord::new(Workload::YcsbB, &spec, &r);
 
-    assert_eq!(rec.engine, "gluon-m0");
+    assert_eq!(rec.engine, "gluon");
     assert_eq!(rec.io_mode, "buffered");
     assert_eq!(rec.workload, "ycsb-b");
     assert_eq!(rec.seed, spec.seed);

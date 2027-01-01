@@ -64,10 +64,6 @@
 //! most [`MAX_OPS`] ops, keys of at most [`MAX_KEY_LEN`] bytes and values of
 //! at most [`MAX_VALUE_LEN`].
 //!
-//! Formats are unfrozen and there is no migration: a segment whose header
-//! is a valid version 1 header is refused with `InvalidArgument` naming the
-//! WAL version, wherever recovery reads it.
-//!
 //! # Durability
 //!
 //! - `create` writes and syncs the header, then syncs the directory.
@@ -93,13 +89,12 @@
 //! # Newer versions
 //!
 //! Bytes whose own checksums verify for this segment and that hold
-//! something no build up to this one wrote are a newer build's:
+//! something this build does not know are another build's:
 //! [`Error::UnsupportedVersion`], never a tear, garbage or damage, and
 //! nothing is written, sealed or deleted. That is a segment version other
-//! than 1 and 2, or non-zero segment flags, whatever store key the header
+//! than 2, or non-zero segment flags, whatever store key the header
 //! names; a record's version, kind or flags; and a batch op or keyspace. Bytes
-//! that do not verify are judged as they always were, so a torn write is never
-//! taken for a newer one.
+//! that do not verify are a tear or damage, never another build's.
 //!
 //! - Where the reading of a segment stops, the record there must verify
 //!   with its checksum and its link. A record after that one, or under a
@@ -178,7 +173,7 @@
 //!   record proves those bytes were synced. That includes bytes that were
 //!   synced and acknowledged but that no later record covers (the last
 //!   record of a segment is the common case): if they rot, the open
-//!   recovers the prefix before them, as for a tear, as v1 did;
+//!   recovers the prefix before them, as for a tear;
 //! - a value that embeds a record image carrying this segment's seeds (a
 //!   valid record header and body, with a `synced_end` past the bad record)
 //!   can make a tear read as damage, or as a newer build's record, when the
@@ -215,8 +210,6 @@ const WAL_DIR: &str = "wal";
 const MAGIC: &[u8; 8] = b"GLUONWAL";
 /// The segment header's version: 2.
 const SEGMENT_VERSION: u32 = 2;
-/// The version before this one, refused with `InvalidArgument`.
-const SEGMENT_VERSION_V1: u32 = 1;
 /// Segment header length; also the offset where an empty segment ends, and
 /// the least `synced_end` a record carries.
 pub(crate) const HEADER_LEN: usize = 64;
@@ -406,34 +399,11 @@ fn refuse_prev(seg: &[u8], number: u64, key: StoreKey) -> Result<()> {
     .map_err(Error::corruption)
 }
 
-/// `InvalidArgument` naming the WAL version if `seg` (read from segment
-/// `number`) starts with a WAL version 1 header: its magic, its version 1 and
-/// its checksum verify. There is no migration (formats are unfrozen), and such
-/// a segment is refused wherever recovery reads it, never taken for garbage or
-/// damage.
-fn refuse_v1(seg: &[u8], number: u64) -> Result<()> {
-    let Some(h) = seg.get(..HEADER_LEN) else {
-        return Ok(());
-    };
-    if &h[..8] == MAGIC
-        && get_u32(h, 0x08) == SEGMENT_VERSION_V1
-        && xxh3(&h[..HEADER_CHECKED], SEED_WAL) == get_u64(h, HEADER_CHECKED)
-    {
-        return Err(Error::InvalidArgument(format!(
-            "WAL segment {number} is WAL version {SEGMENT_VERSION_V1}, but this build reads WAL \
-             version {SEGMENT_VERSION} only, and there is no migration"
-        )));
-    }
-    Ok(())
-}
-
 /// What a newer build wrote in the segment header at the start of `seg`, whose
-/// magic and checksum verify: a version no build up to this one wrote, or,
-/// under version 2, a non-zero flag, whatever store key it names. The checksum
-/// rule and the offsets of the magic, the version and the checksum are frozen
-/// for every later version. `None` for a header that does not verify, a
-/// version 1 one ([`refuse_v1`]), and any other rule a version 2 header
-/// breaks.
+/// magic and checksum verify: another version, or, under version 2, a non-zero
+/// flag, whatever store key it names. The checksum rule and the offsets of the
+/// magic, the version and the checksum are frozen for every later version. `None` for a header that does not verify, and any
+/// other rule a version 2 header breaks.
 fn newer_header(seg: &[u8]) -> Option<Unknown> {
     let h = seg.get(..HEADER_LEN)?;
     if &h[..8] != MAGIC || xxh3(&h[..HEADER_CHECKED], SEED_WAL) != get_u64(h, HEADER_CHECKED) {
@@ -447,9 +417,7 @@ fn newer_header(seg: &[u8]) -> Option<Unknown> {
         })
     };
     let (version, flags) = (get_u32(h, 0x08), get_u32(h, 0x0C));
-    if version == SEGMENT_VERSION_V1 {
-        None
-    } else if version != SEGMENT_VERSION {
+    if version != SEGMENT_VERSION {
         let supported = u64::from(SEGMENT_VERSION);
         unknown("WAL segment version", u64::from(version), supported)
     } else if flags != 0 {
@@ -1456,9 +1424,8 @@ fn scan_segment(seg: Vec<u8>, number: u64, key: StoreKey) -> Result<Scan> {
 /// Whether WAL segment `n` of the store in `dir` holds at least one record
 /// (see `scan_segment`). Reads the whole file, and tells `held` the bytes it
 /// holds while it does (then 0), so that the caller can charge them as it
-/// charges the replay's segment; a read error is returned, and a WAL version 1
-/// header is `InvalidArgument`. A segment whose header, or a record in it, a
-/// newer build wrote is `UnsupportedVersion`.
+/// charges the replay's segment; a read error is returned. A segment whose
+/// header, or a record in it, a newer build wrote is `UnsupportedVersion`.
 ///
 /// For a log of no store (K = 0); the engine calls `holds_record_keyed`.
 pub fn holds_record(
@@ -1526,8 +1493,7 @@ pub(crate) fn segment_key(
 /// longer than its header. A record is written only after the first `CURRENT`
 /// is durable, so such a segment is a store's that lost it, whatever its bytes
 /// still prove. What a newer build wrote, judged with the key the header
-/// names, is `UnsupportedVersion`, and a WAL version 1 header
-/// `InvalidArgument`.
+/// names, is `UnsupportedVersion`.
 pub(crate) fn outgrew_its_header(
     fs: &Arc<dyn Fs>,
     dir: &Path,
@@ -1537,7 +1503,6 @@ pub(crate) fn outgrew_its_header(
     let path = segment_path(dir, n);
     let scan = |bytes: Vec<u8>| {
         let longer = bytes.len() > HEADER_LEN;
-        refuse_v1(&bytes, n)?;
         if let Some(u) = newer_header(&bytes) {
             return Err(u.at(path.clone()));
         }
@@ -1576,7 +1541,6 @@ fn read_charged<T>(
 /// Whether `bytes`, the whole of segment `n` of the store with `key`, hold
 /// a record of it, with the refusals of [`holds_record`].
 fn scan_whole(bytes: Vec<u8>, path: &Path, n: u64, key: StoreKey) -> Result<bool> {
-    refuse_v1(&bytes, n)?;
     let s = scan_segment(bytes, n, key)?;
     match s.newer {
         Some(u) => Err(u.at(path.to_path_buf())),
@@ -1601,9 +1565,8 @@ pub(crate) fn refuse_newer_segment(
 }
 
 /// Whether WAL segment `n` of the store in `dir` has a valid header. Reads the
-/// header only; a read error is returned, and a WAL version 1 header is
-/// `InvalidArgument`. For a log of no store (K = 0); the engine calls
-/// `header_valid_keyed`.
+/// header only; a read error is returned. For a log of no store (K = 0); the
+/// engine calls `header_valid_keyed`.
 pub fn header_valid(fs: &Arc<dyn Fs>, dir: &Path, n: u64) -> Result<bool> {
     header_valid_keyed(fs, dir, n, StoreKey::NONE)
 }
@@ -1642,9 +1605,8 @@ impl HeadRead {
 }
 
 /// Reads segment `n`'s header: none if the file is shorter than a header or
-/// the header is invalid (one that names a key other than `key` included), `InvalidArgument` if it is a WAL
-/// version 1 header, and `UnsupportedVersion` if a newer build wrote it, or,
-/// with a `prev` at the limit of file numbers, a record in it; without one
+/// the header is invalid (one that names a key other than `key` included), and
+/// `UnsupportedVersion` if a newer build wrote it, or, with a `prev` at the limit of file numbers, a record in it; without one
 /// that is `Corruption` ([`refuse_prev`]; the refusal reads the segment whole,
 /// uncharged). With `whole`, reads the whole file and returns its bytes too.
 /// The file is closed on return: recovery holds no file open per segment.
@@ -1657,15 +1619,12 @@ fn read_header(
 ) -> Result<HeadRead> {
     let path = segment_path(dir, n);
     let f = fs.open(&path)?;
-    let refuse = |seg: &[u8]| {
-        refuse_v1(seg, n)?;
-        match newer_header(seg) {
-            Some(u) => Err(u.at(path.clone())),
-            None => refuse_prev(seg, n, key).or_else(|e| {
-                refuse_newer_segment(fs, dir, n, key, &mut |_| {})?;
-                Err(e)
-            }),
-        }
+    let refuse = |seg: &[u8]| match newer_header(seg) {
+        Some(u) => Err(u.at(path.clone())),
+        None => refuse_prev(seg, n, key).or_else(|e| {
+            refuse_newer_segment(fs, dir, n, key, &mut |_| {})?;
+            Err(e)
+        }),
     };
     if whole {
         let bytes = read_whole(&*f)?;

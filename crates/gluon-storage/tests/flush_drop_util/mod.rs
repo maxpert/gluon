@@ -36,8 +36,13 @@ use std::sync::Arc;
 use gluon_storage::fs::{Fs, SimRng};
 use gluon_storage::key::{Kind, Seq};
 use gluon_storage::manifest::{TableMeta, VersionState, recover};
-use gluon_storage::table2::{EntryRef, ObjectIdentity, PAGE_SIZE, Table2, ValueKind};
+use gluon_storage::table_base::pages::ObjectIdentity;
 use gluon_storage::{Db, WriteBatch};
+
+// A test may have it from another helper too.
+#[allow(clippy::duplicate_mod)]
+#[path = "../frame_util/mod.rs"]
+mod format;
 
 pub type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 /// One key's versions: (seq, value or `None` for a tombstone).
@@ -59,14 +64,6 @@ impl V {
             Kind::Value
         } else {
             Kind::Tombstone
-        }
-    }
-
-    fn from_entry(e: &EntryRef<'_>) -> V {
-        V {
-            key: e.key.to_vec(),
-            seq: e.seq,
-            value: (e.kind != ValueKind::Tombstone).then(|| e.value.to_vec()),
         }
     }
 }
@@ -296,24 +293,23 @@ pub fn table_entries(fs: &Arc<dyn Fs>, dir: &Path, number: u64) -> Vec<V> {
         .flatten()
         .find(|m| m.number == number)
         .unwrap_or_else(|| panic!("table {number} is not in the manifest"));
-    let pages = u32::try_from(m.size / PAGE_SIZE as u64).unwrap();
     let id = ObjectIdentity {
         store_uuid: m.store_uuid,
         origin_shard: m.origin_shard,
         object_id: m.number,
         nonce: m.nonce,
     };
-    let t = Table2::open(fs, &path, pages, id)
-        .unwrap_or_else(|e| panic!("open table {}: {e}", path.display()));
-    let mut it = t.iter();
-    let mut out = Vec::new();
-    while let Some(e) = it
-        .next()
-        .unwrap_or_else(|e| panic!("read table {}: {e}", path.display()))
-    {
-        out.push(V::from_entry(&e));
-    }
-    out
+    let bytes = file_bytes(fs, &path);
+    assert_eq!(bytes.len() as u64, m.size, "table {}", path.display());
+    let t = format::TableFile::read(&bytes, &id)
+        .unwrap_or_else(|e| panic!("read table {}: {e}", path.display()));
+    let rows = t.frames.into_iter().flat_map(|f| f.rows);
+    rows.map(|r| V {
+        key: r.key,
+        seq: r.seq,
+        value: r.value,
+    })
+    .collect()
 }
 
 /// The whole file's bytes.

@@ -56,6 +56,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use entry_cache_util::{LONG, on, open, step_wait};
 use gluon_storage::Db;
@@ -159,9 +160,20 @@ fn a_reader_that_loaded_s_before_a_delete_and_a_bottom_compaction_reads_its_vers
         let t = db.delete(K).unwrap();
         assert!(t > p);
 
-        // 4. A bottom compaction with no snapshot drops `t` and `p`.
+        // 4. A bottom compaction with no snapshot drops `t` and `p`. It is installed, and
+        //    then waits for R before it deletes its input: R's version holds the memtable's
+        //    place, and since the flush that is the table.
         let d = Arc::clone(&db);
-        within("compact_all", move || d.compact_all().unwrap());
+        let compacting = thread::spawn(move || d.compact_all().unwrap());
+        let installed = || db.stats().background.compactions_total().count > 0;
+        let start = Instant::now();
+        while !installed() {
+            assert!(
+                start.elapsed() < LONG,
+                "{mode:?}: no compaction in {LONG:?}"
+            );
+            thread::yield_now();
+        }
         let shape = db.shape();
         assert!(
             shape.imms == 0 && shape.entries.iter().all(|&e| e == 0),
@@ -187,6 +199,7 @@ fn a_reader_that_loaded_s_before_a_delete_and_a_bottom_compaction_reads_its_vers
         // 6. R probes at `S = p`.
         park.go("R");
         let got = r.join().unwrap();
+        within("compact_all, without R", move || compacting.join().unwrap());
         assert_eq!(
             got,
             Some(b"p".to_vec()),

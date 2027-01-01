@@ -9,9 +9,7 @@
 //!
 //! The encoder writes the v2 layout (segment header version 2; a 32-byte
 //! record header with a u32 `synced_end`, 64 here, and a u32 `head_check` that
-//! verifies). Version 1 (a v1 segment) is refused with `InvalidArgument`
-//! (`tests/wal_v2.rs`), so the bad-version cases here use 0, 3 and upper bits.
-//! The key limit at the edges is 1,024 bytes.
+//! verifies). The key limit at the edges is 1,024 bytes.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -421,6 +419,7 @@ fn bad_headers(h: Hdr) -> Vec<(&'static str, Hdr)> {
             },
         ),
         ("version 0", Hdr { version: 0, ..h }),
+        ("version 1", Hdr { version: 1, ..h }),
         ("version 3", Hdr { version: 3, ..h }),
         (
             "version 2 | 1 << 16",

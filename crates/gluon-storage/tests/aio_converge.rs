@@ -429,8 +429,7 @@ fn t_and_b_stay_within_their_bounds() {
 // ---------------------------------------------------------------------------
 // Static mode
 
-/// `adaptive_io = false`: Static, `T` = 32, `B` = `T`, `g` = the prior,
-/// `P_c` = 64, whatever the device does.
+/// `adaptive_io = false`: Static, `T` = 32, `B` = `T`, `P_c` = 64, whatever the device does.
 #[test]
 fn static_mode_numbers() {
     let mut des = Des::new(Curve::mac(), static_mode(), fg_clients(8));
@@ -439,12 +438,9 @@ fn static_mode_numbers() {
         assert_eq!(p.mode(), IoMode::Static, "{when}");
         assert_eq!(p.target(), 32, "{when}: T");
         assert_eq!(p.bg_cap(), 32, "{when}: B");
-        assert_eq!(p.gap(), 1, "{when}: g");
         assert_eq!(p.compaction_read_pages(), 64, "{when}: P_c");
     };
     check(&des, "at start");
     des.run_completions(20_000);
     check(&des, "after 20,000 completions");
-    let s = des.policy.stats();
-    assert_eq!((s.gap, s.gap_prior, s.gap_changes), (1, 1, 0), "{s:?}");
 }

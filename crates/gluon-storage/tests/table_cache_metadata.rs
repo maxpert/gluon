@@ -186,10 +186,9 @@ fn opts(mode: Background, fs_for_probe: &SimFs) -> Options {
 /// [`opts`] with L0's compaction and stop triggers set (the background
 /// reserve depends on the stop trigger).
 fn opts_l0(mode: Background, trigger: usize, stop: usize, fs_for_probe: &SimFs) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.max_imms = 1;
-    o.block_bytes = 1024;
     o.table_bytes = 1 << 20;
     o.l0_compaction_trigger = trigger;
     o.l0_stop_trigger = stop;
@@ -356,8 +355,9 @@ fn bounded(mode: Background, test: &str) {
     let scratch = TempDir::new(test);
     let dir = scratch.path().join("db");
     let o = opts(mode, &SimFs::new());
-    // About 160 MiB of keys: ten times the metadata share.
-    let n = (160 * MIB) / KEY_LEN as u64 / scale();
+    // About 256 MiB of keys. The tables hold about 542 B of metadata a key (22,731,371 B
+    // for 41,943 keys): 8.7 times the metadata share, and 2.2 times at a scale of 4.
+    let n = (256 * MIB) / KEY_LEN as u64 / scale();
     let ctx = format!("{mode:?}, {n} keys of {KEY_LEN} B");
     let fs: Arc<dyn Fs> = Arc::new(StdFs);
     // This thread writes, reads and samples, so at a sample only the flush
@@ -452,8 +452,9 @@ fn pinned_l0_over_the_share_sets_over_and_never_fails_a_read() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let sim = SimFs::new();
     let o = opts_l0(Background::Manual, 64, 64, &sim);
-    // About 24 MiB of keys: 24 L0 tables, 1.5 times the share.
-    let n = (24 * MIB) / KEY_LEN as u64;
+    // About 32 MiB of keys, a table for each of them. At 542 B of metadata a key that is
+    // 18.2 MB, above the share of 16.8 MB.
+    let n = (32 * MIB) / KEY_LEN as u64;
     let ctx = format!("pinned L0, {n} keys");
     let db = Db::open(Arc::new(sim), Path::new("/db"), o.clone())
         .unwrap_or_else(|e| panic!("{ctx}: open: {e}"));

@@ -171,19 +171,19 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
 }
 
 /// Small sizes, varied per seed, so that memtables seal, WAL segments roll and compactions trigger
-/// often. `Manual` mode throughout. `cycle` picks the layout under `GLUON_CRASH_ILV=switch`
-/// ([`ilv_layout`]).
+/// often. `Manual` mode throughout. `cycle` picks the codec under
+/// `GLUON_CRASH_CODEC=switch`.
 fn options(seed: u64, cycle: u32) -> Options {
     let mut r = SimRng::new(seed ^ 0x0180_0180);
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1024 + r.below(3072) as usize;
         o.wal_segment_bytes = if r.chance(1, 2) {
             1024 + r.below(4096)
         } else {
             64 << 20
         };
-        o.block_bytes = 128 + r.below(512) as usize;
+        let _ = 128 + r.below(512) as usize; // keeps the draws after it
         o.table_bytes = 1024 + r.below(3072);
         o.l0_compaction_trigger = 2 + r.below(3) as usize;
         o.level_base_bytes = 4096 + r.below(8192);
@@ -193,43 +193,14 @@ fn options(seed: u64, cycle: u32) -> Options {
         o.background = Background::Manual;
         o.max_imms = 8;
         o.l0_stop_trigger = 64;
-        o.value_layout = ilv_layout(seed, cycle);
         codec_knob::apply(&mut o, cycle);
         o
     }
 }
 
-/// `GLUON_CRASH_ILV=<max_back>` runs the harness with `value_layout: Interleaved { max_back }`, and
-/// every recovered store must then also verify clean (`Db::verify`); unset, `Runs` and no verify.
-///
-/// `GLUON_CRASH_ILV=switch`, as in `crash.rs`: every open of cycle `c` uses `Runs` when `c` is even
-/// and `Interleaved { max_back }` when it is odd, `max_back` = 1 + seed mod 16, so a store holds
-/// both kinds of table and compactions convert them; every recovered store verifies clean.
-fn ilv_layout(seed: u64, cycle: u32) -> gluon_storage::db::ValueLayout {
-    match std::env::var("GLUON_CRASH_ILV") {
-        Ok(s) if s.trim() == "switch" => {
-            if cycle.is_multiple_of(2) {
-                gluon_storage::db::ValueLayout::Runs
-            } else {
-                gluon_storage::db::ValueLayout::Interleaved {
-                    max_back: 1 + (seed % 16) as u8,
-                }
-            }
-        }
-        Ok(s) => gluon_storage::db::ValueLayout::Interleaved {
-            max_back: s
-                .trim()
-                .parse()
-                .expect("GLUON_CRASH_ILV must be a max_back (1..=16) or `switch`"),
-        },
-        Err(_) => gluon_storage::db::ValueLayout::Runs,
-    }
-}
-
-/// With `GLUON_CRASH_ILV` set, `db` must verify clean; so it must with `GLUON_CRASH_CODEC` set
-/// (every packed value decodes).
-fn verify_if_ilv(db: &Db, ctx: &str) {
-    if std::env::var_os("GLUON_CRASH_ILV").is_none() && !codec_knob::on() {
+/// With `GLUON_CRASH_CODEC` set, `db` must verify clean (every packed value decodes).
+fn verify_if_codec(db: &Db, ctx: &str) {
+    if !codec_knob::on() {
         return;
     }
     let r = db
@@ -1218,7 +1189,7 @@ impl Run {
                 show(key)
             );
         }
-        verify_if_ilv(db, &ctx);
+        verify_if_codec(db, &ctx);
         k
     }
 }
@@ -1357,8 +1328,8 @@ fn flush_cut_before_its_edit_with_a_newer_sealed_memtable_loses_nothing_synced()
             let img = crash_image(&r.sim, end, &mut r.rng);
             r.drop_db();
             // The reopen starts cycle 1, so under `GLUON_CRASH_CODEC=switch` it opens with
-            // compression on (the first open, cycle 0, had it off). Without the knobs this changes
-            // nothing; under `GLUON_CRASH_ILV=switch` it also switches the layout.
+            // compression on (the first open, cycle 0, had it off). Without the knob this changes
+            // nothing.
             r.cycle += 1;
             r.reopen(img);
             assert_db_eq(r.db(), &want, &r.u, "after the flush crash");
@@ -1374,7 +1345,7 @@ fn flush_cut_before_its_edit_with_a_newer_sealed_memtable_loses_nothing_synced()
                     .flush()
                     .unwrap_or_else(|e| panic!("{}: flush after the drain: {e}", r.ctx()));
                 assert_db_eq(r.db(), &want, &r.u, "after the flush crash, flushed");
-                verify_if_ilv(r.db(), &format!("{}: flushed", r.ctx()));
+                verify_if_codec(r.db(), &format!("{}: flushed", r.ctx()));
             }
         },
     );

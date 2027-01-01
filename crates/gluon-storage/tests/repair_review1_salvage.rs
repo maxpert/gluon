@@ -11,7 +11,7 @@
 //! - **Two copies of an entry** (the manifest-lost path): an obsolete
 //!   compaction input `A` (an L0 table, its file put back after the compaction
 //!   that rewrote it) and the newer tables `B` both hold the same (key, seq)
-//!   entries. One run page of one copy is damaged; the other copy is intact.
+//!   entries. One value page of one copy is damaged; the other copy is intact.
 //!   On equal (key, seq), the intact copy wins: every key whose newest entry
 //!   has an intact copy reads its value.
 //!   - The damaged copy in `B`
@@ -32,12 +32,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gluon_storage::Db;
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::page::{PAGE_SIZE, ValueLoc};
 
 use repair_review1_util::put_file;
 use repair_util::{
     PAGE, TableInfo, arc, assert_verify_and_compact, assert_whole, check_reads, dir, fill, flip,
-    key, key_index, model, opts, parse_page, reopen, ropts, run_repair, sim_tables, table_report,
+    key, key_index, model, opts, passing_values, reopen, ropts, run_repair, sim_tables,
+    table_report,
 };
 
 // ───────────────────────────── footer damage ─────────────────────────────
@@ -48,7 +48,7 @@ fn footer_case(level0: bool) {
     let t = ts
         .iter()
         .filter(|t| t.footer.rd.is_some() && (t.level == 0) == level0)
-        .max_by_key(|t| t.footer.key_pages)
+        .max_by_key(|t| t.footer.frames)
         .cloned()
         .unwrap_or_else(|| {
             panic!(
@@ -110,7 +110,7 @@ const KEYS: u64 = 800;
 fn dup_val(i: u64) -> Vec<u8> {
     fill(
         i ^ 0x059C_0303,
-        if i.is_multiple_of(3) { 3_000 } else { 1_500 },
+        if i.is_multiple_of(3) { 5_000 } else { 1_500 },
     )
 }
 
@@ -166,37 +166,11 @@ fn dup_store() -> Dup {
 
 /// Every (key, seq) of a table.
 fn entries(t: &TableInfo) -> BTreeSet<(Vec<u8>, u64)> {
-    let mut out = BTreeSet::new();
-    for (p, _) in t.key_pages() {
-        for e in parse_page(t, p).entries() {
-            out.insert((e.key.clone(), e.seq));
-        }
-    }
-    out
+    t.rows().into_iter().map(|r| (r.key, r.seq)).collect()
 }
 
-/// The entries of key page `p` of `t` whose run value touches run page 0
-/// of its group: (key, seq, value).
-fn on_run_page_0(t: &TableInfo, p: u32) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
-    let run_at = (p as usize + 1) * PAGE_SIZE;
-    let mut out = Vec::new();
-    for e in parse_page(t, p).entries() {
-        if let ValueLoc::Run { start, end } = e.value {
-            let (a, b) = (start as usize, end as usize);
-            if a < PAGE_SIZE {
-                out.push((
-                    e.key.clone(),
-                    e.seq,
-                    t.bytes[run_at + a..run_at + b].to_vec(),
-                ));
-            }
-        }
-    }
-    out
-}
-
-/// Damages run page 0 of a group of one copy (`in_leftover`: of `a`, else
-/// of a `b` table) holding a newest value whose (key, seq) the other copy
+/// Damages a value behind its frame in one copy (`in_leftover`: of `a`, else
+/// of a `b` table), a newest value whose (key, seq) the other copy
 /// holds too; repairs on the manifest-lost path; checks the reads.
 fn duplicate_case(in_leftover: bool) {
     let d = dup_store();
@@ -213,27 +187,21 @@ fn duplicate_case(in_leftover: bool) {
     } else {
         (d.bs.iter().collect(), &a_entries)
     };
-    // The first group whose run page 0 holds a newest value the other copy
-    // holds too.
+    // The first such value that is newest and that the other copy holds too.
     let mut pick = None;
     'find: for t in damaged {
-        for (p, run) in t.key_pages() {
-            if run == 0 {
-                continue;
-            }
-            let es = on_run_page_0(t, p);
-            let dup = es.iter().any(|(k, s, v)| {
-                other.contains(&(k.clone(), *s))
-                    && key_index(k).is_some_and(|i| d.model.get(&i) == Some(v))
-            });
+        for (p, r) in passing_values(t) {
+            let dup = other.contains(&(r.key.clone(), r.seq))
+                && key_index(&r.key).is_some_and(|i| d.model.get(&i) == r.value.as_ref());
             if dup {
-                pick = Some((t.clone(), p, es));
+                pick = Some((t.clone(), p, r));
                 break 'find;
             }
         }
     }
-    let (t, p, es) = pick.unwrap_or_else(|| panic!("test bug: no group to damage"));
-    flip(&*arc(&d.fs), &t.path, u64::from(p + 1) * PAGE + 0x800);
+    let (t, p, r) = pick.unwrap_or_else(|| panic!("test bug: no value to damage"));
+    flip(&*arc(&d.fs), &t.path, u64::from(p + 1) * PAGE + 0x20);
+    let es = [(r.key, r.seq, ())];
     // Keys whose lost entry has no intact copy may read anything.
     let free: BTreeSet<u64> = es
         .iter()
@@ -246,7 +214,7 @@ fn duplicate_case(in_leftover: bool) {
         .filter_map(|(k, _, _)| key_index(k))
         .collect();
     let ctx = format!(
-        "run page 0 of the group at key page {p} of {} ({}) damaged; leftover {}; keys with an \
+        "the value behind the frame at page {p} of {} ({}) damaged; leftover {}; keys with an \
          intact copy there {dup_keys:?}",
         t.name,
         if in_leftover {

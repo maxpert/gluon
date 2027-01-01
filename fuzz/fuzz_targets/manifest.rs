@@ -306,11 +306,6 @@ fn edit(i: &mut Input<'_>, w: &mut Written, b: &mut Vec<u8>, tags: u8) {
                 let v = i.u8();
                 b.extend_from_slice(i.take(v.into()));
             }
-            30 => {
-                // Tag 4, whole.
-                b.extend_from_slice(&[4, level]);
-                b.extend_from_slice(&[0; 16 + 2 + 24]);
-            }
             _ => put_u64(b, 1, i.u8().into()),
         }
     }
@@ -475,8 +470,6 @@ enum Tag {
     Next(u64),
     Last(u64),
     Remove(u8, u64),
-    /// Tag 4, an old table format: a rule broken, but a newer tag after it is still found.
-    Old,
     Identity(Identity),
     Add(u8, TableMeta),
 }
@@ -486,7 +479,7 @@ fn tags(p: &[u8]) -> Result<Vec<Tag>, Refusal> {
     let mut f = Fields(p);
     let mut out = Vec::new();
     while let Some(t) = f.u8() {
-        if !(1..=8).contains(&t) {
+        if !matches!(t, 1..=3 | 5..=8) {
             return Err(Refusal::Newer);
         }
         out.push(tag(&mut f, t).ok_or(Refusal::Corrupt)?);
@@ -499,14 +492,6 @@ fn tag(f: &mut Fields<'_>, t: u8) -> Option<Tag> {
         1 => Tag::Log(f.u64()?),
         2 => Tag::Next(f.u64()?),
         3 => Tag::Last(f.u64()?),
-        4 => {
-            // Level, number, size, two keys, three counters.
-            f.take(17)?;
-            f.bytes()?;
-            f.bytes()?;
-            f.take(24)?;
-            Tag::Old
-        }
         5 => Tag::Remove(f.u8()?, f.u64()?),
         6 => {
             let store_uuid = f.take(16)?.try_into().ok()?;
@@ -583,7 +568,6 @@ impl Reader {
         for t in tags {
             let ok = match t {
                 Tag::Identity(id) => self.identity.replace(id).is_none(),
-                Tag::Old => false,
                 Tag::Log(v) => {
                     self.log_number = v;
                     v < NUMBER_LIMIT

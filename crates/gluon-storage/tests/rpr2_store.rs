@@ -23,9 +23,8 @@ use std::sync::{Arc, Mutex};
 
 use audit_util::{WAL_HEADER_LEN, wal_reseal};
 use bg_util::{Ev, HookFs};
-use ce_util::{MIN, describe, is_packed, key, lname, noise, open, put_all, tables, text};
+use ce_util::{describe, is_packed, key, noise, open, put_all, tables, text};
 use gluon_storage::compress::Codec;
-use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{Fs, SimFs, SimOp, SimRng, StdFs};
 use gluon_storage::{Db, Error, Options};
 use verify_util::{TableInfo, arc, dir, live_segments, state};
@@ -34,8 +33,8 @@ type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 // ───────────────────────────── codec ─────────────────────────────
 
-fn codecs(layout: ValueLayout, codec: Codec, bottommost: Option<Codec>) -> Options {
-    let mut o = ce_util::opts(layout, codec);
+fn codecs(codec: Codec, bottommost: Option<Codec>) -> Options {
+    let mut o = ce_util::opts(codec);
     o.compression.bottommost_codec = bottommost;
     o
 }
@@ -69,53 +68,71 @@ fn compact_all_alone_converts_to_the_codec_once() {
         .map(|i| (key(i), text(&mut r, 600 + 5 * i as usize)))
         .collect();
     let mut bad = Vec::new();
-    for layout in ce_util::layouts() {
-        for (from, to, packed) in [
-            ((Raw, None), (Simdlz, None), true),
-            ((Simdlz, None), (Raw, None), false),
-            ((Raw, None), (Raw, Some(Simdlz)), true),
-            ((Simdlz, None), (Simdlz, Some(Raw)), false),
-        ] {
-            let what = format!("{}: {from:?} to {to:?}", lname(layout));
-            let fs = compacted(&codecs(layout, from.0, from.1), &pairs, &what);
-            let was = tables(&fs);
-            assert!(
-                !was.is_empty() && was.iter().all(|t| is_packed(t) != packed),
-                "{what}: fixture: {}",
-                describe(&was)
-            );
-            let to = codecs(layout, to.0, to.1);
-            let db = open(&fs, &to, &what);
-            db.compact_all().expect("compact_all");
-            let first = files(&fs);
-            db.compact_all().expect("compact_all");
-            if files(&fs) != first {
-                bad.push(format!("{what}: the second call wrote tables"));
-            }
-            assert!(cd_util::scan_all(&db).unwrap() == pairs, "{what}: the scan");
-            db.close().expect("close");
-            let ts = tables(&fs);
-            let ilv = layout != ValueLayout::Runs;
-            let done =
-                |t: &TableInfo| is_packed(t) == packed && (t.footer.ilv_map_pages > 0) == ilv;
-            if !ts.iter().all(done) {
-                bad.push(format!("{what}: not converted: {}", describe(&ts)));
-            }
+    for (from, to, packed) in [
+        ((Raw, None), (Simdlz, None), true),
+        ((Simdlz, None), (Raw, None), false),
+        ((Raw, None), (Raw, Some(Simdlz)), true),
+        ((Simdlz, None), (Simdlz, Some(Raw)), false),
+    ] {
+        let what = format!("{from:?} to {to:?}");
+        let fs = compacted(&codecs(from.0, from.1), &pairs, &what);
+        let was = tables(&fs);
+        assert!(
+            !was.is_empty() && was.iter().all(|t| is_packed(t) != packed),
+            "{what}: fixture: {}",
+            describe(&was)
+        );
+        let to = codecs(to.0, to.1);
+        let db = open(&fs, &to, &what);
+        db.compact_all().expect("compact_all");
+        let first = files(&fs);
+        db.compact_all().expect("compact_all");
+        if files(&fs) != first {
+            bad.push(format!("{what}: the second call wrote tables"));
+        }
+        assert!(cd_util::scan_all(&db).unwrap() == pairs, "{what}: the scan");
+        db.close().expect("close");
+        let ts = tables(&fs);
+        let done = |t: &TableInfo| is_packed(t) == packed;
+        if !ts.iter().all(done) {
+            bad.push(format!("{what}: not converted: {}", describe(&ts)));
+        }
 
-            let last = files(&fs);
-            let db = open(&fs, &to, &what);
-            db.compact_all().expect("compact_all");
-            db.close().expect("close");
-            if files(&fs) != last {
-                bad.push(format!("{what}: a call after a reopen wrote tables"));
-            }
+        let last = files(&fs);
+        let db = open(&fs, &to, &what);
+        db.compact_all().expect("compact_all");
+        db.close().expect("close");
+        if files(&fs) != last {
+            bad.push(format!("{what}: a call after a reopen wrote tables"));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Values that pack, then values that do not, then values too small to try,
-/// cut into tables that hold only one kind (and a few that hold two).
+/// A table that a change of the codec has to rewrite and that does not load fails
+/// `compact_all`; it is not skipped.
+#[test]
+fn a_conversion_reports_a_table_that_does_not_load() {
+    let mut r = SimRng::new(0x7270_7206);
+    let pairs: Pairs = (0..50).map(|i| (key(i), text(&mut r, 1_000))).collect();
+    let fs = compacted(&codecs(Codec::None, None), &pairs, "fixture");
+    let ts = tables(&fs);
+    assert_eq!(ts.len(), 1, "fixture: {}", describe(&ts));
+    let mut o = codecs(Codec::Simdlz, None);
+    // No metadata is pinned: the next load reads the footer again.
+    o.metadata_limit = Some(1);
+    let db = open(&fs, &o, "with the other codec");
+    let at = verify_util::in_page(ts[0].footer_page(), 0, 0xFE8);
+    verify_util::rot_in(&fs, &ts[0].path, at);
+    db.empty_table_cache();
+    let stats = db.table_cache_stats();
+    assert_eq!((stats.shells, stats.full), (0, 0), "fixture: {stats:?}");
+    let got = db.compact_all();
+    assert!(matches!(got, Err(Error::Corruption(_))), "{got:?}");
+}
+
+/// Values that pack, then values that do not, then short ones that pack in the
+/// blocks they share, cut into small tables.
 fn three_kinds(o: &mut Options) -> Pairs {
     o.table_bytes = 64 << 10;
     let mut r = SimRng::new(0x7270_7205);
@@ -126,25 +143,21 @@ fn three_kinds(o: &mut Options) -> Pairs {
     pairs
 }
 
-/// The store has tables of each of [`three_kinds`], those of values that
-/// pack packed.
+/// The store has tables of values that pack, packed, and tables of others, raw.
 #[track_caller]
 fn assert_kinds(fs: &SimFs, what: &str) {
-    let (mut packed, mut incompressible, mut small) = (0, 0, 0);
     let ts = tables(fs);
+    let packs = |v: &Vec<u8>| v.len() < 1_000 || v.iter().all(u8::is_ascii);
+    let (mut packed, mut raw) = (0, 0);
     for t in &ts {
-        let entries = ce_util::entries(&arc(fs), t, what);
-        if is_packed(t) {
-            packed += 1;
-        } else if entries.iter().all(|e| e.bytes.len() > MIN) {
-            incompressible += 1;
-        } else if entries.iter().all(|e| e.bytes.len() <= MIN) {
-            small += 1;
-        }
+        let rows = t.rows();
+        let all = rows.iter().all(|r| r.value.as_ref().is_some_and(packs));
+        packed += usize::from(all && is_packed(t));
+        raw += usize::from(!all && !is_packed(t));
     }
     assert!(
-        packed > 0 && incompressible > 0 && small > 0,
-        "{what}: {packed} packed, {incompressible} incompressible, {small} small: {}",
+        packed > 0 && raw > 0,
+        "{what}: {packed} packed, {raw} raw: {}",
         describe(&ts)
     );
 }
@@ -154,90 +167,76 @@ fn assert_kinds(fs: &SimFs, what: &str) {
 /// most, and the next one writes nothing.
 #[test]
 fn a_table_that_stays_raw_is_not_rewritten_by_every_call() {
-    for layout in ce_util::layouts() {
-        let what = lname(layout);
-        let (mut off, mut on) = (ce_util::off(layout), ce_util::on(layout));
-        three_kinds(&mut off);
-        let pairs = three_kinds(&mut on);
-        let fs = compacted(&off, &pairs, &what);
-        let db = open(&fs, &on, &what);
-        let deepest = |db: &Db| db.shape().tables.iter().rposition(|&n| n > 0);
-        let was = deepest(&db).expect("tables");
-        db.compact_all().expect("compact_all");
-        let first = files(&fs);
-        let shape = db.shape();
-        assert!(deepest(&db) <= Some(was + 1), "{what}: L{was} to {shape:?}");
-        db.compact_all().expect("compact_all");
-        assert!(files(&fs) == first, "{what}: the second call wrote tables");
-        assert!(cd_util::scan_all(&db).unwrap() == pairs, "{what}: the scan");
-        db.close().expect("close");
-        assert_kinds(&fs, &what);
-    }
+    let what = "raw tables";
+    let (mut off, mut on) = (ce_util::off(), ce_util::on());
+    three_kinds(&mut off);
+    let pairs = three_kinds(&mut on);
+    let fs = compacted(&off, &pairs, what);
+    let db = open(&fs, &on, what);
+    let deepest = |db: &Db| db.shape().tables.iter().rposition(|&n| n > 0);
+    let was = deepest(&db).expect("tables");
+    db.compact_all().expect("compact_all");
+    let first = files(&fs);
+    let shape = db.shape();
+    assert!(deepest(&db) <= Some(was + 1), "{what}: L{was} to {shape:?}");
+    db.compact_all().expect("compact_all");
+    assert!(files(&fs) == first, "{what}: the second call wrote tables");
+    assert!(cd_util::scan_all(&db).unwrap() == pairs, "{what}: the scan");
+    db.close().expect("close");
+    assert_kinds(&fs, what);
 }
 
 /// A store of raw tables is opened and compacted again and again with no
 /// write: it goes down one level at most, and from then on nothing is
-/// written. Being that deep does not keep a change of the codec or of the
-/// layout from being applied, except that raw tables need a write first to
-/// be compressed.
+/// written. Raw tables that deep need a write first to be compressed.
 #[test]
 fn idle_opens_do_not_sink_a_store_of_raw_tables() {
-    let layouts = ce_util::layouts();
-    for (layout, another) in [(layouts[0], layouts[1]), (layouts[1], layouts[0])] {
-        for base in [256 << 20, 64 << 10] {
-            let what = format!("{}, a level base of {base} B", lname(layout));
-            let with = |mut o: Options| {
-                let pairs = three_kinds(&mut o);
-                o.level_base_bytes = base;
-                o.level_multiplier = 4;
-                (o, pairs)
-            };
-            let (off, mut pairs) = with(ce_util::off(layout));
-            let (on, _) = with(ce_util::on(layout));
-            let fs = compacted(&off, &pairs, &what);
-            let deepest = |db: &Db| db.shape().tables.iter().rposition(|&n| n > 0);
-            let call = |o: &Options| {
-                let db = open(&fs, o, &what);
-                let was = deepest(&db).expect("tables");
-                db.compact_all().expect("compact_all");
-                let now = deepest(&db).expect("tables");
-                db.close().expect("close");
-                (was, now)
-            };
-            let (natural, first) = call(&on);
-            assert_eq!(first, natural + 1, "{what}: the call that converts");
-            assert_kinds(&fs, &what);
-            let written = files(&fs);
-            for i in 2..8 {
-                assert_eq!(call(&on), (first, first), "{what}: open {i}");
-                assert!(files(&fs) == written, "{what}: open {i} wrote tables");
-            }
-
-            // Not the ambiguous case: packed tables with the codec off, and
-            // another layout.
-            call(&off);
-            let raw = tables(&fs);
-            assert!(!raw.iter().any(is_packed), "{what}: {}", describe(&raw));
-            let written = files(&fs);
-            call(&on);
-            assert!(files(&fs) == written, "{what}: deeper than its size needs");
-            call(&with(ce_util::off(another)).0);
-            let ilv = another != ValueLayout::Runs;
-            let ts = tables(&fs);
-            let done = ts.iter().all(|t| (t.footer.ilv_map_pages > 0) == ilv);
-            assert!(done, "{what}: the layout: {}", describe(&ts));
-
-            // The way out: write a key first.
-            let (on, _) = with(ce_util::on(another));
-            let db = open(&fs, &on, &what);
-            let last = (key(9_999), b"value".to_vec());
-            put_all(&db, std::slice::from_ref(&last), &what);
+    for base in [256 << 20, 64 << 10] {
+        let what = format!("a level base of {base} B");
+        let with = |mut o: Options| {
+            let pairs = three_kinds(&mut o);
+            o.level_base_bytes = base;
+            o.level_multiplier = 4;
+            (o, pairs)
+        };
+        let (off, mut pairs) = with(ce_util::off());
+        let (on, _) = with(ce_util::on());
+        let fs = compacted(&off, &pairs, &what);
+        let deepest = |db: &Db| db.shape().tables.iter().rposition(|&n| n > 0);
+        let call = |o: &Options| {
+            let db = open(&fs, o, &what);
+            let was = deepest(&db).expect("tables");
             db.compact_all().expect("compact_all");
-            pairs.push(last);
-            assert!(cd_util::scan_all(&db).unwrap() == pairs, "{what}: the scan");
+            let now = deepest(&db).expect("tables");
             db.close().expect("close");
-            assert_kinds(&fs, &what);
+            (was, now)
+        };
+        let (natural, first) = call(&on);
+        assert_eq!(first, natural + 1, "{what}: the call that converts");
+        assert_kinds(&fs, &what);
+        let written = files(&fs);
+        for i in 2..8 {
+            assert_eq!(call(&on), (first, first), "{what}: open {i}");
+            assert!(files(&fs) == written, "{what}: open {i} wrote tables");
         }
+
+        // Not the ambiguous case: packed tables with the codec off.
+        call(&off);
+        let raw = tables(&fs);
+        assert!(!raw.iter().any(is_packed), "{what}: {}", describe(&raw));
+        let written = files(&fs);
+        call(&on);
+        assert!(files(&fs) == written, "{what}: deeper than its size needs");
+
+        // The way out: write a key first.
+        let db = open(&fs, &on, &what);
+        let last = (key(9_999), b"value".to_vec());
+        put_all(&db, std::slice::from_ref(&last), &what);
+        db.compact_all().expect("compact_all");
+        pairs.push(last);
+        assert!(cd_util::scan_all(&db).unwrap() == pairs, "{what}: the scan");
+        db.close().expect("close");
+        assert_kinds(&fs, &what);
     }
 }
 

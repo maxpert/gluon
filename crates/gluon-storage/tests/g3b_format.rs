@@ -1,4 +1,4 @@
-//! The bytes of the manifest's `Identity` (tag 6) and `AddTable2` (tag 7)
+//! The bytes of the manifest's `Identity` (tag 6) and `AddTable` (tag 7)
 //! edits, through `manifest::ManifestWriter` and `manifest::recover`.
 //!
 //! - Golden: a fixed snapshot and edits, written with a fixed nonce, equal
@@ -91,10 +91,10 @@ fn golden_edits() -> Vec<Vec<Tag>> {
     let mut t9 = table(9, 2, nonce_of(9));
     t9.store_uuid = id.store_uuid;
     vec![
-        vec![Tag::Add2(0, t8), Tag::NextFile(0x32), Tag::LastSeq(200)],
+        vec![Tag::Add(0, t8), Tag::NextFile(0x32), Tag::LastSeq(200)],
         vec![
             Tag::Remove(0, 5),
-            Tag::Add2(1, t9),
+            Tag::Add(1, t9),
             Tag::LogNumber(4),
             Tag::NextFile(0x32),
         ],
@@ -102,7 +102,7 @@ fn golden_edits() -> Vec<Vec<Tag>> {
 }
 
 /// The snapshot as the test encoder writes it: `Identity`, `LogNumber`,
-/// `NextFile`, `LastSeq`, then `AddTable2` by `(level, number)`.
+/// `NextFile`, `LastSeq`, then `AddTable` by `(level, number)`.
 fn snapshot_tags(v: &VersionState) -> Vec<Tag> {
     let mut t = vec![
         Tag::Ident(v.identity),
@@ -117,7 +117,7 @@ fn snapshot_tags(v: &VersionState) -> Vec<Tag> {
         }
     }
     all.sort_by_key(|(l, m)| (*l, m.number));
-    t.extend(all.into_iter().map(|(l, m)| Tag::Add2(l, m)));
+    t.extend(all.into_iter().map(|(l, m)| Tag::Add(l, m)));
     t
 }
 
@@ -128,7 +128,7 @@ fn edit_of(tags: &[Tag]) -> VersionEdit {
             Tag::LogNumber(v) => e.log_number(*v),
             Tag::NextFile(v) => e.next_file(*v),
             Tag::LastSeq(v) => e.last_seq(*v),
-            Tag::Add2(l, m) => e.add_table(*l, m.clone()),
+            Tag::Add(l, m) => e.add_table(*l, m.clone()),
             Tag::Remove(l, n) => e.remove_table(*l, *n),
             other => panic!("fixture: {other:?} is not a VersionEdit tag"),
         };
@@ -172,7 +172,7 @@ fn spec_encoding_of_tags_6_and_7() {
     m.min_seq = 9;
     m.max_seq = 10;
     m.entries = 11;
-    let p = payload(&[Tag::Add2(3, m)]);
+    let p = payload(&[Tag::Add(3, m)]);
     let want: Vec<u8> = [
         &[7u8, 3][..],
         &0x0102u64.to_le_bytes(),
@@ -398,7 +398,7 @@ fn size_is_recorded_in_whole_pages() {
 }
 
 /// An edit of the writer adds tables with tag 7 and never writes an
-/// `Identity` or a tag 4.
+/// `Identity`.
 #[test]
 fn appended_edits_use_tag_7_only() {
     let fs = new_fs();
@@ -423,8 +423,8 @@ fn appended_edits_use_tag_7_only() {
         m.records[1].tags,
         vec![
             Tag::Remove(0, 5),
-            Tag::Add2(1, table(5, 1, nonce_of(5))),
-            Tag::Add2(0, table(0x10, 4, nonce_of(0x10))),
+            Tag::Add(1, table(5, 1, nonce_of(5))),
+            Tag::Add(0, table(0x10, 4, nonce_of(0x10))),
             Tag::NextFile(0x11),
         ]
     );
@@ -451,7 +451,7 @@ fn carried_proof_keeps_nonces() {
     assert_eq!(check_identity_placement(&m), Ok(IDENT));
     assert_eq!(
         m.records[1].tags,
-        vec![Tag::Add2(2, dead.clone()), Tag::Remove(2, 7)],
+        vec![Tag::Add(2, dead.clone()), Tag::Remove(2, 7)],
         "the carry record"
     );
     let (v, d) = recover_with_dead(&dynfs(&fs), dir()).unwrap();
@@ -575,11 +575,11 @@ fn unknown_tag(payload: &[u8]) -> Option<u64> {
 #[test]
 fn truncated_tags_6_and_7_are_corruption() {
     let ident = ident_bytes(&IDENT, 0);
-    let add = payload(&[Tag::Add2(1, table(0x10, 1, 7))]);
+    let add = payload(&[Tag::Add(1, table(0x10, 1, 7))]);
     let base = vec![
         Tag::NextFile(0x20),
         Tag::LastSeq(5),
-        Tag::Add2(0, table(5, 1, nonce_of(5))),
+        Tag::Add(0, table(5, 1, nonce_of(5))),
     ];
     let mut newer = Vec::new();
     for cut in 1..ident.len() {
@@ -604,7 +604,7 @@ fn truncated_tags_6_and_7_are_corruption() {
     assert_eq!(newer, want, "the Identity cuts that reach an unknown tag");
     for cut in 1..add.len() {
         // Nothing follows the cut tag in its record.
-        assert_eq!(unknown_tag(&add[..cut]), None, "AddTable2 cut to {cut}");
+        assert_eq!(unknown_tag(&add[..cut]), None, "AddTable cut to {cut}");
         for last in [false, true] {
             let mut snap = vec![Tag::Ident(IDENT)];
             snap.extend(base.clone());
@@ -613,14 +613,14 @@ fn truncated_tags_6_and_7_are_corruption() {
                 edits.push(vec![Tag::LogNumber(1)]);
             }
             let fs = build_store(9, &manifest(9, &edits).bytes);
-            let ctx = format!("AddTable2 cut to {cut}, final record: {last}");
+            let ctx = format!("AddTable cut to {cut}, final record: {last}");
             let r = recover_no_panic(&fs, &ctx);
             assert!(matches!(r, Err(Error::Corruption(_))), "{ctx}: {r:?}");
         }
     }
 }
 
-/// Malformed `AddTable2` key lengths, with valid checksums: past the end,
+/// Malformed `AddTable` key lengths, with valid checksums: past the end,
 /// non-canonical, too long, `u64::MAX`.
 #[test]
 fn malformed_tag_7_keys_are_corruption() {
@@ -707,7 +707,7 @@ fn recovery_of_a_hostile_manifest_writes_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// Golden bytes of tag 8 (`AddTable3`).
+// Golden bytes of tag 8 (`AddTableRd`).
 // ---------------------------------------------------------------------------
 
 /// The tag 8 golden manifest's number.
@@ -796,7 +796,7 @@ fn tag8_spec_encoding() {
     let tables = tag8_golden_tables();
     let (l, m) = &tables[1];
     let p = tag8::tag8(*l, m);
-    let mut want = payload(&[Tag::Add2(*l, m.clone())]);
+    let mut want = payload(&[Tag::Add(*l, m.clone())]);
     want[0] = 8;
     want.push(0);
     want.extend_from_slice(&2u32.to_le_bytes());
@@ -810,7 +810,7 @@ fn tag8_spec_encoding() {
     let (l, m) = &tables[0];
     assert_eq!(
         tag8::add_tag(*l, m),
-        payload(&[Tag::Add2(*l, m.clone())]),
+        payload(&[Tag::Add(*l, m.clone())]),
         "a table without rd is tag 7"
     );
     let h = xxh3(&tag8_golden_spec(), 0);

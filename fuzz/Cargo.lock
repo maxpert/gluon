@@ -81,10 +81,8 @@ dependencies = [
 name = "gluon-fuzz"
 version = "0.0.0"
 dependencies = [
- "gluon-simd",
  "gluon-storage",
  "libfuzzer-sys",
- "simdlz",
  "xxhash-rust",
 ]
 

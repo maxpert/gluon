@@ -303,6 +303,8 @@ pub fn gc_drops_covered_versions() {
             o.table_bytes = 8192;
             o.memtable_bytes = 64 << 10;
             o.l0_stop_trigger = 1000;
+            // A merge of that many tables has a large reserve.
+            o.memory_budget = 512 << 20;
             o.l0_compaction_trigger = 1000;
             let fs = SimFs::new();
             let db = crate::rdel_e2e_util::open_ok(&fs, &o, &ctx);

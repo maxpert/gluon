@@ -31,10 +31,9 @@ const DIR: &str = "/db";
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.table_bytes = 1 << 20;
     o.l0_compaction_trigger = 8;
     o.block_cache_bytes = 0;
@@ -109,7 +108,7 @@ fn report(failures: &[String]) {
     );
 }
 
-/// The auditor's sweep: two L0 flushes, a cut at every op `n` of the
+/// A sweep: two L0 flushes, a cut at every op `n` of the
 /// compaction, a process crash, then a cut at every op `m` of the next open
 /// and a power loss with seeds `s`. Every reopen must hold every key.
 #[test]

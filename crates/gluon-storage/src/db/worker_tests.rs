@@ -9,7 +9,7 @@ fn open() -> Arc<Db> {
     let opts = Options {
         background: Background::Manual,
         l0_compaction_trigger: 2,
-        ..Options::legacy_runs()
+        ..Options::plain()
     };
     Arc::new(Db::open(Arc::new(SimFs::new()), Path::new("/db"), opts).unwrap())
 }

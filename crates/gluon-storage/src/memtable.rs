@@ -51,7 +51,7 @@ use crate::budget::{Ledger, ReaderCharge};
 use crate::db::seam::{Point, seam};
 use crate::error::{Error, Result};
 use crate::key::{Kind, Seq, key_hash};
-use crate::page::{Canary, RUN_VALUE_MAX, planted};
+use crate::planted::{Canary, planted};
 use crate::range_del::MemFrags;
 use crate::table_cache::{TableCache, TableHandle};
 
@@ -67,6 +67,10 @@ use crate::table_cache::{TableCache, TableHandle};
 /// (`tests/memtable_prefix_heap.rs`).
 pub(crate) const ENTRY_OVERHEAD: usize =
     size_of::<InternalKey>() + size_of::<Entry>() + NODE_OVERHEAD;
+
+/// A flush's cursor copies values up to this length and leaves longer ones in the
+/// memtable.
+const COPIED_VALUE_MAX: usize = 65_536;
 
 /// Skiplist node bytes besides the key and value it embeds: the node's
 /// reference-count-and-height word, and its tower of next pointers.
@@ -709,7 +713,7 @@ impl Memtable {
     /// [`MemRange::left_value`] says where it is.
     pub(crate) fn flush_range(&self) -> MemRange {
         let mut c = Cursor::new(Arc::clone(&self.map), b"", self.max_seq());
-        c.leave_over = RUN_VALUE_MAX;
+        c.leave_over = COPIED_VALUE_MAX;
         MemRange(c)
     }
 }
@@ -1528,11 +1532,6 @@ impl MemValue {
         self.len
     }
 
-    /// Bytes held besides the struct.
-    pub(crate) fn held(&self) -> usize {
-        self.key.len()
-    }
-
     /// Calls `f` with the value (of [`MemValue::len`] bytes), in place under
     /// an epoch guard: `f` must be short, and do no I/O.
     pub(crate) fn read<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
@@ -1576,7 +1575,7 @@ mod rev_tests;
 
 /// Tests for rules that `tests.rs` does not cover.
 #[cfg(test)]
-mod ruling_tests {
+mod edge_tests {
     use super::Memtable;
     use crate::key::{Kind, MAX_SEQ};
 
@@ -1782,12 +1781,12 @@ mod ruling_tests {
     /// each found again at its own version, also once the memtable is gone.
     #[test]
     fn a_flush_range_leaves_large_values() {
-        use crate::page::RUN_VALUE_MAX;
+        use super::COPIED_VALUE_MAX;
         let m = Memtable::new();
         let want = [
-            (&b"a"[..], 4, RUN_VALUE_MAX + 1),
-            (b"a", 2, RUN_VALUE_MAX + 2),
-            (b"b", 3, RUN_VALUE_MAX),
+            (&b"a"[..], 4, COPIED_VALUE_MAX + 1),
+            (b"a", 2, COPIED_VALUE_MAX + 2),
+            (b"b", 3, COPIED_VALUE_MAX),
             (b"c", 1, 10),
         ];
         for &(k, seq, len) in &want {

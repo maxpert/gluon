@@ -6,8 +6,7 @@
 //!   manifest it does not: see `repair_review1_moves.rs`.)
 //! - **Another store's manifest:** `rebuild_manifest` over it: refused,
 //!   nothing changed.
-//! - **Codec and layout:** the outputs have the codec and the layout of
-//!   `RepairOptions::open`, and the encoder's memory is reserved.
+//! - **Codec:** the outputs have the codec of `RepairOptions::open`, and the encoder's memory is reserved.
 //! - **Mixed-up WAL segments:** this store's records under another key's
 //!   header, a segment that fails to read while repair counts the store keys,
 //!   another store's segment synced before the commit. (The same for an open
@@ -36,9 +35,8 @@ use audit_util::{
     WAL_HEADER_LEN, WAL_RECORD_HEADER_LEN, tree, wal_records, wal_rekey, wal_store_key,
 };
 use bg_util::{Ev, HookFs};
-use gluon_storage::budget::{background_reserve, repair_encode_term, reserve_terms};
-use gluon_storage::compress::{Codec, WriteMode};
-use gluon_storage::db::ValueLayout;
+use gluon_storage::budget::background_reserve;
+use gluon_storage::compress::Codec;
 use gluon_storage::fs::{CrashKind, Fs, SimFs, SimOp, SimRng};
 use gluon_storage::repair::{RepairOptions, RepairReport, repair};
 use gluon_storage::{Db, Error, Options, WriteBatch};
@@ -397,10 +395,10 @@ fn another_stores_segment_is_synced_before_the_commit() {
     }
 }
 
-// ───────────────────────────── codec and layout ─────────────────────────────
+// ───────────────────────────── codec ─────────────────────────────
 
-fn codecs(layout: ValueLayout, codec: Codec, bottommost: Option<Codec>) -> Options {
-    let mut o = ce_util::opts(layout, codec);
+fn codecs(codec: Codec, bottommost: Option<Codec>) -> Options {
+    let mut o = ce_util::opts(codec);
     o.compression.bottommost_codec = bottommost;
     o
 }
@@ -410,49 +408,39 @@ fn codecs(layout: ValueLayout, codec: Codec, bottommost: Option<Codec>) -> Optio
 /// table, a newer one and the log; under 256 KiB of them, so without a
 /// dictionary.
 #[test]
-fn a_repair_writes_with_the_codec_and_layout_of_its_options() {
+fn a_repair_writes_with_the_codec_of_its_options() {
     use Codec::{None as Raw, Simdlz};
-    for layout in ce_util::layouts() {
-        for (written, with, packed) in [
-            ((Simdlz, None), (Simdlz, None), true),
-            ((Raw, None), (Simdlz, None), true),
-            ((Raw, None), (Raw, Some(Simdlz)), true),
-            ((Simdlz, None), (Simdlz, Some(Raw)), false),
-        ] {
-            for rebuild in [false, true] {
-                let what = format!(
-                    "{}: written {written:?}, repaired {with:?}, rebuild_manifest {rebuild}",
-                    ce_util::lname(layout)
-                );
-                let o = codecs(layout, with.0, with.1);
-                let (fs, want) = three_places(&codecs(layout, written.0, written.1), &what);
-                let mut ro = RepairOptions::new(o.clone());
-                ro.rebuild_manifest = rebuild;
-                let r = repair(arc(&fs), dir(), &ro);
-                let r = r.unwrap_or_else(|e| panic!("{what}: repair: {e}"));
-                assert!(!r.lost(), "{what}: {}", r.to_json());
+    for (written, with, packed) in [
+        ((Simdlz, None), (Simdlz, None), true),
+        ((Raw, None), (Simdlz, None), true),
+        ((Raw, None), (Raw, Some(Simdlz)), true),
+        ((Simdlz, None), (Simdlz, Some(Raw)), false),
+    ] {
+        for rebuild in [false, true] {
+            let what =
+                format!("written {written:?}, repaired {with:?}, rebuild_manifest {rebuild}");
+            let o = codecs(with.0, with.1);
+            let (fs, want) = three_places(&codecs(written.0, written.1), &what);
+            let mut ro = RepairOptions::new(o.clone());
+            ro.rebuild_manifest = rebuild;
+            let r = repair(arc(&fs), dir(), &ro);
+            let r = r.unwrap_or_else(|e| panic!("{what}: repair: {e}"));
+            assert!(!r.lost(), "{what}: {}", r.to_json());
 
-                let ts = ce_util::tables(&fs);
-                assert!(!ts.is_empty(), "{what}: no table");
-                for t in &ts {
-                    let f = &t.footer;
-                    let ilv = layout != ValueLayout::Runs;
-                    assert_eq!(f.ilv_map_pages > 0, ilv, "{what}: {}: the layout", t.name);
-                    assert_eq!(u32::from(f.inline_max), ce_util::C, "{what}: {}", t.name);
-                    for e in ce_util::entries(&arc(&fs), t, &what) {
-                        let v = ce_util::value_of(t, &e, &what).expect("a value");
-                        let k = cc_util::show(&e.key);
-                        assert!(want.get(&e.key) == Some(&v), "{what}: {k}: its value");
-                        let pack = packed && v.len() > ce_util::MIN;
-                        assert_eq!(e.packed(), pack, "{what}: {k}: {} B packed", v.len());
-                    }
+            let ts = ce_util::tables(&fs);
+            assert!(!ts.is_empty(), "{what}: no table");
+            for t in &ts {
+                for e in t.rows() {
+                    let k = cc_util::show(&e.key);
+                    assert!(want.get(&e.key) == e.value.as_ref(), "{what}: {k}");
                 }
-                let db = ce_util::open(&fs, &o, &what);
-                let all: Pairs = want.into_iter().collect();
-                assert!(cd_util::scan_all(&db).unwrap() == all, "{what}: the scan");
-                let v = verify_util::verify(&db);
-                assert!(v.is_clean(), "{what}: {}", verify_util::show(&v));
+                assert_eq!(ce_util::is_packed(t), packed, "{what}: {}", t.name);
             }
+            let db = ce_util::open(&fs, &o, &what);
+            let all: Pairs = want.into_iter().collect();
+            assert!(cd_util::scan_all(&db).unwrap() == all, "{what}: the scan");
+            let v = verify_util::verify(&db);
+            assert!(v.is_clean(), "{what}: {}", verify_util::show(&v));
         }
     }
 }
@@ -491,10 +479,6 @@ fn three_places(o: &Options, what: &str) -> (SimFs, BTreeMap<Vec<u8>, Vec<u8>>) 
 /// encoder only are repaired without dictionaries: `memory_budget_reserve.rs`.)
 #[test]
 fn the_encoder_is_reserved_in_the_repairs_budget() {
-    // At least 64 value pages in a table: a cursor holds a whole group, 65
-    // pages.
-    const WINDOW: u64 = 65 * 4096;
-    let runs = ValueLayout::Runs;
     let small = |mut o: Options| {
         o.table_bytes = 1 << 20;
         o.l0_compaction_trigger = 2;
@@ -502,62 +486,58 @@ fn the_encoder_is_reserved_in_the_repairs_budget() {
         o.compression.threads = 1;
         o
     };
-    let o = small(ce_util::on(runs));
+    let o = small(ce_util::on());
     let share = background_reserve(&o);
-    let term = reserve_terms(&o).0 - reserve_terms(&small(ce_util::off(runs))).0;
-    assert!(term > 8 * WINDOW, "fixture: an encode term of {term} B");
-    let encoder = repair_encode_term(&o, WriteMode::NoDictionary);
-    let n = (share - encoder / 2) / WINDOW;
-    let cursors = n * WINDOW;
-    assert!(
-        cursors <= share && cursors + encoder > share,
-        "fixture: {n} cursors, {cursors} B, an encoder of {encoder} B, a share of {share} B"
-    );
-
-    let fs = SimFs::new();
-    let mut build = ce_util::off(runs);
-    build.l0_compaction_trigger = 256;
-    build.l0_stop_trigger = 512;
-    let db = ce_util::open(&fs, &build, "fixture");
-    for t in 0..n {
-        let mut b = WriteBatch::new();
-        for j in 0..5 {
-            let i = j * n + t;
-            b.put(&ce_util::key(i), &fill(i, 60_000));
+    // `n` tables of one row in L0, each a cursor of its own.
+    let store = |n: u64| {
+        let fs = SimFs::new();
+        let mut build = ce_util::off();
+        build.l0_compaction_trigger = 1 << 14;
+        build.l0_stop_trigger = 1 << 15;
+        // A flush or merge of that many tables counts in the reserve.
+        build.memory_budget = 16 << 30;
+        let db = ce_util::open(&fs, &build, "fixture");
+        for i in 0..n {
+            db.put(&ce_util::key(i), &fill(i, 900)).expect("put");
+            db.flush().expect("flush");
         }
-        db.write(&b, true).expect("write");
-        db.flush().expect("flush");
-    }
-    db.close().expect("close");
-    let ts = sim_tables(&fs);
-    let whole = |t: &verify_util::TableInfo| {
-        t.level == 0 && t.footer.group_pages - t.footer.key_pages >= 64
+        db.close().expect("close");
+        assert_eq!(sim_tables(&fs).len() as u64, n, "fixture: tables");
+        fs
     };
+    let refused = |fs: &SimFs, what: &str| {
+        let before = image(fs, dir());
+        let e = match repair(arc(fs), dir(), &RepairOptions::new(o.clone())) {
+            Err(e @ Error::OverBudget(_)) => e,
+            Err(e) => panic!("{what}: {e:?}"),
+            Ok(_) => panic!("{what}: repaired"),
+        };
+        assert!(image(fs, dir()) == before, "{what}: the store changed");
+        e
+    };
+    // A cursor holds a window of 64 KiB and more: these are too many.
+    let many = share / (64 << 10) + 1;
+    let (cursors, encoder) = verify_util::repair_needs(&refused(&store(many), "many"), many);
+    let each = cursors / many;
     assert!(
-        ts.len() as u64 == n && ts.iter().all(whole),
-        "fixture: tables"
+        cursors == each * many && encoder > 2 * each,
+        "fixture: {many} cursors of {cursors} B, an encoder of {encoder} B"
     );
-
-    let what = format!("{n} cursors, {cursors} B, a share of {share} B, an encoder of {encoder} B");
-    let before = image(&fs, dir());
-    match repair(arc(&fs), dir(), &RepairOptions::new(o.clone())) {
-        Err(Error::OverBudget(_)) => {}
-        Err(e) => panic!("{what}: {e:?}"),
-        Ok(_) => panic!("{what}: repaired"),
+    // The cursors alone fit, but not beside the encoder.
+    for n in [share / each, (share - encoder) / each + 1] {
+        assert!(n * each <= share && n * each + encoder > share);
+        refused(&store(n), &format!("{n} cursors of {each} B"));
     }
-    assert!(image(&fs, dir()) == before, "{what}: the store changed");
-
-    let mut larger = o;
-    larger.table_bytes = 128 << 20;
-    let share = background_reserve(&larger);
-    assert!(share > cursors + 2 * term, "fixture: {share} B");
-    let r = repair(arc(&fs), dir(), &RepairOptions::new(larger.clone()));
-    let r = r.unwrap_or_else(|e| panic!("{what}: with {share} B: {e}"));
+    let n = (share - encoder) / each;
+    let what = format!("{n} cursors of {each} B, an encoder of {encoder} B, a share of {share} B");
+    let fs = store(n);
+    let r = repair(arc(&fs), dir(), &RepairOptions::new(o.clone()));
+    let r = r.unwrap_or_else(|e| panic!("{what}: {e}"));
     assert!(!r.lost(), "{what}: {}", r.to_json());
-    let db = Db::open(arc(&fs), dir(), larger).expect("open");
-    for i in 0..5 * n {
+    let db = Db::open(arc(&fs), dir(), o).expect("open");
+    for i in 0..n {
         let v = db.get(&ce_util::key(i)).expect("get");
-        assert!(v == Some(fill(i, 60_000)), "{what}: key {i}");
+        assert!(v == Some(fill(i, 900)), "{what}: key {i}");
     }
 }
 

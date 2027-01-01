@@ -1,45 +1,37 @@
-//! **No allocation** on a cold `get`, by recycled frames: once the cache is
-//! full, or with the cache off, a cold single-page `get` allocates nothing but
-//! its result.
+//! **What a cold `get` allocates**, with page buffers that are used again.
 //!
-//! - **Full 64-page cache** ([`full_cache_simfs`], [`full_cache_stdfs_uncached`]):
+//! - **Cache off** ([`cache_off_simfs`], [`cache_off_stdfs_uncached`]):
 //!   1,000 cold single-page `get`s of values allocate exactly 1,000 times
 //!   (the results, one each); cold tombstone and absent misses allocate 0.
-//! - **Cache off** ([`cache_off_simfs`], [`cache_off_stdfs_uncached`]): the same.
-//! - **While the cache fills** ([`while_the_cache_fills_a_miss_allocates_at_most_2_per_page_admitted`]):
-//!   at most 2 allocations per page admitted besides the value (a guard:
-//!   the bound for coalesced reads too).
+//!   Each of these reads is also the first of its frame since the table was loaded,
+//!   which builds the frame's last key once, to compare it with the index: 1
+//!   allocation more.
+//! - **Full cache of 64 pages** ([`full_cache_simfs`], [`full_cache_stdfs_uncached`])
+//!   and **an empty one that fills** ([`while_the_cache_fills`]): besides the
+//!   result at most 2 allocations, the entry of the block and its place in the
+//!   cache's tables. Entries have the size of their block, so an evicted one is
+//!   not used again as a page was.
 //! - **Live heap** ([`live_heap_after_10000_gets_grows_by_at_most_spare_pages_frames`]):
 //!   after 10,000 `get`s (cache full, and cache off) the live heap has
-//!   grown by at most `SPARE_PAGES` frames of `PAGE_CHARGE` bytes (a
-//!   guard).
-//! - **`PAGE_CHARGE` is exact** ([`a_frame_costs_exactly_page_charge`]):
-//!   a cold single-page miss with no spare frame allocates exactly
-//!   `PAGE_CHARGE` bytes for the page it admits (a guard).
+//!   grown by at most `SPARE_PAGES` page buffers, and what the cache had left.
 //!
 //! The store: one L0 table of 91,000 keys of 8 bytes, 100 B values,
 //! every tenth key deleted (a tombstone in the table) and every tenth key
 //! written after a snapshot (absent at that snapshot: `get_at` reads its
-//! key page and finds no visible version). Every group's run is 0, so a
-//! key-page miss is one 4 KiB read. "Cold" is checked per measured
+//! frame and finds no visible version). A frame holds fewer than 61 rows, so a
+//! miss is one 4 KiB read. "Cold" is checked per measured
 //! operation: exactly one read of one page (a counting file system that
-//! uses atomics only). The sweep visits keys 61 apart in key order (more
-//! than a key page's entries), so each measured `get` reads a key page no
-//! earlier `get` of the sweep read; the warm-up reads another part of the
-//! key space, fills the cache and gives the thread its spares.
+//! uses atomics only). The sweep visits keys 61 apart in key order, so each
+//! measured `get` reads a frame no earlier `get` of the sweep read; the warm-up
+//! reads another part of the key space, fills the cache and gives the thread its
+//! spares.
 //!
 //! This binary installs a global allocator that forwards to `System`. It
 //! counts, on the thread that armed it, the allocations (`alloc`,
 //! `alloc_zeroed`, `realloc`) and their bytes, and keeps a process-wide
 //! live-bytes balance. Its tests run one at a time (`SERIAL`), so the
 //! live balance sees no other test. `StdFs::uncached()` stores live under
-//! `TMPDIR` (the RAM disk).
-
-mod g3c_util;
-mod g3d_util;
-mod g4_util;
-mod g5_util;
-mod getcpu_util;
+//! `TMPDIR`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -49,12 +41,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gluon_storage::cache::{ENTRY_OVERHEAD, PAGE_CHARGE, Priority};
+use gluon_storage::cache::{ENTRY_OVERHEAD, PAGE_CHARGE};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, StdFs, WritableFile};
-use gluon_storage::key::MAX_SEQ;
 use gluon_storage::pipeline::SPARE_PAGES;
-use gluon_storage::table2::{CachedPage, PageClass, Table2, Table2Cache};
 use gluon_storage::{Db, Options, Snapshot, WriteBatch};
 
 // ---------------------------------------------------------------------------
@@ -66,6 +56,8 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
     static BYTES: Cell<u64> = const { Cell::new(0) };
+    /// The sizes of the first of them.
+    static SIZES: Cell<[usize; 8]> = const { Cell::new([0; 8]) };
 }
 
 /// Bytes allocated minus bytes freed, every thread.
@@ -73,7 +65,14 @@ static LIVE: AtomicI64 = AtomicI64::new(0);
 
 fn count(size: usize) {
     if ARMED.try_with(Cell::get).unwrap_or(false) {
-        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        let n = ALLOCS.try_with(|c| c.replace(c.get() + 1)).unwrap_or(8);
+        let _ = SIZES.try_with(|s| {
+            let mut all = s.get();
+            if let Some(at) = all.get_mut(n as usize) {
+                *at = size;
+            }
+            s.set(all);
+        });
         let _ = BYTES.try_with(|c| c.set(c.get() + size as u64));
     }
 }
@@ -127,6 +126,7 @@ static GLOBAL: Counting = Counting;
 /// The allocations `f` makes on this thread and their bytes.
 fn measure<R>(f: impl FnOnce() -> R) -> (u64, u64, R) {
     ALLOCS.with(|c| c.set(0));
+    SIZES.with(|s| s.set([0; 8]));
     BYTES.with(|c| c.set(0));
     ARMED.with(|a| a.set(true));
     let r = f();
@@ -236,7 +236,7 @@ impl Fs for CountFs {
 
 /// Keys in the store.
 const N: usize = 91_000;
-/// The measured sweep's stride, in keys: more than a key page holds.
+/// The measured sweep's stride, in keys: more than a frame holds.
 const STRIDE: usize = 61;
 /// The measured sweep stays below this key; the warm-up reads above it.
 const SWEEP_END: usize = 82_000;
@@ -306,10 +306,12 @@ enum Backing {
 }
 
 fn opts(cache_bytes: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 512 << 20;
     o.background = Background::Inline;
     o.block_cache_bytes = cache_bytes;
     o
@@ -456,50 +458,27 @@ fn sweep() -> Vec<usize> {
     out
 }
 
-/// After the warm-up, each measured cold single-page read
-/// allocates exactly its result: 1 for a value, 0 for a tombstone or an
-/// absent key.
-fn only_results(backing: Backing, cache_bytes: u64, name: &str) {
+/// After the warm-up (if `warm`), each measured cold single-page read allocates
+/// its result (1 for a value, 0 for a tombstone or an absent key), 1 for the first
+/// check of its frame and, with a cache, at most 2 more. In one read a table of the
+/// cache may have to grow: at most 2 besides.
+fn only_results(backing: Backing, cache_bytes: u64, warm: bool, name: &str) {
     let _g = serial();
     let s = AllocStore::new(backing, cache_bytes, name);
-    s.warm();
-    if cache_bytes > 0 {
-        // The ghost's keys are charged against the shard, so a full cache holds
-        // its capacity less the ghost's charge, in whole pages.
-        let pages = s.db().page_cache().expect("a block cache");
-        assert_eq!(
-            pages.shards(),
-            1,
-            "{}: test bug: more than one shard",
-            s.name
-        );
-        assert_eq!(
-            pages.shard_capacity(),
-            cache_bytes,
-            "{}: test bug: shard capacity",
-            s.name
-        );
-        let ghost = pages.s3fifo_stats(0).ghost_bytes;
+    // The thread's first read sets up what it keeps.
+    s.read(SWEEP_END);
+    if warm {
+        s.warm();
+        let used = s.db().cache_usage();
         assert!(
-            ghost <= cache_bytes,
-            "{}: the ghost is charged {ghost} B of {cache_bytes} B",
-            s.name
-        );
-        let want = (cache_bytes - ghost) / (PAGE_CHARGE + ENTRY_OVERHEAD);
-        assert!(
-            want > CACHE_PAGES / 2,
-            "{}: test bug: the ghost ({ghost} B) leaves room for {want} of {CACHE_PAGES} pages",
-            s.name
-        );
-        assert_eq!(
-            s.db().cache_entries(),
-            want,
-            "{}: test bug: the cache is not full after the warm-up: {want} pages fit in \
-             {cache_bytes} B beside a ghost charged {ghost} B",
+            used * 2 >= cache_bytes,
+            "{}: test bug: {used} B in the cache after the warm-up",
             s.name
         );
     }
+    let more = if cache_bytes > 0 { 2 } else { 0 };
     let mut totals = [(0u64, 0u64); 3];
+    let mut over = Vec::new();
     for (n, i) in sweep().into_iter().enumerate() {
         let c = class(i);
         let ctx = format!("{}: measured read {n}, key {i} ({c:?})", s.name);
@@ -514,24 +493,24 @@ fn only_results(backing: Backing, cache_bytes: u64, name: &str) {
         );
         let want = AllocStore::want(i);
         assert!(got == want, "{ctx}: a wrong answer");
-        let want_allocs = u64::from(c == Class::Value);
-        assert_eq!(
-            allocs, want_allocs,
-            "{ctx}: {allocs} allocations ({bytes} B), want {want_allocs} (the result only: \
-             the page is read into a spare frame and the evicted or unkept page becomes \
-             the next spare)"
+        // The value, and the last key of a frame that is read for the first time.
+        let result = u64::from(c == Class::Value) + 1;
+        if allocs > result + more {
+            over.push((n, allocs, SIZES.with(Cell::get)));
+        }
+        assert!(
+            (result..=result + 2 * more).contains(&allocs),
+            "{ctx}: {allocs} allocations ({bytes} B), want {result} for the result and the \
+             check, and at most {more} for the cache"
         );
         let t = &mut totals[c as usize];
         t.0 += 1;
         t.1 += allocs;
         black_box(got);
     }
-    assert_eq!(
-        totals[Class::Value as usize],
-        (VALUE_GETS as u64, VALUE_GETS as u64),
-        "{}",
-        s.name
-    );
+    // One of the cache's tables grew.
+    assert!(over.len() <= 1, "{}: over {more}: {over:?}", s.name);
+    assert_eq!(totals[Class::Value as usize].0, VALUE_GETS as u64);
     assert!(
         totals[Class::Tombstone as usize].0 >= 100 && totals[Class::Late as usize].0 >= 100,
         "test bug: {totals:?}"
@@ -545,7 +524,7 @@ fn full_cache_bytes() -> u64 {
 
 #[test]
 fn full_cache_simfs() {
-    only_results(Backing::Sim, full_cache_bytes(), "full_cache_simfs");
+    only_results(Backing::Sim, full_cache_bytes(), true, "full_cache_simfs");
 }
 
 #[test]
@@ -553,48 +532,26 @@ fn full_cache_stdfs_uncached() {
     only_results(
         Backing::StdUncached,
         full_cache_bytes(),
+        true,
         "full_cache_stdfs_uncached",
     );
 }
 
 #[test]
 fn cache_off_simfs() {
-    only_results(Backing::Sim, 0, "cache_off_simfs");
+    only_results(Backing::Sim, 0, true, "cache_off_simfs");
 }
 
 #[test]
 fn cache_off_stdfs_uncached() {
-    only_results(Backing::StdUncached, 0, "cache_off_stdfs_uncached");
+    only_results(Backing::StdUncached, 0, true, "cache_off_stdfs_uncached");
 }
 
 #[test]
-fn while_the_cache_fills_a_miss_allocates_at_most_2_per_page_admitted() {
-    let _g = serial();
+fn while_the_cache_fills() {
+    // Larger than what the sweep reads: nothing is evicted.
     for backing in [Backing::Sim, Backing::StdUncached] {
-        let s = AllocStore::new(backing, full_cache_bytes(), "filling");
-        // One read first: the thread's first read sets up what it keeps.
-        let _ = s.read(SWEEP_END);
-        let mut cases = 0;
-        for (n, i) in sweep().into_iter().enumerate() {
-            if s.db().cache_entries() + 1 >= CACHE_PAGES {
-                break;
-            }
-            let ctx = format!("{}: read {n}, key {i}", s.name);
-            let k = key(i);
-            let e0 = s.db().cache_entries();
-            let (allocs, bytes, got) = measure(|| s.read_key(i, &k));
-            assert!(got == AllocStore::want(i), "{ctx}: a wrong answer");
-            let admitted = s.db().cache_entries() - e0;
-            assert_eq!(admitted, 1, "{ctx}: test bug: not one page admitted");
-            let result = u64::from(got.is_some());
-            assert!(
-                allocs - result <= 2 * admitted,
-                "{ctx}: {allocs} allocations ({bytes} B) for a result and {admitted} page \
-                 admitted, want at most {result} + 2 per page"
-            );
-            cases += 1;
-        }
-        assert!(cases >= 40, "test bug: {cases} cases");
+        only_results(backing, 16 << 20, false, "filling");
     }
 }
 
@@ -609,6 +566,7 @@ fn live_heap_after_10000_gets_grows_by_at_most_spare_pages_frames() {
         for i in (SWEEP_END + 7..N).step_by(STRIDE) {
             black_box(s.read(i));
         }
+        let room = cache_bytes - s.db().cache_usage();
         let before = LIVE.load(Ordering::Relaxed);
         let mut x: u64 = 0x0045_1234;
         for op in 0..10_000u64 {
@@ -625,117 +583,16 @@ fn live_heap_after_10000_gets_grows_by_at_most_spare_pages_frames() {
             drop(got);
         }
         let grown = LIVE.load(Ordering::Relaxed) - before;
-        let bound = (SPARE_PAGES as u64 * PAGE_CHARGE) as i64;
+        let bound = (SPARE_PAGES as u64 * PAGE_CHARGE + room) as i64;
         eprintln!(
             "{}: live heap grew by {grown} B over 10,000 gets (bound {bound} B)",
             s.name
         );
         assert!(
             grown <= bound,
-            "{}: the live heap grew by {grown} B over 10,000 gets, more than SPARE_PAGES \
-             ({SPARE_PAGES}) frames of PAGE_CHARGE ({PAGE_CHARGE} B) = {bound} B",
+            "{}: the live heap grew by {grown} B over 10,000 gets, more than {SPARE_PAGES} \
+             buffers of {PAGE_CHARGE} B and the {room} B the cache had left",
             s.name
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// PAGE_CHARGE
-
-/// A [`Table2Cache`] whose storage is allocated up front, so an insert
-/// allocates nothing.
-struct VecCache {
-    pages: Vec<(u32, PageClass, Arc<CachedPage>)>,
-}
-
-impl Table2Cache for VecCache {
-    fn get(&mut self, _: u64, page: u32, class: PageClass) -> Option<Arc<CachedPage>> {
-        self.pages
-            .iter()
-            .find(|(p, c, _)| *p == page && *c == class)
-            .map(|(_, _, v)| Arc::clone(v))
-    }
-
-    fn insert(&mut self, _: u64, page: u32, class: PageClass, value: Arc<CachedPage>) {
-        assert!(
-            self.pages.len() < self.pages.capacity(),
-            "test bug: VecCache full"
-        );
-        self.pages.push((page, class, value));
-    }
-
-    fn insert_with(
-        &mut self,
-        id: u64,
-        page: u32,
-        class: PageClass,
-        value: Arc<CachedPage>,
-        _: Priority,
-    ) {
-        self.insert(id, page, class, value);
-    }
-}
-
-#[test]
-fn a_frame_costs_exactly_page_charge() {
-    let _g = serial();
-    let fx = g5_util::inline_only();
-    let groups = fx.geo.groups();
-    assert!(groups >= 12, "test bug");
-    // Opened on the file system directly: no logging (which allocates).
-    let raw: Arc<dyn Fs> = Arc::new(SimFs::new());
-    raw.create_dir_all(Path::new("/t")).unwrap();
-    let path = Path::new("/t/000000000000002d.gtb");
-    let mut f = raw.create(path).unwrap();
-    f.append(&fx.bytes).unwrap();
-    f.sync().unwrap();
-    raw.sync_dir(Path::new("/t")).unwrap();
-    let t = Table2::open(&raw, path, (fx.bytes.len() / 4096) as u32, fx.id).unwrap();
-    getcpu_util::on_fresh_thread(|| {
-        let mut cache = VecCache {
-            pages: Vec::with_capacity(4 * groups as usize),
-        };
-        let mut out = Vec::with_capacity(1 << 16);
-        // The thread's first read: whatever it sets up once.
-        let k0 = fx.keys_of(0)[0].clone();
-        t.get_value_gap(&k0, MAX_SEQ, &mut cache, &mut out, 1)
-            .unwrap();
-        let mut cases = 0;
-        for o in (2..groups).step_by(2) {
-            let k = fx.keys_of(o)[1].clone();
-            let n0 = cache.pages.len();
-            let (allocs, bytes, r) =
-                measure(|| t.get_value_gap(&k, MAX_SEQ, &mut cache, &mut out, 1));
-            let ctx = format!("{}: group {o}, get {}", fx.name, g5_util::show(&k));
-            r.unwrap_or_else(|e| panic!("{ctx}: {e}"))
-                .unwrap_or_else(|| panic!("{ctx}: not found"));
-            assert_eq!(
-                cache.pages.len(),
-                n0 + 1,
-                "{ctx}: test bug: not one page admitted"
-            );
-            assert!(
-                allocs <= 2,
-                "{ctx}: {allocs} allocations for one page admitted with no spare frame"
-            );
-            assert_eq!(
-                bytes, PAGE_CHARGE,
-                "{ctx}: one page admitted with no spare frame allocated {bytes} B in \
-                 {allocs} allocations; PAGE_CHARGE ({PAGE_CHARGE} B) must be exactly what one \
-                 cached page holds"
-            );
-            cases += 1;
-        }
-        assert!(cases >= 5, "test bug: {cases} cases");
-    });
-}
-
-#[test]
-fn page_charge_stays_in_its_range() {
-    // Decision 2: PAGE_CHARGE may grow by the frame handle, within the
-    // existing `4096..=4096 + 128` range.
-    assert!(
-        (4_096..=4_096 + 128).contains(&PAGE_CHARGE),
-        "PAGE_CHARGE {PAGE_CHARGE} outside 4096..=4224"
-    );
 }

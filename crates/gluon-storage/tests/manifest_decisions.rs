@@ -19,7 +19,7 @@
 //! independent of `manifest.rs`.
 //!
 //! Every snapshot starts with tag 6 `Identity`, and tables are tag 7
-//! `AddTable2` (whole 4 KiB pages, a nonce, the writer's uuid and shard).
+//! `AddTable` (whole 4 KiB pages, a nonce, the writer's uuid and shard).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -75,7 +75,7 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Tag 7 `AddTable2`.
+    /// Tag 7 `AddTable`.
     Add(u8, TableMeta),
     Remove(u8, u64),
     /// Tag 6 `Identity`.
@@ -485,7 +485,7 @@ fn snapshot_encoding_is_pinned() {
     );
 
     // The payload, spelled out, so the pin does not rest on the encoder.
-    // `Identity` first (tag 6), tables as `AddTable2` (tag 7).
+    // `Identity` first (tag 6), tables as `AddTable` (tag 7).
     let p = &file[HDR + FRAME..];
     let mut expect = vec![6];
     expect.extend_from_slice(&IDENT.store_uuid);

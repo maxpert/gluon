@@ -204,10 +204,6 @@ impl CapFs {
         *self.c.lock()
     }
 
-    pub fn set_cap(&self, cap: u64) {
-        self.c.lock().cap = cap;
-    }
-
     /// Starts the peaks again from the handles open now.
     pub fn reset_peaks(&self) {
         let mut s = self.c.lock();

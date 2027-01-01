@@ -224,10 +224,9 @@ fn env_u64(name: &str) -> Option<u64> {
 
 fn small() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 2048;
         o.wal_segment_bytes = 4096;
-        o.block_bytes = 256;
         o.table_bytes = 2048;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 8192;

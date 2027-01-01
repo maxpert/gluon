@@ -15,7 +15,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use gluon_storage::fence::{FenceIndex, FenceKeys};
-use gluon_storage::key::Seq;
 
 struct Counting;
 
@@ -75,17 +74,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-struct Keys(Vec<(Vec<u8>, Seq)>);
+struct Keys(Vec<Vec<u8>>);
 
 impl FenceKeys for Keys {
     fn count(&self) -> usize {
         self.0.len()
     }
     fn key(&self, i: usize) -> &[u8] {
-        &self.0[i].0
-    }
-    fn seq(&self, i: usize) -> Seq {
-        self.0[i].1
+        &self.0[i]
     }
 }
 
@@ -125,7 +121,7 @@ fn check(what: &str, keys: &Keys) {
 fn seq_keys(n: usize, prefix: &str) -> Keys {
     Keys(
         (0..n)
-            .map(|i| (format!("{prefix}{i:08}").into_bytes(), 1))
+            .map(|i| format!("{prefix}{i:08}").into_bytes())
             .collect(),
     )
 }
@@ -134,22 +130,14 @@ fn shape3(tenants: u64, per: u64) -> Keys {
     let mut v = Vec::new();
     for t in 0..tenants {
         for e in 0..per {
-            v.push((
-                format!("tenant{t:03}:entity{e:05}:{:08}", 15).into_bytes(),
-                1,
-            ));
+            v.push(format!("tenant{t:03}:entity{e:05}:{:08}", 15).into_bytes());
         }
     }
     Keys(v)
 }
 
 fn one_key(n: usize) -> Keys {
-    Keys(
-        (0..n)
-            .rev()
-            .map(|s| (b"same-key".to_vec(), s as Seq + 1))
-            .collect(),
-    )
+    Keys(vec![b"same-key".to_vec(); n])
 }
 
 #[test]

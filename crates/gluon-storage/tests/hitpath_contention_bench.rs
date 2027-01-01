@@ -32,10 +32,6 @@
 //! - `arcswap_load`: one `ArcSwap` load and drop and one `Acquire` load of
 //!   a shared `AtomicU64` (`Core::pin`).
 //!
-//! Then the store is reopened with `adaptive_io = false` and `db_get` rerun
-//! as `db_get_adaptive_off` (`GatedFs::op_done` returns at once): the gate's
-//! per-op counting A/B.
-//!
 //! Rows are printed as `hitpath row: ...`. Run (a long benchmark: run it
 //! by hand, on a RAM disk):
 //!
@@ -182,12 +178,11 @@ fn sequence(dist: Dist, zipf: &Zipf, keys: u64, t: usize, ops: usize) -> Vec<u32
 // ---------------------------------------------------------------------------
 // The store
 
-fn options(adaptive: bool) -> Options {
-    let mut o = Options::legacy_runs();
+fn options() -> Options {
+    let mut o = Options::plain();
     o.block_cache_bytes = CACHE;
     o.memory_budget = BUDGET;
     o.background = Background::Threads;
-    o.adaptive_io = adaptive;
     o
 }
 
@@ -201,7 +196,7 @@ impl Drop for Scratch {
 
 fn load(dir: &Path, n: u64) {
     let t = Instant::now();
-    let db = Db::open(StdFs::uncached(), dir, options(true)).unwrap();
+    let db = Db::open(StdFs::uncached(), dir, options()).unwrap();
     let mut rng = Rng(1);
     let mut b = WriteBatch::new();
     let mut v = vec![0u8; VALUE_SIZE];
@@ -226,15 +221,15 @@ fn load(dir: &Path, n: u64) {
 }
 
 /// Opens the store and gets every key once, so every page is cached.
-fn open_warm(dir: &Path, n: u64, adaptive: bool) -> Db {
-    let db = Db::open(StdFs::uncached(), dir, options(adaptive)).unwrap();
+fn open_warm(dir: &Path, n: u64) -> Db {
+    let db = Db::open(StdFs::uncached(), dir, options()).unwrap();
     for i in 0..n {
         assert!(db.get(&key(i)).unwrap().is_some(), "key {i} missing");
     }
     let shape = db.shape();
     let pinned = db.table_charges().iter().filter(|c| c.pinned).count();
     println!(
-        "opened (adaptive_io={adaptive}): tables per level {:?}, imms {}, tables pinned {pinned} of {}, \
+        "opened: tables per level {:?}, imms {}, tables pinned {pinned} of {}, \
          cache usage {} B, entries {}",
         shape.tables,
         shape.imms,
@@ -264,7 +259,7 @@ fn record(db: &Db, seq: &[u32]) -> Vec<(u64, u64)> {
     assert_eq!(
         hits.len(),
         seq.len(),
-        "expected one page hit per get (a key page; tables Full)"
+        "expected one page hit per get (a frame; tables Full)"
     );
     hits
 }
@@ -361,7 +356,6 @@ enum Layer {
     MimicNolockBorrow,
     EpochPin,
     ArcswapLoad,
-    DbGetAdaptiveOff,
 }
 
 impl Layer {
@@ -375,7 +369,6 @@ impl Layer {
             Layer::MimicNolockBorrow => "mimic_nolock_borrow",
             Layer::EpochPin => "epoch_pin",
             Layer::ArcswapLoad => "arcswap_load",
-            Layer::DbGetAdaptiveOff => "db_get_adaptive_off",
         }
     }
 }
@@ -404,7 +397,7 @@ struct World<'a> {
 fn run_one(w: &World<'_>, layer: Layer, keys: &[u32], trace: &[(u64, u64)]) -> u64 {
     let mut sum = 0u64;
     match layer {
-        Layer::DbGet | Layer::DbGetAdaptiveOff => {
+        Layer::DbGet => {
             for &i in keys {
                 let v = w.db.get(&key(u64::from(i))).unwrap().expect("a hit");
                 sum = sum.wrapping_add(u64::from(v[0]));
@@ -572,7 +565,7 @@ fn hitpath_contention() {
         .map(|&d| (0..tmax).map(|t| sequence(d, &zipf, n, t, ops)).collect())
         .collect();
 
-    let db = open_warm(&dir.0, n, true);
+    let db = open_warm(&dir.0, n);
     let pages = db.page_cache().expect("a page cache");
     let t0 = Instant::now();
     let traces: Vec<Vec<Vec<(u64, u64)>>> = keys
@@ -633,33 +626,5 @@ fn hitpath_contention() {
     );
     db.close().unwrap();
 
-    if on(Layer::DbGetAdaptiveOff) {
-        let db = open_warm(&dir.0, n, false);
-        let w = World {
-            db: &db,
-            pages: db.page_cache().expect("a page cache"),
-            mimic: &mimic,
-            shared: &shared,
-            visible: &visible,
-        };
-        for pass in 1..=passes {
-            for (di, &d) in dists.iter().enumerate() {
-                for &t in &threads {
-                    let ns = timed(&w, Layer::DbGetAdaptiveOff, t, &keys[di], &traces[di]);
-                    let wall = ns.iter().copied().fold(0.0, f64::max);
-                    emit(
-                        pass,
-                        d,
-                        Layer::DbGetAdaptiveOff,
-                        t,
-                        ops,
-                        &ns,
-                        t as f64 * 1e3 / wall,
-                    );
-                }
-            }
-        }
-        db.close().unwrap();
-    }
     println!("loadavg at end {}", loadavg());
 }

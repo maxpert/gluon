@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 use gluon_storage::fs::{Fs, StdFs};
 use gluon_storage::page::PAGE_SIZE;
 
-use verify_util::{build_store, key_page_near, table_where, tables};
+use verify_util::{build_store, frame_near, table_where, tables};
 
 const BIN: &str = env!("CARGO_BIN_EXE_gluon-fsck");
 
@@ -65,13 +65,13 @@ impl Store {
         Store(d)
     }
 
-    /// Flips one byte of a key page near 40% of an L1+ table; returns the
+    /// Flips one byte of a frame near 40% of an L1+ table; returns the
     /// table's file name.
     fn corrupt(&self) -> String {
         let f: Arc<dyn Fs> = Arc::new(StdFs);
         let ts = tables(&f, &self.0);
         let t = table_where(&ts, "L1+", |t| t.level > 0);
-        let p = key_page_near(&t, 0.4);
+        let p = frame_near(&t, 0.4);
         let mut b = fs::read(&t.path).expect("test: read the table");
         b[p as usize * PAGE_SIZE + 0x300] ^= 0x04;
         fs::write(&t.path, &b).expect("test: write the table");

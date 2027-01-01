@@ -1,43 +1,35 @@
-//! The cold `get`'s parts: the reader gap, the whole-group rule, run-page
-//! clusters, the per-thread read scratch, and the prefetch points.
-//!
-//! # The reader gap `g`
-//!
-//! `g` counts the pages strictly between two wanted pages that one read may
-//! move rather than split into two reads. It is `Options::read_gap_pages`,
-//! `0..=63`, default 1, and the writer's run cap is `R = min(g + 1, 64)`, so a
-//! group of small values is read whole with its key page. No calibration yet.
+//! What the cold `get` reads through: the joined reads of a `multi_get`, the
+//! per-thread read scratch and the frames of the block cache.
 //!
 //! # Reads
 //!
-//! - **Whole group** ([`whole_group`]): a key-page miss whose group's run
-//!   is at most `min(g + 1, 63)` pages is one read from the key page to the
-//!   last run page not cached, so no read passes 64 pages.
-//! - **Run-page clusters** ([`next_cluster`]): the value's missing pages,
-//!   split where more than `g` cached pages lie between two of them.
+//! - **Joined reads of a `multi_get`** ([`ReadScratch::fill_window`]): when a
+//!   key's pages are not cached, the pages the call's next keys need from the
+//!   same table are found in memory (filter, index, cached blocks) and read with
+//!   them, while the next key's pages start at most [`JOIN_GAP_PAGES`] pages past
+//!   the read so far and the whole read is at most [`MAX_JOINED_FRAME_PAGES`]
+//!   pages. Pages of the cache are not asked for.
+//!   The read only holds the bytes: each key is then resolved, and its pages
+//!   verified and admitted, as if it had read them itself. A page that no key
+//!   needs is never verified or admitted. A joined read that fails is dropped
+//!   and every key reads its own pages, so an error belongs to the key whose
+//!   page it is.
 //! - Every read of the point path goes through [`ReadScratch`]: one
 //!   buffer per thread that `ReadableFile::read_exact_at` fills with
 //!   exactly the read's pages, so a read allocates nothing once the buffer
 //!   is as large as the reads (at least [`SCRATCH_MIN_PAGES`], at most
-//!   [`MAX_READ_PAGES`] pages; not charged to the budget). Pages the read
-//!   admits are copied out of it into their own cache frames; read-through
-//!   pages are never copied. The buffer is aligned to 4 KiB, so the uncached
-//!   `StdFs` reads straight into it (`read_exact_at` of an aligned range into
-//!   an aligned buffer: no bounce buffer, no copy); `read_exact_at` rather
-//!   than `read_block`, as `cache_sized_charge` pins point reads as exact.
+//!   [`MAX_READ_PAGES`] pages; not charged to the budget). The buffer is aligned
+//!   to 4 KiB, so the uncached `StdFs` reads straight into it (`read_exact_at` of
+//!   an aligned range into an aligned buffer: no bounce buffer, no copy).
 //!
 //! # Frames
 //!
-//! - A **single-page read** (a key page alone, a one-page run cluster, a
-//!   group whose run pages are all cached) goes through
-//!   [`ReadScratch::read_frame`]: straight into the cache frame that will
-//!   hold the page (`read_exact_at` into its 4 KiB-aligned bytes, which the
-//!   uncached `StdFs` reads into with one OS read and no copy), verified
-//!   there, and admitted as is. A frame that fails verification, or whose
-//!   read fails, is never admitted: it goes back as a spare.
-//! - A **multi-page read** stays in the scratch above; each page it admits
-//!   is copied once into a frame, its read-through pages never
-//!   ([`page_copies`] counts the copies in debug builds).
+//! - A **single-page read** goes through [`ReadScratch::read_frame`]: straight
+//!   into the cache frame that will hold the page (`read_exact_at` into its 4
+//!   KiB-aligned bytes, which the uncached `StdFs` reads into with one OS read and
+//!   no copy), verified there, and admitted as is. A frame that fails
+//!   verification, or whose read fails, is never admitted: it goes back as a
+//!   spare.
 //! - **Spares** ([`take_frame`], [`recycle`]): up to [`SPARE_PAGES`]
 //!   uncharged frames per thread, newest first. A page becomes a spare when
 //!   the cache hands it back from an insert (the first page the insert
@@ -45,156 +37,42 @@
 //!   ends and the cache did not keep it, and only if no one else holds it
 //!   (one strong count, no weak ones); otherwise it is dropped. So once the
 //!   cache is full, or with it off, a single-page miss allocates nothing.
-//! - Choices: the frame is a `Box` of a 4 KiB-aligned page type (8 bytes, safe
-//!   Rust; no `gluon-sys` frame and no `unsafe`), with the layout's `Option`
-//!   niche-packed, so `PAGE_CHARGE` stays 4,160 bytes on 64-bit;
-//!   `read_exact_at` rather than `read_block` with a spare (the aligned read
-//!   path already reads in place); a whole-group miss whose run pages are all
-//!   cached reads its key page into a frame (a single-page read).
-//!
-//! # Prefetch (under `GLUON_PREFETCH`)
-//!
-//! [`prefetch_lines`] issues one hint per 64 bytes from a span's first
-//! byte. P0 is the filter slot of each candidate table (one line per
-//! plane), P2 the first `min(64 × front, burst_cap)` bytes of a cached key
-//! page, P3 the value's first [`VALUE_PREFETCH_BYTES`] bytes (inline: in
-//! the key page; run: in its first run page). In debug builds a per-thread
-//! counter per point counts the hints ([`super::testing::prefetches`]).
-//!
-//! # Choices
-//!
-//! - `Table2::get`, which needs no value, reads key pages alone; only
-//!   `get_value_gap` (and `get_value` at `g` = 1, and `read_value` at `g`
-//!   = 1) reads whole groups.
-//! - A whole-group miss looks up every run page of the group (at most 63)
-//!   and holds the cached ones for the op, so a needed page cached at the
-//!   lookup is served from the cache even if evicted meanwhile.
-//! - Clusters are read in page order; each cluster's missing pages are
-//!   verified before any of them is admitted. A later cluster's failure
-//!   leaves an earlier cluster's verified pages admitted. A key page read
-//!   alone is admitted when it verifies, before the value's reads.
-//! - P3 is issued once K3 has matched the key (overlapping it with the
-//!   compare needs `KeyPageView` changes), and for a run value only when its
-//!   first run page is cached. P0 covers the first 16 candidate tables and
-//!   skips tables that are not loaded (a prefetch never loads a table). The
-//!   counters exist in debug builds only.
-//! - The gap reaches the tables through the table cache
-//!   (`TableCache::set_read_gap`, copied by each table when it loads), so
-//!   `multi_get`'s per-key loop reads by the same rule.
-//! - The cluster split and the run-page lookups run over at most 17 and 63
-//!   pages with one cache lookup each: bit operations, no SIMD path;
-//!   [`next_cluster`] has a scalar oracle test.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::{Error, Result};
+use crate::frame::header::Head;
 use crate::fs::ReadableFile;
-use crate::page::Canary;
-use crate::page::{PAGE_SIZE, PageBuf, planted};
-use crate::table2::CachedPage;
+use crate::key::Seq;
+use crate::table::Near;
+use crate::table_base::cached::CachedPage;
+use crate::table_base::pages::{PAGE_SIZE, PageBuf};
 use gluon_sys::{AlignedBuf, PageFrame, SlotGuard, StagingSlots, WiredFrames};
 
-/// `Options::read_gap_pages` by default: 1, so `R` = 2, the writer's run
-/// cap.
-pub const DEFAULT_READ_GAP_PAGES: u8 = 1;
-
-/// The largest reader gap: 63, so a whole-group read is at most 64 pages.
-pub const MAX_READ_GAP_PAGES: u8 = 63;
-
-/// The most pages one read of the point path moves. A large extent is not read
-/// through this path.
+/// The most pages one read of the point path moves. A longer read is not one
+/// of this path.
 pub const MAX_READ_PAGES: usize = 64;
 
-/// The most run pages one run value lies on: 65,536 bytes from any offset.
-pub(crate) const MAX_VALUE_PAGES: usize = 17;
+/// The pages between two keys' pages that a `multi_get` reads rather than
+/// split the read: moving 16 pages (64 KiB) costs less than a second read.
+pub(crate) const JOIN_GAP_PAGES: u32 = 16;
 
-/// The read scratch's first size, in pages: any run value's pages, and a
-/// whole group at a gap of up to 15.
-pub(crate) const SCRATCH_MIN_PAGES: usize = MAX_VALUE_PAGES;
+/// The most pages a joined read of a `multi_get` moves. Long values lie between
+/// the rows: 16 near keys of mixed rows take 1.24 reads, against 1.46 with half
+/// of it.
+const MAX_JOINED_FRAME_PAGES: u32 = MAX_READ_PAGES as u32;
+
+/// The read scratch's first size, in pages: 65,536 bytes from any offset.
+pub(crate) const SCRATCH_MIN_PAGES: usize = 17;
 
 /// The most spare cache frames a thread keeps between point reads: uncharged,
 /// never a frame any reader still holds.
 pub const SPARE_PAGES: usize = 4;
 
-/// Pages copied into cache frames on this thread so far (a single-page read is
-/// admitted as read, with no copy; a multi-page read copies each admitted page
-/// once), in debug builds; `None` in release builds.
-pub(crate) fn page_copies() -> Option<u64> {
-    #[cfg(debug_assertions)]
-    {
-        Some(COPIES.with(Cell::get))
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        None
-    }
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static COPIES: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Counts one page copied into a cache frame on this thread (debug
-/// builds; nothing in release).
-#[inline(always)]
-pub(crate) fn count_copy() {
-    #[cfg(debug_assertions)]
-    COPIES.with(|c| c.set(c.get() + 1));
-}
-
-/// The writer's run cap `R` at reader gap `g`: `min(g + 1, 64)`.
-#[inline]
-pub(crate) fn run_cap_pages(gap: u8) -> usize {
-    (usize::from(gap) + 1).min(MAX_READ_PAGES)
-}
-
-/// Whether a key-page miss of a group whose run is `run` pages reads the
-/// whole group at gap `gap`: `run ≤ min(g + 1, 63)` (a group with no run
-/// is read alone, which is the same read).
-#[inline]
-pub(crate) fn whole_group(run: u8, gap: u8) -> bool {
-    u32::from(run) <= (u32::from(gap) + 1).min(MAX_READ_PAGES as u32 - 1)
-}
-
-/// The first cluster of `missing` (bit `i`: page `i` of a value is not
-/// cached) at or after bit `from`: `(first, last)`, the first and last
-/// missing page of the longest run of missing pages whose inner gaps (the
-/// cached pages strictly between two of them) are at most `gap`. `None`
-/// when no bit at or after `from` is set.
-#[inline]
-pub(crate) fn next_cluster(missing: u32, from: u32, gap: u8) -> Option<(u32, u32)> {
-    let rest = if from >= 32 {
-        0
-    } else {
-        missing & (u32::MAX << from)
-    };
-    if rest == 0 {
-        return None;
-    }
-    let first = rest.trailing_zeros();
-    let mut last = first;
-    loop {
-        let after = match last.checked_add(1) {
-            Some(b) if b < 32 => missing >> b,
-            _ => 0,
-        };
-        if after == 0 {
-            return Some((first, last));
-        }
-        // Cached pages strictly between `last` and the next missing one.
-        let between = after.trailing_zeros();
-        if between > u32::from(gap) {
-            return Some((first, last));
-        }
-        last += between + 1;
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Spare frames (Contents 2)
+// Spare frames
 
 thread_local! {
     /// The thread's spare cache frames: pages no one else holds, kept
@@ -271,7 +149,9 @@ pub(crate) fn take_frame(arena: Option<&FrameArena>) -> (Arc<CachedPage>, bool) 
         };
     };
     #[cfg(gluon_canary)]
-    a.plant(planted(Canary::ArenaDoubleHandout));
+    a.plant(crate::planted::planted(
+        crate::planted::Canary::ArenaDoubleHandout,
+    ));
     if let Some(f) = a.pooled() {
         return (f, true);
     }
@@ -307,7 +187,8 @@ pub(crate) fn recycle_into(page: Arc<CachedPage>, arena: Option<&FrameArena>) {
     // With one strong count and no weak ones (none is ever made), no one
     // else holds the page, and no one can get it again: only the cache
     // hands out new references, and it does not hold it.
-    if Arc::strong_count(&page) != 1 || Arc::weak_count(&page) != 0 {
+    // A long frame is no page to read into: it is freed.
+    if Arc::strong_count(&page) != 1 || Arc::weak_count(&page) != 0 || page.frame().is_long() {
         return;
     }
     if page.frame().is_arena() {
@@ -534,6 +415,9 @@ impl FrameArena {
 thread_local! {
     /// The thread's point-read buffer between reads.
     static SCRATCH: Cell<Option<AlignedBuf>> = const { Cell::new(None) };
+    /// The thread's buffer for the key block of a frame between reads: at most
+    /// 16 KiB and the unpacker's room.
+    static KEYS: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
 fn corrupt(msg: impl Into<String>) -> Error {
@@ -549,59 +433,215 @@ fn corrupt(msg: impl Into<String>) -> Error {
 /// read, no buffer of its own, no copy) wherever its alignment is at most
 /// 4 KiB.
 #[derive(Debug, Default)]
-pub(crate) struct ReadScratch {
+pub(crate) struct ReadScratch<'k> {
     buf: Option<AlignedBuf>,
     taken: bool,
-    /// Under the `SpareSkipsUniqueness` canary: the bytes a spare frame
-    /// held before [`ReadScratch::read_frame`] read into it, put back by
-    /// [`ReadScratch::before_admit`] (the frame admitted with its old
-    /// bytes for the page read). Always `None` otherwise.
-    stale: Option<Box<PageBuf>>,
-    /// For `Db::stats`: the pages read through it so far
-    /// ([`ReadScratch::pages_read`]).
-    pages: u64,
+    /// The pages of the last joined read; reads within them move nothing.
+    window: Option<Window>,
+    /// A joined read failed: no other is tried.
+    join_failed: bool,
+    /// The keys a `multi_get` still asks this table for, in key order.
+    ahead: Option<Ahead<'k>>,
+    /// Where the index of a table led the last key.
+    pub(crate) near: Near,
+    /// Pages a reader has already: the number of the first, and their bytes.
+    pub(crate) lent: Option<(u32, &'k [PageBuf])>,
+    /// The first page of the last frame read, checked: the call's next key may
+    /// lie in the same frame.
+    pub(crate) frame: Option<HeldFrame>,
+    /// Its key block, unpacked. The thread keeps the buffer.
+    pub(crate) keys: Vec<u8>,
+    /// Where the value goes if the caller can hold a cache entry.
+    pub(crate) pin: crate::pinned::Slot,
 }
 
-impl ReadScratch {
-    pub(crate) fn new() -> ReadScratch {
+/// The first page of a frame.
+#[derive(Debug)]
+pub(crate) struct HeldFrame {
+    /// The frame's place in its table's file.
+    pub at: u64,
+    pub head: Head,
+    pub page: Arc<CachedPage>,
+}
+
+/// Pages `[first, end)` of the file, as read (not verified).
+#[derive(Debug)]
+struct Window {
+    buf: AlignedBuf,
+    first: u32,
+    end: u32,
+}
+
+/// The keys of a `multi_get` that one table is asked for after the current one:
+/// `rest` holds, per key and in key order, its index into `keys` and `hashes`
+/// (as the second number).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ahead<'k> {
+    pub keys: &'k [&'k [u8]],
+    pub hashes: &'k [u64],
+    pub rest: &'k [(usize, usize)],
+    pub snapshot: Seq,
+}
+
+impl<'k> ReadScratch<'k> {
+    pub(crate) fn new() -> ReadScratch<'k> {
         ReadScratch::default()
     }
 
-    /// Reads `pages` whole pages from logical page `first` of `file` in
-    /// one `read_exact_at` of exactly their bytes and returns them. `pages`
-    /// is `1..=MAX_READ_PAGES`.
-    pub(crate) fn read(
+    /// The keys asked for after the next one resolved. Not set once a joined
+    /// read failed ([`ReadScratch::fill_window`]).
+    #[inline]
+    pub(crate) fn set_ahead(&mut self, ahead: Ahead<'k>) {
+        if !self.join_failed {
+            self.ahead = Some(ahead);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ahead(&self) -> Option<Ahead<'k>> {
+        self.ahead
+    }
+
+    /// Whether the window holds pages `[first, end)`.
+    #[inline]
+    pub(crate) fn holds(&self, first: u32, end: u32) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.first <= first && end <= w.end)
+    }
+
+    /// One past the window's last page, 0 with no window.
+    pub(crate) fn window_end(&self) -> u32 {
+        self.window.as_ref().map_or(0, |w| w.end)
+    }
+
+    /// Bytes of pages `[first, first + pages)`, which the window holds
+    /// ([`ReadScratch::holds`]).
+    fn in_window(&self, first: u32, pages: usize) -> Result<&[PageBuf]> {
+        self.window
+            .as_ref()
+            .and_then(|w| {
+                let at = first.checked_sub(w.first)? as usize;
+                w.buf.as_chunks::<PAGE_SIZE>().0.get(at..at + pages)
+            })
+            .ok_or_else(|| corrupt("a page outside the joined read"))
+    }
+
+    /// Before a read of pages `[start, end)` of `file` for one key of a
+    /// `multi_get`: adds the pages the call's next keys need while they start at
+    /// most [`JOIN_GAP_PAGES`] pages past the read and it stays within
+    /// [`MAX_JOINED_FRAME_PAGES`], and, if it added any, reads them all at
+    /// once into the window. `may_contain`: the table's filter. `next_need`: where a key
+    /// leads, from memory alone: a page, and the pages a get of it would read
+    /// now, if any; `None` ends the search.
+    #[inline]
+    pub(crate) fn join(
         &mut self,
         file: &dyn ReadableFile,
-        first: u32,
-        pages: usize,
-    ) -> Result<&[PageBuf]> {
-        if pages == 0 || pages > MAX_READ_PAGES {
-            return Err(corrupt(format!("a point read of {pages} pages")));
+        (start, end): (u32, u32),
+        may_contain: impl Fn(u64) -> bool,
+        mut next_need: impl FnMut(&[u8], Seq) -> Option<(u32, Option<(u32, u32)>)>,
+    ) {
+        let Some(a) = self.ahead else { return };
+        if self.holds(start, end) {
+            return;
         }
+        let (mut lo, mut hi) = (start, end);
+        for &(_, i) in a.rest {
+            let (Some(&key), Some(&hash)) = (a.keys.get(i), a.hashes.get(i)) else {
+                break;
+            };
+            if !may_contain(hash) {
+                continue;
+            }
+            let Some((page, need)) = next_need(key, a.snapshot) else {
+                break;
+            };
+            // A key that reads nothing ends the search only when its page is
+            // already too far.
+            let (s, e) = need.unwrap_or((page, page));
+            let (l, h) = (lo.min(s), hi.max(e));
+            if s > hi.saturating_add(JOIN_GAP_PAGES)
+                || lo > e.saturating_add(JOIN_GAP_PAGES)
+                || h - l > MAX_JOINED_FRAME_PAGES
+            {
+                break;
+            }
+            if need.is_some() {
+                (lo, hi) = (l, h);
+            }
+        }
+        if (lo, hi) != (start, end) {
+            self.fill_window(file, lo, hi);
+        }
+    }
+
+    /// Bytes of pages `[first, end)` if the window or the lent pages hold them
+    /// all.
+    #[inline]
+    pub(crate) fn window(&self, first: u32, end: u32) -> Option<&[PageBuf]> {
+        if let Some((at, all)) = self.lent
+            && let Some(from) = first.checked_sub(at)
+            && let Some(b) = all.get(from as usize..end.saturating_sub(at) as usize)
+        {
+            return Some(b);
+        }
+        let pages = end.checked_sub(first)? as usize;
+        self.holds(first, end)
+            .then(|| self.in_window(first, pages).ok())?
+    }
+
+    /// Reads pages `[first, end)` (at most [`MAX_READ_PAGES`]) in one read
+    /// into the window. If that fails, no window is left and no other read is
+    /// joined: each key then reads its own pages and meets its own error.
+    pub(crate) fn fill_window(&mut self, file: &dyn ReadableFile, first: u32, end: u32) {
+        let pages = end.saturating_sub(first) as usize;
+        let old = self.window.take().map(|w| w.buf);
+        if pages == 0 || pages > MAX_READ_PAGES {
+            self.buf = self.buf.take().or(old);
+            return;
+        }
+        let len = pages * PAGE_SIZE;
+        let read = old
+            .map_or_else(|| self.take_buf(len), |b| sized(Some(b), len))
+            .and_then(|mut buf| {
+                file.read_exact_at(u64::from(first) * PAGE_SIZE as u64, &mut buf[..len])?;
+                Ok(buf)
+            });
+        match read {
+            Ok(buf) => {
+                self.window = Some(Window { buf, first, end });
+            }
+            Err(_) => {
+                self.join_failed = true;
+                self.ahead = None;
+            }
+        }
+    }
+
+    /// The buffer for the key block of a frame: the thread's on the first use.
+    pub(crate) fn take_keys(&mut self) -> Vec<u8> {
+        let own = std::mem::take(&mut self.keys);
+        if own.capacity() > 0 {
+            return own;
+        }
+        KEYS.with(Cell::take)
+    }
+
+    /// The scratch's buffer (the thread's on the first use), at least `len`
+    /// bytes long.
+    fn take_buf(&mut self, len: usize) -> Result<AlignedBuf> {
         if !self.taken {
             self.taken = true;
             if self.buf.is_none() {
                 self.buf = SCRATCH.with(Cell::take);
             }
         }
-        let len = pages * PAGE_SIZE;
-        let buf = match self.buf.take() {
-            Some(b) if b.len() >= len => b,
-            // One allocation, not zeroed by the allocator: `finish(0)` sets
-            // its bytes to 0 once. The old buffer is dropped.
-            _ => AlignedBuf::for_read(len.max(SCRATCH_MIN_PAGES * PAGE_SIZE), PAGE_SIZE)?
-                .finish(0)?,
-        };
-        let b = &mut self.buf.insert(buf)[..len];
-        file.read_exact_at(u64::from(first) * PAGE_SIZE as u64, b)?;
-        self.pages += pages as u64;
-        let (b, _) = b.as_chunks::<PAGE_SIZE>();
-        Ok(b)
+        sized(self.buf.take(), len)
     }
 
-    /// Reads logical page `page` of `file` straight into a cache frame
-    /// (Contents 1): the thread's newest spare, else a new one. The frame is 4
+    /// Reads logical page `page` of `file` straight into a cache
+    /// frame: the thread's newest spare, else a new one. The frame is 4
     /// KiB-aligned, so the uncached `StdFs` reads into it with one OS read and
     /// no copy. The frame comes back with no layout; the caller verifies it in
     /// place, then admits it or, if it fails, [`recycle`]s it. A failed read
@@ -619,12 +659,13 @@ impl ReadScratch {
         page: u32,
         arena: Option<&FrameArena>,
     ) -> Result<Arc<CachedPage>> {
-        let (mut f, spare) = take_frame(arena);
+        let (mut f, _) = take_frame(arena);
         // Unique (a spare, or new), so this never copies.
         let m = Arc::make_mut(&mut f);
         m.clear_meta();
-        if spare && planted(Canary::SpareSkipsUniqueness) {
-            self.stale = Some(Box::new(*m.bytes()));
+        if let Some([b]) = self.window(page, page.saturating_add(1)) {
+            m.frame_mut().copy_from_slice(b);
+            return Ok(f);
         }
         let at = u64::from(page) * PAGE_SIZE as u64;
         let read = match arena.and_then(FrameArena::stage) {
@@ -638,193 +679,67 @@ impl ReadScratch {
             None => file.read_exact_at(at, m.frame_mut()),
         };
         match read {
-            Ok(()) => {
-                self.pages += 1;
-                Ok(f)
-            }
+            Ok(()) => Ok(f),
             Err(e) => {
                 recycle(f);
                 Err(e.into())
             }
         }
     }
+}
 
-    /// The pages this scratch read so far (each [`ReadScratch::read`] and
-    /// [`ReadScratch::read_frame`] that did not fail).
-    #[inline]
-    pub(crate) fn pages_read(&self) -> u64 {
-        self.pages
-    }
-
-    /// Called on a page [`ReadScratch::read_frame`] read, once it is
-    /// verified and before it is admitted. Does nothing, except under the
-    /// `SpareSkipsUniqueness` canary, which puts the spare's old bytes back
-    /// (a frame reused while another page's reader still held it).
-    #[inline(always)]
-    pub(crate) fn before_admit(&mut self, f: &mut Arc<CachedPage>) {
-        if let Some(old) = self.stale.take() {
-            Arc::make_mut(f).frame_mut().copy_from_slice(&old[..]);
-        }
+/// `buf` if it holds `len` bytes, else a new buffer.
+fn sized(buf: Option<AlignedBuf>, len: usize) -> Result<AlignedBuf> {
+    match buf {
+        Some(b) if b.len() >= len => Ok(b),
+        // One allocation, not zeroed by the allocator: `finish(0)` sets
+        // its bytes to 0 once. The old buffer is dropped.
+        _ => Ok(
+            AlignedBuf::for_read(len.max(SCRATCH_MIN_PAGES * PAGE_SIZE), PAGE_SIZE)?.finish(0)?,
+        ),
     }
 }
 
-impl Drop for ReadScratch {
+impl Drop for ReadScratch<'_> {
     fn drop(&mut self) {
-        if let Some(b) = self.buf.take() {
+        // The thread keeps one buffer: the larger.
+        let window = self.window.take().map(|w| w.buf);
+        let keep = match (self.buf.take(), window) {
+            (Some(a), Some(b)) => Some(if a.len() >= b.len() { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        if let Some(b) = keep {
             let _ = SCRATCH.try_with(|s| s.set(Some(b)));
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Prefetch
-
-/// Bytes per prefetch hint: the smallest cache line of the targets (x86-64;
-/// Apple's 128-byte lines take two hints each, the second a no-op).
-const LINE: usize = 64;
-
-/// Most bytes of a value P3 prefetches; a longer value is copied front to
-/// back, which the hardware prefetcher follows.
-pub(crate) const VALUE_PREFETCH_BYTES: usize = crate::table::VALUE_PREFETCH_BYTES;
-
-/// `burst_cap` by default: 2,048 bytes.
-pub const DEFAULT_BURST_CAP: usize = 2_048;
-
-/// `GLUON_BURST_CAP`, read once per process: P2's cap in bytes, at most a
-/// page. A value that does not parse is the default.
-static BURST_CAP: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("GLUON_BURST_CAP")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(DEFAULT_BURST_CAP, |c| c.min(PAGE_SIZE))
-});
-
-/// P2's cap in bytes ([`BURST_CAP`]).
-#[inline]
-pub(crate) fn burst_cap() -> usize {
-    *BURST_CAP
-}
-
-/// Whether the read path prefetches (`GLUON_PREFETCH`).
-#[inline]
-pub(crate) fn prefetch_on() -> bool {
-    crate::table::prefetch_on()
-}
-
-/// A prefetch point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Point {
-    /// Each candidate table's filter block, before the first probe.
-    P0,
-    /// A cached key page's front burst.
-    P2,
-    /// The value's lines.
-    P3,
-}
-
-/// Prefetch hints issued per point on one thread (debug builds).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Prefetches {
-    pub p0: u64,
-    pub p2: u64,
-    pub p3: u64,
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static COUNTS: Cell<Prefetches> = const {
-        Cell::new(Prefetches { p0: 0, p2: 0, p3: 0 })
-    };
-}
-
-/// [`Prefetches`] so far on this thread; `None` in release builds.
-pub(crate) fn prefetch_counts() -> Option<Prefetches> {
-    #[cfg(debug_assertions)]
-    {
-        Some(COUNTS.with(Cell::get))
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        None
-    }
-}
-
-/// Prefetches `bytes[from..from + len]` (clamped to `bytes`): one hint per
-/// [`LINE`] bytes from `from`, whatever [`prefetch_on`] says (callers check
-/// it first). A hint only; nothing depends on it.
-#[inline]
-pub(crate) fn prefetch_lines(point: Point, bytes: &[u8], from: usize, len: usize) {
-    let end = from.saturating_add(len).min(bytes.len());
-    if from >= end {
-        return;
-    }
-    let base = bytes.as_ptr().wrapping_add(from);
-    let n = (end - from).div_ceil(LINE);
-    for i in 0..n {
-        gluon_simd::prefetch_read(base.wrapping_add(i * LINE));
-    }
-    #[cfg(debug_assertions)]
-    COUNTS.with(|c| {
-        let mut p = c.get();
-        match point {
-            Point::P0 => p.p0 += n as u64,
-            Point::P2 => p.p2 += n as u64,
-            Point::P3 => p.p3 += n as u64,
+        if self.keys.capacity() > 0 {
+            let _ = KEYS.try_with(|k| k.set(std::mem::take(&mut self.keys)));
         }
-        c.set(p);
-    });
-    #[cfg(not(debug_assertions))]
-    let _ = point;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The scalar oracle of [`next_cluster`]: `g5_util::clusters`' rule.
-    fn clusters_oracle(missing: u32, gap: u8) -> Vec<(u32, u32)> {
-        let mut out: Vec<(u32, u32)> = Vec::new();
-        let mut prev: Option<u32> = None;
-        for p in (0..32).filter(|&b| missing >> b & 1 == 1) {
-            match prev {
-                Some(q) if p - q - 1 <= u32::from(gap) => out.last_mut().unwrap().1 = p,
-                _ => out.push((p, p)),
-            }
-            prev = Some(p);
-        }
-        out
-    }
-
-    fn clusters(missing: u32, gap: u8) -> Vec<(u32, u32)> {
-        let mut out = Vec::new();
-        let mut from = 0;
-        while let Some((a, b)) = next_cluster(missing, from, gap) {
-            out.push((a, b));
-            from = b + 1;
-        }
-        out
-    }
-
+    /// A frame with its blocks unpacked is freed, never kept to read into.
     #[test]
-    fn next_cluster_equals_the_oracle() {
-        let mut x: u64 = 0x0044_A000_00C1_u64;
-        for _ in 0..20_000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let missing = (x as u32) & (if x >> 40 & 1 == 0 { 0x1_FFFF } else { u32::MAX });
-            let gap = (x >> 48) as u8 % 6;
-            assert_eq!(
-                clusters(missing, gap),
-                clusters_oracle(missing, gap),
-                "missing {missing:#x} gap {gap}"
-            );
-        }
-        for gap in [0u8, 1, 4, 63, 255] {
-            for missing in [0, 1, 1 << 31, u32::MAX, 0x8000_0001, 0b1010_0101] {
-                assert_eq!(clusters(missing, gap), clusters_oracle(missing, gap));
-            }
-        }
+    fn a_long_frame_is_no_spare() {
+        std::thread::spawn(|| {
+            recycle(CachedPage::blank());
+            assert_eq!(spares(), 1);
+            let long = CachedPage::in_frame(PageFrame::long(&[7; 9_000]));
+            // What the allocator gave, the handle, and the table places of a page for
+            // each page beyond the first.
+            let beyond = long.frame().held() as u64 - 4_096;
+            assert!(beyond >= 9_216 - 4_096);
+            let page = crate::cache::PAGE_CHARGE;
+            let places = beyond * crate::cache::ENTRY_OVERHEAD / page;
+            assert_eq!(long.charge(), page + beyond + places);
+            recycle(long);
+            assert_eq!(spares(), 1, "a long frame was kept");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A page another holder shares is never kept as a spare; a unique one is,
@@ -916,24 +831,5 @@ mod tests {
         })
         .join()
         .unwrap();
-    }
-
-    #[test]
-    fn whole_group_is_run_at_most_g_plus_1_capped_at_63() {
-        assert!(whole_group(0, 0));
-        assert!(whole_group(1, 0));
-        assert!(!whole_group(2, 0));
-        assert!(whole_group(2, 1));
-        assert!(!whole_group(3, 1));
-        assert!(whole_group(5, 4));
-        assert!(!whole_group(6, 4));
-        assert!(whole_group(63, 62));
-        assert!(whole_group(63, 63));
-        assert!(!whole_group(64, 63));
-        assert!(!whole_group(64, 255));
-        assert_eq!(run_cap_pages(0), 1);
-        assert_eq!(run_cap_pages(1), 2);
-        assert_eq!(run_cap_pages(63), 64);
-        assert_eq!(run_cap_pages(255), 64);
     }
 }

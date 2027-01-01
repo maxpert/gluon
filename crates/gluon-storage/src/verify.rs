@@ -15,8 +15,7 @@
 //!    files that the store does not use (orphans). Neither is a problem.
 //!
 //! A file that cannot be read is a [`Problem`] of that file, and the verify goes
-//! on. A problem in a table's format names the [`Rule`] that failed, where one
-//! applies.
+//! on. A problem with a table's dictionary names it ([`DictionaryFault`]).
 //!
 //! # Limits
 //!
@@ -27,7 +26,7 @@
 //!
 //! # Memory
 //!
-//! A verify streams the data pages through one buffer of [`SCRATCH_BYTES`]. It
+//! A verify streams the frames through one buffer of [`SCRATCH_BYTES`]. It
 //! holds the index and the range deletes of one table at a time, and a log
 //! record longer than the buffer whole. All of it is charged to the background
 //! share of the memory budget.
@@ -41,15 +40,13 @@
 //
 // 1. **Each table of the version, by name:** that the file exists
 //    (`Missing`) and is the manifest's length (`Mismatch`); then every
-//    byte of it, re-read (`crate::table2::verify_table`): the footer
+//    byte of it, re-read (`crate::table_base::verify`): the footer
 //    (bound to the manifest's identity: a footer that verifies only under
 //    its own identity is `Mismatch`), the filter, the range-tombstone
-//    section and the index tree (the checks `Table2::open` runs), every
-//    key page against index level 0 and its neighbour (the read path's
-//    checks), every run page against its `rhash`, and every large extent
-//    the key pages name (`crate::page::check_large`). A page whose
+//    section and the index tree (the checks `Table::open` runs), and every
+//    frame with its values against index level 0 and its neighbour. A page whose
 //    checksum fails is `Checksum`; any other rule `Structure`, or `Order`
-//    for keys out of order across key pages.
+//    for keys out of order across frames.
 // 2. **Against the manifest:** the table's entry count, sequence range,
 //    extended bounds and range-tombstone fields, as flush and compaction
 //    record them (`Bounds`).
@@ -64,14 +61,14 @@
 //
 // # Memory
 //
-// The group and large regions and the filter stream through one scratch
+// The frames and the filter stream through one scratch
 // of at most [`SCRATCH_BYTES`] (1 MiB), charged to the background share
 // for the whole verify, as a compaction charges its buffers. A table's
-// range-tombstone section and index are read whole, as `Table2::open`
+// range-tombstone section and index are read whole, as `Table::open`
 // reads them (the index is checked as one tree), and charged beside the
 // scratch while that table is checked: before the read, their pages plus what
 // the footer implies the decoded index level 0 and range-tombstone list hold
-// (`Table2::implied_bytes`, as the open charges before its second read); once
+// (as the open charges before its second read); once
 // built, before any later read, the pages plus the exact bytes of both
 // (`Level0::memory_bytes`, `FragList::memory_bytes`); then, the pages let go,
 // those bytes alone.
@@ -103,40 +100,6 @@
 //   the directory's name in the store (`.` for the top) and its `detail`
 //   the path and the error. `NotFound` lists nothing.
 // - `bytes_read` counts the WAL bytes read too.
-//
-// # ILV tables
-//
-// An ILV table (footer `ILV_TABLE`) is checked as one, never as a runs
-// table: the footer (P1-P5), the get map (M1-M6 when read, M7 against
-// the key pages), every key page with `FLAG_ILV` (I1-I4, by the page
-// parser), every value page hashed exactly once and compared with every
-// covering `rhash` entry (I5, I8), and the stream walk (I6, I7). Each such
-// problem carries its [`RuleFault`]; each table whose footer verified
-// gets a [`TableReport`]. Choices:
-//
-// - The footer and page parsers return their first failure; its rule is
-//   read from that failure. A footer gets a P-rule only when it claims to
-//   be an ILV table's (`ILV_TABLE` or a non-zero `ilv_map_pages`); a bound
-//   that is not P1, P2, P3 or P5 is P4. A key page's parser failure gets
-//   I1-I4 when it is one of those, else no rule (the rules every key page
-//   has).
-// - A value page's I5 and I8 are reported when the walk is done with it
-//   (a range that does not continue it starts, or the table ends), so
-//   they may follow the problems of key pages placed after it. Otherwise
-//   problems are in walk order.
-// - After a key page that does not verify, the walk does not know where
-//   the range before ended: the next range's I6, and the pad (I7) of the
-//   page that key page may have continued, are not checked. A carried page
-//   whose writer did not verify is hashed when the first verified key page
-//   that carries it passes.
-// - I7 is not reported on a page that failed I5.
-// - M1-M4 stop the map's checks at the first failure; M5 and M6 are
-//   checked per record against a verified index level 0. M7 (each record
-//   recomputed, and the greedy packing) runs only when M1-M6 all held and
-//   level 0 verified; the map pages it needs are kept and charged with the
-//   table's section and index.
-// - A runs table's report has `value_pages`, `shared_pages` and
-//   `padded_bytes` 0.
 
 /// The most problems a [`VerifyReport`] lists; [`VerifyReport::problems_total`]
 /// counts every one.
@@ -182,166 +145,36 @@ pub struct Problem {
     pub offset: Option<u64>,
     /// What is wrong, in words.
     pub detail: String,
-    /// The format rule that failed first, and where, if the problem is one
-    /// that a [`Rule`] covers.
-    pub rule: Option<RuleFault>,
+    /// The dictionary, if the problem is one with a dictionary.
+    pub fault: Option<DictionaryFault>,
 }
 
-/// A rule of the table format ([`RuleFault`] says where it failed).
-///
-/// `I` rules are about key pages and the value stream of an interleaved table,
-/// `M` rules about its get map, `P` rules about its footer. `F` rules are about
-/// compressed values and are reported on every table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Rule {
-    /// A key page has the interleaved flag exactly when its table's footer says
-    /// the table is interleaved; an index page never has it.
-    I1,
-    /// The head of a key page's value range is well formed: its start, its
-    /// reserved bytes and its page counts agree.
-    I2,
-    /// A key page has one page hash per value page it covers, and its sections
-    /// are where its header says.
-    I3,
-    /// Every value page a key page covers lies inside the table's group region.
-    I4,
-    /// A value page matches the hash its key pages hold for it.
-    I5,
-    /// Each key page's value range starts where the range before it ended.
-    I6,
-    /// The bytes after the last range in a value page are zero.
-    I7,
-    /// Key pages that share a value page hold the same hash for it.
-    I8,
-    /// A get map page's trailer and checksum verify.
-    M1,
-    /// A get map page's used length is in range, and the rest of the page is
-    /// zero.
-    M2,
-    /// A get map page holds whole records only.
-    M3,
-    /// The get map holds exactly one record per key page.
-    M4,
-    /// A get map record is well formed and agrees with the index entry of its
-    /// key page.
-    M5,
-    /// A get map record's distance to its carried page agrees with the index.
-    M6,
-    /// The get map is the one its key pages give, record by record and page by
-    /// page.
-    M7,
-    /// The footer sets no unknown flag bit.
-    P1,
-    /// The footer's entry count and get map size agree with the kind of table.
-    P2,
-    /// The table's sections follow each other without a gap, up to the footer.
-    P3,
-    /// Every other bound of the footer holds: magic, version, identity, counts,
-    /// sizes and key order.
-    P4,
-    /// The footer's reserved bytes are zero.
-    P5,
-    /// A key page's codec is known, and the footer names it. The footer names a
-    /// codec exactly when some key page uses it.
-    F1,
-    /// A key page names a codec exactly when it holds a compressed value.
-    F2,
-    /// No unused entry slot is marked as a compressed value.
-    F3,
-    /// A key page's dictionary slot exists, and the page names that
-    /// dictionary's id.
-    F4,
-    /// A compressed value's stored length is in range.
-    F5,
-    /// A compressed value's raw length is well formed, in range and above its
-    /// stored length.
-    F6,
-    /// A compressed value decodes to exactly its raw length.
-    F7,
-    /// Where a value is stored agrees with its stored length.
-    F8,
-    /// A compressed value's stored bytes are the start of a block.
-    F9,
-    /// The footer names only known codecs, and a table without a codec has no
-    /// codec fields.
-    F10,
-    /// The footer's dictionary count and page count are in range and agree.
-    F11,
-    /// The dictionaries follow the large values, and the filter follows the
-    /// dictionaries.
-    F12,
-    /// The dictionary directory covers its pages in order, without a gap,
-    /// and no id repeats.
-    F13,
-    /// A dictionary's bytes match its id, and the rest of its last page is
-    /// zero. The fault names the slot ([`RuleFault::slot`]).
-    F14,
-    /// The footer's value totals count stored bytes.
-    F15,
-    /// The footer's raw size of the compressed values is in range and exact.
-    F16,
-    /// The footer of a table without entries has no codec fields.
-    F17,
-}
-
-/// Which rule of the table format failed, and where. Page numbers are
-/// the table's logical pages (page `p` is bytes `[p × 4,096, (p + 1) ×
-/// 4,096)` of the file).
-///
-/// | Rule | `key_page` | `other_key_page` | `page` | `count` |
-/// |---|---|---|---|---|
-/// | I1–I4, I6 | the failing key page | `None` | the key page | `None` |
-/// | I5, covering entries agree | the first covering key page | `None` | the value page | the covering key pages |
-/// | I5, entries disagree | the first covering key page whose entry differs from the page's hash | `None` | the value page | the entries that differ |
-/// | I7 | the key page whose range ends in the page | `None` | the value page | `None` |
-/// | I8 | the first of the first two covering key pages whose entries differ | the second | the value page | `None` |
-/// | M1–M3 | `None` | `None` | the map page | `None` |
-/// | M4 | `None` | `None` | the section's first map page | `None` |
-/// | M5–M7 | the key page whose record fails | `None` | the map page holding the record | `None` |
-/// | P1–P5 | `None` | `None` | the footer page | `None` |
+/// A dictionary of a table that is damaged: its bytes do not match its id, or the
+/// rest of its last page is not zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuleFault {
-    /// The rule that failed.
-    pub rule: Rule,
-    /// The key page the fault concerns, if there is one.
-    pub key_page: Option<u32>,
-    /// The second key page of two that disagree.
-    pub other_key_page: Option<u32>,
-    /// The page the fault is in.
-    pub page: Option<u32>,
-    /// How many key pages the fault concerns (I5 only).
-    pub count: Option<u32>,
-    /// The dictionary slot (`1..=8`) the fault concerns: an F14 fault's
-    /// slot, and the slot of a packed value whose decode failed (0 for a
-    /// value encoded with no dictionary); `None` for every other rule.
-    pub slot: Option<u16>,
+pub struct DictionaryFault {
+    /// The page the fault is in (page `p` starts at byte `4,096 × p` of the file).
+    pub page: u32,
+    /// The dictionary's slot, 1 to 8.
+    pub slot: u16,
 }
 
-/// The counts of one table the verify checked. On a runs table only `file`,
-/// `ilv` (false), `key_pages` and the entry counts (`packed_values` and the
-/// fields after it) are meaningful, and `map_pages` is 0.
+/// The counts of one table the verify checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableReport {
     /// The file, by its name in the store.
     pub file: String,
-    /// Whether the table has the interleaved layout.
-    pub ilv: bool,
-    /// Key pages walked.
-    pub key_pages: u64,
-    /// Value pages.
+    /// Its frames.
+    pub frames: u64,
+    /// The pages in which no frame starts.
     pub value_pages: u64,
-    /// Value pages covered by two key pages or more.
-    pub shared_pages: u64,
-    /// Unused bytes at the end of value pages.
-    pub padded_bytes: u64,
-    /// Pages of the get map.
-    pub map_pages: u64,
-    /// Compressed values, each of which the verify decoded.
+    /// The values in compressed blocks or pieces, each of which the verify decoded.
     pub packed_values: u64,
-    /// Entries whose value is in their key page, in either layout.
-    pub inline_values: u64,
-    /// Entries whose value is outside their key page, in either layout.
-    pub out_of_line_values: u64,
+    /// The values in value blocks, those of 0 bytes too.
+    pub block_values: u64,
+    /// The end values: each is the last of its frame, and is cut into pieces or
+    /// passes the frame's first page.
+    pub end_values: u64,
     /// Values of a compressed table that were candidates for compression but
     /// are stored raw: longer than the open options'
     /// `compression.min_value_bytes` and at most 65,536 bytes.
@@ -396,16 +229,6 @@ pub mod canary {
     /// One planted bug of the verify checker.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Canary {
-        /// The checker skips every run page.
-        SkipsRunPages,
-        /// The checker skips the large region (value pages).
-        SkipsValuePages,
-        /// The checker skips the filter pages.
-        SkipsFilterPages,
-        /// The checker skips the index pages above level 0.
-        SkipsIndexPages,
-        /// The checker skips the range-delete section.
-        SkipsRangeDelPages,
         /// The checker skips the WAL.
         SkipsWal,
         /// The checker stops at the first problem.
@@ -416,31 +239,8 @@ pub mod canary {
         /// The checker charges nothing to the background share (neither its
         /// scratch nor what it holds beside it).
         ChargesNothing,
-        /// A shared value page's hash is compared with its first covering key
-        /// page's entry only (I5 and I8 stop there).
-        IlvComparesFirstSharer,
-        /// The stream walk is skipped (no I6, no I7).
-        IlvSkipsStreamWalk,
-        /// The map is not recomputed from the key pages (no M7).
-        IlvSkipsMapCanonical,
-        /// A shared value page is hashed again for each covering key page, not
-        /// once.
-        IlvHashesPerSharer,
-        /// The checker decodes no packed value (no F6, F7 or F9;
-        /// `packed_values` stays 0).
-        CcSkipsPackedDecode,
-        /// The checker does not check `codec_mask` exactness against the key
-        /// pages (F1).
-        CcSkipsCodecMaskExact,
-        /// The checker does not sum `raw_len` against the footer's
-        /// `packed_raw_bytes` (F16).
-        CcSkipsPackedRawExact,
-        /// The checker loads no dictionary slot (no F14).
-        CcSkipsDictCheck,
-        /// Fault injection, not a bug: every footer and page parser failure
-        /// verify classifies has its text replaced by `"reworded"` before the
-        /// classification. The typed rule tags must give the same rules.
-        RewordsParserFaults,
+        /// The checker does not check the bytes of a dictionary.
+        SkipsDictCheck,
     }
 
     thread_local! {
@@ -464,29 +264,11 @@ pub mod canary {
 mod canary_off {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Canary {
-        SkipsRunPages,
-        SkipsValuePages,
-        SkipsFilterPages,
-        SkipsIndexPages,
-        SkipsRangeDelPages,
         SkipsWal,
         StopsAtFirst,
         ReadsForeground,
         ChargesNothing,
-        IlvComparesFirstSharer,
-        IlvSkipsStreamWalk,
-        IlvSkipsMapCanonical,
-        IlvHashesPerSharer,
-        #[allow(dead_code)]
-        CcSkipsPackedDecode,
-        #[allow(dead_code)]
-        CcSkipsCodecMaskExact,
-        #[allow(dead_code)]
-        CcSkipsPackedRawExact,
-        #[allow(dead_code)]
-        CcSkipsDictCheck,
-        #[allow(dead_code)]
-        RewordsParserFaults,
+        SkipsDictCheck,
     }
 }
 
@@ -524,10 +306,11 @@ use crate::fs::gate::with_class;
 use crate::fs::{BlockBuf, Fs};
 use crate::manifest::TableMeta;
 use crate::page::{ObjectIdentity, PAGE_SIZE};
-use crate::table2::{self, TableFacts, VerifySink};
+use crate::table_base;
+use crate::table_base::verify::{TableFacts, VerifySink};
 
 /// The streaming scratch's size: 1 MiB.
-pub const SCRATCH_BYTES: u64 = table2::VERIFY_CHUNK_PAGES as u64 * PAGE_SIZE as u64;
+pub const SCRATCH_BYTES: u64 = table_base::verify::VERIFY_CHUNK_PAGES as u64 * PAGE_SIZE as u64;
 
 /// What [`run`] needs of the store: the pinned version and live chain, and
 /// two views of the store as it is now (for the races with background
@@ -566,17 +349,17 @@ struct Collector {
 
 impl Collector {
     fn push(&mut self, file: &str, kind: ProblemKind, offset: Option<u64>, detail: String) {
-        self.push_rule(file, kind, offset, detail, None);
+        self.push_fault(file, kind, offset, detail, None);
     }
 
-    /// [`Collector::push`] with the ILV rule that failed.
-    fn push_rule(
+    /// [`Collector::push`] with the dictionary that is damaged.
+    fn push_fault(
         &mut self,
         file: &str,
         kind: ProblemKind,
         offset: Option<u64>,
         detail: String,
-        rule: Option<RuleFault>,
+        fault: Option<DictionaryFault>,
     ) {
         self.r.problems_total = self.r.problems_total.saturating_add(1);
         if self.r.problems.len() < MAX_PROBLEMS {
@@ -585,7 +368,7 @@ impl Collector {
                 kind,
                 offset,
                 detail,
-                rule,
+                fault,
             });
         }
     }
@@ -625,9 +408,10 @@ impl VerifySink for TableSink<'_> {
         self.out.push(self.file, kind, offset, detail);
     }
 
-    fn ruled(&mut self, kind: ProblemKind, offset: Option<u64>, detail: String, rule: RuleFault) {
+    fn dictionary(&mut self, offset: Option<u64>, detail: String, fault: DictionaryFault) {
+        let kind = ProblemKind::Checksum;
         self.out
-            .push_rule(self.file, kind, offset, detail, Some(rule));
+            .push_fault(self.file, kind, offset, detail, Some(fault));
     }
 
     fn read(&mut self, bytes: u64) {
@@ -682,12 +466,17 @@ fn end_of(flags: u8) -> End {
 }
 
 /// What the table's own bytes say its manifest record is (as
-/// `compaction::Output::record` and the flush write it): `None` when the
+/// `compaction::table_meta` gives it): `None` when the
 /// section did not decode, so its extended bounds are unknown.
-fn real_bounds(f: &table2::Footer, facts: &TableFacts) -> Option<(Vec<u8>, Vec<u8>, u8)> {
+fn real_bounds(
+    f: &table_base::footer::Footer,
+    facts: &TableFacts,
+) -> Option<(Vec<u8>, Vec<u8>, u8)> {
     match (&f.rd, &facts.frags) {
         (None, _) => Some((f.smallest.clone(), f.largest.clone(), 0)),
-        (Some(_), Some(l)) if !l.is_empty() => Some(table2::extended_bounds(f, Some(l))),
+        (Some(_), Some(l)) if !l.is_empty() => {
+            Some(table_base::footer::extended_bounds(f, Some(l)))
+        }
         (Some(_), Some(_)) => Some((f.smallest.clone(), f.largest.clone(), 0)),
         (Some(_), None) => None,
     }
@@ -698,7 +487,7 @@ fn check_record(
     out: &mut Collector,
     name: &str,
     m: &TableMeta,
-    f: &table2::Footer,
+    f: &table_base::footer::Footer,
     real: Option<&(Vec<u8>, Vec<u8>, u8)>,
 ) {
     let mut bad = |detail: String| out.push(name, ProblemKind::Bounds, None, detail);
@@ -895,29 +684,19 @@ fn check_table(
             meta: 0,
             codec: 0,
         };
-        table2::verify_table(&file, pages, &identity, k, scratch, &mut sink)
+        table_base::verify::verify_table(&file, pages, &identity, k, scratch, &mut sink)
     };
     out.r.pages = out.r.pages.saturating_add(facts.pages);
     let f = facts.footer.as_ref()?;
     // The table's counts.
-    let ilv = f.ilv_map_pages > 0;
     out.r.table_reports.push(TableReport {
         file: name.to_owned(),
-        ilv,
-        key_pages: u64::from(f.key_pages),
-        value_pages: if ilv {
-            u64::from(f.group_pages.saturating_sub(f.key_pages))
-        } else {
-            0
-        },
-        shared_pages: facts.shared_pages,
-        padded_bytes: facts.padded_bytes,
-        map_pages: u64::from(f.ilv_map_pages),
+        frames: u64::from(f.frames),
+        value_pages: u64::from(f.frame_pages.saturating_sub(f.frames)),
         // The packed values the walk decoded.
         packed_values: facts.packed_values,
-        // The entries by kind, from the same walk.
-        inline_values: facts.entry_counts.inline_values,
-        out_of_line_values: facts.entry_counts.out_of_line_values,
+        block_values: facts.entry_counts.block_values,
+        end_values: facts.entry_counts.end_values,
         raw_fallback_values: facts.entry_counts.raw_fallback_values,
         packed_stored_bytes: facts.entry_counts.packed_stored_bytes,
     });

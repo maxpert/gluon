@@ -1,6 +1,6 @@
 //! Crash safety of the order in which repair installs its result.
 //!
-//! The store: the fixture (`repair_util`) with the middle key page of an
+//! The store: the fixture (`repair_util`) with the middle frame of an
 //! L1 table damaged, so the old store and the repaired one differ. A
 //! reference repair of a copy, without a crash, records its file-system
 //! events (`bg_util::HookFs`) and its mutating operation count
@@ -29,12 +29,6 @@
 //! Seeds: `GLUON_CRASH_SEEDS` (default 8; Small is at most 20),
 //! `GLUON_CRASH_SEED=n` replays one. Every failure names its seed or its
 //! step.
-//!
-//! `GLUON_CRASH_ILV=<max_back>` builds the fixture and repairs under
-//! `Interleaved { max_back }` (`repair_util::crash_ilv_layout`), so the same
-//! steps and cycles crash repairs of interleaved tables (their 16 pages
-//! behind, carried pages and the `owned` buffer); unset, the layout is `Runs`.
-//! Packed tables are crashed by `tests/cc_repair.rs`.
 
 mod audit_util;
 mod bg_util;

@@ -3,8 +3,7 @@
 //! **Results unchanged.** 8 threads mix `get`, `multi_get` and scans with 1 writer and background
 //! flushes and compactions (`Threads`), on `SimFs` with the Mac device and on the RAM disk
 //! (`StdFs::uncached()` under `TMPDIR`). Results equal the model in adaptive mode, with
-//! `adaptive_io = false`, at `force_limits(T = 1, B = 1)` (`Db::force_io_limits`), at a live gap
-//! forced to 0 and to 63, and on a `SimFs` with no device (static, no clock). Readers check the
+//! `adaptive_io = false`, at `force_limits(T = 1, B = 1)` (`Db::force_io_limits`), and on a `SimFs` with no device (static, no clock). Readers check the
 //! immutable set A exactly (gets, multi-gets, scans) and every version of the writer's set B they
 //! see ([`check_b`]); the end state is checked whole. After each run nothing is in flight or waiting
 //! (quiescence).
@@ -16,10 +15,7 @@
 //! `GLUON_AIO_HANG_SECS` (default 60).
 //!
 //! **Bytes and determinism** (`SimFs`, `Background::Manual`).
-//! - Adaptive and static mode write byte-identical tables; so does a run
-//!   with the live gap forced to 32 (the `RFollowsGap` canary's targets).
-//!   A run whose *option* `read_gap_pages` is 32 writes other bytes, so
-//!   the comparison can see `R`.
+//! - Adaptive and static mode write byte-identical tables.
 //! - The same seed gives the same `IoRound` trace and the same table
 //!   reads (logged under the store).
 //! - Stats: foreground and background ops sum to the gated ops a
@@ -31,8 +27,7 @@
 //!
 //! # Choices these tests make
 //!
-//! - The limits are forced through `Db::force_io_limits` and the live gap through
-//!   `Db::force_io_gap`, both hidden test hooks.
+//! - The limits are forced through `Db::force_io_limits`, a hidden test hook.
 //! - The ungated ops are bounded, not pinned: at least the WAL syncs of synced puts, at most every
 //!   read, append, flush and sync of files that are not tables. So the tests do not depend on
 //!   whether an append counts as an op.
@@ -55,10 +50,7 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimDevice, SimFs, SimRng, StdFs};
 use gluon_storage::{Db, Options, WriteBatch};
 
-use aio_util::named::{
-    BytesRun, adaptive_and_static_write_identical_tables, db_get_err_releases_permit, diff_tables,
-    forced_gap_writes_identical_tables,
-};
+use aio_util::named::{adaptive_and_static_write_identical_tables, db_get_err_releases_permit};
 use aio_util::{
     CountingFs, DIR, Model, TempDir, a_key, a_val, b_key, b_val, drain, load_a, load_a_manual,
     parse_b, pick, put_manual, seeds, sim_with, small_opts, within,
@@ -76,7 +68,6 @@ enum Mode {
     Adaptive,
     StaticOption,
     Forced11,
-    Gap(u8),
 }
 
 fn opts_for(mode: Mode) -> Options {
@@ -88,7 +79,6 @@ fn opts_for(mode: Mode) -> Options {
 fn apply(db: &Db, mode: Mode) {
     match mode {
         Mode::Forced11 => db.force_io_limits(Some((1, 1))),
-        Mode::Gap(g) => db.force_io_gap(Some(g)),
         Mode::Adaptive | Mode::StaticOption => {}
     }
 }
@@ -325,20 +315,6 @@ fn results_unchanged_sim_forced_limits_1_1() {
 }
 
 #[test]
-fn results_unchanged_sim_forced_gaps() {
-    sim_run(
-        sim_with(SimDevice::mac()),
-        Mode::Gap(0),
-        "SimFs + device, g = 0",
-    );
-    sim_run(
-        sim_with(SimDevice::mac()),
-        Mode::Gap(63),
-        "SimFs + device, g = 63",
-    );
-}
-
-#[test]
 fn results_unchanged_sim_without_a_clock() {
     sim_run(SimFs::new(), Mode::Adaptive, "SimFs, no device (static)");
 }
@@ -476,57 +452,6 @@ fn a_failed_get_releases_its_permit() {
 #[test]
 fn adaptive_and_static_mode_write_identical_tables() {
     adaptive_and_static_write_identical_tables();
-}
-
-#[test]
-fn a_forced_live_gap_writes_identical_tables() {
-    forced_gap_writes_identical_tables();
-}
-
-/// The premise that makes the adaptive-against-static comparison bite:
-/// on the Mac device the fitted `g` is about 32 (a/b = 9.3 / 0.29 at depth
-/// 1), and the workload's reads (key pages with their whole groups of 1
-/// or 2 run pages, so 2- and 3-page reads) give the fit two buckets; so the live `g` has left the
-/// prior 1 by the time the overwrites and `compact_all` write tables. If
-/// this fails while the comparison passes, the comparison proved little.
-#[test]
-fn the_adaptive_bytes_run_moves_the_live_gap() {
-    let run = BytesRun {
-        device: Some(SimDevice::mac()),
-        adaptive: true,
-        read_gap_pages: 1,
-        forced_gap: None,
-    };
-    let (_, gap) = run.run(true);
-    assert!(
-        gap.is_some_and(|g| g != 1),
-        "the adaptive bytes run ended at live g {gap:?}, the prior"
-    );
-}
-
-/// The option's `g` sets `R`, and the fixture sees it (a run at `read_gap_pages` 32 writes other
-/// tables than at 1). Without this the two tests above could pass on a workload `R` never touches.
-#[test]
-fn the_bytes_fixture_sees_r() {
-    let base = BytesRun {
-        device: None,
-        adaptive: false,
-        read_gap_pages: 1,
-        forced_gap: None,
-    };
-    let wide = BytesRun {
-        read_gap_pages: 32,
-        ..base
-    };
-    let (a, _) = base.run(false);
-    let (b, _) = wide.run(false);
-    assert!(!a.is_empty(), "fixture: no table");
-    assert!(
-        a != b,
-        "read_gap_pages 1 and 32 wrote identical tables ({}): the workload does not \
-         exercise R",
-        diff_tables(&a, &b)
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +600,6 @@ fn stats_match_the_ops_below_the_store_per_class() {
         st3.promotions, 0,
         "run_background_once is no inline step: {st3:?}"
     );
-    assert_eq!(st3.gap_prior, 1, "{st3:?}");
     db.close().unwrap();
 }
 
@@ -703,7 +627,7 @@ fn inline_flushes_are_promoted() {
 }
 
 /// `Options::adaptive_io` defaults to true; with false the stats say
-/// Static and keep the option's gap.
+/// Static.
 #[test]
 fn the_option_and_static_stats() {
     assert!(
@@ -712,7 +636,6 @@ fn the_option_and_static_stats() {
     );
     let mut o = small_opts(Background::Manual);
     o.adaptive_io = false;
-    o.read_gap_pages = 4;
     let db = Db::open(Arc::new(sim_with(SimDevice::mac())), Path::new(DIR), o).unwrap();
     load_a_manual(&db, 500);
     for i in 0..500 {
@@ -720,7 +643,6 @@ fn the_option_and_static_stats() {
     }
     let s = db.io_stats();
     assert_eq!(s.mode, gluon_storage::fs::gate::IoMode::Static, "{s:?}");
-    assert_eq!((s.gap, s.gap_prior), (4, 4), "{s:?}");
     assert_eq!(s.compaction_read_pages, 64, "{s:?}");
     assert_eq!(s.fg.waits + s.bg.waits, 0, "static mode waited: {s:?}");
     db.close().unwrap();

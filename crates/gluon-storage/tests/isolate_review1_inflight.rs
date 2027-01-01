@@ -4,7 +4,7 @@
 //! shrink L0 is running.
 //!
 //! The store (`isolate_review1_util`, `Threads`, L0 triggers 2 and 4): the
-//! middle L1 table `T` rots one key page at rest.
+//! middle L1 table `T` rots one frame at rest.
 //!
 //! 1. `A1` (keys above every L1 key) is flushed: L0 holds 1 table.
 //! 2. `compact_all` reads `T` (its L0 step takes every L1 table) and
@@ -56,7 +56,7 @@ use gluon_storage::{Db, Error};
 
 use bg_util::{Ev, Gate, HookFs, OpenOnDrop, wait_until, within};
 use isolate_review1_util::{
-    STOP, fresh, index_range, l0, l1_tables, opts, rot_key_page, round_value, value,
+    STOP, fresh, index_range, l0, l1_tables, opts, rot_frame, round_value, value,
 };
 use isolate_util::{
     HANG, assert_bad, guarded, is_corruption, listed_tables, names_table, write_synced,
@@ -95,11 +95,11 @@ fn body() {
     let ts = l1_tables(&fs);
     assert!(ts.len() >= 5, "test bug: {} L1 tables", ts.len());
     let t = ts[ts.len() / 2].clone();
-    let (p, rot) = rot_key_page(&fs, &t, 0.5);
+    let (p, rot) = rot_frame(&fs, &t, 0.5);
     let (lo, hi) = index_range(&t);
     let probe = index_range(&ts[0]).0 + 1;
     let ctx = format!(
-        "Threads: {rot:?}: key page {p} of L1 table {} (keys {lo}..={hi})",
+        "Threads: {rot:?}: frame {p} of L1 table {} (keys {lo}..={hi})",
         t.name
     );
 

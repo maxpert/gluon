@@ -29,7 +29,7 @@ pub mod oracle;
 use gluon_storage::key::MAX_SEQ;
 use gluon_storage::range_del::{FragList, FragListBuilder, MemFrags, Seq};
 
-use oracle::{Frag, Raw, Tomb, contains, frags_cover, show};
+use oracle::{Frag, Raw, Tomb, contains, show};
 
 /// The seeds to run: `GLUON_RDEL_SEED=n` alone, else `0..GLUON_RDEL_SEEDS`
 /// (default `default` in release builds; a fifth of it, at least 1, in debug
@@ -280,17 +280,6 @@ pub fn sweep_raw(
             );
         }
     }
-}
-
-/// `sweep` against a plain fragment list.
-pub fn sweep_frags(
-    ctx: &str,
-    frags: &[Frag],
-    probes: &[Vec<u8>],
-    snaps: &[Seq],
-    got: impl Fn(&[u8], Seq) -> Seq,
-) {
-    sweep(ctx, probes, snaps, got, |k, s| frags_cover(frags, k, s));
 }
 
 /// The probes around one tombstone's edges (every snapshot is checked at

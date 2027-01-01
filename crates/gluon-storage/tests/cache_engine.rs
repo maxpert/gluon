@@ -146,10 +146,9 @@ impl Store {
 /// Small sizes, so that flush, WAL rollover and compaction happen often.
 fn small(cache: u64) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 2048;
         o.wal_segment_bytes = 4096;
-        o.block_bytes = 256;
         o.table_bytes = 2048;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 8192;
@@ -163,10 +162,9 @@ fn small(cache: u64) -> Options {
 /// Sizes large enough that nothing flushes or compacts on its own.
 fn roomy(cache: u64) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 64 << 20;
         o.wal_segment_bytes = 64 << 20;
-        o.block_bytes = 4096;
         o.table_bytes = 8 << 20;
         o.l0_compaction_trigger = 64;
         o.level_base_bytes = 64 << 20;
@@ -469,7 +467,7 @@ fn scan_over_cached_blocks_reads_nothing() {
 
 /// The charge counts the bytes the cache holds: a cached 3,000-byte value charges at least that,
 /// plus `ENTRY_OVERHEAD`, and at most three 4 KiB units with their overhead (the cache holds the
-/// key page and the run page with the value).
+/// frame and the value page with the value).
 #[test]
 fn usage_charges_the_block_bytes() {
     let sim = SimFs::new();

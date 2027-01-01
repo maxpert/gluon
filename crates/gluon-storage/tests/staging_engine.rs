@@ -46,7 +46,6 @@
 //! seed or its key.
 
 mod g3c_util;
-mod g3d_util;
 mod g4_util;
 mod wired_util;
 
@@ -60,7 +59,7 @@ use gluon_storage::fs::SimOp;
 use gluon_sys::{SlotGuard, StagingSlots};
 
 use g3c_util::show;
-use g4_util::{PAGE_COST, Store, inline_key_per_group, read_opts};
+use g4_util::{PAGE_COST, Store, read_opts};
 use wired_util::{
     PS, WiredFs, WiredRead, concurrent_reads_match_the_model, gets_logging_frames, open_wired,
     small_store,
@@ -125,12 +124,12 @@ fn open(s: &Store, cache: u64, ctx: &str) -> (Db, WiredFs) {
 }
 
 /// Inline keys of distinct groups of region `a` of [`small_store`]: a cold
-/// `get` of one reads its key page alone, a single-page read.
+/// `get` of one reads its frame alone, a single-page read.
 fn cold_keys(s: &Store, max: usize) -> Vec<Vec<u8>> {
-    let keys = inline_key_per_group(s, &s.groups_of("a"), max);
+    let keys = s.key_per_frame("a", max);
     assert!(
         keys.len() >= max.min(40),
-        "test bug: only {} groups of inline keys",
+        "test bug: only {} frames of short values",
         keys.len()
     );
     keys
@@ -214,7 +213,7 @@ fn staged_grows_by_one_per_single_page_miss() {
         assert_eq!(
             reads.len(),
             1,
-            "{ctx}: test bug: a cold inline key's reads: {reads:?}"
+            "{ctx}: test bug: a cold key's reads: {reads:?}"
         );
         assert!(
             in_slots(&region, &reads[0]),

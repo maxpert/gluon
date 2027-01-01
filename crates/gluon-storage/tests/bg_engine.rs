@@ -12,7 +12,7 @@
 //!   synchronously on the caller's thread, as in `Inline`.
 //! - `Db::shape()` (`#[doc(hidden)]`) reports sealed memtables and tables and
 //!   bytes per level of the current version.
-//! - `Options::legacy_runs()`, which these tests start from, is `Inline` (the engine's default is
+//! - `Options::plain()`, which these tests start from, is `Inline` (the engine's default is
 //!   `Threads`).
 //! - The effective L0 stop trigger is
 //!   `max(l0_stop_trigger, l0_compaction_trigger)`; only 0 is rejected.
@@ -66,11 +66,11 @@ fn quiescent(s: &LsmShape, o: &Options) -> bool {
 // ---------------------------------------------------------------------------
 // Options
 
-/// `legacy_runs()` has the mode `Inline` (so the tests that use it are deterministic), `max_imms` 2
+/// `plain()` has the mode `Inline` (so the tests that use it are deterministic), `max_imms` 2
 /// and `l0_stop_trigger` 12.
 #[test]
 fn options_default_to_inline_two_imms_and_l0_stop_at_twelve() {
-    let o = Options::legacy_runs();
+    let o = Options::plain();
     assert_eq!(o.background, Background::Inline);
     assert_eq!(o.max_imms, 2);
     assert_eq!(o.l0_stop_trigger, 12);
@@ -211,7 +211,6 @@ fn no_write_waits_on_a_compaction(hold: Hold) {
     let fs = HookFs::over(&sim);
     let opts = {
         let mut o = base(Background::Threads);
-        o.block_bytes = 4096;
         o.table_bytes = 64 << 10;
         o.l0_compaction_trigger = 4;
         o
@@ -520,7 +519,6 @@ fn l0_drains_below_the_trigger_after_a_burst_with_no_further_calls() {
     let opts = {
         let mut o = base(Background::Threads);
         o.memtable_bytes = 4 << 10;
-        o.block_bytes = 512;
         o.table_bytes = 8 << 10;
         o.l0_compaction_trigger = 4;
         o.level_base_bytes = 32 << 10;
@@ -1071,7 +1069,6 @@ fn manual_drain_ends_with_no_trigger_firing() {
     let opts = {
         let mut o = base(Background::Manual);
         o.memtable_bytes = 2 << 10;
-        o.block_bytes = 256;
         o.table_bytes = 2 << 10;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 8 << 10;
@@ -1181,7 +1178,6 @@ fn threads_flush_makes_earlier_writes_durable_without_waiting_for_compactions() 
 fn threads_compact_returns_once_l0_is_compacted_and_no_trigger_fires() {
     let opts = {
         let mut o = base(Background::Threads);
-        o.block_bytes = 512;
         o.table_bytes = 4 << 10;
         o.l0_compaction_trigger = 4;
         o.level_base_bytes = 8 << 10;

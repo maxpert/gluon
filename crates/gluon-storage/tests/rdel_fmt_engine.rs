@@ -15,18 +15,15 @@
 //! - Point reads, `multi_get`, and forward and reverse scans return the
 //!   tables' entries; a scan across `E` returns the other tables'.
 //! - Charges (`Db::table_charges`, `Db::memory_usage().metadata`): a
-//!   flagged table charges the same table without a section, plus its raw
-//!   section pages (Full only), plus `FragList::memory_bytes()`; a shell's
-//!   `wanted` adds the raw pages and `FragList::column_bytes`; after a
-//!   demotion and after a promotion.
-//! - `Table2::implied_bytes <= resident_bytes()` for flagged tables.
+//!   flagged table charges the same table without a section, plus
+//!   `FragList::memory_bytes()` (it keeps no raw section page); a shell's
+//!   `wanted` adds `FragList::column_bytes`; after a demotion and after a
+//!   promotion.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_fmt_util;
 mod rdel_util;
+mod table_util;
 
 use gluon_storage::fs::SimFs;
 use gluon_storage::manifest::{TableMeta, recover};
@@ -35,14 +32,10 @@ use gluon_storage::table_cache::{TableCharge, TableForm};
 use gluon_storage::{Db, IterOptions};
 use gluon_sys::StagingSlots;
 
-use g3a_util::*;
 use rdel_fmt_util::section::{RdTable, rd_table};
 use rdel_fmt_util::store::{self, Placed, Wal};
-use rdel_fmt_util::{Frag, fr, rand_list, rand_model, seeds_or, show};
-
-fn o() -> Table2Options {
-    topts(cfg(0, 0, 75, 128, 2))
-}
+use rdel_fmt_util::{Frag, fr, show};
+use table_util::*;
 
 /// 50 keys `{p}000`..`{p}049`, sequences from `base`.
 fn keys50(p: char, base: Seq) -> Model {
@@ -84,7 +77,7 @@ struct Fixture {
 /// without its fragments (tag 7) and `E` is left out: the charge baseline.
 fn fixture(flagged: bool) -> Fixture {
     let (fs, ident) = store::base_store();
-    let mk = |n: u64, m: &Model, f: &[Frag]| rd_table(m, &o(), store::table_id(&ident, n), f);
+    let mk = |n: u64, m: &Model, f: &[Frag]| rd_table(m, store::table_id(&ident, n), f);
     let t_list_or_none = if flagged { t_frags() } else { Vec::new() };
     let mut tables = vec![
         (1u8, mk(A, &keys50('b', 100), &[])),
@@ -260,22 +253,17 @@ fn charge_of(db: &Db, n: u64) -> TableCharge {
         .unwrap_or_else(|| panic!("table {n} has no charge (not loaded)"))
 }
 
-/// `T`'s decoded list's `memory_bytes`, its `column_bytes`, and its
-/// section's raw bytes.
-fn t_list(f: &Fixture) -> (u64, u64, u64) {
+/// `T`'s decoded list's `memory_bytes` and its `column_bytes`.
+fn t_list(f: &Fixture) -> (u64, u64) {
     let (_, t, _, _) = f
         .tables
         .iter()
         .find(|(_, t, _, _)| t.id.object_id == T)
         .unwrap();
-    let tb = open_ok(&t.pages, t.id, scalar(), "T");
+    let tb = open_pages(&t.pages, &t.id).unwrap();
     let l = tb.range_dels().expect("T's list");
     let col = FragList::column_bytes(l.len() as u64, l.seq_count(), l.key_bytes());
-    (
-        l.memory_bytes(),
-        col,
-        u64::from(t.rd.end - t.rd.start) * PAGE_SIZE as u64,
-    )
+    (l.memory_bytes(), col)
 }
 
 /// Loads table `T` (a read inside it) and returns its charge.
@@ -318,7 +306,7 @@ fn unpinned_opts(f: &Fixture) -> gluon_storage::Options {
 fn a_flagged_table_charges_its_list() {
     let flagged = fixture(true);
     let plain = fixture(false);
-    let (mem, col, raw) = t_list(&flagged);
+    let (mem, col) = t_list(&flagged);
 
     // Full, unpinned (so that it can be demoted below).
     let dbf = store::open(&flagged.fs, unpinned_opts(&flagged)).unwrap();
@@ -333,17 +321,17 @@ fn a_flagged_table_charges_its_list() {
     );
     assert_eq!(
         cf.charge,
-        cp.charge + raw + mem,
-        "Full: the unflagged charge + the raw section pages ({raw}) + memory_bytes ({mem})"
+        cp.charge + mem,
+        "Full: the unflagged charge + memory_bytes ({mem})"
     );
     let meta_f = dbf.memory_usage().metadata.live;
     let meta_p = dbp.memory_usage().metadata.live;
     assert!(
-        meta_f >= meta_p + raw + mem,
+        meta_f >= meta_p + mem,
         "metadata.live counts the list: {meta_f} vs {meta_p}"
     );
 
-    // Demoted: a shell keeps the list, not the raw pages.
+    // Demoted: a shell keeps the list.
     assert!(
         dbf.demote_table(T).unwrap() && dbp.demote_table(T).unwrap(),
         "demote T"
@@ -360,7 +348,7 @@ fn a_flagged_table_charges_its_list() {
         sf.wanted, cf.charge,
         "a demoted shell wants its Full charge"
     );
-    assert_eq!(sf.wanted, sp.wanted + raw + mem, "a demoted shell's wanted");
+    assert_eq!(sf.wanted, sp.wanted + mem, "a demoted shell's wanted");
 
     // Promoted back.
     assert!(
@@ -369,7 +357,7 @@ fn a_flagged_table_charges_its_list() {
     );
     let (pf, pp) = (charge_of(&dbf, T), charge_of(&dbp, T));
     assert_eq!((pf.form, pp.form), (TableForm::Full, TableForm::Full));
-    assert_eq!(pf.charge, pp.charge + raw + mem, "promoted: as Full");
+    assert_eq!(pf.charge, pp.charge + mem, "promoted: as Full");
     assert_eq!(
         pf.charge, cf.charge,
         "promoted: the Full charge of the first load"
@@ -388,9 +376,8 @@ fn a_flagged_table_charges_its_list() {
     );
     assert_eq!(
         sf.wanted,
-        sp.wanted + raw + col,
-        "a loaded shell's wanted (the footer's estimate): + the raw pages ({raw}) + \
-         column_bytes ({col})"
+        sp.wanted + col,
+        "a loaded shell's wanted (the footer's estimate): + column_bytes ({col})"
     );
 
     // The entry-free table (L0, Full at open): its footer and list.
@@ -398,38 +385,5 @@ fn a_flagged_table_charges_its_list() {
     assert!(
         e.charge >= rdel_fmt_util::list(&e_frags()).memory_bytes(),
         "E charges its list"
-    );
-}
-
-/// `implied_bytes <= resident_bytes()` for tables with a section (random
-/// lists, with entries and entry-free), and `implied_bytes` adds
-/// `column_bytes` of the footer's totals.
-#[test]
-fn implied_bytes_bound_resident_bytes() {
-    rdel_fmt_util::for_each_seed(
-        "implied_bytes_bound_resident_bytes",
-        &seeds_or(20),
-        |seed| {
-            let mut rng = SimRng::new(seed ^ 0x0004_9A1B);
-            let frags = rand_list(&mut rng, 2000);
-            let keys = if seed % 3 == 0 { 0 } else { 1 + rng.below(300) };
-            let t = rd_table(&rand_model(seed, keys), &o(), ID, &frags);
-            let tb = open_ok(&t.pages, ID, scalar(), "implied");
-            let implied = Table2::implied_bytes(tb.footer(), t.n_pages());
-            assert!(
-                implied <= tb.resident_bytes(),
-                "implied {implied} > resident {}",
-                tb.resident_bytes()
-            );
-            let mut plain = tb.footer().clone();
-            let rd = plain.rd.take().expect("flagged");
-            let col =
-                FragList::column_bytes(u64::from(rd.fragments), u64::from(rd.seqs), rd.key_bytes);
-            assert_eq!(
-                implied,
-                Table2::implied_bytes(&plain, t.n_pages()) + col,
-                "implied adds column_bytes"
-            );
-        },
     );
 }

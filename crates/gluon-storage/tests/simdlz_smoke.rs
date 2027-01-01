@@ -1,4 +1,4 @@
-//! The vendored simdlz `ba360da`: its public API, its memory constants and its
+//! The vendored simdlz `4526098`: its public API, its memory constants and its
 //! package.
 //!
 //! - one 4 KiB block with a 64 KiB (65,535 B) dictionary round-trips with
@@ -8,7 +8,7 @@
 //!   `DictDecompressor` (with a 65,535 B dictionary and with none) and
 //!   `EncoderDict` (which has no `reserve`: pinned at 65,535 B), plus
 //!   `Decompressor`;
-//! - `vendor/simdlz/REVISION` is `ba360da` and the package came from that
+//! - `vendor/simdlz/REVISION` is `4526098` and the package came from that
 //!   commit (`.cargo_vcs_info.json`);
 //! - no C build: the lock file closure of `simdlz` is `simdlz` and
 //!   `xxhash-rust` only, the vendored manifest has `build = false` and no
@@ -27,12 +27,12 @@ use std::path::{Path, PathBuf};
 use gluon_storage::fs::SimRng;
 use simdlz::{
     Compressor, Decompressor, Dict, DictDecompressor, EncoderDict, Error, Isa, MAX_BLOCK_SIZE,
-    MAX_DICT_SIZE,
+    MAX_BLOCK_SIZE_WITH_DICT, MAX_DICT_SIZE,
 };
 use xxhash_rust::xxh3::xxh3_64;
 
-const REVISION_SHORT: &str = "ba360da";
-const REVISION_FULL: &str = "ba360da857dc9ae1a03a6296a8e1c766369d01df";
+const REVISION_SHORT: &str = "4526098";
+const REVISION_FULL: &str = "452609828c9efa9fae195db947c23dd01ecad38c";
 
 /// Every level simdlz names; the ones this CPU runs are tested.
 const ALL_ISAS: [Isa; 4] = [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2];
@@ -87,11 +87,11 @@ fn dict_and_block() -> (Vec<u8>, Vec<u8>) {
 /// Golden: XXH3-64 of the encoder's block for `dict_and_block()` (the same on
 /// every level), pinned to the vendored revision. Regenerated only when the
 /// vendored simdlz is updated.
-const GOLDEN_BLOCK_XXH3: u64 = 0x5cd0_96dc_3518_b9f5;
+const GOLDEN_BLOCK_XXH3: u64 = 0xd630_f6a5_8046_d40b;
 /// Golden: XXH3-64 of the trained dictionary of `train_samples()`.
 const GOLDEN_TRAINED_XXH3: u64 = 0x01b2_a24d_8650_a533;
 /// Golden: the vendored tree (every file but `REVISION`; see `tree_hash`).
-const GOLDEN_VENDOR_TREE_XXH3: u64 = 0x52d3_2de0_b007_f261;
+const GOLDEN_VENDOR_TREE_XXH3: u64 = 0x98a6_14db_7ca0_145f;
 
 #[test]
 fn block_4k_dict_64k_roundtrips_identically_on_every_isa() {
@@ -215,15 +215,15 @@ const RESERVE: usize = 65_536;
 
 /// The pinned constants: every context calls `reserve(65_536)` at creation,
 /// and `memory_bytes()` is then what the engine charges for it; a
-/// `Compressor` grows once more, at its first block with a dictionary (the
-/// dictionary's copy, a block behind it, and its tables). Measured on simdlz
-/// `ba360da`.
-const COMPRESSOR_BYTES: usize = 173_704;
-const COMPRESSOR_DICT_64K_BYTES: usize = 341_639;
+/// `Compressor` grows once more, at its first block with a dictionary (a larger
+/// table; it copies no dictionary). Measured on simdlz
+/// `4526098`.
+const COMPRESSOR_BYTES: usize = 106_528;
+const COMPRESSOR_DICT_64K_BYTES: usize = 122_912;
 const DICT_DECOMPRESSOR_64K_BYTES: usize = 131_391;
 const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 65_856;
 const DECOMPRESSOR_BYTES: usize = 4_288;
-const ENCODER_DICT_64K_BYTES: usize = 114_703;
+const ENCODER_DICT_64K_BYTES: usize = 114_735;
 
 #[test]
 fn memory_bytes_after_reserve_are_pinned() {
@@ -238,7 +238,7 @@ fn memory_bytes_after_reserve_are_pinned() {
     );
     let big: Vec<u8> = {
         let mut rng = SimRng::new(7);
-        text(&mut rng, MAX_BLOCK_SIZE)
+        text(&mut rng, MAX_BLOCK_SIZE_WITH_DICT)
     };
     for isa in isas() {
         let name = isa.name();
@@ -309,7 +309,7 @@ fn memory_bytes_after_reserve_are_pinned() {
             "{name}: rebind"
         );
         // Past the reserve is an error, not growth.
-        assert_eq!(c.reserve(RESERVE + 1), Err(Error::InputTooLarge));
+        assert_eq!(c.reserve(MAX_BLOCK_SIZE + 1), Err(Error::InputTooLarge));
         assert_eq!(d.reserve(RESERVE + 1), Err(Error::InputTooLarge));
     }
 }
@@ -330,7 +330,7 @@ fn trainer_is_deterministic_and_pinned() {
     assert!(!a.as_bytes().is_empty() && a.as_bytes().len() <= MAX_DICT_SIZE);
     assert_eq!(
         a.memory_bytes(),
-        a.as_bytes().len() + 49_168,
+        a.as_bytes().len() + 49_200,
         "EncoderDict: the dictionary and its index"
     );
     // The two encodes of one value with the two (identical) dictionaries
@@ -361,7 +361,7 @@ fn trainer_is_deterministic_and_pinned() {
 }
 
 #[test]
-fn revision_file_names_ba360da() {
+fn revision_file_names_the_commit() {
     let rev =
         std::fs::read_to_string(vendor_dir().join("REVISION")).expect("vendor/simdlz/REVISION");
     let lines: Vec<&str> = rev

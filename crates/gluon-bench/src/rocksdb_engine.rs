@@ -299,12 +299,6 @@ impl RocksEngine {
         self.opts.get_statistics().unwrap_or_default()
     }
 
-    /// Total size of the SST files, in bytes.
-    pub fn live_sst_bytes(&self) -> u64 {
-        self.int_property("rocksdb.total-sst-files-size")
-            .unwrap_or(0)
-    }
-
     /// An integer DB property, `None` if RocksDB has none by that name.
     pub fn int_property(&self, name: &str) -> Option<u64> {
         self.db.property_int_value(name).ok().flatten()

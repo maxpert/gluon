@@ -32,7 +32,7 @@ fn put_edges(s: &mut Store, tag: u64) {
 
 /// The bottom after a compaction at `oldest` of everything `s` holds: equal to
 /// [`expected_bottom`] with zeroing, the tables' seq bounds
-/// ([`assert_seq_bounds`]), and the `NO_VEND` layout of its empty-heap pages.
+/// ([`assert_seq_bounds`]).
 #[track_caller]
 pub fn check_bottom(s: &Store, oldest: Seq, ctx: &str) {
     let ts = s.bottom();
@@ -46,7 +46,7 @@ pub fn check_bottom(s: &Store, oldest: Seq, ctx: &str) {
 }
 
 /// No snapshot, `compact_all`. Every bottom entry has seq 0, every
-/// key page `seq_w` 0, `seq_off` 0, `seq_base` = `seq_max` = 0; the reads
+/// frame `seq_w` 0, `seq_off` 0, `seq_base` = `seq_max` = 0; the reads
 /// and `verify()` equal the model.
 pub fn no_snapshot_compact_all(seed: u64) {
     let ctx = format!("no snapshot, seed {seed}");
@@ -65,7 +65,6 @@ pub fn no_snapshot_compact_all(seed: u64) {
     let ts = s.bottom();
     assert_all_zero(&ts, &ctx);
     check_bottom(&s, oldest, &ctx);
-    assert_no_vend(&ts, true, &ctx);
     s.check_reads(&[], &[key(9_999), vec![0xFF; 3]], "after compact_all");
     // Reopened, the zeroed store reads the same.
     let mut s = s;
@@ -166,8 +165,7 @@ pub fn not_the_bottom() {
     s.check_reads(&[], &[], "L1 over L2");
 }
 
-/// A flush never zeroes, even when L0 is the only level. (Its
-/// empty-heap pages are `NO_VEND`: lean applies to every key page.)
+/// A flush never zeroes, even when L0 is the only level.
 pub fn flush_never_zeroes() {
     let ctx = "flush";
     let mut s = Store::new(opts(true), ctx);
@@ -178,7 +176,6 @@ pub fn flush_never_zeroes() {
     assert!(ts.iter().all(|t| t.level == 0), "test bug: not L0 only");
     assert_none_zero(&ts, ctx);
     s.check_reads(&[], &[], "after the flush");
-    assert_no_vend(&ts, true, ctx);
 }
 
 /// A point tombstone kept for a snapshot at the bottom keeps its

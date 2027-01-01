@@ -276,16 +276,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gluon-lab"
-version = "0.0.0"
-dependencies = [
- "gluon-bench",
- "gluon-simd",
- "gluon-storage",
- "xxhash-rust",
-]
-
-[[package]]
 name = "gluon-simd"
 version = "0.1.0"
 dependencies = [

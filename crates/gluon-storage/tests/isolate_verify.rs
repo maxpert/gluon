@@ -1,4 +1,4 @@
-//! After `compact_all` isolated an L1 table with one flipped key-page byte,
+//! After `compact_all` isolated an L1 table with one flipped frame byte,
 //! `Db::verify`'s report lists the table in `bad`, and `problems` still
 //! holds its `Checksum` (verify lists every bad table it finds, isolated or
 //! not). Before any compaction read it, `bad` is empty.
@@ -12,7 +12,7 @@ use gluon_storage::verify::ProblemKind;
 
 use isolate_util::is_corruption;
 use verify_util::{
-    PAGE, fresh, in_page, key_page_near, of, open_rw, rot_in, show, sim_tables, table_where,
+    PAGE, frame_near, fresh, in_page, of, open_rw, rot_in, show, sim_tables, table_where,
 };
 
 #[test]
@@ -20,9 +20,9 @@ fn verify_lists_the_isolated_table() {
     let fs = fresh();
     let ts = sim_tables(&fs);
     let t = table_where(&ts, "L1+", |t| t.level > 0);
-    let p = key_page_near(&t, 0.4);
+    let p = frame_near(&t, 0.4);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: frame {p} of {} (L{})", t.name, t.level);
     let db = open_rw(&fs);
 
     let r = db

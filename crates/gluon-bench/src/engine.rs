@@ -41,14 +41,14 @@ pub struct CacheReport {
     pub pinned_usage_bytes: Option<u64>,
     /// Shard count of the cache as built.
     pub shards: Option<u64>,
-    /// Data-block entries held, where the engine reports it (Gluon: cached
-    /// table pages).
+    /// Data-block entries held, where the engine reports it (Gluon: every
+    /// entry of its block cache).
     pub data_block_entries: Option<u64>,
     /// How an entry is charged, in words.
     pub charge_policy: String,
     /// Index and filter memory held outside the cache: RocksDB
     /// `rocksdb.estimate-table-readers-mem`; for Gluon, the filter and
-    /// index pages of the live tables (the pages each table v2 keeps in
+    /// index pages of the live tables (the pages each table keeps in
     /// memory), read from the table footers.
     pub index_filter_bytes: Option<u64>,
     /// Engine-specific detail (RocksDB's `block-cache-entry-stats`).
@@ -99,9 +99,9 @@ pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport 
         shards: (capacity > 0).then(|| gluon_storage::cache::shard_count(cores, capacity) as u64),
         data_block_entries: Some(db.cache_entries()),
         charge_policy: format!(
-            "one 4 KiB table v2 page per entry (its payload: a key or run page, keyed by table, \
-             page and class), charged {} B (the page and its handle) + {} B per entry; an \
-             evicted entry a reader still holds is no longer charged",
+            "one unpacked value block with the keys of its rows, or one index or filter page, per \
+             entry, charged its length (at least {} B) + {} B per entry; an evicted entry a \
+             reader still holds is no longer charged",
             gluon_storage::cache::PAGE_CHARGE,
             gluon_storage::cache::ENTRY_OVERHEAD
         ),
@@ -122,24 +122,24 @@ pub fn gluon_cache_report(db: &Db, capacity: u64, db_dir: &Path) -> CacheReport 
     }
 }
 
-/// A Gluon table page (table v2).
-const GTB_PAGE: u64 = gluon_storage::page::PAGE_SIZE as u64;
+/// A page of a Gluon table.
+const GTB_PAGE: u64 = gluon_storage::table_base::pages::PAGE_SIZE as u64;
 
 /// The index and filter bytes of every `*.gtb` table in `db_dir`: what a
-/// Gluon table holds in memory outside the block cache. Tables are table v2,
-/// and an open table keeps its pages `[filter_first, footer)` (the filter and
-/// index pages) resident, so this is that span in bytes, read from each
+/// Gluon table holds in memory outside the block cache. An open table keeps what
+/// its pages `[filter_first, footer)` hold (filter, range tombstones, the note of
+/// its long values, index), so this is that span in bytes, read from each
 /// footer, the file's last page.
 ///
 /// The footer names its own identity (object id, nonce, store and shard),
 /// which seeds its checksum, so it is verified with
-/// `gluon_storage::table2::parse_footer` under that identity: a damaged
+/// `gluon_storage::table::parse_footer` under that identity: a damaged
 /// footer is an error. So is a file that is not whole pages or too short
 /// for a footer. (The engine also checks the identity against its manifest
 /// when it opens a table; this harness has no manifest.)
 pub fn gluon_index_filter_bytes(db_dir: &Path) -> io::Result<u64> {
-    use gluon_storage::page::{ObjectIdentity, PAGE_SIZE, PageBuf};
-    use gluon_storage::table2::parse_footer;
+    use gluon_storage::table::parse_footer;
+    use gluon_storage::table_base::pages::{ObjectIdentity, PAGE_SIZE, PageBuf};
     use std::io::{Read, Seek, SeekFrom};
     let invalid = |path: &Path, what: &str| {
         io::Error::new(
@@ -173,7 +173,7 @@ pub fn gluon_index_filter_bytes(db_dir: &Path) -> io::Result<u64> {
         let mut shard = [0u8; 4];
         shard.copy_from_slice(&page[0x30..0x34]);
         // The footer's own identity: `object_id` at 0x10, `nonce` at 0x18,
-        // `store_uuid` at 0x20, `origin_shard` at 0x30 (`table2.rs`).
+        // `store_uuid` at 0x20, `origin_shard` at 0x30 (`table_base/footer.rs`).
         let identity = ObjectIdentity {
             store_uuid,
             origin_shard: u32::from_le_bytes(shard),

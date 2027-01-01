@@ -1,4 +1,4 @@
-//! Keys, sequence numbers, entry kinds, heads and tags.
+//! Keys, sequence numbers, entry kinds and heads.
 
 use std::cmp::Ordering;
 
@@ -27,17 +27,6 @@ pub enum Kind {
     Value = 0,
     /// The key is deleted.
     Tombstone = 1,
-}
-
-impl Kind {
-    /// The kind stored as `b`; `None` for any other byte.
-    pub fn from_u8(b: u8) -> Option<Kind> {
-        match b {
-            0 => Some(Kind::Value),
-            1 => Some(Kind::Tombstone),
-            _ => None,
-        }
-    }
 }
 
 /// Order of entries everywhere in the engine: user key ascending, then
@@ -71,17 +60,11 @@ pub fn head(rest: &[u8]) -> i32 {
 /// Value of unused head lanes.
 pub const HEAD_PAD: i32 = i32::MAX;
 
-/// XXH3-64 of a user key with the table seed: filter probes and tags.
+/// XXH3-64 of a user key with the table seed: filter probes, end values and the
+/// entry cache.
 #[inline]
 pub fn key_hash(key: &[u8]) -> u64 {
     xxh3(key, SEED_TABLE)
-}
-
-/// One-byte tag derived from the key hash, remixed so that a filter false
-/// positive is not also likely to match a tag.
-#[inline]
-pub fn tag(hash: u64) -> u8 {
-    (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
 }
 
 #[cfg(test)]
@@ -106,7 +89,7 @@ mod tests {
         assert_eq!(head(b"\xFF\xFF\xFF\xFF"), HEAD_PAD);
     }
 
-    /// The fixed-size `head` equals the original copy-based one for every
+    /// The fixed-size `head` equals a simple copy-based one for every
     /// length 0..=6 and many byte patterns.
     #[test]
     fn head_fast_path_equals_the_copy() {

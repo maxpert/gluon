@@ -13,9 +13,9 @@ use gluon_storage::repair::{RepairReport, repair};
 use super::{
     Model, N, PAGE, TableInfo, after_value_loss, arc, assert_inputs, assert_layout,
     assert_moved_to_lost, assert_originals_kept, assert_verify_and_compact, assert_whole,
-    check_reads, dir, distinct_keys, expected_last_seq, extents, flip, fresh, in_any, inclusive,
-    indices_in, key, key_index, live_wal, mid_and_deep, model, opts, parse_page, rd_span, reopen,
-    ropts, run_entries_on, run_repair, shape, sim_tables, store_uuid, table_bytes, table_name,
+    check_reads, cut_values, dir, distinct_keys, expected_last_seq, flip, fresh, in_any, inclusive,
+    indices_in, key, key_index, live_wal, mid_and_deep, model, opts, passing_values, rd_span,
+    reopen, ropts, run_repair, shape, sim_tables, store_uuid, table_bytes, table_name,
     table_report,
 };
 use crate::bg_util::{Ev, HookFs, is_log, is_manifest, is_table};
@@ -26,11 +26,11 @@ use crate::bg_util::{Ev, HookFs, is_log, is_manifest, is_table};
 /// manifest intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DamageKind {
-    /// The middle key page of an L1 table (its group's run pages go with
-    /// it).
-    KeyPage,
-    /// Run page 0 of an L1 group whose values there are the newest.
-    RunPage,
+    /// The middle frame of an L1 table (its last value goes with it).
+    Frame,
+    /// The page behind a frame of L1 that holds the rest of its last value, the
+    /// newest of its key.
+    ValuePage,
     /// The index root of a table with an index of two levels.
     IndexRoot,
     /// The first index level 0 page of that table (not the root).
@@ -41,24 +41,25 @@ pub enum DamageKind {
     Filter,
     /// The first range-delete page of the L1 table with range deletes.
     RangeDelPage,
-    /// The directory page of a table's first large extent.
-    LargeDir,
-    /// The fourth page (a segment page) of that extent.
-    LargeSegment,
+    /// The list of the lengths of the pieces of a table's first cut value. The
+    /// table's note has them too, so nothing is lost.
+    LengthList,
+    /// A piece of that value.
+    Piece,
 }
 
-/// A lost key page and what bounds it.
+/// A lost frame and what bounds it.
 #[derive(Debug, Clone)]
 pub struct LostPage {
     pub page: u32,
-    /// Entries on the page (every version).
+    /// Its rows (every version).
     pub entries: u64,
     /// Its distinct user keys.
     pub keys: Vec<Vec<u8>>,
-    /// The previous key page's first key, when that page has two keys or
+    /// The previous frame's first key, when that frame has two keys or
     /// more (a lost range bounded by the neighbours excludes it).
     pub prev_first: Option<Vec<u8>>,
-    /// The next key page's last key, likewise.
+    /// The next frame's last key, likewise.
     pub next_last: Option<Vec<u8>>,
 }
 
@@ -107,7 +108,7 @@ pub fn damage(fs: &dyn Fs, ts: &[TableInfo], kind: DamageKind) -> Damage {
     let pick = |what: &str, pred: &dyn Fn(&TableInfo) -> bool| -> TableInfo {
         ts.iter()
             .filter(|t| pred(t))
-            .max_by_key(|t| (t.level == mid, t.footer.key_pages))
+            .max_by_key(|t| (t.level == mid, t.footer.frames))
             .cloned()
             .unwrap_or_else(|| panic!("test bug: no table with {what}; {}", shape(ts)))
     };
@@ -115,67 +116,57 @@ pub fn damage(fs: &dyn Fs, ts: &[TableInfo], kind: DamageKind) -> Damage {
     let mut lost_values = Vec::new();
     let mut rd = None;
     let (t, offset, what) = match kind {
-        DamageKind::KeyPage => {
-            // The middle key page of the largest L1 table; its group's run
-            // pages, unreadable without it, go with it.
+        DamageKind::Frame => {
+            // The middle frame of the largest L1 table.
             let t = pick("an L1 table", &|t| t.level == mid);
-            let kps = t.key_pages();
+            let frames = t.frames();
             assert!(
-                kps.len() >= 3,
-                "test bug: {} has {} key pages",
+                frames.len() >= 3,
+                "test bug: {} has {} frames",
                 t.name,
-                kps.len()
+                frames.len()
             );
-            let idx = kps.len() / 2;
-            let p = kps[idx].0;
-            let kp = parse_page(&t, p);
-            let prev = distinct_keys(&parse_page(&t, kps[idx - 1].0));
-            let next = distinct_keys(&parse_page(&t, kps[idx + 1].0));
+            let idx = frames.len() / 2;
+            let f = &frames[idx];
+            let prev = distinct_keys(&frames[idx - 1].rows);
+            let next = distinct_keys(&frames[idx + 1].rows);
             lost_page = Some(LostPage {
-                page: p,
-                entries: kp.entries().len() as u64,
-                keys: distinct_keys(&kp),
+                page: f.page() as u32,
+                entries: f.rows.len() as u64,
+                keys: distinct_keys(&f.rows),
                 prev_first: (prev.len() >= 2).then(|| prev[0].clone()),
                 next_last: (next.len() >= 2).then(|| next[next.len() - 1].clone()),
             });
-            (t, at(p, 0x300), format!("key page {p}"))
+            let at = f.at as u64 + 0x100;
+            (t, at, format!("the frame at page {}", f.page()))
         }
-        DamageKind::RunPage => {
+        DamageKind::ValuePage => {
             let m = model();
-            let mut found = None;
-            'tables: for t in &mids {
-                for (p, run) in t.key_pages() {
-                    if run == 0 {
-                        continue;
-                    }
-                    let lost = run_entries_on(t, p, 0);
-                    // A value that is its key's newest, with an older
-                    // round-0 version in L2 (keys `[1,000, 1,010)` lost
-                    // theirs to round 0's range delete): dropping it
-                    // instead of a tombstone would show the older one.
-                    let newest = lost.iter().any(|(k, v)| {
-                        key_index(k).is_some_and(|i| {
-                            !(1_000..1_010).contains(&i)
-                                && m.get(&i).cloned().flatten().as_ref() == Some(v)
-                        })
-                    });
-                    if newest {
-                        found = Some(((*t).clone(), p, lost));
-                        break 'tables;
-                    }
-                }
-            }
-            let (t, p, lost) = found.unwrap_or_else(|| {
+            // A value that is its key's newest, with an older round-0 version
+            // in L2 (keys `[1,000, 1,010)` lost theirs to round 0's range
+            // delete): dropping it instead of a tombstone would show the older
+            // one.
+            let newest = |r: &super::Row| {
+                key_index(&r.key).is_some_and(|i| {
+                    !(1_000..1_010).contains(&i) && m.get(&i).cloned().flatten() == r.value
+                })
+            };
+            let found = mids.iter().find_map(|t| {
+                let mut all = passing_values(t).into_iter();
+                let (p, r) = all.find(|(_, r)| newest(r))?;
+                Some(((*t).clone(), p, r))
+            });
+            let (t, p, r) = found.unwrap_or_else(|| {
                 panic!(
-                    "test bug: no L1 group whose run page 0 holds a newest value; {}",
+                    "test bug: no newest value of L1 passes its page; {}",
                     shape(ts)
                 )
             });
-            lost_values = lost;
+            lost_values = vec![(r.key, r.value.unwrap())];
             (
                 t,
-                at(p + 1, 0x800),
-                format!("run page 0 of the group at key page {p}"),
+                at(p + 1, 0x20),
+                format!("the value that goes on behind page {p}"),
             )
         }
         DamageKind::IndexRoot | DamageKind::IndexPage => {
@@ -195,8 +186,8 @@ pub fn damage(fs: &dyn Fs, ts: &[TableInfo], kind: DamageKind) -> Damage {
         DamageKind::Footer => {
             let t = ts
                 .iter()
-                .filter(|t| t.level > 0 && t.footer.rd.is_none() && t.has_runs())
-                .min_by_key(|t| (t.footer.large_pages, t.level != mid))
+                .filter(|t| t.level > 0 && t.footer.rd.is_none() && t.has_value_pages())
+                .min_by_key(|t| (cut_values(t).len(), t.level != mid))
                 .cloned()
                 .unwrap_or_else(|| panic!("test bug: no L1+ table without range deletes"));
             let p = t.footer_page();
@@ -220,34 +211,16 @@ pub fn damage(fs: &dyn Fs, ts: &[TableInfo], kind: DamageKind) -> Damage {
             let p = t.rd_pages().start;
             (t, at(p, 0x10), format!("range-delete page {p}"))
         }
-        DamageKind::LargeDir | DamageKind::LargeSegment => {
-            let t = pick("a large region", &|t| t.footer.large_pages > 0);
-            let all = extents(&t);
-            let first = all
-                .first()
-                .unwrap_or_else(|| panic!("test bug: {} has no large extent", t.name))
-                .clone();
-            let p = if kind == DamageKind::LargeDir {
-                first.pages.start
+        DamageKind::LengthList | DamageKind::Piece => {
+            let t = pick("a cut value", &|t| !cut_values(t).is_empty());
+            let first = cut_values(&t).swap_remove(0);
+            if kind == DamageKind::LengthList {
+                (t, first.list.start as u64, "the list of a cut value".into())
             } else {
-                first.pages.start + 3
-            };
-            assert!(
-                first.pages.contains(&p),
-                "test bug: page {p} outside the extent {:?}",
-                first.pages
-            );
-            lost_values = all
-                .iter()
-                .filter(|e| e.pages.contains(&p))
-                .map(|e| (e.key.clone(), e.value.clone()))
-                .collect();
-            let name = if kind == DamageKind::LargeDir {
-                "directory"
-            } else {
-                "segment"
-            };
-            (t, at(p, 0x10), format!("large {name} page {p}"))
+                let mid = (first.pieces.start + first.pieces.end) / 2;
+                lost_values = vec![(first.key, first.value)];
+                (t, mid as u64, "a piece of a cut value".into())
+            }
         }
     };
     let damaged = flip(fs, &t.path, offset);
@@ -264,7 +237,7 @@ pub fn damage(fs: &dyn Fs, ts: &[TableInfo], kind: DamageKind) -> Damage {
 
 /// One damage case: damage, repair, then `Db::open`. Every key outside
 /// the damaged part reads the model; a lost value with a known key reads
-/// `None` (or a newer version); the lost key page's keys lie in a reported
+/// `None` (or a newer version); the lost frame's keys lie in a reported
 /// range; `verify()` is clean, `compact_all` succeeds; the damaged
 /// original is in `lost/`; the report's counts match.
 pub fn damage_case(kind: DamageKind) {
@@ -319,7 +292,7 @@ pub fn damage_case(kind: DamageKind) {
             assert_eq!(
                 tr.lost_ranges.len(),
                 1,
-                "{show}: one lost key page, one lost range"
+                "{show}: one lost frame, one lost range"
             );
             for k in &lp.keys {
                 assert!(
@@ -347,7 +320,7 @@ pub fn damage_case(kind: DamageKind) {
         }
         None => assert!(
             tr.lost_ranges.is_empty(),
-            "{show}: lost ranges with no key page lost"
+            "{show}: lost ranges with no frame lost"
         ),
     }
     match &d.rd_span {
@@ -369,7 +342,7 @@ pub fn damage_case(kind: DamageKind) {
         }
         None if d.lost_page.is_none() => assert!(
             r.possible_resurrection.is_empty(),
-            "{show}: possible_resurrection with no key page and no range tombstone lost"
+            "{show}: possible_resurrection with no frame and no range tombstone lost"
         ),
         None => {}
     }
@@ -416,10 +389,10 @@ pub fn damage_index_root() {
     damage_case(DamageKind::IndexRoot);
 }
 
-/// A run page damaged (the canary `RepairSkipsTombstone` must fail it: the
+/// The rest of a value damaged (the canary `RepairSkipsTombstone` must fail it: the
 /// lost value's older round-0 version in L2 would read).
-pub fn damage_run_page() {
-    damage_case(DamageKind::RunPage);
+pub fn damage_value_page() {
+    damage_case(DamageKind::ValuePage);
 }
 
 // ───────────────────────────── crash safety ─────────────────────────────
@@ -466,7 +439,7 @@ impl Op {
     }
 }
 
-/// The store the crash tests repair: the fixture with a key page of an L1
+/// The store the crash tests repair: the fixture with a frame of an L1
 /// table damaged (so the old and the repaired store differ), and a
 /// reference repair of a copy, without a crash, with its file-system
 /// events.
@@ -485,7 +458,7 @@ pub struct CrashBase {
 fn build_crash_base() -> CrashBase {
     let fs = fresh();
     let ts = sim_tables(&fs);
-    let d = damage(&fs, &ts, DamageKind::KeyPage);
+    let d = damage(&fs, &ts, DamageKind::Frame);
     let mut originals = table_bytes(&ts);
     originals.insert(d.table.meta.number, d.damaged.clone());
 

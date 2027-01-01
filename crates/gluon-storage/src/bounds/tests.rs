@@ -9,8 +9,8 @@
 //!   every query start is a universe key, so the universe decides overlap and
 //!   order exactly: the least key of an intersection of two ranges is the
 //!   greater of their starts, a universe key.
-//! - `inclusive_equals_today`: on tag 7 bounds (`Inclusive`), each helper
-//!   against a literal copy of the expression it replaces.
+//! - `inclusive_equals_plain_compares`: on tag 7 bounds (`Inclusive`), each helper
+//!   against the same rule written with plain compares.
 //! - `canary_*` (`--cfg gluon_canary`): each planted bug fails the named
 //!   tests, which pass with nothing planted.
 //!
@@ -431,7 +431,7 @@ fn fixed_overlaps() {
     }
 }
 
-/// `before` (`touching_exclusive_neighbours`): `[b, m)` is before `[m, z]`;
+/// `before` (`fixed_touching_exclusive_neighbours`): `[b, m)` is before `[m, z]`;
 /// `[b, m]` is not; `Unbounded` is before nothing.
 #[test]
 fn fixed_touching_exclusive_neighbours() {
@@ -1176,21 +1176,21 @@ fn gen_tag7_table(rng: &mut SimRng, u: &[Vec<u8>], number: u64, inverted: bool) 
     }
 }
 
-/// Literal copies of the expressions the helpers replace.
-mod today {
+/// The helpers' rules for inclusive bounds, with plain compares of keys.
+mod plain {
     use crate::manifest::TableMeta;
 
-    /// `db.rs:1926`: a table's smallest key above its largest.
+    /// A table's smallest key above its largest.
     pub fn inverted(t: &TableMeta) -> bool {
         t.smallest > t.largest
     }
 
-    /// `db.rs:1937`: adjacent tables of a level overlap.
+    /// Adjacent tables of a level overlap.
     pub fn neighbours_overlap(a: &TableMeta, b: &TableMeta) -> bool {
         a.largest >= b.smallest
     }
 
-    /// `check_version`'s loops, `db.rs:1924-1945`, for one L1+ level.
+    /// The first table of an L1+ level that is inverted or overlaps the next one.
     pub fn check(tables: &[TableMeta]) -> Result<(), usize> {
         for (i, t) in tables.iter().enumerate() {
             if t.smallest > t.largest {
@@ -1205,7 +1205,7 @@ mod today {
         Ok(())
     }
 
-    /// `level_table`, `db.rs:5661-5664` (and `lookup`'s copy, `db.rs:5748-5752`).
+    /// The table of the level whose bounds hold `key`.
     pub fn level_table(level: &[TableMeta], key: &[u8]) -> Option<usize> {
         let ti = level.partition_point(|t| t.largest.as_slice() < key);
         level
@@ -1214,36 +1214,36 @@ mod today {
             .map(|_| ti)
     }
 
-    /// `in_range`, `db.rs:5766-5768`.
+    /// Whether the table's bounds hold `key`.
     pub fn in_range(t: &TableMeta, key: &[u8]) -> bool {
         t.smallest.as_slice() <= key && key <= t.largest.as_slice()
     }
 
-    /// `LevelIter::seek`, `iter.rs:655-659`.
+    /// The first table that does not end before `key`.
     pub fn seek(level: &[TableMeta], key: &[u8]) -> usize {
         level.partition_point(|t| t.largest.as_slice() < key)
     }
 
-    /// `overlapping`'s filter, `compaction.rs:117-127`.
+    /// Whether the table meets `smallest..=largest`.
     pub fn overlaps(t: &TableMeta, smallest: &[u8], largest: &[u8]) -> bool {
         t.largest.as_slice() >= smallest && t.smallest.as_slice() <= largest
     }
 
-    /// `overlapping`, `compaction.rs:117-127`, as indices.
+    /// The tables that do, as indices.
     pub fn overlapping(level: &[TableMeta], smallest: &[u8], largest: &[u8]) -> Vec<usize> {
         (0..level.len())
             .filter(|&i| overlaps(&level[i], smallest, largest))
             .collect()
     }
 
-    /// `key_range`, `compaction.rs:130-134`.
+    /// The least and the greatest key of the tables.
     pub fn key_range(tables: &[TableMeta]) -> Option<(Vec<u8>, Vec<u8>)> {
         let smallest = tables.iter().map(|t| &t.smallest).min()?;
         let largest = tables.iter().map(|t| &t.largest).max()?;
         Some((smallest.clone(), largest.clone()))
     }
 
-    /// The pointer pick, `compaction.rs:191-197`.
+    /// The first table after the compaction pointer `p`, or the first of all.
     pub fn pointer_pick(tables: &[TableMeta], p: &[u8]) -> usize {
         tables
             .iter()
@@ -1253,7 +1253,7 @@ mod today {
 }
 
 #[test]
-fn inclusive_equals_today() {
+fn inclusive_equals_plain_compares() {
     let u = universe();
     for seed in seeds() {
         let mut rng = SimRng::new(seed ^ 0x049c_0000_0000_0007);
@@ -1271,14 +1271,14 @@ fn inclusive_equals_today() {
             );
             assert_eq!(
                 ta.is_valid(),
-                !today::inverted(a),
+                !plain::inverted(a),
                 "seed {seed}: is_valid of {}",
                 show_m(std::slice::from_ref(a))
             );
             for b in &loose {
                 assert_eq!(
                     ta.before(&of(b)),
-                    !today::neighbours_overlap(a, b),
+                    !plain::neighbours_overlap(a, b),
                     "seed {seed}: before, {} then {}",
                     show_m(std::slice::from_ref(a)),
                     show_m(std::slice::from_ref(b))
@@ -1287,14 +1287,14 @@ fn inclusive_equals_today() {
         }
         let valid_loose: Vec<TableMeta> = loose
             .iter()
-            .filter(|t| !today::inverted(t))
+            .filter(|t| !plain::inverted(t))
             .cloned()
             .collect();
         for t in &valid_loose {
             for k in &u {
                 assert_eq!(
                     of(t).contains(k),
-                    today::in_range(t, k),
+                    plain::in_range(t, k),
                     "seed {seed}: contains({}) of {}",
                     hex(k),
                     show_m(std::slice::from_ref(t))
@@ -1311,8 +1311,8 @@ fn inclusive_equals_today() {
             .collect();
         sorted.sort_by(|a, b| a.smallest.cmp(&b.smallest));
         let got = level_check(&sorted, of);
-        let want = today::check(&sorted);
-        if sorted.iter().all(|t| !today::inverted(t)) {
+        let want = plain::check(&sorted);
+        if sorted.iter().all(|t| !plain::inverted(t)) {
             assert_eq!(got, want, "seed {seed}: level_check of {}", show_m(&sorted));
         } else {
             assert!(
@@ -1331,7 +1331,7 @@ fn inclusive_equals_today() {
             show_m(&level)
         );
         assert_eq!(
-            today::check(&level),
+            plain::check(&level),
             Ok(()),
             "seed {seed}: model level {}",
             show_m(&level)
@@ -1340,13 +1340,13 @@ fn inclusive_equals_today() {
             let ctx = || format!("seed {seed}: key {} on level {}", hex(k), show_m(&level));
             assert_eq!(
                 level_find(&level, of, k),
-                today::level_table(&level, k),
+                plain::level_table(&level, k),
                 "{}: level_find",
                 ctx()
             );
             assert_eq!(
                 level.partition_point(|t| of(t).ends_before(k)),
-                today::seek(&level, k),
+                plain::seek(&level, k),
                 "{}: seek",
                 ctx()
             );
@@ -1357,7 +1357,7 @@ fn inclusive_equals_today() {
             };
             assert_eq!(
                 next_after(&level, of, &p),
-                today::pointer_pick(&level, k),
+                plain::pointer_pick(&level, k),
                 "{}: pointer",
                 ctx()
             );
@@ -1374,14 +1374,14 @@ fn inclusive_equals_today() {
                     show_m(&level)
                 )
             };
-            let want = today::overlapping(&level, lo, hi);
+            let want = plain::overlapping(&level, lo, hi);
             let got: Vec<usize> =
                 level_overlapping(&level, of, lo, QueryEnd::Inclusive(hi)).collect();
             assert_eq!(got, want, "{}: level_overlapping", ctx());
             for t in level.iter().chain(&valid_loose) {
                 assert_eq!(
                     of(t).overlaps(lo, QueryEnd::Inclusive(hi)),
-                    today::overlaps(t, lo, hi),
+                    plain::overlaps(t, lo, hi),
                     "{}: overlaps of {}",
                     ctx(),
                     show_m(std::slice::from_ref(t))
@@ -1395,7 +1395,7 @@ fn inclusive_equals_today() {
                 .map(|t| (*t).clone())
                 .collect();
             let got = Bounds::union(subset.iter().map(of));
-            match today::key_range(&subset) {
+            match plain::key_range(&subset) {
                 None => assert!(got.is_none(), "seed {seed}: union of no tables"),
                 Some((s, l)) => {
                     let got = got.unwrap_or_else(|| panic!("seed {seed}: union None"));
@@ -1433,7 +1433,7 @@ fn must_fail(c: crate::page::canary::Canary, name: &str, test: fn()) {
     assert!(r.is_err(), "{c:?}: {name} passed with the bug planted");
 }
 
-/// `ExclusiveAsInclusive` must fail `touching_exclusive_neighbours` and the
+/// `ExclusiveAsInclusive` must fail `fixed_touching_exclusive_neighbours` and the
 /// model tests that go through `TableBounds` (`model_union` is not one:
 /// the bug sits in `TableBounds`, and the union is `Bounds`'s).
 #[cfg(gluon_canary)]
@@ -1458,7 +1458,7 @@ fn canary_exclusive_as_inclusive() {
     }
 }
 
-/// `PointerSkipsTouching` must fail `pointer_visits_touching_neighbour`.
+/// `PointerSkipsTouching` must fail `model_pointer_visits_touching_neighbour`.
 #[cfg(gluon_canary)]
 #[test]
 fn canary_pointer_skips_touching() {

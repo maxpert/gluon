@@ -15,26 +15,16 @@
 //! | `ShellReloadsRegion`: a shell get loads the whole region | `two_x_warm_reads_no_region` |
 //! | `PromotionEvicts`: a promotion may evict | `a_promotion_never_evicts` |
 //! | `FilterMissIsAbsent`: a filter page not cached counts as absent | `two_x_cache_off_matches_the_model` |
-//! | `DescentSkipsSeparator`: the descent does not check that a separator is its child's last entry | `forged_separators_through_a_shell` |
-//! | `DescentSkipsLowerBound`: the descent does not check that a page's first entry is after the separator before it | `forged_lower_bounds_through_a_shell` |
-//! | `SuccessorSkipsOrder`: the step to the next index page skips `order_across` | `forged_successor_through_a_shell` |
+//! | `DescentSkipsSeparator`: the descent does not check that a separator is its child's last entry | `exchanged_index_pages_through_a_shell` |
 //! | `MetaAdmittedNormal`: metadata pages admitted `Normal` | `shell_pages_are_cached_as_meta` (see below) |
 //! | `ShellChargeOmitsRoot`: the shell charge omits the root frame | `charges_are_exact` |
 //!
 //! `MetaAdmittedNormal`: a test of the reads per get would not do. On these fixtures the metadata
 //! pages are hit so often that `Normal` pages may well survive, so it may pass with the bug. The
 //! named test observes the admission itself: the `Meta` charge is the pages read.
-//!
-//! `SuccessorSkipsOrder`: the forged seq on the successor's first entry may be caught first by
-//! the check of the key page against its level 0 separator (that entry is one), so the named test
-//! also clears the successor's `CONT_PREV`, which only `order_across` checks, on the step to the
-//! next index page.
 
 #![cfg(gluon_canary)]
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod meta_util;
 
 #[path = "meta_util/forge.rs"]
@@ -99,26 +89,8 @@ fn canary_filter_miss_is_absent() {
 fn canary_descent_skips_separator() {
     canary(
         Canary::DescentSkipsSeparator,
-        "forged_separators_through_a_shell",
-        &|| forge::judge(forge::forged_separators(), forge::check_paged),
-    );
-}
-
-#[test]
-fn canary_descent_skips_lower_bound() {
-    canary(
-        Canary::DescentSkipsLowerBound,
-        "forged_lower_bounds_through_a_shell",
-        &|| forge::judge(forge::forged_lower_bounds(), forge::check_paged),
-    );
-}
-
-#[test]
-fn canary_successor_skips_order() {
-    canary(
-        Canary::SuccessorSkipsOrder,
-        "forged_successor_through_a_shell",
-        &|| forge::judge(forge::forged_successor(), forge::check_paged),
+        "exchanged_index_pages_through_a_shell",
+        &|| forge::judge(forge::exchanged_index_pages(), forge::check_paged),
     );
 }
 

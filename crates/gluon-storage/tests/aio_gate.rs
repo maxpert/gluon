@@ -540,10 +540,7 @@ fn forced_limits_bound_what_is_in_flight() {
 /// inner file system at once.
 #[test]
 fn static_mode_never_waits() {
-    let (b, g) = blocked_gate(ControlConfig {
-        adaptive: false,
-        gap_prior: 1,
-    });
+    let (b, g) = blocked_gate(ControlConfig { adaptive: false });
     b.blocker.arm(&[0]);
     let done = Arc::new(AtomicBool::new(false));
     let hs: Vec<_> = (0..40)

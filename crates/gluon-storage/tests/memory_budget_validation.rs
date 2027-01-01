@@ -69,7 +69,7 @@ fn exactly_256_mib_opens() {
 #[test]
 fn the_defaults_open() {
     let staging = (StagingSlots::SLOTS * StagingSlots::SLOT_BYTES) as u64;
-    let o = Options::legacy_runs();
+    let o = Options::plain();
     assert!(o.wire_frames && o.block_cache_bytes > 0, "fixture: {o:?}");
     let fs = SimFs::new();
     let db = open_sim(&fs, o.clone()).unwrap_or_else(|e| panic!("defaults: {e}"));
@@ -95,7 +95,7 @@ fn the_defaults_open() {
     assert!(!u.over, "{u:?}");
     db.close().unwrap();
 
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.adaptive_io = false;
     let fs = SimFs::new();
     let db = open_sim(&fs, o.clone()).unwrap_or_else(|e| panic!("adaptive_io off: {e}"));
@@ -174,7 +174,7 @@ fn block_cache_overflow_is_refused() {
 #[test]
 fn a_u64_max_budget_does_not_overflow() {
     for mode in MODES {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = mode;
         o.memory_budget = u64::MAX;
         let db = open_sim(&SimFs::new(), o.clone())
@@ -191,18 +191,14 @@ fn a_u64_max_budget_does_not_overflow() {
     }
 }
 
-/// The background reserve alone overflows: with 1 GiB blocks (the largest
-/// `block_bytes`) and 1 GiB tables, a flush or a compaction builds a block
-/// of up to 1 GiB in memory, so any reserve that covers a job's working
-/// buffers exceeds a 256 MiB budget. This assumes the reserve covers at
-/// least one block per job.
+/// The background reserve alone overflows: a compaction reads up to `l0_stop_trigger` tables at
+/// once and holds a buffer for each, so 65,536 of them exceed a 256 MiB budget.
 #[test]
 fn background_share_overflow_is_refused() {
     for mode in MODES {
         let mut o = tiny(mode);
-        o.block_bytes = 1 << 30;
-        o.table_bytes = 1 << 30;
-        let ctx = format!("{mode:?}, 1 GiB blocks and tables");
+        o.l0_stop_trigger = 1 << 16;
+        let ctx = format!("{mode:?}, a merge of 65,536 tables");
         let msg = invalid(open_sim(&SimFs::new(), o.clone()), &ctx);
         let bg = background_limit(&o);
         let mem = memtables_share(&o).unwrap();
@@ -222,24 +218,23 @@ fn background_share_overflow_is_refused() {
 /// memtables + cache + background + 16 MiB the store opens with metadata
 /// at exactly 16 MiB, and one more cache byte is refused with a message
 /// that names every share and its size. In every mode (the number of
-/// concurrent jobs may differ by mode) and for several block and table
-/// sizes (the reserve depends on them).
+/// concurrent jobs may differ by mode) and for several table sizes (the reserve
+/// depends on them).
 #[test]
 fn the_16_mib_metadata_floor_is_exact() {
-    let shapes: [(usize, u64, usize, usize); 4] = [
-        (4096, 64 << 20, 64 << 20, 2), // the defaults
-        (512, 64 << 10, 64 << 10, 1),
-        (64 << 10, 8 << 20, 16 << 20, 3),
-        (0, 1 << 20, 1 << 20, 4), // one entry per block
+    let shapes: [(u64, usize, usize); 4] = [
+        (64 << 20, 64 << 20, 2), // the defaults
+        (64 << 10, 64 << 10, 1),
+        (8 << 20, 16 << 20, 3),
+        (1 << 20, 1 << 20, 4),
     ];
     for mode in MODES {
-        for (block, table, mem, imms) in shapes {
+        for (table, mem, imms) in shapes {
             let mut o = tiny(mode);
-            o.block_bytes = block;
             o.table_bytes = table;
             o.memtable_bytes = mem;
             o.max_imms = imms;
-            let ctx = format!("{mode:?}, block {block}, table {table}, memtable {mem} × {imms}");
+            let ctx = format!("{mode:?}, table {table}, memtable {mem} × {imms}");
             let bg = background_limit(&o);
             let mem_share = memtables_share(&o).unwrap();
             let fixed = mem_share + bg + MIN_METADATA;
@@ -284,7 +279,7 @@ fn the_16_mib_metadata_floor_is_exact() {
 #[test]
 fn one_byte_short_of_the_shares_is_refused() {
     for mode in MODES {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = mode;
         o.block_cache_bytes = 100 * MIB;
         let bg = background_limit(&o);
@@ -319,7 +314,7 @@ fn one_byte_short_of_the_shares_is_refused() {
 #[test]
 fn the_2_5_gib_cache_configuration_opens_with_a_matching_budget() {
     for mode in [Background::Threads, Background::Inline, Background::Manual] {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.block_cache_bytes = 2560 * MIB;
         o.background = mode;
         let ctx = format!("{mode:?}, 2.5 GiB cache");
@@ -349,10 +344,10 @@ fn the_2_5_gib_cache_configuration_opens_with_a_matching_budget() {
 #[test]
 fn a_refused_open_leaves_the_store_openable() {
     let fs = SimFs::new();
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memory_budget = MIN_BUDGET - 1;
     assert!(matches!(open_sim(&fs, o), Err(Error::InvalidArgument(_))));
-    let db = open_sim(&fs, Options::legacy_runs()).expect("open after a refusal");
+    let db = open_sim(&fs, Options::plain()).expect("open after a refusal");
     db.put(b"k", b"v").unwrap();
     assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
     db.close().unwrap();

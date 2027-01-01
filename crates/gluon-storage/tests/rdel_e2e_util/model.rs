@@ -235,28 +235,6 @@ impl Model {
         self.scan(s, lo.unwrap_or(b""), hi, usize::MAX)
     }
 
-    /// Point versions a compaction into one bottom level keeps under
-    /// `DropRule` alone at `oldest` (no version dropped for being
-    /// covered): per key, every version above `oldest`, and the newest at
-    /// or below it unless it is a point tombstone (`bottom`).
-    pub fn kept_by_drop_rule(&self, oldest: Seq, bottom: bool) -> u64 {
-        let mut n = 0;
-        for vs in self.points.values() {
-            let mut seen_old = false;
-            for (&q, v) in vs.iter().rev() {
-                if q > oldest {
-                    n += 1;
-                } else if !seen_old {
-                    seen_old = true;
-                    if !(v.is_none() && bottom) {
-                        n += 1;
-                    }
-                }
-            }
-        }
-        n
-    }
-
     /// Covered point versions: a point version `(k, p)` whose key some
     /// range op `r > p` holds. (What a compaction drops with no snapshot.)
     pub fn covered_versions(&self) -> u64 {

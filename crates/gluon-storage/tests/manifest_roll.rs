@@ -357,9 +357,10 @@ fn no_lost_edit_with_concurrent_flushes_and_compactions() {
 fn roll_keeps_no_unreferenced_table_when_inputs_await_deletion() {
     let mut o = roll_opts(Background::Threads);
     o.l0_compaction_trigger = 2;
-    // High enough that no write stalls while the compaction waits, low
-    // enough that the background reserve fits the budget.
+    // High enough that no write stalls while the compaction waits.
     o.l0_stop_trigger = 1000;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 512 << 20;
     let sim = SimFs::new();
     let (tap, db) = open_tap(&sim, &o).unwrap();
     let mut work = Work::new(big_universe(5), true);
@@ -450,14 +451,15 @@ fn big_key(i: u32) -> Vec<u8> {
 /// a new manifest of about 167 KB.
 #[test]
 fn large_carry_rolls_at_most_once_per_doubling() {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 512;
     o.table_bytes = 4096;
     // Only the test's `compact` compacts, and no write stalls.
     o.l0_compaction_trigger = 500;
     o.l0_stop_trigger = 1000;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 512 << 20;
     o.block_cache_bytes = 0;
     o.background = Background::Threads;
     o.reserve_bytes = Some(0);
@@ -602,6 +604,8 @@ fn roll_speed_report() {
     let mut o = roll_opts(Background::Inline);
     o.l0_compaction_trigger = 5000;
     o.l0_stop_trigger = 5000;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 2 << 30;
     let tap = TapFs::over_fs(Arc::clone(&fs), &dir, o.max_manifest_bytes);
     tap.set_timing(true);
     let db = Db::open(tap.fs(), &dir, o.clone()).unwrap();

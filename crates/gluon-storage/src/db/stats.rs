@@ -1,6 +1,6 @@
 //! The counters behind [`Db::stats`](super::Db::stats) that the write path and
 //! the background work keep, and the public types they are reported in. The
-//! read counters are per reader thread ([`crate::table2::ReadCounters`]).
+//! read counters are per reader thread ([`crate::table_base::counters::ReadCounters`]).
 //!
 //! # Where each is counted
 //!

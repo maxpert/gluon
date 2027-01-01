@@ -783,9 +783,12 @@ fn charge(mode: Background) {
         let mut o = pin_opts(mode);
         o.l0_compaction_trigger = 64;
         let db = open_on(Arc::new(sim.clone()), &o, &ctx);
-        for i in 0..20 {
+        for i in 0..19 {
             db.put(format!("a{i:02}").as_bytes(), b"small").unwrap();
         }
+        // A value above 4 KiB is the last of its frame. So the big one has a frame of its
+        // own, and the step into that reads all of it.
+        db.put(b"a19", &value("ends a frame", 5_000)).unwrap();
         db.put(b"m-big", &value("big", 64 << 10)).unwrap();
         for i in 0..20 {
             db.put(format!("z{i:02}").as_bytes(), b"small").unwrap();
@@ -1249,19 +1252,20 @@ fn threads_purge_on_drop_iter() {
     threads_purge_on_drop(PinKind::Iter);
 }
 
-/// The size of the hidden versions in [`hidden_growth`]: near the most a
-/// source copies as it steps (a value above 64 KiB stays in its table).
+/// The size of the hidden versions in [`hidden_growth`]. A step into a frame reads it
+/// with its last value, up to 256 KiB.
 const HIDDEN: usize = 60 << 10;
 
 /// Buffer growth during `next` is charged within that `next`.
 ///
-/// One L0 table holds `a00..a19`, `m-key` and `z00..z19` (small values,
-/// under a snapshot), and, written after the snapshot, a 60 KiB version of
-/// `m-key` and a 60 KiB `zz-hidden`: both hidden at the snapshot.
+/// One L0 table holds `a00..a19`, `m-key` and `z00..z19` (under a snapshot; small
+/// values, but for `a19` and `z19`, whose values above 4 KiB end their frames), and,
+/// written after the snapshot, a 60 KiB version of `m-key` and a 60 KiB `zz-hidden`:
+/// both hidden at the snapshot, each the first of its frame.
 ///
 /// - **Landing** (`exhaust` false): an iterator at the snapshot steps
 ///   from `a19` to `m-key`, past the hidden 60 KiB version (its table
-///   source copies it): within that same `next`,
+///   source reads it): within that same `next`,
 ///   `memory_usage().metadata.live` rises by about 60 KiB. The value it
 ///   lands on is small, and fewer than 64 `next` calls ran.
 /// - **Exhausting** (`exhaust` true): an iterator at the snapshot from
@@ -1279,13 +1283,15 @@ fn hidden_growth(mode: Background, exhaust: bool) {
         o.memtable_bytes = 8 << 20;
         o.l0_compaction_trigger = 64;
         let db = open_on(Arc::new(sim.clone()), &o, &ctx);
-        for i in 0..20 {
+        for i in 0..19 {
             db.put(format!("a{i:02}").as_bytes(), b"small").unwrap();
         }
+        db.put(b"a19", &value("ends a frame", 5_000)).unwrap();
         db.put(b"m-key", b"small").unwrap();
-        for i in 0..20 {
+        for i in 0..19 {
             db.put(format!("z{i:02}").as_bytes(), b"small").unwrap();
         }
+        db.put(b"z19", &value("ends a frame", 5_000)).unwrap();
         let snap = db.snapshot();
         db.put(b"m-key", &value("hidden", HIDDEN)).unwrap();
         db.put(b"zz-hidden", &value("hidden-end", HIDDEN)).unwrap();
@@ -1334,8 +1340,8 @@ fn hidden_growth(mode: Background, exhaust: bool) {
             after.saturating_sub(before),
             resynced.saturating_sub(before)
         );
-        // The buffer already held a small value, so it grows by the few bytes
-        // of that value's room less than the hidden one's length.
+        // The buffer held a page before, and then holds the hidden version with the page
+        // of its keys.
         assert!(
             resynced >= before + HIDDEN as u64 - 64,
             "{ctx}: fixture: the buffers hold {} B more after passing the hidden version",

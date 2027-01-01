@@ -214,7 +214,7 @@ pub fn assert_unchanged(fs: &SimFs, before: &Files, what: &str) {
 
 /// The smallest budgets, no caches, no reserve file, no background threads.
 pub fn options() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Inline;
     o.memtable_bytes = 64 << 10;
     // Low, so that a few hundred range deletes make a replay flush.
@@ -243,8 +243,6 @@ pub fn contents(db: &Db) -> Pairs {
 pub enum Refusal {
     Corrupt,
     Newer,
-    /// A version 1 log header.
-    Old,
 }
 
 /// Any other error is a finding.
@@ -252,7 +250,6 @@ pub fn refusal(e: &Error) -> Refusal {
     match e {
         Error::Corruption(_) => Refusal::Corrupt,
         Error::UnsupportedVersion { .. } => Refusal::Newer,
-        Error::InvalidArgument(m) if m.contains("is WAL version 1") => Refusal::Old,
         e => panic!("not a refusal of the store's bytes: {e:?}"),
     }
 }

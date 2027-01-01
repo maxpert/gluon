@@ -152,10 +152,10 @@ fn rand_batch(rng: &mut SimRng, u: &[Vec<u8>], m: &Model) -> (WriteBatch, Model)
 fn options(seed: u64) -> Options {
     let mut r = SimRng::new(seed ^ 0x0140_0140);
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 2048 + r.below(6144) as usize;
         o.wal_segment_bytes = 1024 + r.below(6144);
-        o.block_bytes = 128 + r.below(512) as usize;
+        let _ = 128 + r.below(512) as usize; // keeps the draws after it
         o.table_bytes = 2048 + r.below(4096);
         o.l0_compaction_trigger = 2 + r.below(3) as usize;
         o.level_base_bytes = 8192 + r.below(8192);
@@ -463,16 +463,15 @@ fn every_unsynced_write_is_back_after_a_process_crash() {
         let ctx = format!("{writes} writes, roomy {roomy}");
         let opts = if roomy {
             {
-                let mut o = Options::legacy_runs();
+                let mut o = Options::plain();
                 o.sync_writes = false;
                 o
             }
         } else {
             {
-                let mut o = Options::legacy_runs();
+                let mut o = Options::plain();
                 o.memtable_bytes = 4096;
                 o.wal_segment_bytes = 2048;
-                o.block_bytes = 256;
                 o.table_bytes = 4096;
                 o.l0_compaction_trigger = 2;
                 o.level_base_bytes = 16 << 10;

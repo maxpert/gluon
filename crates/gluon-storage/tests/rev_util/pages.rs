@@ -1,14 +1,11 @@
-//! Versions that span key pages: fixtures and named scenarios, shared by
+//! Versions that span frames: fixtures and named scenarios, shared by
 //! `rev_pages.rs` and `rev_canary.rs`.
 //!
 //! Included as `#[path = "rev_util/pages.rs"] mod rev_pages_util;` by
 //! files that also declare `mod bg_util; mod iter_util; mod rev_util;
-//! mod g3c_util; mod g3d_util;` (the store's tables, opened read-only from
-//! the manifest, and their group geometry).
+//! mod g3c_util;` (the store's tables and their frames, from the manifest).
 //!
-//! A **chain** is one user key whose versions fill more than one key page
-//! (`CONT_NEXT` on each page but the last, `CONT_PREV` on each but the
-//! first). Versions are written oldest first with a snapshot taken after
+//! A **chain** is one user key whose versions fill more than one frame. Versions are written oldest first with a snapshot taken after
 //! each, so the flush keeps every one and each can be read as the newest
 //! visible version. Forward order is seq descending, so the chain's first
 //! page holds the newest versions and its last page the oldest: a reverse
@@ -30,34 +27,9 @@ use gluon_storage::key::Seq;
 use gluon_storage::{Db, IterOptions, Options, Snapshot};
 
 use crate::g3c_util;
-use crate::g3d_util::Geometry;
 use crate::iter_util::{VModel, assert_pairs, open_on, show};
 use crate::rev_util::named::opts;
 use crate::rev_util::{ModelCursor, Step, bounded, reversed, walk_rev_all};
-
-/// How the chain's versions are stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Values {
-    /// 30-byte values inline in the key pages (`C` = `O` = 2,048).
-    Inline,
-    /// 30-byte values in run pages (`C` = `O` = 0).
-    Runs,
-}
-
-pub fn chain_opts(cache: u64, values: Values) -> Options {
-    let mut o = opts(cache);
-    match values {
-        Values::Inline => {
-            o.inline_value_max = 2048;
-            o.old_version_inline_max = 2048;
-        }
-        Values::Runs => {
-            o.inline_value_max = 0;
-            o.old_version_inline_max = 0;
-        }
-    }
-    o
-}
 
 /// A store under test: the model, and a snapshot after every write that
 /// matters, with its seq.
@@ -122,32 +94,21 @@ impl Store {
         seqs
     }
 
-    /// The live tables, from the manifest, with their geometry.
-    pub fn tables(&self, ctx: &str) -> Vec<(g3c_util::LiveTable, Geometry)> {
+    /// The live tables, from the manifest.
+    pub fn tables(&self, ctx: &str) -> Vec<g3c_util::LiveTable> {
         let fs: Arc<dyn Fs> = Arc::new(self.sim.clone());
-        g3c_util::assert_store_v2(&fs, ctx)
-            .into_iter()
-            .map(|t| {
-                let g = Geometry::of(&t.table);
-                (t, g)
-            })
-            .collect()
+        g3c_util::assert_store(&fs, ctx)
     }
 
     /// Every (seq -> group) of `key`'s versions in the table that holds
     /// them, by table number.
     pub fn groups_of(&self, key: &[u8], ctx: &str) -> BTreeMap<u64, BTreeMap<Seq, u32>> {
         let mut out = BTreeMap::new();
-        for (t, geo) in self.tables(ctx) {
-            let mut it = t.table.iter();
+        for t in self.tables(ctx) {
             let mut m = BTreeMap::new();
-            while let Some(e) = it
-                .next()
-                .unwrap_or_else(|e| panic!("{ctx}: table scan: {e}"))
-            {
-                if e.key == key {
-                    m.insert(e.seq, geo.group_of(e.key, e.seq));
-                }
+            for (no, f) in t.table.frames.iter().enumerate() {
+                let of_key = f.rows.iter().filter(|r| r.key == key);
+                m.extend(of_key.map(|r| (r.seq, no as u32)));
             }
             if !m.is_empty() {
                 out.insert(t.meta.number, m);
@@ -307,15 +268,14 @@ fn chain_reads<'s>(
 
 /// Builds a one-table store: `before` neighbours, a chain of `versions`
 /// of `hot`, `after` neighbours; flushed. Returns it, the chain's seqs and
-/// its groups.
+/// its frames.
 pub fn one_table_chain(
     cache: u64,
-    values: Values,
     versions: u32,
     tomb_every: Option<u32>,
     ctx: &str,
 ) -> (Store, Vec<Seq>, BTreeMap<Seq, u32>, BTreeSet<u32>) {
-    let mut s = Store::new(&chain_opts(cache, values), ctx);
+    let mut s = Store::new(&opts(cache), ctx);
     s.neighbours("a/", 100);
     s.snap("before the chain".into());
     let seqs = s.chain(HOT, versions, tomb_every);
@@ -328,11 +288,11 @@ pub fn one_table_chain(
 pub const HOT: &[u8] = b"m/hot";
 
 /// The fewest versions (searched in steps of 16) whose chain spans exactly
-/// `groups` key pages in a one-table store.
-pub fn versions_for(values: Values, groups: usize, ctx: &str) -> u32 {
+/// `groups` frames in a one-table store.
+pub fn versions_for(groups: usize, ctx: &str) -> u32 {
     let mut v = 16;
     loop {
-        let (s, _, _, g) = one_table_chain(0, values, v, None, ctx);
+        let (s, _, _, g) = one_table_chain(0, v, None, ctx);
         let n = g.len();
         s.db.close().unwrap();
         if n == groups {
@@ -340,7 +300,7 @@ pub fn versions_for(values: Values, groups: usize, ctx: &str) -> u32 {
         }
         assert!(
             n < groups,
-            "{ctx}: test bug: {v} versions span {n} key pages, past {groups}"
+            "{ctx}: test bug: {v} versions span {n} frames, past {groups}"
         );
         v += 16;
         assert!(
@@ -350,25 +310,22 @@ pub fn versions_for(values: Values, groups: usize, ctx: &str) -> u32 {
     }
 }
 
-/// One key whose versions cross one, two and three key-page boundaries,
+/// One key whose versions cross one, two and three frame boundaries,
 /// at every interesting snapshot (above all versions, inside the run on
-/// each page, below all), values inline and in run pages, the cache off
-/// and on. (Canary `RevIgnoresContPrev`: the pending canary.)
-pub fn versions_cross_key_pages() {
+/// each page, below all), the cache off and on.
+pub fn versions_cross_frames() {
     // Every fixture first, so that each is checked before any read.
     let mut cases = Vec::new();
-    for values in [Values::Inline, Values::Runs] {
-        for crossings in 1..=3usize {
-            let ctx = format!("{values:?}, {crossings} page crossings");
-            let v = versions_for(values, crossings + 1, &ctx);
-            eprintln!("{ctx}: {v} versions");
-            cases.push((values, crossings, v, ctx));
-        }
+    for crossings in 1..=3usize {
+        let ctx = format!("{crossings} page crossings");
+        let v = versions_for(crossings + 1, &ctx);
+        eprintln!("{ctx}: {v} versions");
+        cases.push((crossings, v, ctx));
     }
-    for (values, crossings, v, ctx) in cases {
+    for (crossings, v, ctx) in cases {
         for cache in crate::rev_util::named::CACHES {
             let ctx = format!("{ctx}, {v} versions, cache {cache}");
-            let (s, seqs, groups, g) = one_table_chain(cache, values, v, None, &ctx);
+            let (s, seqs, groups, g) = one_table_chain(cache, v, None, &ctx);
             assert_eq!(g.len(), crossings + 1, "{ctx}: test bug: span {g:?}");
             let reads = chain_reads(&s, &seqs, &groups, Some(0));
             for r in &reads {
@@ -390,7 +347,7 @@ pub fn versions_cross_key_pages() {
 pub fn tombstone_on_the_earlier_page() {
     for cache in crate::rev_util::named::CACHES {
         let ctx = format!("tombstone on the earlier page, cache {cache}");
-        let (s, seqs, all, g) = one_table_chain(cache, Values::Inline, 400, Some(3), &ctx);
+        let (s, seqs, all, g) = one_table_chain(cache, 400, Some(3), &ctx);
         assert!(g.len() >= 3, "{ctx}: test bug: span {g:?}");
         let last_group = *g.iter().last().unwrap();
         // Tombstones are entries too: `all` maps every version's group.

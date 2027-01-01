@@ -97,7 +97,7 @@ fn churn(
             "compact_all"
         }
         _ => {
-            // A hot key under the snapshots: versions span key pages.
+            // A hot key under the snapshots: versions span frames.
             for j in 0..30 {
                 let v = ops::value(rng, i * 64 + j);
                 write(db, m, &[super::Op::Put(b"hot".to_vec(), v)], false, ctx);

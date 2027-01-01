@@ -79,19 +79,21 @@ fn dir() -> &'static Path {
 
 fn options(mode: Background, rng: &mut SimRng) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 2048 + rng.below(4096) as usize;
         o.wal_segment_bytes = if rng.chance(1, 2) {
             1024 + rng.below(4096)
         } else {
             64 << 20
         };
-        o.block_bytes = 128 + rng.below(512) as usize;
+        let _ = 128 + rng.below(512) as usize; // keeps the draws after it
         o.table_bytes = 2048 + rng.below(4096);
         // Nothing compacts by itself: every flushed table stays in L0
         // until `compact()`, so it can be read back.
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 4 << 30;
         o.level_base_bytes = 1 << 40;
         o.level_multiplier = 10;
         o.sync_writes = false;
@@ -826,11 +828,12 @@ fn held_flush(seed: u64, release_s0: bool, ctx: &str) {
     let raw: Arc<dyn Fs> = Arc::new(sim.clone());
     let fs = HookFs::over(&sim);
     let o = {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 8 << 20;
-        o.block_bytes = 256;
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 4 << 30;
         o.level_base_bytes = 1 << 40;
         o.block_cache_bytes = if seed.is_multiple_of(2) { 0 } else { 64 << 10 };
         o.background = Background::Threads;

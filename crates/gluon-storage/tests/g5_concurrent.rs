@@ -1,10 +1,9 @@
 //! **8 threads of `get` and `get_at`, with scans and compactions running, on a
-//! 64-page cache, at `g` = 1 and 4: every result equals the model, and the
-//! charge equals the resident pages at quiescence.**
+//! 64-page cache: every result equals the model, and the cache is within its
+//! capacity at quiescence.**
 //!
-//! The store is the mixed store of the engine-level counts (one L0 table:
-//! inline groups, groups with short runs read whole, long runs, empty
-//! values, tombstones), opened at the gap. Eight reader threads run seeded
+//! The store is `g5_util::mixed_store` (one L0 table with values of many
+//! lengths, empty values and tombstones). Eight reader threads run seeded
 //! mixes of `get` (present and absent keys), `get_at` at a snapshot taken
 //! before the threads start, and short scans. A ninth thread rewrites
 //! chunks of the store with the same answers (each live key put again
@@ -22,7 +21,6 @@
 //! one; the seed and the thread are in every failure message.
 
 mod g3c_util;
-mod g3d_util;
 mod g4_util;
 mod g5_util;
 
@@ -30,8 +28,8 @@ use std::sync::Barrier;
 
 use gluon_storage::{Db, Snapshot};
 
-use g4_util::{PAGE_COST, Rng, Store, absent, assert_charge};
-use g5_util::engine::*;
+use g3c_util::show;
+use g4_util::{PAGE_COST, Rng, Store, absent, assert_charge, read_opts};
 use g5_util::*;
 
 const READERS: usize = 8;
@@ -112,38 +110,36 @@ fn eight_readers_with_compactions_on_a_64_page_cache_match_the_model() {
     let s = mixed_store("concurrent");
     let cache = 64 * PAGE_COST;
     for seed in g5_seeds(2) {
-        for g in [1u8, 4] {
-            let ctx = format!("seed {seed}, gap {g}");
-            let mut o = gap_opts(cache, g);
-            o.l0_compaction_trigger = 3;
-            o.memtable_bytes = 4 << 20;
-            let (db, _log) = s.open(o, &ctx);
-            let snap = db.snapshot();
-            let start = Barrier::new(READERS + 1);
-            std::thread::scope(|sc| {
-                for t in 0..READERS {
-                    let (db, s, snap, start) = (&db, &s, &snap, &start);
-                    sc.spawn(move || reader(db, s, snap, seed, t, start));
-                }
-                let (db, s, start) = (&db, &s, &start);
-                sc.spawn(move || rewriter(db, s, seed, start));
-            });
-            assert!(
-                db.shape().tables.iter().sum::<usize>() >= 1,
-                "{ctx}: no table"
-            );
-            assert_charge(&db, cache, &format!("{ctx}: at quiescence"));
-            g3c_util::check_gets(&db, &s.model, &s.keys, &format!("{ctx}: after the threads"));
-            g3c_util::check_gets_at(
-                &db,
-                &snap,
-                &s.model,
-                &s.keys,
-                &format!("{ctx}: get_at after the threads"),
-            );
-            assert_charge(&db, cache, &format!("{ctx}: after the last reads"));
-            drop(snap);
-            db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
-        }
+        let ctx = format!("seed {seed}");
+        let mut o = read_opts(cache);
+        o.l0_compaction_trigger = 3;
+        o.memtable_bytes = 4 << 20;
+        let (db, _log) = s.open(o, &ctx);
+        let snap = db.snapshot();
+        let start = Barrier::new(READERS + 1);
+        std::thread::scope(|sc| {
+            for t in 0..READERS {
+                let (db, s, snap, start) = (&db, &s, &snap, &start);
+                sc.spawn(move || reader(db, s, snap, seed, t, start));
+            }
+            let (db, s, start) = (&db, &s, &start);
+            sc.spawn(move || rewriter(db, s, seed, start));
+        });
+        assert!(
+            db.shape().tables.iter().sum::<usize>() >= 1,
+            "{ctx}: no table"
+        );
+        assert_charge(&db, cache, &format!("{ctx}: at quiescence"));
+        g3c_util::check_gets(&db, &s.model, &s.keys, &format!("{ctx}: after the threads"));
+        g3c_util::check_gets_at(
+            &db,
+            &snap,
+            &s.model,
+            &s.keys,
+            &format!("{ctx}: get_at after the threads"),
+        );
+        assert_charge(&db, cache, &format!("{ctx}: after the last reads"));
+        drop(snap);
+        db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
     }
 }

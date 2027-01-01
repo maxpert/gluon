@@ -12,8 +12,8 @@
 //!   leaves it before the insert's evictions, so the key the small queue
 //!   evicts for that insert does not push the ghost's oldest other key out of
 //!   a ghost at its bound.
-//! - **No room left** (`protected_insert_beside_full_meta_is_bypassed`): with
-//!   `Meta` holding all the room beside the ghost, a `Protected` insert finds
+//! - **No room left** (`an_insert_beside_full_meta_is_bypassed`): with
+//!   `Meta` holding all the room beside the ghost, a `Normal` insert finds
 //!   nothing to evict and is bypassed: `admit`'s room check is what keeps the
 //!   entries plus the ghost within the shard.
 //!
@@ -30,7 +30,7 @@ const C: u64 = PAGE_CHARGE + ENTRY_OVERHEAD;
 /// that the entries plus the ghost fit the shard, and that the insert was
 /// held.
 fn meta_share_100(cap: u64) {
-    let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 100, 100);
+    let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 100);
     assert_eq!(c.shards(), 1, "cap {cap}");
     let shard_cap = c.shard_capacity();
     assert_eq!(shard_cap, cap, "cap {cap}: one shard holds it all");
@@ -55,7 +55,7 @@ fn meta_share_100(cap: u64) {
         );
         // The newest `Meta` page is held, the shard full or not.
         assert_eq!(
-            c.file_usage(f).0,
+            c.entries_of_file(f),
             1,
             "cap {cap} (cap mod C {}): Meta insert {f} bypassed (shard {}full): entries {} \
              ({usage} B), ghost {} B, meta {:?}",
@@ -75,12 +75,12 @@ fn meta_share_100(cap: u64) {
         "cap {cap}: 1,000 pages never filled the shard (entries {})",
         c.entries()
     );
-    assert_eq!(c.file_usage(999).0, 1, "cap {cap}: the newest is held");
+    assert_eq!(c.entries_of_file(999), 1, "cap {cap}: the newest is held");
 }
 
 #[test]
 fn meta_share_100_full_shard_512k() {
-    // The recorded run's shard size: cap mod C above the ghost's bytes.
+    // A shard of an 8 MiB cache with 16: cap mod C above the ghost's bytes.
     meta_share_100(512 << 10);
 }
 
@@ -104,7 +104,7 @@ fn meta_share_100_full_shard_242c_plus_1000() {
 #[test]
 fn ghost_readmission_leaves_before_evictions() {
     let cap = 64 * C;
-    let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 0, 0);
+    let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 0);
     assert_eq!(c.shards(), 1);
     let ins = |i: u64| c.insert_with(1, i, Arc::new(i), PAGE_CHARGE, Priority::Normal);
     // Far more inserts than the shard and the ghost hold together.
@@ -155,16 +155,16 @@ fn ghost_readmission_leaves_before_evictions() {
     assert_eq!(c.s3fifo_stats(0).ghost_entries, bound, "ghost keys");
 }
 
-/// One shard sized for pages, `key_page_share` and `meta_page_share` 100,
+/// One shard sized for pages, both shares 100,
 /// capacity 64·C + 500. `Meta` inserts of distinct keys fill `Meta` to its
-/// bound, `floor(min(meta_cap, cap - ghost) / C)·C`. A `Protected` insert then
+/// bound, `floor(min(meta_cap, cap - ghost) / C)·C`. A `Normal` insert then
 /// has nothing it may evict (no `Low`, no small or main entry, and only a
 /// `Meta` insert demotes), so the room check in `admit` must bypass it: it is
 /// not held, and the entries plus the ghost still fit the shard.
 #[test]
-fn protected_insert_beside_full_meta_is_bypassed() {
+fn an_insert_beside_full_meta_is_bypassed() {
     let cap = 64 * C + 500;
-    let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 100, 100);
+    let c: BlockCache<u64> = BlockCache::sized_for(cap, 1, PAGE_CHARGE, 100);
     assert_eq!(c.shards(), 1);
     let shard_cap = c.shard_capacity();
     assert_eq!(shard_cap, cap, "one shard holds it all");
@@ -200,23 +200,22 @@ fn protected_insert_beside_full_meta_is_bypassed() {
         "the newest Meta page is held"
     );
 
-    // One `Protected` page: nothing it may evict, so it is bypassed.
-    c.insert_with(1, 0, Arc::new(u64::MAX), PAGE_CHARGE, Priority::Protected);
+    // One `Normal` page: nothing it may evict, so it is bypassed.
+    c.insert_with(1, 0, Arc::new(u64::MAX), PAGE_CHARGE, Priority::Normal);
     let after = c.shard_charges(0);
     let st = c.s3fifo_stats(0);
     assert!(
         after.usage + st.ghost_bytes <= shard_cap,
-        "Protected insert beside full Meta: entries {} B + ghost {} B past the shard's \
+        "Normal insert beside full Meta: entries {} B + ghost {} B past the shard's \
          {shard_cap} B: {after:?} {st:?}",
         after.usage,
         st.ghost_bytes
     );
     assert_eq!(
-        c.file_usage(1),
-        (0, 0),
-        "the Protected page is bypassed, not held: {after:?}"
+        c.entries_of_file(1),
+        0,
+        "the Normal page is bypassed, not held: {after:?}"
     );
-    assert!(c.get(1, 0).is_none(), "the Protected page is not held");
-    assert_eq!(after.protected, 0, "nothing held Protected: {after:?}");
+    assert!(c.get(1, 0).is_none(), "the Normal page is not held");
     assert_eq!(after, before, "the bypass changed nothing held");
 }

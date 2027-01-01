@@ -1,4 +1,4 @@
-# Interleaving models (slice TST-3), run under loom. Not a member of the main workspace, so loom
+# Interleaving models, run under loom. Not a member of the main workspace, so loom
 # stays out of its lock file. README.md has the command.
 [workspace]
 

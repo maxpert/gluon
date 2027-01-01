@@ -3,10 +3,7 @@
 //!
 //! | Canary | Named tests |
 //! |---|---|
-//! | `StitchDropsLastByte16` | [`db_matches_the_model`] |
 //! | `CacheInsertSkipsExisting` | [`a_key_inserted_twice_is_charged_once`]; [`concurrent_cold_gets_keep_the_charge_exact`] |
-//! | `VerifiedRecordedAtK1` | [`forged_pages_fail_every_time`] |
-//! | `VerifiedTrustsTrailer` | [`a_flip_after_a_good_read_is_corruption`] |
 //!
 //! The gate's canaries name tests of `getpath_util/gate.rs`.
 
@@ -17,12 +14,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use gluon_storage::cache::{BlockCache, ENTRY_OVERHEAD};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{SimFs, SimRng};
-use gluon_storage::key::{Kind, Seq};
-use gluon_storage::{Db, Error, Options, Snapshot, WriteBatch};
+use gluon_storage::key::Seq;
+use gluon_storage::{Db, Options, Snapshot};
 
 use super::*;
-use crate::g4_util::{self, PAGE_COST, Region, Rng, Store, all_inline};
-use crate::getcpu_util::key_hdr;
+use crate::g4_util::{self, PAGE_COST, Region, Store, all_short};
 
 // ===========================================================================
 // The engine against a model
@@ -92,8 +88,8 @@ fn db_keys(rng: &mut SimRng) -> Vec<Vec<u8>> {
     keys
 }
 
-/// A value for the engine differential: mostly inline, some run values,
-/// rarely a large one.
+/// A value for the engine differential: mostly short, some longer, rarely one
+/// of 70,000 bytes.
 fn db_value(rng: &mut SimRng, k: &[u8], s: u64) -> Vec<u8> {
     let len = match rng.below(100) {
         0 => 70_000,
@@ -148,7 +144,7 @@ fn check_at(db: &Db, m: &Versions, snap: &Snapshot, seq: Seq, k: &[u8], ctx: &st
 fn check_db(db: &Db, m: &Versions, snaps: &[(Snapshot, Seq)], absent: &[Vec<u8>], ctx: &str) {
     let latest = m.latest();
     // First the keys with several versions at every snapshot, oldest
-    // first: the first read of their key pages is a snapshot
+    // first: the first read of their frames is a snapshot
     // read, which the full check serves (later reads of the same bytes
     // take the identity check, or the cache).
     for (snap, seq) in snaps {
@@ -219,7 +215,7 @@ fn check_db(db: &Db, m: &Versions, snaps: &[(Snapshot, Seq)], absent: &[Vec<u8>]
 /// The options of the engine differential: memtables of 64 KiB, up to 4
 /// sealed ones, `Manual` background, a cache of `cache` bytes.
 fn diff_opts(cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 10;
     o.max_imms = 4;
     o.l0_compaction_trigger = 4;
@@ -237,8 +233,7 @@ pub const CACHES: [(&str, u64); 3] = [
 ];
 
 /// For each cache size of [`CACHES`]: a store written from seed `seed` (keys of
-/// [`db_keys`], several versions of some, tombstones, inline, run and large
-/// values) is read against a model with an empty memtable (everything flushed),
+/// [`db_keys`], several versions of some, tombstones, short and long values) is read against a model with an empty memtable (everything flushed),
 /// a full one (writes not flushed), and sealed ones (`Manual`: sealed, not yet
 /// flushed), at the latest seq and at snapshots taken between writes (every seq
 /// of the hot keys' versions); absent keys between, before and after;
@@ -358,7 +353,7 @@ pub fn race_value(i: u64) -> Vec<u8> {
 /// The writer's puts take consecutive seqs (checked), so a seq names its
 /// key. Seed `seed` drives the readers' choices.
 pub fn memtable_race(seed: u64, puts: u64) {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.background = Background::Inline;
     o.l0_compaction_trigger = 8;
@@ -507,209 +502,50 @@ pub fn a_key_inserted_twice_is_charged_once() {
     }
 }
 
-/// Eight threads `get` keys of 24 key pages of an inline store through a cache
-/// of 8 pages, in lockstep rounds: in even rounds all eight `get` the same key
-/// at once (so they miss, read and admit the same page together), in odd rounds
-/// each its own. After each round, with every thread waiting at a barrier (the
-/// cache quiescent), the charge is exactly the resident pages'
-/// (`g4_util::assert_charge`): a duplicate admitted by a racing miss is caught
-/// before eviction heals it. Every answer is right. Failures are recorded and
-/// reported after the threads finish, so none waits on a barrier forever.
+/// Eight threads `get` the same cold key at once, one key of each frame, so they
+/// miss, read and admit its block together. The cache holds the whole store: a
+/// block that two of them admitted would be charged twice, for nothing evicts it.
+/// Its entries and its charge are those of a store that one thread read. Failures
+/// are reported after the threads finish, so none waits on a barrier forever.
 pub fn concurrent_cold_gets_keep_the_charge_exact() {
-    const ROUNDS: u64 = 600;
-    let s = Store::build("getpath concurrent", &[Region::new("c", 3_000, all_inline)]);
-    let cache = 8 * PAGE_COST;
-    let (db, _log) = s.open(g4_util::read_opts(cache), "getpath concurrent");
-    let groups: Vec<u32> = (0..s.geo.groups()).step_by(3).take(24).collect();
-    let keys: Vec<Vec<u8>> = groups.iter().map(|&o| s.keys_of(o)[0].clone()).collect();
+    let s = Store::build("getpath concurrent", &[Region::new("c", 9_000, all_short)]);
+    let cache = 8 << 20;
+    let keys = s.key_per_frame("c", usize::MAX);
+    assert!(keys.len() >= 100, "test bug: {} frames", keys.len());
+    let (alone, _log) = s.open(g4_util::read_opts(cache), "one thread");
+    for k in &keys {
+        assert!(alone.get(k).unwrap().as_ref() == s.model.get(k));
+    }
+    let want = (alone.cache_entries(), alone.cache_usage());
+    alone.close().unwrap();
+
+    let (db, _log) = s.open(g4_util::read_opts(cache), "eight threads");
     let planted = Planted::here();
     let barrier = std::sync::Barrier::new(8);
     let failure: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let fail = |m: String| {
-        let mut f = failure.lock().unwrap_or_else(|e| e.into_inner());
-        if f.is_none() {
-            *f = Some(m);
-        }
-    };
     std::thread::scope(|sc| {
         for t in 0..8u64 {
-            let (db, keys, model, barrier, fail) = (&db, &keys, &s.model, &barrier, &fail);
+            let (db, keys, model, barrier, failure) = (&db, &keys, &s.model, &barrier, &failure);
             sc.spawn(move || {
                 planted.plant();
-                // The same sequence on every thread: the shared keys.
-                let mut common = Rng::new(0x0047_C0FF);
-                let mut own = Rng::new(0x0047_C000 + t);
-                for round in 0..ROUNDS {
-                    let n = keys.len() as u64;
-                    let c = common.below(n);
-                    let i = if round % 2 == 0 { c } else { own.below(n) };
-                    let k = &keys[i as usize];
+                for (i, k) in keys.iter().enumerate() {
                     barrier.wait();
-                    match db.get(k) {
-                        Ok(got) if got.as_ref() == model.get(k) => {}
-                        Ok(_) => fail(format!("thread {t}, round {round}: a wrong answer")),
-                        Err(e) => fail(format!("thread {t}, round {round}: {e}")),
+                    let got = db.get(k);
+                    if !matches!(&got, Ok(v) if v.as_ref() == model.get(k)) {
+                        let got = got.map(|v| v.map(|v| v.len()));
+                        *failure.lock().unwrap() = Some(format!("thread {t}, key {i}: {got:?}"));
                     }
-                    if barrier.wait().is_leader() {
-                        let ctx = format!("after round {round} of 8 threads' cold gets");
-                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            g4_util::assert_charge(db, cache, &ctx);
-                        }));
-                        if let Err(p) = r {
-                            fail(panic_text(p.as_ref()));
-                        }
-                    }
-                    barrier.wait();
                 }
             });
         }
     });
-    if let Some(f) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    if let Some(f) = failure.into_inner().unwrap() {
         panic!("{f}");
     }
-    g4_util::assert_charge(&db, cache, "after 8 threads of cold gets");
+    assert_eq!(
+        (db.cache_entries(), db.cache_usage()),
+        want,
+        "(entries, bytes) after 8 threads, against one"
+    );
     db.close().unwrap();
 }
-
-// ===========================================================================
-// V: verified once per page's bytes
-
-/// The options of the V tests: the cache off, so every `get` reads its
-/// key page.
-pub fn cache_off() -> Options {
-    g4_util::read_opts(0)
-}
-
-/// A live key of group `o` of `s`.
-pub fn key_in(s: &PathStore, o: u32) -> Vec<u8> {
-    s.live_keys_of(o)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("{}: test bug: group {o} has no live key", s.name))
-}
-
-/// A `get` that must be `Corruption`.
-#[track_caller]
-pub fn expect_corruption(db: &Db, k: &[u8], ctx: &str) {
-    match db.get(k) {
-        Err(Error::Corruption(_)) => {}
-        other => panic!(
-            "{ctx}: get {}: want Corruption, got {:?}",
-            show(k),
-            other.map(|v| v.map(|v| v.len()))
-        ),
-    }
-}
-
-/// A `get` that must return the model's value.
-#[track_caller]
-pub fn expect_value(s: &PathStore, db: &Db, k: &[u8], ctx: &str) {
-    let got = db
-        .get(k)
-        .unwrap_or_else(|e| panic!("{ctx}: get {}: {e}", show(k)));
-    assert!(
-        got.as_ref() == s.model.get(k),
-        "{ctx}: get {}: got {:?} B, want {:?} B",
-        show(k),
-        got.as_ref().map(Vec::len),
-        s.model.get(k).map(Vec::len)
-    );
-}
-
-/// The inline store of the V and corruption tests.
-pub fn v_store() -> PathStore {
-    PathStore::build("getpath inline", &inline_spec(1_500), 0x0047_5107)
-}
-
-/// **Canary `VerifiedRecordedAtK1`.** Each checksum-valid forgery
-/// ([`FORGES`]) and a resealed tag flip, in place before the store reads
-/// the page, with the cache off: three `get`s of a key on it are each
-/// `Corruption` (the first read must not record the page as verified at
-/// the checksum), a good key on another page reads right, and the bad page still
-/// fails.
-pub fn forged_pages_fail_every_time() {
-    let s = v_store();
-    for (n, f) in FORGES.into_iter().enumerate() {
-        let (o, bad) = forge_somewhere(&s, 3 + 7 * n as u32, f);
-        let p = s.key_page(o);
-        let ctx = format!("{}: {f:?} on key page {p} (group {o}), read cold", s.name);
-        let (db, swap) = s.open(cache_off(), &ctx);
-        swap.set_page(&s.path, p, &bad);
-        let k = key_in(&s, o);
-        for pass in 0..3 {
-            expect_corruption(&db, &k, &format!("{ctx}, pass {pass}"));
-        }
-        let o2 = (o + s.geo.groups() / 2) % (s.geo.groups() - 1);
-        expect_value(&s, &db, &key_in(&s, o2), &format!("{ctx}, a good page"));
-        expect_corruption(&db, &k, &format!("{ctx}, again"));
-        db.close().unwrap();
-    }
-}
-
-/// **Canary `VerifiedTrustsTrailer`.** After a good read of a key page
-/// (cache off), one bit of it flips on disk, unresealed, in the value
-/// heap, the key heap, a tag, the header and the checksum: each `get` of
-/// a key on it is `Corruption` (the checksum runs on every read), twice; with the
-/// bytes restored, the key reads right again.
-pub fn a_flip_after_a_good_read_is_corruption() {
-    let s = v_store();
-    let o = s.geo.groups() / 3;
-    let p = s.key_page(o);
-    let page = s.page(p);
-    let h = key_hdr(&page);
-    let flips = [
-        ("value heap", h.vheap_off + h.vheap_len / 2),
-        ("key heap", h.kheap_off + h.kheap_len / 2),
-        ("a tag", crate::getcpu_util::tag_at(h.n / 2)),
-        ("header (n)", 0x04),
-        ("trailer (checksum)", 0xFFA),
-    ];
-    let k = key_in(&s, o);
-    for (region, at) in flips {
-        let ctx = format!(
-            "{}: key page {p}, {region} (byte {at}) flipped after a good read",
-            s.name
-        );
-        let (db, swap) = s.open(cache_off(), &ctx);
-        expect_value(&s, &db, &k, &format!("{ctx}: the good read"));
-        expect_value(&s, &db, &k, &format!("{ctx}: a second good read"));
-        let mut bad = page;
-        bad[at] ^= 0x10;
-        swap.set_page(&s.path, p, &bad);
-        for pass in 0..2 {
-            expect_corruption(&db, &k, &format!("{ctx}, pass {pass}"));
-        }
-        swap.restore_page(&s.path, p);
-        expect_value(&s, &db, &k, &format!("{ctx}: restored"));
-        db.close().unwrap();
-    }
-}
-
-/// **Separators (a guard of `check_against_level0`).** The separator
-/// forgeries ([`Forge::LastKey`], [`Forge::LastSeq`]: valid pages whose
-/// last entry is not level 0's separator, in key or in seq alone), read
-/// through `Db::get` with the cache off and on: `Corruption` for every
-/// live key of the page, twice, and nothing admitted.
-pub fn forged_separators_are_corruption() {
-    let s = v_store();
-    for f in [Forge::LastKey, Forge::LastSeq] {
-        let (o, bad) = forge_somewhere(&s, 11, f);
-        let p = s.key_page(o);
-        for (cname, cache) in [("cache off", 0), ("cache on", 8u64 << 20)] {
-            let ctx = format!("{}: {f:?} on key page {p} (group {o}), {cname}", s.name);
-            let (db, swap) = s.open(g4_util::read_opts(cache), &ctx);
-            swap.set_page(&s.path, p, &bad);
-            for k in s.live_keys_of(o) {
-                for pass in 0..2 {
-                    expect_corruption(&db, &k, &format!("{ctx}, pass {pass}"));
-                }
-            }
-            assert_eq!(db.cache_entries(), 0, "{ctx}: the bad page was admitted");
-            db.close().unwrap();
-        }
-    }
-}
-
-/// Keeps `Kind` and `WriteBatch` in use for the files that include this
-/// module but not every test.
-pub fn _unused(_: Kind, _: WriteBatch) {}

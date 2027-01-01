@@ -1,4 +1,4 @@
-//! The entry cache off: off by default, the options' limits, no stamp store and no hook with the
+//! The entry cache off: off in `Options::plain` and below 512 KiB, the options' limits, no stamp store and no hook with the
 //! cache off, a stamp per written key with it on (even when empty), and the bytes on disk the same
 //! with the cache on as off.
 //!
@@ -21,9 +21,9 @@ use gluon_storage::{Db, Error, Options};
 const MIB: u64 = 1 << 20;
 
 #[test]
-fn the_defaults_are_off_and_1024() {
-    let o = Options::legacy_runs();
-    assert_eq!(o.entry_cache_share, 0, "off by default");
+fn the_plain_options_are_off_and_1024() {
+    let o = Options::plain();
+    assert_eq!(o.entry_cache_share, 0, "off");
     assert_eq!(o.entry_cache_max_entry_bytes, 1024, "a quarter page");
 }
 
@@ -43,19 +43,29 @@ fn invalid(r: gluon_storage::Result<Db>, what: &str) {
 }
 
 #[test]
-fn the_share_is_at_most_50_percent_and_at_least_4_mib() {
+fn the_share_is_at_most_50_percent_and_off_below_512_kib() {
     invalid(open_with(64 * MIB, 51), "51%");
     invalid(open_with(64 * MIB, 100), "100%");
     invalid(open_with(64 * MIB, 255), "255%");
-    invalid(open_with(8 * MIB, 49), "49% of 8 MiB is under 4 MiB");
-    invalid(open_with(8 * MIB - 1, 50), "50% of just under 8 MiB");
-    invalid(open_with(0, 20), "a share of no cache");
-    invalid(open_with(4 * MIB, 50), "2 MiB");
-    open_with(8 * MIB, 50).expect("exactly 4 MiB");
-    open_with(400 * MIB, 1).expect("1% of 400 MiB is 4 MiB");
-    open_with(80 * MIB, 20).expect("20% of 80 MiB is 16 MiB");
-    open_with(0, 0).expect("both off");
-    open_with(1, 0).expect("the cache off ignores the block cache's size");
+    // A share that is too small turns the cache off: the default share must open with
+    // any block cache.
+    for (block, share, on) in [
+        (0, 0, false),
+        (1, 0, false),
+        (0, 20, false),
+        (MIB - 1, 50, false),
+        (MIB, 50, true),
+        (2 * MIB, 24, false),
+        (2 * MIB, 25, true),
+        (8 * MIB, 10, true),
+        (8 * MIB, 50, true),
+        (80 * MIB, 20, true),
+    ] {
+        let db = open_with(block, share).unwrap();
+        let bytes = db.entry_cache_stats().map(|s| s.share_bytes);
+        let want = on.then_some(block * u64::from(share) / 100);
+        assert_eq!(bytes, want, "{share}% of {block} B");
+    }
 }
 
 /// Counts every hook call.

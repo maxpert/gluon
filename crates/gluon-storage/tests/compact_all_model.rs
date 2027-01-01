@@ -53,10 +53,10 @@ const MAX_SNAPS: usize = 4;
 
 fn options(mode: Background, rng: &mut SimRng) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 2048 + rng.below(4096) as usize;
         o.wal_segment_bytes = 4096 + rng.below(1 << 16);
-        o.block_bytes = 128 + rng.below(512) as usize;
+        let _ = 128 + rng.below(512) as usize; // keeps the draws after it
         o.table_bytes = 1024 + rng.below(2048);
         o.l0_compaction_trigger = 2 + rng.below(3) as usize;
         o.l0_stop_trigger = 64;

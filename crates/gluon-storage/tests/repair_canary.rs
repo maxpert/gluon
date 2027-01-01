@@ -10,8 +10,8 @@
 //!
 //! | Canary | Planted bug | Named test |
 //! |---|---|---|
-//! | `RepairTrustsIndex` | salvage finds key pages through the index | `damage_index_root` |
-//! | `RepairSkipsTombstone` | a lost value with a known key is dropped, not made a tombstone (its older L2 version reads) | `damage_run_page` |
+//! | `RepairTrustsIndex` | salvage finds frames through the index | `damage_index_root` |
+//! | `RepairSkipsTombstone` | a lost value with a known key is dropped, not made a tombstone (its older L2 version reads) | `damage_value_page` |
 //! | `RepairMovesBeforeCommit` | inputs move to `lost/` before `CURRENT` switches (a crash between leaves the old manifest naming moved tables) | `crash_at_each_install_step` |
 //!
 //! A planted bug applies to the planting thread: `repair` runs on the caller's
@@ -66,8 +66,8 @@ fn repair_trusts_index() {
 fn repair_skips_tombstone() {
     canary(
         Canary::RepairSkipsTombstone,
-        "damage_run_page",
-        &named::damage_run_page,
+        "damage_value_page",
+        &named::damage_value_page,
     );
 }
 

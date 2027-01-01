@@ -1,8 +1,8 @@
 //! Shared helpers for the wired frame arena's tests, `tests/wired_frames_*.rs`
 //! in `gluon-storage`.
 //!
-//! Every file that includes this module declares `mod g3c_util; mod
-//! g3d_util; mod g4_util; mod wired_util;`.
+//! Every file that includes this module declares `mod g3c_util; mod g4_util; mod
+//! wired_util;`.
 //!
 //! # The interface under test
 //!
@@ -42,12 +42,12 @@ use gluon_storage::cache::PAGE_CHARGE;
 use gluon_storage::db::FrameStats;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, WritableFile};
 use gluon_storage::pipeline::SPARE_PAGES;
-use gluon_storage::table2::PAGE_SIZE;
+use gluon_storage::table_base::pages::PAGE_SIZE;
 use gluon_storage::{Db, IterOptions, Options};
 
 use crate::g3c_util::{self, show};
 use crate::g4_util::{
-    PAGE_COST, Region, Rng, Store, all_inline, assert_charge, quarter_runs, read_opts,
+    PAGE_COST, Region, Rng, Store, all_short, assert_charge, quarter_long, read_opts,
 };
 
 /// Bytes of a page.
@@ -392,13 +392,13 @@ pub fn concurrent_reads_match_the_model(
 }
 
 /// The store the wired-state and correctness tests read: 3,000 keys of
-/// inline values, then 600 with a run value every fourth.
+/// short values, then 600 with a value of 700 B every fourth.
 pub fn small_store(ctx: &str) -> Store {
     Store::build(
         ctx,
         &[
-            Region::new("a", 3_000, all_inline),
-            Region::new("b", 600, quarter_runs),
+            Region::new("a", 3_000, all_short),
+            Region::new("b", 600, quarter_long),
         ],
     )
 }
@@ -431,10 +431,8 @@ pub fn concurrent_reads_case(seed: u64) {
     db.close().unwrap();
 }
 
-/// One thread (named test of the engine canary
-/// `ArenaDoubleHandout`, deterministic): [`concurrent_reads_match_the_model`]
-/// through a cache of 16 pages, so frames are evicted and given back to
-/// the arena all the time.
+/// One thread: [`concurrent_reads_match_the_model`] through a cache of 16 pages,
+/// which evicts all the time. A get takes one frame of the arena and lets it go.
 pub fn recycled_reads_case(seed: u64) {
     let ctx = format!("recycled frames: seed {seed}");
     let s = small_store(&ctx);

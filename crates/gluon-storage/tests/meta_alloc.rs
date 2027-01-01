@@ -12,8 +12,7 @@
 //!
 //! The fixture is `meta_util::small` (tombstones of every tenth key in the
 //! files). The counting allocator is `getpath_alloc`'s: it counts on the
-//! armed thread only; tests run one at a time. `getpath_alloc` and
-//! `g5_alloc` stay as they are.
+//! armed thread only; tests run one at a time.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_alloc`.
 
@@ -172,9 +171,11 @@ fn warm_gets_resident_reference() {
     warm(Share::Unlimited);
 }
 
-/// A cold get on a shell: at most 1 + 2 × the metadata pages it read.
+/// A cold get on a shell: at most its value, 2 for each page it read, metadata or
+/// frame, and 2 for the last key of its frame, which is built to compare it with the
+/// index.
 #[test]
-fn cold_shell_gets_allocate_at_most_one_plus_admitted_pages() {
+fn cold_shell_gets_allocate_at_most_three_and_two_a_page() {
     let _g = serial();
     let s = small();
     let ctx = "shells only, cold";
@@ -194,14 +195,14 @@ fn cold_shell_gets_allocate_at_most_one_plus_admitted_pages() {
         let m = fs.mark();
         let (n, r) = measure(|| db.get(&k));
         r.unwrap();
-        let pages = classify(&s.tables, &fs.since(m)).meta_pages;
-        if n > 1 + 2 * pages {
+        let pages = classify(&s.tables, &fs.since(m)).reads;
+        if n > 3 + 2 * pages {
             worst.push((show(&k), n, pages));
         }
     }
     assert!(
         worst.is_empty(),
-        "{ctx}: {} gets allocated more than 1 + 2 x metadata pages read: first {:?}",
+        "{ctx}: {} gets allocated more than 3 + 2 x pages read: first {:?}",
         worst.len(),
         &worst[..worst.len().min(5)]
     );

@@ -1,26 +1,17 @@
-//! Shared helpers for `tests/g4_*.rs` (cache classes and admission). Public API
-//! only. `g4_erase.rs`, `g4_full.rs`, `g4_scan_hot.rs` and `g4_share.rs` set
-//! `Options::key_page_share`; the others run at its default.
+//! Shared helpers of the tests that read a store through its block cache:
+//! `g4_erase`, `g5_*`, `getcpu_*`, `getpath_*`, `staging_engine`, `wired_frames_*`.
 //!
 //! - [`Store`]: a store on `SimFs` holding one L0 table, built from
 //!   [`Region`]s of keys (16 bytes, `prefix` then a zero-padded index) with
-//!   a value length per index, at the default `C` = 512: 1,500-byte values
-//!   are run values (groups with runs), 100-byte values are inline. It
-//!   knows the table's geometry (`g3d_util::Geometry`), each key's group,
-//!   and the run pages a key's value lies on ([`Store::needed`]).
-//! - [`Store::open`]: the store reopened over a `g3d_util::LogFs` (every
-//!   table read logged), its table loaded (`Db::check_table_cache`) and the
-//!   log emptied, so the next reads are the reads of the operations that
-//!   follow.
-//! - [`assert_charge`]: the cache's charge and capacity invariants
-//!   (`cache_*` tests): the charge is at most the capacity, and equals the
-//!   resident pages times `PAGE_CHARGE + ENTRY_OVERHEAD`.
+//!   a value length per index. It knows the frames of the table and the keys
+//!   in each.
+//! - [`Store::open`]: the store reopened over a [`LogFs`] (every table read
+//!   logged), its table loaded and the log emptied, so the next reads are the
+//!   reads of the operations that follow.
+//! - [`assert_charge`]: the cache holds at most its capacity, and nothing
+//!   without an entry.
 //! - [`check_every_read`]: every key through `get`, `multi_get` in
 //!   batches, and scans, against the model.
-//!
-//! Every engine cache is `Options::block_cache_bytes` bytes; its shard
-//! count comes from `cache::shard_count`, which these tests do not need:
-//! the budgets they assert hold per shard as well as in total.
 
 #![allow(dead_code)]
 
@@ -29,23 +20,23 @@ use std::sync::Arc;
 use gluon_storage::cache::{ENTRY_OVERHEAD, PAGE_CHARGE};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::key::MAX_SEQ;
-use gluon_storage::table2::{PAGE_SIZE, PageCache, ValueLoc};
 use gluon_storage::{Db, Options};
 
-use crate::g3c_util::{self, LiveTable, Model, show};
-use crate::g3d_util::{Geometry, LogFs, Read, table_file};
+use crate::g3c_util::{self, IoFs, LiveTable, Model, TableRead, show};
 
-/// What one cached page is charged: its page and its entry.
+/// The file system that logs the reads of table files.
+pub type LogFs = IoFs;
+
+/// What a cached page is charged, and the unit of the cache sizes here.
 pub const PAGE_COST: u64 = PAGE_CHARGE + ENTRY_OVERHEAD;
 
 /// Bytes of a page.
-pub const PS: u64 = PAGE_SIZE as u64;
+pub const PS: u64 = 4096;
 
-/// A run value at `C` = 512.
-pub const RUN_LEN: usize = 1_500;
-/// An inline value at `C` = 512.
-pub const INLINE_LEN: usize = 100;
+/// A long value: a frame holds two or three.
+pub const LONG_LEN: usize = 1_500;
+/// A short value.
+pub const SHORT_LEN: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Seeds
@@ -73,7 +64,7 @@ pub fn g4_seeds(default: u64) -> Vec<u64> {
 /// The options a fixture store is written with: one memtable holds it all
 /// (one flush, one L0 table), no compaction.
 pub fn build_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 48 << 20;
     o.max_imms = 1;
     o.l0_compaction_trigger = 64;
@@ -131,41 +122,37 @@ pub fn key(prefix: &str, i: usize) -> Vec<u8> {
     k.into_bytes()
 }
 
-/// Every value a run value.
-pub fn all_run(_: usize) -> usize {
-    RUN_LEN
+/// Every value long.
+pub fn all_long(_: usize) -> usize {
+    LONG_LEN
 }
 
-/// Every value inline.
-pub fn all_inline(_: usize) -> usize {
-    INLINE_LEN
+/// Every value short.
+pub fn all_short(_: usize) -> usize {
+    SHORT_LEN
 }
 
-/// Even indexes a run value, odd ones inline: every group has a run, and
-/// the odd keys are answered from the key page alone.
+/// Long and short values in turn.
 pub fn alternating(i: usize) -> usize {
     if i.is_multiple_of(2) {
-        RUN_LEN
+        LONG_LEN
     } else {
-        INLINE_LEN
+        SHORT_LEN
     }
 }
 
-/// Every fourth value a run value of 700 bytes, the rest inline (as the
-/// `e-runs` shape of `tests/g3d_*.rs`: groups of a key page and about two run
-/// pages, so key pages are about a third of the pages).
-pub fn quarter_runs(i: usize) -> usize {
-    if i.is_multiple_of(4) { 700 } else { INLINE_LEN }
+/// Every fourth value of 700 bytes, the rest short.
+pub fn quarter_long(i: usize) -> usize {
+    if i.is_multiple_of(4) { 700 } else { SHORT_LEN }
 }
 
-/// A mix: 1,500 B, 700 B (both run values; 1,500 B values often straddle
-/// two run pages) and 100 B inline, and an empty value now and then.
+/// A mix: 1,500 B, 700 B and 100 B, and an empty value now and then.
 pub fn mixed(i: usize) -> usize {
     match i % 7 {
-        0 | 3 => RUN_LEN,
+        0 | 3 => LONG_LEN,
         1 => 700,
         5 if i % 21 == 5 => 0,
-        _ => INLINE_LEN,
+        _ => SHORT_LEN,
     }
 }
 
@@ -177,7 +164,8 @@ pub struct Store {
     pub keys: Vec<Vec<u8>>,
     pub regions: Vec<Region>,
     pub live: LiveTable,
-    pub geo: Geometry,
+    /// The last key of each frame of the table.
+    pub last: Vec<Vec<u8>>,
     /// The table's file name.
     pub file: String,
 }
@@ -215,17 +203,18 @@ impl Store {
         db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
         keys.sort();
         let fs: Arc<dyn Fs> = Arc::new(sim.clone());
-        let mut ts = g3c_util::assert_store_v2(&fs, ctx);
+        let mut ts = g3c_util::assert_store(&fs, ctx);
         let live = ts.pop().expect("one table");
-        let geo = Geometry::of(&live.table);
-        let file = table_file(live.meta.number);
+        let last = live.table.frames.iter();
+        let last = last.map(|f| f.rows.last().unwrap().key.clone()).collect();
+        let file = format!("{:016x}.gtb", live.meta.number);
         Store {
             sim,
             model,
             keys,
             regions: regions.to_vec(),
             live,
-            geo,
+            last,
             file,
         }
     }
@@ -233,119 +222,47 @@ impl Store {
     /// The store reopened with `opts` over a [`LogFs`], its table loaded,
     /// the log empty.
     pub fn open(&self, opts: Options, ctx: &str) -> (Db, LogFs) {
-        let log = LogFs::over(Arc::new(self.sim.clone()));
+        let log = LogFs::logging(Arc::new(self.sim.clone()));
         let db = Db::open(log.arc(), g3c_util::dir(), opts)
             .unwrap_or_else(|e| panic!("{ctx}: reopen: {e}"));
         db.check_table_cache()
             .unwrap_or_else(|e| panic!("{ctx}: load the table: {e}"));
-        log.take();
+        log.take_log();
         (db, log)
     }
 
-    /// The group (key page ordinal) that holds `key`.
-    pub fn group(&self, key: &[u8]) -> u32 {
-        self.geo
-            .seek_group(key)
-            .unwrap_or_else(|| panic!("test bug: {} past the table", show(key)))
+    /// How many frames the table has.
+    pub fn frames(&self) -> usize {
+        self.last.len()
     }
 
-    /// Group `o`'s key page.
-    pub fn key_page(&self, o: u32) -> u32 {
-        self.geo.page[o as usize]
+    /// The keys (deleted ones included) of frame `o`.
+    pub fn keys_of(&self, o: usize) -> &[Vec<u8>] {
+        let end = |o: usize| self.keys.partition_point(|k| k <= &self.last[o]);
+        &self.keys[o.checked_sub(1).map_or(0, end)..end(o)]
     }
 
-    /// Group `o`'s run pages.
-    pub fn run_pages(&self, o: u32) -> u64 {
-        self.geo.len[o as usize] - 1
-    }
-
-    /// The groups whose every key has `prefix`.
-    pub fn groups_of(&self, prefix: &str) -> Vec<u32> {
+    /// A live key of each frame whose keys all start with `prefix`, at most
+    /// `max`. None of the values here passes the page of its frame, so a cold
+    /// `get` of one reads one page.
+    pub fn key_per_frame(&self, prefix: &str, max: usize) -> Vec<Vec<u8>> {
         let p = prefix.as_bytes();
-        let mut out = Vec::new();
-        for o in 0..self.geo.groups() {
-            let last_ok = self.geo.last[o as usize].0.starts_with(p);
-            let first_ok = if o == 0 {
-                self.keys.first().is_some_and(|k| k.starts_with(p))
-            } else {
-                // The group after a group of another prefix starts with
-                // the key after that group's last key.
-                let prev = &self.geo.last[o as usize - 1].0;
-                let next = self.keys.partition_point(|k| k <= prev);
-                self.keys.get(next).is_some_and(|k| k.starts_with(p))
-            };
-            if first_ok && last_ok {
-                out.push(o);
-            }
-        }
-        out
-    }
-
-    /// The keys (deleted ones included) of group `o`.
-    pub fn keys_of(&self, o: u32) -> Vec<Vec<u8>> {
-        let lo = if o == 0 {
-            0
-        } else {
-            let prev = &self.geo.last[o as usize - 1].0;
-            self.keys.partition_point(|k| k <= prev)
-        };
-        let last = &self.geo.last[o as usize].0;
-        let hi = self.keys.partition_point(|k| k <= last);
-        self.keys[lo..hi].to_vec()
-    }
-
-    /// The logical pages of the run that `key`'s visible value lies on
-    /// (empty for an inline value or a tombstone), from the table itself
-    /// (`Table2::get` through a private cache).
-    pub fn needed(&self, key: &[u8]) -> Vec<u32> {
-        let mut c = PageCache::new();
-        let f = self
-            .live
-            .table
-            .get(key, MAX_SEQ, &mut c)
-            .unwrap_or_else(|e| panic!("test bug: Table2::get {}: {e}", show(key)))
-            .unwrap_or_else(|| panic!("test bug: {} is not in the table", show(key)));
-        match f.value {
-            ValueLoc::Run { start, end } => {
-                let first = f.group.page + 1 + start / PAGE_SIZE as u32;
-                let last = f.group.page + 1 + (end - 1) / PAGE_SIZE as u32;
-                (first..=last).collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    /// Whether `key`'s value is answered from its key page alone.
-    pub fn inline(&self, key: &[u8]) -> bool {
-        self.needed(key).is_empty()
-    }
-
-    /// Bytes of the table's group region with keys of `prefix`.
-    pub fn region_bytes(&self, prefix: &str) -> u64 {
-        self.groups_of(prefix)
-            .iter()
-            .map(|&o| self.geo.len[o as usize] * PS)
-            .sum()
+        let frames = (0..self.frames()).map(|o| self.keys_of(o));
+        frames
+            .filter(|ks| ks.iter().all(|k| k.starts_with(p)))
+            .filter_map(|ks| ks.iter().find(|k| self.model.contains_key(*k)))
+            .take(max)
+            .cloned()
+            .collect()
     }
 }
 
 // ---------------------------------------------------------------------------
 // Reads
 
-/// The reads in `log` of the table `file`.
-pub fn table_reads(log: &LogFs, file: &str) -> Vec<Read> {
-    log.take().into_iter().filter(|r| r.file == file).collect()
-}
-
-/// Whether a read covers logical page `page`.
-pub fn covers(r: &Read, page: u32) -> bool {
-    let at = u64::from(page) * PS;
-    r.offset <= at && at < r.offset + r.len
-}
-
 /// `get(key)` checked against the model; the reads it made.
-pub fn get_logged(db: &Db, log: &LogFs, s: &Store, key: &[u8], ctx: &str) -> Vec<Read> {
-    log.take();
+pub fn get_logged(db: &Db, log: &LogFs, s: &Store, key: &[u8], ctx: &str) -> Vec<TableRead> {
+    log.take_log();
     let got = db
         .get(key)
         .unwrap_or_else(|e| panic!("{ctx}: get {}: {e}", show(key)));
@@ -357,31 +274,25 @@ pub fn get_logged(db: &Db, log: &LogFs, s: &Store, key: &[u8], ctx: &str) -> Vec
         got.as_ref().map(Vec::len),
         want.map(Vec::len)
     );
-    table_reads(log, &s.file)
+    log.take_log()
 }
 
 // ---------------------------------------------------------------------------
 // The cache's invariants
 
-/// The charge and capacity invariants of the `cache_*` tests: the charge
-/// is at most `capacity`, and it is exactly the resident pages' charge.
+/// The cache's charge is at most its capacity, and there is one exactly while
+/// there are entries.
 pub fn assert_charge(db: &Db, capacity: u64, ctx: &str) {
-    let usage = db.cache_usage();
-    let entries = db.cache_entries();
+    let (usage, entries) = (db.cache_usage(), db.cache_entries());
     assert!(
         usage <= capacity,
         "{ctx}: the cache holds {usage} B, past its capacity {capacity} B"
     );
     assert_eq!(
-        usage,
-        entries * PAGE_COST,
-        "{ctx}: the charge ({usage} B) is not the {entries} resident pages times {PAGE_COST} B"
+        usage > 0,
+        entries > 0,
+        "{ctx}: {usage} B, {entries} entries"
     );
-}
-
-/// Pages of `PAGE_COST` a cache of `capacity` bytes holds at most.
-pub fn capacity_pages(capacity: u64) -> u64 {
-    capacity / PAGE_COST
 }
 
 // ---------------------------------------------------------------------------
@@ -500,127 +411,4 @@ pub fn check_every_read(db: &Db, s: &Store, capacity: u64, seed: u64, ctx: &str)
         capacity,
         &format!("{ctx}: seed {seed}: after the scans"),
     );
-}
-
-// ---------------------------------------------------------------------------
-// Key pages against a stream of run pages
-
-/// The share workload's store: regions
-///
-/// - `k`: `k_keys` keys of [`quarter_runs`] (groups with runs, three
-///   pages each; their inline keys read the key page alone);
-/// - `d`: `d_keys` keys of 100 B (groups with no run: the `Data`
-///   class);
-/// - `t`: `t_keys` keys of 1,500 B (a long run per group; reading every
-///   key of the region reads every run page once, a stream of run pages
-///   that are each needed by a `get`).
-pub fn share_store(ctx: &str, k_keys: usize, d_keys: usize, t_keys: usize) -> Store {
-    Store::build(
-        ctx,
-        &[
-            Region::new("d", d_keys, all_inline),
-            Region::new("k", k_keys, quarter_runs),
-            Region::new("t", t_keys, all_run),
-        ],
-    )
-}
-
-/// One inline key of each group of `groups`, at most `max`: a key whose
-/// `get` reads its key page and nothing else.
-pub fn inline_key_per_group(s: &Store, groups: &[u32], max: usize) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    for &o in groups {
-        if out.len() == max {
-            break;
-        }
-        if let Some(k) = s
-            .keys_of(o)
-            .into_iter()
-            .find(|k| s.model.contains_key(k) && s.inline(k))
-        {
-            out.push(k);
-        }
-    }
-    out
-}
-
-/// What [`key_pages_against_a_run_stream`] measured.
-#[derive(Debug, Clone, Copy)]
-pub struct StreamResult {
-    /// The key pages loaded first.
-    pub loaded: u64,
-    /// Of those, the ones still resident after the stream (a `get` of
-    /// their key read nothing).
-    pub kept: u64,
-    /// Run pages the stream read (each a miss, then inserted).
-    pub stream_pages: u64,
-    /// Key pages of the stream's own groups.
-    pub stream_key_pages: u64,
-    /// Pages the cache holds at most.
-    pub capacity_pages: u64,
-}
-
-/// The workload on `db` (a fresh reopen of `s`):
-///
-/// 1. `get` each of `keys` twice (each reads its key page alone: inline
-///    values), so their key pages are resident and referenced; all of them
-///    must then be hits (else the set did not fit: a test bug);
-/// 2. `get` every key of the `t` region in order: each needs one or two
-///    run pages, and every run page of the region is read once (a stream
-///    of run pages, admitted as a `get` needs them), plus the region's
-///    key pages;
-/// 3. `get` each of `keys` again and count those that read nothing: the
-///    key pages kept.
-///
-/// The charge invariants are checked after each phase.
-pub fn key_pages_against_a_run_stream(
-    db: &Db,
-    log: &LogFs,
-    s: &Store,
-    keys: &[Vec<u8>],
-    capacity: u64,
-    ctx: &str,
-) -> StreamResult {
-    for _ in 0..2 {
-        for k in keys {
-            get_logged(db, log, s, k, ctx);
-        }
-    }
-    let mut resident = 0u64;
-    for k in keys {
-        if get_logged(db, log, s, k, ctx).is_empty() {
-            resident += 1;
-        }
-    }
-    assert_eq!(
-        resident,
-        keys.len() as u64,
-        "{ctx}: test bug: only {resident} of {} key pages stayed resident before the stream",
-        keys.len()
-    );
-    assert_charge(db, capacity, &format!("{ctx}: after loading the key pages"));
-
-    let t_groups = s.groups_of("t");
-    for &o in &t_groups {
-        for k in s.keys_of(o) {
-            get_logged(db, log, s, &k, ctx);
-        }
-    }
-    let stream_pages = t_groups.iter().map(|&o| s.run_pages(o)).sum();
-    assert_charge(db, capacity, &format!("{ctx}: after the stream"));
-
-    let mut kept = 0u64;
-    for k in keys {
-        if get_logged(db, log, s, k, ctx).is_empty() {
-            kept += 1;
-        }
-    }
-    assert_charge(db, capacity, &format!("{ctx}: after the probe"));
-    StreamResult {
-        loaded: keys.len() as u64,
-        kept,
-        stream_pages,
-        stream_key_pages: t_groups.len() as u64,
-        capacity_pages: capacity_pages(capacity),
-    }
 }

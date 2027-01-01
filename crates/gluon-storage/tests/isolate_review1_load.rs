@@ -2,9 +2,9 @@
 //!
 //! A deeper level's inputs share one level source, which loads each table
 //! through the table cache only when the merge reaches it. A table with no
-//! range-delete section is not loaded before the merge (`lists_of` reads
-//! its list only if the manifest says it has one, and the skip is decided
-//! from manifest fields). So a table whose footer is damaged fails in the
+//! range-delete section is not loaded before the merge (its list is read
+//! only if the manifest says it has one, and the skip is decided from
+//! manifest fields). So a table whose footer is damaged fails in the
 //! middle of the merge, in `LevelIter::open`, before the level moves on to
 //! it: the step's `Fault` must name the table the level was loading
 //! (`Source::fault`'s `!live → next` branch), not the one it had finished

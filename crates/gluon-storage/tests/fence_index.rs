@@ -1,21 +1,17 @@
 //! The fence index gives exactly the results of `partition_point` over the index entries, at every
 //! SIMD level.
 //!
-//! The oracle is a plain binary search:
-//!
-//! - get: `partition_point(|(k, s)| cmp_internal(k, s, key, snapshot) == Less)`;
-//! - seek: `partition_point(|(k, _)| k < key)`.
+//! The oracle is a plain binary search: `partition_point(|k| k < key)`.
 //!
 //! Key sets: shapes 1 (16 random bytes), 2 (big-endian `2i` then 8 zero
 //! bytes) and 3 (`tenantTTT:entityEEEEE:IIIIIIII`), `FF` runs (heads equal
 //! to `HEAD_PAD`), keys that differ only by trailing zero bytes (equal
 //! zero-padded heads), prefix chains, long shared prefixes, keys equal in
 //! their first 8 and 16 bytes after the prefix, keys of `MAX_KEY_LEN`, one
-//! key at thousands of seqs, and 1 to 100,000 entries, including every
+//! key thousands of times, and 1 to 100,000 entries, including every
 //! 16-ary tree boundary (16^k - 1, 16^k, 16^k + 1).
 //!
-//! Probes: every entry at its own seq, one above and one below, 0 and
-//! `MAX_SEQ`; neighbours of every entry (extended by `00`, `FF` and an
+//! Probes: every entry; neighbours of every entry (extended by `00`, `FF` and an
 //! `FF` run, truncated, decremented, incremented, changed at byte 8); keys
 //! before the first entry and after the last; the common prefix and keys
 //! that leave it in both directions.
@@ -28,23 +24,14 @@
 //! sets run; `GLUON_FENCE_SEED=n` replays one. Every failure prints its seed
 //! (fixed sets print their name).
 //!
-//! What these tests take as given:
-//!
-//! - Snapshots and seqs range over `0..=MAX_SEQ` (the table builder rejects
-//!   larger seqs, and `Db` reads at most at `MAX_SEQ`).
-//! - The index entries a fence is built over are strictly increasing in
-//!   internal order, as `Table::open` verifies; unordered input is not
-//!   tested.
-//! - An empty index (which `Table::open` rejects) answers 0, as
-//!   `partition_point` does.
+//! The keys a fence is built over never decrease; unordered input is not tested. An
+//! empty index answers 0, as `partition_point` does.
 
-use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use gluon_simd::{Kernels, SimdLevel};
 use gluon_storage::fence::{FenceIndex, FenceKeys};
 use gluon_storage::fs::SimRng;
-use gluon_storage::key::{MAX_SEQ, Seq, cmp_internal};
 
 /// The largest key the engine accepts: 1 KiB. Written out rather than taken from `key::MAX_KEY_LEN`
 /// so that the maximum-size scenarios pin the limit.
@@ -93,45 +80,24 @@ fn show(k: &[u8]) -> String {
     s
 }
 
-/// Index entries `(user key, seq)`, strictly increasing in internal order.
+/// Index keys in order; a key may repeat.
 #[derive(Debug, Clone)]
-struct Entries(Vec<(Vec<u8>, Seq)>);
+struct Entries(Vec<Vec<u8>>);
 
 impl FenceKeys for Entries {
     fn count(&self) -> usize {
         self.0.len()
     }
     fn key(&self, i: usize) -> &[u8] {
-        &self.0[i].0
-    }
-    fn seq(&self, i: usize) -> Seq {
-        self.0[i].1
+        &self.0[i]
     }
 }
 
 impl Entries {
-    /// Sorts `v` into internal order and drops duplicate `(key, seq)`s.
-    fn new(mut v: Vec<(Vec<u8>, Seq)>) -> Entries {
-        v.sort_by(|a, b| cmp_internal(&a.0, a.1, &b.0, b.1));
-        v.dedup();
-        for w in v.windows(2) {
-            assert_eq!(
-                cmp_internal(&w[0].0, w[0].1, &w[1].0, w[1].1),
-                Ordering::Less,
-                "test input not strictly increasing"
-            );
-        }
+    /// Sorts `v`.
+    fn new(mut v: Vec<Vec<u8>>) -> Entries {
+        v.sort();
         Entries(v)
-    }
-
-    /// One entry per key, at seq `i + 1` for key `i` (keys sorted, unique).
-    fn one_version(keys: Vec<Vec<u8>>) -> Entries {
-        Entries::new(
-            keys.into_iter()
-                .enumerate()
-                .map(|(i, k)| (k, i as Seq + 1))
-                .collect(),
-        )
     }
 
     fn len(&self) -> usize {
@@ -141,7 +107,7 @@ impl Entries {
     /// The common prefix of every user key.
     fn common_prefix(&self) -> Vec<u8> {
         match (self.0.first(), self.0.last()) {
-            (Some((a, _)), Some((b, _))) => {
+            (Some(a), Some(b)) => {
                 let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
                 a[..n].to_vec()
             }
@@ -150,16 +116,9 @@ impl Entries {
     }
 }
 
-fn oracle_get(e: &Entries, key: &[u8], snapshot: Seq) -> usize {
-    e.0.partition_point(|(k, s)| cmp_internal(k, *s, key, snapshot) == Ordering::Less)
-}
-
 fn oracle_seek(e: &Entries, key: &[u8]) -> usize {
-    e.0.partition_point(|(k, _)| k.as_slice() < key)
+    e.0.partition_point(|k| k.as_slice() < key)
 }
-
-/// A probe: a key and the snapshot of its get search (seek ignores it).
-type Probe = (Vec<u8>, Seq);
 
 /// Keys next to `k` in byte order.
 fn neighbours(k: &[u8]) -> Vec<Vec<u8>> {
@@ -196,14 +155,9 @@ fn neighbours(k: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Snapshots around `s`.
-fn snaps_around(s: Seq) -> [Seq; 5] {
-    [s, s.saturating_sub(1), (s + 1).min(MAX_SEQ), 0, MAX_SEQ]
-}
-
 /// Probes for `e`: global edges, and every entry (or `budget` sampled
 /// entries plus the first and last 17) with its neighbours.
-fn probes(e: &Entries, rng: &mut SimRng, budget: usize) -> Vec<Probe> {
+fn probes(e: &Entries, rng: &mut SimRng, budget: usize) -> Vec<Vec<u8>> {
     let n = e.len();
     let mut keys: Vec<Vec<u8>> = vec![
         vec![],
@@ -220,19 +174,13 @@ fn probes(e: &Entries, rng: &mut SimRng, budget: usize) -> Vec<Probe> {
         let tcp = e.common_prefix();
         keys.extend(neighbours(&tcp));
         keys.push(tcp.clone());
-        keys.extend(neighbours(&e.0[0].0));
-        keys.extend(neighbours(&e.0[n - 1].0));
-        keys.push(e.0[0].0.clone());
-        keys.push(e.0[n - 1].0.clone());
-        let mut past = e.0[n - 1].0.clone();
+        keys.extend(neighbours(&e.0[0]));
+        keys.extend(neighbours(&e.0[n - 1]));
+        keys.push(e.0[0].clone());
+        keys.push(e.0[n - 1].clone());
+        let mut past = e.0[n - 1].clone();
         past.extend_from_slice(&[0xFF; 17]);
         keys.push(past);
-    }
-    let mut out: Vec<Probe> = Vec::new();
-    for k in keys {
-        for s in [0, 1, MAX_SEQ / 2, MAX_SEQ - 1, MAX_SEQ] {
-            out.push((k.clone(), s));
-        }
     }
     let idxs: Vec<usize> = if n <= budget {
         (0..n).collect()
@@ -242,42 +190,20 @@ fn probes(e: &Entries, rng: &mut SimRng, budget: usize) -> Vec<Probe> {
         v
     };
     for i in idxs {
-        let (k, s) = &e.0[i];
-        for snap in snaps_around(*s) {
-            out.push((k.clone(), snap));
-        }
-        for nk in neighbours(k) {
-            let snap = match rng.below(4) {
-                0 => 0,
-                1 => *s,
-                2 => MAX_SEQ,
-                _ => rng.below(MAX_SEQ + 1),
-            };
-            out.push((nk, snap));
-        }
+        keys.push(e.0[i].clone());
+        keys.extend(neighbours(&e.0[i]));
     }
-    out
+    keys
 }
 
 /// Checks `fence` (built over `e`) against the oracle for every probe, at
 /// every SIMD level.
-fn check_probes(ctx: &str, e: &Entries, fence: &FenceIndex, probes: &[Probe]) {
+fn check_probes(ctx: &str, e: &Entries, fence: &FenceIndex, probes: &[Vec<u8>]) {
     assert_eq!(fence.len(), e.len(), "{ctx}: len");
     assert_eq!(fence.is_empty(), e.len() == 0, "{ctx}: is_empty");
     for k in all_kernels() {
         let level = k.level();
-        for (key, snap) in probes {
-            let got = fence.search_get(e, key, *snap, k);
-            let want = oracle_get(e, key, *snap);
-            if got != want {
-                panic!(
-                    "{ctx}: level {level}: search_get(key {}, snapshot {snap}) = {got}, \
-                     partition_point = {want} ({} entries; entry there: {})",
-                    show(key),
-                    e.len(),
-                    describe(e, want),
-                );
-            }
+        for key in probes {
             let got = fence.search_seek(e, key, k);
             let want = oracle_seek(e, key);
             if got != want {
@@ -295,7 +221,7 @@ fn check_probes(ctx: &str, e: &Entries, fence: &FenceIndex, probes: &[Probe]) {
 
 fn describe(e: &Entries, i: usize) -> String {
     match e.0.get(i) {
-        Some((k, s)) => format!("#{i} ({}, seq {s})", show(k)),
+        Some(k) => format!("#{i} ({})", show(k)),
         None => format!("#{i} (past the end)"),
     }
 }
@@ -392,19 +318,7 @@ fn gen_key(rng: &mut SimRng, shape: Shape, prefix: &[u8], span: u64) -> Vec<u8> 
     }
 }
 
-/// A seq: mostly random, sometimes an edge value.
-fn gen_seq(rng: &mut SimRng) -> Seq {
-    match rng.below(8) {
-        0 => 0,
-        1 => MAX_SEQ,
-        2 => MAX_SEQ - rng.below(4),
-        3 => rng.below(10),
-        _ => rng.below(MAX_SEQ + 1),
-    }
-}
-
-/// About `n` index entries of `shape`: most keys once, some at several
-/// seqs (a key whose versions span blocks).
+/// `n` index entries of `shape`: most keys once, some several times.
 fn gen_set(rng: &mut SimRng, shape: Shape, n: usize) -> Entries {
     let plen = 1 + rng.below(300) as usize;
     let prefix = rand_bytes(rng, plen);
@@ -412,14 +326,12 @@ fn gen_set(rng: &mut SimRng, shape: Shape, n: usize) -> Entries {
     let mut v = Vec::with_capacity(n);
     while v.len() < n {
         let k = gen_key(rng, shape, &prefix, span);
-        let versions = if rng.chance(3, 4) {
+        let times = if rng.chance(3, 4) {
             1
         } else {
             2 + rng.below(5)
         };
-        for _ in 0..versions {
-            v.push((k.clone(), gen_seq(rng)));
-        }
+        v.extend((0..times).map(|_| k.clone()));
     }
     v.truncate(n);
     Entries::new(v)
@@ -466,21 +378,21 @@ fn tree_size_boundaries() {
         1usize, 2, 15, 16, 17, 255, 256, 257, 4095, 4096, 4097, 65535, 65536, 65537,
     ];
     for n in sizes {
-        let e = Entries::one_version((0..n as u64).map(|i| shape2(32 * i + 31)).collect());
+        let e = Entries::new((0..n as u64).map(|i| shape2(32 * i + 31)).collect());
         let mut rng = SimRng::new(n as u64);
         check_set(&format!("shape 2, {n} entries"), &e, &mut rng, 3000);
 
         let mut keys: Vec<Vec<u8>> = (0..n).map(|_| rand_bytes(&mut rng, 16)).collect();
         keys.sort();
         keys.dedup();
-        let e = Entries::one_version(keys);
+        let e = Entries::new(keys);
         check_set(&format!("shape 1, {n} entries"), &e, &mut rng, 3000);
     }
 }
 
 // ───────────────────────────── fixed adversarial sets ─────────────────────────────
 
-/// `partition_point` over no entries is 0, for every key and snapshot.
+/// `partition_point` over no entries is 0, for every key.
 #[test]
 fn empty_index_answers_zero() {
     let e = Entries(Vec::new());
@@ -489,7 +401,7 @@ fn empty_index_answers_zero() {
     check_probes("empty", &e, &fence, &probes(&e, &mut rng, 0));
 }
 
-/// One entry, for edge keys and every snapshot around its seq.
+/// One entry, for edge keys.
 #[test]
 fn single_entry() {
     let keys: Vec<Vec<u8>> = vec![
@@ -504,84 +416,25 @@ fn single_entry() {
         vec![0xAB; MAX_KEY_LEN],
     ];
     for k in keys {
-        for s in [0, 1, 77, MAX_SEQ - 1, MAX_SEQ] {
-            let e = Entries(vec![(k.clone(), s)]);
-            let mut rng = SimRng::new(s);
-            check_set(&format!("single ({}, {s})", show(&k)), &e, &mut rng, 1);
-        }
+        let ctx = format!("single ({})", show(&k));
+        check_set(&ctx, &Entries(vec![k]), &mut SimRng::new(0), 1);
     }
 }
 
-/// A key that ends several blocks, at several seqs (its versions span blocks). Probes at every
-/// snapshot from 0 to past the largest seq land on the right block; so do the keys around it, the
-/// key before the first block and after the last.
+/// One key 5,000 times: every head ties, and the first of them is found.
 #[test]
-fn block_boundary_at_several_seqs() {
-    let k = b"boundary".to_vec();
-    let mut v = vec![(b"a".to_vec(), 5), (b"boundar".to_vec(), 3)];
-    for s in [100, 50, 49, 10, 1, 0] {
-        v.push((k.clone(), s));
-    }
-    v.push((b"boundary\x00".to_vec(), 7));
-    v.push((b"z".to_vec(), 2));
-    let e = Entries::new(v);
-    let fence = FenceIndex::build(&e);
-
-    let mut p: Vec<Probe> = Vec::new();
-    for key in [
-        &b""[..],
-        b"a",
-        b"boundar",
-        b"boundary",
-        b"boundary\x00",
-        b"boundarz",
-        b"z",
-        b"z\x00",
-    ] {
-        for s in (0..=102).chain([MAX_SEQ - 1, MAX_SEQ]) {
-            p.push((key.to_vec(), s));
-        }
-    }
-    check_probes("boundary at several seqs", &e, &fence, &p);
-
-    // Spot checks of the oracle itself, so this test pins the rule too.
-    let first_k = e.0.iter().position(|(x, _)| *x == k).unwrap();
-    assert_eq!(oracle_get(&e, &k, MAX_SEQ), first_k);
-    assert_eq!(oracle_get(&e, &k, 100), first_k);
-    assert_eq!(oracle_get(&e, &k, 99), first_k + 1);
-    assert_eq!(oracle_get(&e, &k, 50), first_k + 1);
-    assert_eq!(oracle_get(&e, &k, 0), first_k + 5);
-    assert_eq!(oracle_seek(&e, &k), first_k);
-}
-
-/// One user key at 5,000 seqs: every head ties, and only the seq decides.
-/// Probes at each seq, between seqs and past both ends.
-#[test]
-fn one_key_many_seqs() {
+fn one_key_many_times() {
     for k in [
         b"k".to_vec(),
         vec![0xFF; 12],
         vec![],
         b"tenant001:entity00001:00000001".to_vec(),
     ] {
-        let mut v: Vec<(Vec<u8>, Seq)> = (0..5000u64).map(|i| (k.clone(), 3 * i + 2)).collect();
-        v.push((k.clone(), MAX_SEQ));
-        let e = Entries::new(v);
+        let e = Entries(vec![k.clone(); 5000]);
         let fence = FenceIndex::build(&e);
-        let mut p: Vec<Probe> = Vec::new();
-        for s in (0..15_010u64).chain([MAX_SEQ - 1, MAX_SEQ]) {
-            p.push((k.clone(), s));
-        }
-        for nk in neighbours(&k) {
-            p.push((nk.clone(), 0));
-            p.push((nk, MAX_SEQ));
-        }
-        check_probes(
-            &format!("one key {} at many seqs", show(&k)),
-            &e,
-            &fence,
-            &p,
-        );
+        let mut p = neighbours(&k);
+        p.push(k.clone());
+        check_probes(&format!("one key {} many times", show(&k)), &e, &fence, &p);
     }
 }
 
@@ -606,7 +459,7 @@ fn ff_runs() {
     // Every size from 1 to the whole set, so the pad lanes of partial
     // nodes meet `FF` heads at every position.
     for n in (1..=keys.len()).step_by(7).chain([keys.len()]) {
-        let e = Entries::one_version(keys[keys.len() - n..].to_vec());
+        let e = Entries::new(keys[keys.len() - n..].to_vec());
         let mut rng = SimRng::new(n as u64);
         check_set(&format!("FF runs, last {n} keys"), &e, &mut rng, usize::MAX);
     }
@@ -633,7 +486,7 @@ fn zero_tails() {
     }
     keys.sort();
     keys.dedup();
-    let e = Entries::one_version(keys);
+    let e = Entries::new(keys);
     let mut rng = SimRng::new(7);
     check_set("zero tails", &e, &mut rng, usize::MAX);
 }
@@ -642,7 +495,7 @@ fn zero_tails() {
 #[test]
 fn prefix_chain() {
     let keys: Vec<Vec<u8>> = (0..300).map(|n| vec![b'a'; n]).collect();
-    let e = Entries::one_version(keys);
+    let e = Entries::new(keys);
     let mut rng = SimRng::new(8);
     check_set("prefix chain", &e, &mut rng, usize::MAX);
 }
@@ -661,7 +514,7 @@ fn long_shared_prefix_and_tied_heads() {
             k.extend_from_slice(&i.to_be_bytes());
             keys.push(k);
         }
-        let e = Entries::one_version(keys);
+        let e = Entries::new(keys);
         check_set(
             &format!("1000-byte prefix, {same} more equal bytes"),
             &e,
@@ -676,10 +529,10 @@ fn long_shared_prefix_and_tied_heads() {
 #[test]
 fn max_len_keys() {
     let base = vec![0x5A; MAX_KEY_LEN];
-    // Equal keys at several seqs: the common prefix is the whole key.
-    let e = Entries::new((0..40).map(|s| (base.clone(), s * 7)).collect());
+    // Equal keys: the common prefix is the whole key.
+    let e = Entries(vec![base.clone(); 40]);
     let mut rng = SimRng::new(10);
-    check_set("one 1 KiB key at 40 seqs", &e, &mut rng, usize::MAX);
+    check_set("one 1 KiB key 40 times", &e, &mut rng, usize::MAX);
 
     // Keys differing only in the last byte.
     let keys: Vec<Vec<u8>> = (0..40u8)
@@ -689,7 +542,7 @@ fn max_len_keys() {
             k
         })
         .collect();
-    let e = Entries::one_version(keys);
+    let e = Entries::new(keys);
     check_set("1 KiB keys, last byte differs", &e, &mut rng, usize::MAX);
 
     // Keys differing in the first byte.
@@ -700,12 +553,12 @@ fn max_len_keys() {
             k
         })
         .collect();
-    let e = Entries::one_version(keys);
+    let e = Entries::new(keys);
     check_set("1 KiB keys, first byte differs", &e, &mut rng, usize::MAX);
 }
 
 /// Shape 3 as a table indexes it: every 32nd key of 100 tenants x 10 entities x 16 ids is a block's
-/// last key. Probes: every stored key (even ids) and every miss (odd ids), at three snapshots.
+/// last key. Probes: every stored key (even ids) and every miss (odd ids).
 /// Heads here tie on 4 bytes even with node-local prefixes.
 #[test]
 fn shape3_as_a_table_indexes_it() {
@@ -718,16 +571,13 @@ fn shape3_as_a_table_indexes_it() {
         }
     }
     let index: Vec<Vec<u8>> = all.iter().skip(31).step_by(32).cloned().collect();
-    let e = Entries::one_version(index);
+    let e = Entries::new(index);
     let fence = FenceIndex::build(&e);
-    let mut p: Vec<Probe> = Vec::new();
+    let mut p = Vec::new();
     for t in 0..101 {
         for en in 0..11 {
             for id in 0..33 {
-                let k = shape3(t, en, id);
-                p.push((k.clone(), MAX_SEQ));
-                p.push((k.clone(), 0));
-                p.push((k, (t * 11 + en) * 16 + id / 2 + 1));
+                p.push(shape3(t, en, id));
             }
         }
     }
@@ -750,25 +600,17 @@ fn every_simd_level_gives_identical_results() {
             let e = gen_set(&mut rng, shape, n);
             let fence = FenceIndex::build(&e);
             let p = probes(&e, &mut rng, 500);
-            let base: Vec<(usize, usize)> = p
+            let base: Vec<usize> = p
                 .iter()
-                .map(|(k, s)| {
-                    (
-                        fence.search_get(&e, k, *s, scalar),
-                        fence.search_seek(&e, k, scalar),
-                    )
-                })
+                .map(|key| fence.search_seek(&e, key, scalar))
                 .collect();
             for k in &kernels {
-                for (i, (key, s)) in p.iter().enumerate() {
-                    let got = (
-                        fence.search_get(&e, key, *s, k),
-                        fence.search_seek(&e, key, k),
-                    );
+                for (i, key) in p.iter().enumerate() {
+                    let got = fence.search_seek(&e, key, k);
                     if got != base[i] {
                         panic!(
-                            "seed {seed}: shape {shape:?}: level {} gives {got:?}, scalar \
-                             {:?}, for key {} snapshot {s}",
+                            "seed {seed}: shape {shape:?}: level {} gives {got}, scalar \
+                             {}, for key {}",
                             k.level(),
                             base[i],
                             show(key)
@@ -788,7 +630,7 @@ fn every_simd_level_gives_identical_results() {
 #[test]
 fn memory_is_reported() {
     for n in [1usize, 16, 17, 4097, 100_000] {
-        let e = Entries::one_version((0..n as u64).map(|i| shape2(32 * i + 31)).collect());
+        let e = Entries::new((0..n as u64).map(|i| shape2(32 * i + 31)).collect());
         let a = FenceIndex::build(&e);
         let b = FenceIndex::build(&e);
         assert!(a.memory_bytes() > 0, "{n} entries: memory_bytes is 0");

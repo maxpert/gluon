@@ -44,7 +44,7 @@
 // | memtables | `memtable_bytes × (max_imms + 1)` | every memtable's own charge (an estimate), from its first insert until its flush installs (the flush retires it, and a reader that still holds it holds reader-held bytes, below), sealed ones included; the WAL record buffer while it holds a record over 64 KiB (`wal::BufferCharge`) | the write path: a write waits while the live bytes plus its batch's charge exceed the limit |
 // | block cache | `block_cache_bytes` | the cache's own charge | the cache |
 // | background | [`background_reserve`] | the table builders' working buffers | the formula (measured by `tests/memory_budget_reserve.rs`) |
-// | metadata | the rest, at least 16 MiB | per open table: its filter, index, handles and fence, plus a fixed overhead (`table_cache::TABLE_OVERHEAD`); and the index and filter a builder is writing; reader-held bytes | the table cache, which evicts; `over` reports what it cannot ("Two bounds" in `table_cache.rs`) |
+// | metadata | the rest, at least 16 MiB | per open table: its filter, index, note, range tombstones and dictionaries, plus a fixed overhead (`table_cache::TABLE_OVERHEAD`); and the index and filter that a flush or a merge of frames is writing; reader-held bytes | the table cache, which evicts; `over` reports what it cannot ("Two bounds" in `table_cache.rs`) |
 //
 // A compaction that runs in parts (`compaction::parts`) may hold more than its
 // term of the background share. It charges the difference to the metadata share
@@ -99,6 +99,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::db::Options;
 use crate::error::{Error, Result};
+use crate::table_base::scan::READAHEAD_PAGES;
 use crate::table_cache::{MetaCharge, TableCache};
 
 const MIB: u64 = 1 << 20;
@@ -132,8 +133,8 @@ pub struct MemoryUsage {
     pub block_cache: Share,
     /// The reserve for flush and compaction working buffers.
     pub background: Share,
-    /// Table metadata (filters, indexes, fences, block handles): the rest
-    /// of the budget, at least 16 MiB.
+    /// Table metadata (filters, indexes, notes, range tombstones, dictionaries):
+    /// the rest of the budget, at least 16 MiB.
     pub metadata: Share,
     /// Metadata's live bytes exceed its limit: the tables that cannot
     /// be evicted (L0's, and those a read or a compaction holds) need more
@@ -185,36 +186,36 @@ const HASH_BYTES: u64 = 8;
 /// A table builder's file write buffer (`StdFs` buffers up to 1 MiB).
 const WRITE_BUFFER: u64 = MIB;
 
-/// Per job, besides its blocks: the block builder's full per-entry
-/// columns (256 entries × 26 bytes), the filter-hash chunk being filled
-/// ([`crate::filter::HASH_CHUNK`] × 8 bytes), the flush's memtable cursor,
-/// the merge's current entry, and the manifest edit and the version copy an
-/// install makes.
+/// Per job, besides its builder and its write buffer: the manifest edit and the
+/// version copy that an install makes, and
 ///
-/// The cursor holds at most 64 entries, none of whose values is over 64 KiB,
-/// and stops once it has copied 256 KiB, so under 321 KiB. Its value buffer
-/// may have grown to 512 KiB: it is freed before the builder's `finish`, whose
-/// copy buffer for large values (at most 1 MiB) takes its place.
+/// - in a flush, the memtable's cursor. A refill copies at most 64 entries, stops
+///   once it has 256 KiB and leaves a value over 64 KiB in the memtable, so it
+///   copies under 321 KiB. The buffers keep the room they grew to, which is more;
+/// - in a merge, the chunk of hashes being filled
+///   ([`crate::table_base::sink::HASH_CHUNK`] × 8 bytes), the current key, and a
+///   step of a long value on its way (`compaction::frames::STEP`, 256 KiB).
 const JOB_FIXED: u64 = 512 << 10;
 
-/// Bytes one data block costs a job: the block builder's key and value
-/// heaps and the encode buffer, each up to twice the block with `Vec`
-/// growth.
-fn block_cost(block_bytes: u64) -> u64 {
-    block_bytes.saturating_mul(4)
+/// What the sum of a merge's parts ([`compaction_base`]) has for each input: a page
+/// (read into a buffer that an uncached `StdFs` aligns, up to 8 KiB more) and its key
+/// buffers. It leaves out the pages that an input reads ahead, which [`input_held`]
+/// has.
+const HEAD_COST: u64 = (4 << 10) + (8 << 10) + 512;
+
+/// The most that one input of a merge holds, if it reads `read_pages` pages ahead:
+/// those, its unpacked key block and its value block.
+fn input_held(read_pages: u64) -> u64 {
+    read_pages
+        .saturating_mul(crate::page::PAGE_SIZE as u64)
+        .saturating_add(36 << 10)
 }
 
-/// One merge input's buffers: its current data block (read into a buffer
-/// that an uncached `StdFs` aligns, up to 8 KiB more) and its key buffers.
-fn head_cost(block_bytes: u64) -> u64 {
-    block_bytes.saturating_add(8 << 10).saturating_add(512)
-}
-
-/// The reserve for one flush: the job's fixed buffers and its blocks. The
+/// The reserve for one flush: the job's fixed buffers and its builder. The
 /// flush keeps no per-key buffer: its filter's hashes are read back from
 /// the memtable at the end (`Memtable::for_each_key_hash`), and the index
-/// and filter it builds are the new table's metadata, charged to the
-/// metadata share. So a flush's reserve does not grow with the memtable.
+/// and filter it builds are the new table's metadata, which the metadata
+/// share has room for. So a flush's reserve does not grow with the memtable.
 fn flush_reserve(o: &Options) -> u64 {
     flush_base(o).saturating_add(encode_term(o, true))
 }
@@ -223,9 +224,30 @@ fn flush_reserve(o: &Options) -> u64 {
 fn flush_base(o: &Options) -> u64 {
     JOB_FIXED
         .saturating_add(WRITE_BUFFER)
-        .saturating_add(block_cost(o.block_bytes as u64))
         .saturating_add(range_del_flush_extra(o.memtable_range_del_cap()))
-        .saturating_add(ilv_held(o))
+        .saturating_add(frames_held(o, usize::from(o.compression.threads)))
+}
+
+/// How many of `threads` encode threads one of `parts` parts of a merge keeps busy
+/// with frames: its share, and at most half of them. A merge also holds the key hashes
+/// of a whole output, which a flush does not. With all threads at work the default
+/// store with a block cache of 16 MiB would not fit the smallest budget.
+pub(crate) fn part_encoders(threads: usize, parts: usize) -> usize {
+    (threads / parts.max(2)).max(1)
+}
+
+/// What the builder of a table holds
+/// ([`held_most`](crate::frame::writer::held_most)): its lots, packed and unpacked.
+/// The encoders are in the encode term. The index entries, the note and the filter
+/// are in neither: a flush or a merge charges them to the metadata share while it
+/// runs.
+fn frames_held(o: &Options, encoders: usize) -> u64 {
+    let encoders = if o.compression.is_on() {
+        encoders.max(1)
+    } else {
+        0
+    };
+    crate::frame::writer::held_most(encoders) as u64
 }
 
 /// What one job that builds a table adds with compression on
@@ -234,48 +256,32 @@ fn flush_base(o: &Options) -> u64 {
 ///
 /// ```text
 /// encode term = (threads + 1) × ENCODER_CONTEXT_BYTES   the workers' and the job's own context
-///             + threads × ENCODE_WINDOW_TERM             the encode-ahead window's batches
-///             + ENCODE_SCRATCH_BYTES                     the job's output buffer
 ///   with dictionaries (`dict`):
 ///             + PREFIX_BUFFER_BYTES                      4 MiB + 256 KiB of whole entries
 ///             + ENC_DICT_BYTES                           the EncoderDict and the builder's copy
 ///             + TRAINER_BYTES                            the trainer while it runs
 /// ```
 ///
-/// With dictionaries, `threads` counts as at least [`MIN_TERM_THREADS`].
+/// While the trainer runs it also holds a copy of its samples (up to 4 MiB, see
+/// [`TRAINER_BYTES`]), which is not in the term: there is no builder yet then, and
+/// its room and that of the contexts carry the copy, also with one thread.
 ///
-/// The flush and the compaction terms each hold it once (each job has one
-/// output open). A compaction decodes its packed inputs with the
-/// dictionaries that their tables hold, so it adds nothing here.
+/// The flush term holds it once, and so does the sum that the compaction term is
+/// at least ([`compaction_reserve`]): each job has one output open. A compaction
+/// decodes its packed inputs with the dictionaries that their tables hold, so it adds
+/// nothing here.
 ///
 /// [`CompressionOptions::is_on`]: crate::compress::CompressionOptions::is_on
+/// [`TRAINER_BYTES`]: crate::compress::TRAINER_BYTES
 fn encode_term(o: &Options, dict: bool) -> u64 {
-    encode_term_of(o, u64::from(o.compression.threads), dict)
-}
-
-/// The fewest threads whose contexts and windows an encode term with
-/// dictionaries holds. While the trainer runs, the windows are empty and most
-/// contexts unused, and that room carries the trainer's copy of its samples (up
-/// to 4 MiB, see `compress::TRAINER_BYTES`). The room of one thread is too small
-/// for it, and so is that of a repair, which has no encode threads.
-const MIN_TERM_THREADS: u64 = 2;
-
-/// [`encode_term`] of a job with `threads` encode threads.
-fn encode_term_of(o: &Options, threads: u64, dict: bool) -> u64 {
     use crate::compress as c;
     if !o.compression.is_on() {
         return 0;
     }
-    let threads = if dict {
-        threads.max(MIN_TERM_THREADS)
-    } else {
-        threads
-    };
+    let threads = u64::from(o.compression.threads);
     let mut t = threads
         .saturating_add(1)
-        .saturating_mul(c::ENCODER_CONTEXT_BYTES)
-        .saturating_add(threads.saturating_mul(c::ENCODE_WINDOW_TERM))
-        .saturating_add(c::ENCODE_SCRATCH_BYTES);
+        .saturating_mul(c::ENCODER_CONTEXT_BYTES);
     if dict {
         t = t
             .saturating_add(c::PREFIX_BUFFER_BYTES)
@@ -283,32 +289,6 @@ fn encode_term_of(o: &Options, threads: u64, dict: bool) -> u64 {
             .saturating_add(c::TRAINER_BYTES);
     }
     t
-}
-
-/// The encode term of a repair in `mode`: the merge encodes on its own thread,
-/// so without the workers' contexts and window. With dictionaries it still
-/// holds those of 2 threads, as room for the trainer. 0 when its
-/// outputs (bottommost tables) are not encoded.
-#[doc(hidden)]
-pub fn repair_encode_term(o: &Options, mode: crate::compress::WriteMode) -> u64 {
-    if o.compression.codec_for(true) == crate::compress::Codec::None {
-        return 0;
-    }
-    encode_term_of(o, 0, mode == crate::compress::WriteMode::Dictionaries)
-}
-
-/// The pages an ILV table builder holds back, as conservative slack: `(130 +
-/// max_back) × 4,096` bytes under `ValueLayout::Interleaved { max_back }`, 0
-/// under `Runs`. One term per job: a flush writes one table, a compaction has
-/// one output open at a time. (The builder's buffer is exactly `97 + max_back`
-/// pages; the term is revision 7's first bound, 33 pages over it.)
-fn ilv_held(o: &Options) -> u64 {
-    match o.value_layout {
-        crate::page::ValueLayout::Runs => 0,
-        crate::page::ValueLayout::Interleaved { max_back } => {
-            (130 + u64::from(max_back)) * crate::page::PAGE_SIZE as u64
-        }
-    }
 }
 
 /// The largest derived `memtable_range_del_bytes`: the flush term's fixed part
@@ -347,15 +327,29 @@ fn range_del_flush_extra(cap: u64) -> u64 {
     range_del_flush_bytes(cap).saturating_sub(range_del_flush_bytes(RANGE_DEL_DERIVED_MAX))
 }
 
-/// The reserve for one compaction: the job's fixed buffers and its
-/// blocks; one merge head per input source (every L0 table: L0 holds at
-/// most the stop trigger's tables plus the sealed memtables flushed while
-/// writes stall; and the level below); and the output's filter hashes,
-/// one per distinct key of an output cut at `table_bytes`, at most
-/// `output_key_limit` keys (at least one hash chunk). The output's
-/// index and filter are its metadata, as for a flush.
-fn compaction_reserve(o: &Options) -> u64 {
-    compaction_base(o).saturating_add(encode_term(o, true))
+/// The reserve for one compaction, whose outputs have dictionaries if `dict` (and
+/// compression is on). It is the larger of two counts, for a merge of as many inputs as
+/// writes allow ([`merge_heads`]):
+///
+/// - the sum of its parts ([`compaction_base`]) and the encode term. It adds buffers
+///   that are never there at the same time, and the contexts of the encoders, which the
+///   flush term has too. But it has little for each input. It is the larger one with
+///   compression and few inputs, or many threads;
+/// - what the merge holds at once, in one part ([`parts_need`]). It has all that an
+///   input reads ahead, and is the larger one with many inputs.
+fn compaction_reserve(o: &Options, dict: bool) -> u64 {
+    let on = o.compression.is_on();
+    let at_once = parts_need(
+        on.then_some((dict, o.compression.threads.into())),
+        1,
+        merge_heads(o),
+        READAHEAD_PAGES,
+        output_key_limit(o.table_bytes),
+        Waits::Never,
+    );
+    compaction_base(o)
+        .saturating_add(encode_term(o, dict))
+        .max(at_once)
 }
 
 /// The input sources a compaction's reserve holds a merge head for.
@@ -365,28 +359,33 @@ pub(crate) fn merge_heads(o: &Options) -> u64 {
         .saturating_add(1)
 }
 
-/// [`compaction_reserve`] without the encode term (compression off).
+/// The parts of a compaction, without the encode term: the job's fixed buffers and its
+/// builder; [`HEAD_COST`] for each input source (every L0 table: L0 holds at most the
+/// stop trigger's tables plus the sealed memtables flushed while writes stall; and
+/// the level below); and the output's filter hashes, one per distinct key of an output
+/// cut at `table_bytes`, at most `output_key_limit` keys (at least one hash chunk). The
+/// output's index and filter are its metadata, as for a flush.
 fn compaction_base(o: &Options) -> u64 {
-    let block = o.block_bytes as u64;
     let heads = merge_heads(o);
     let keys = output_key_limit(o.table_bytes);
     JOB_FIXED
         .saturating_add(WRITE_BUFFER)
-        .saturating_add(block_cost(block))
-        .saturating_add(heads.saturating_mul(head_cost(block)))
+        .saturating_add(heads.saturating_mul(HEAD_COST))
         .saturating_add(keys.saturating_mul(HASH_BYTES))
-        .saturating_add(ilv_held(o))
+        .saturating_add(frames_held(
+            o,
+            part_encoders(o.compression.threads.into(), 1),
+        ))
 }
 
-/// What one part of a split compaction holds besides its write buffer, its
-/// merge heads and its output's hashes: the builder's per-entry columns, the
-/// hash chunk being filled and the merge's current entry. (`JOB_FIXED` without
-/// a flush's cursor.)
-const PART_FIXED: u64 = 192 << 10;
+/// What the first buffer of a file being written holds: an output that has written
+/// nothing yet has no more.
+const FILE_START: u64 = 64 << 10;
 
-/// What a part's builder holds of a table's filter and index as it ends it, per
-/// distinct key: 10 bits of filter, and the index entries.
-const PART_BUILT_BYTES: u64 = 2;
+/// What one part of a split compaction holds besides its write buffer, its
+/// merge heads, its step of a long value and its output's hashes: the hash chunk
+/// being filled and the current key.
+const PART_FIXED: u64 = 192 << 10;
 
 /// The pages that each of `parts` parts of one compaction reads ahead, of the
 /// `read_pages` that one merge does.
@@ -394,70 +393,144 @@ pub(crate) fn part_read_pages(read_pages: u64, parts: u64) -> u64 {
     (read_pages / parts.max(1)).max(1)
 }
 
-/// The most that `parts` parts of one compaction hold at once, each with one
-/// output of at most `keys` distinct keys open and `heads` merge heads, which
-/// share a read-ahead of `read_pages` pages ([`part_read_pages`]).
+/// The keys whose hashes each of `parts` parts of a merge may hold with no
+/// regard to the others, if there is no room for the `keys` of a full output in every
+/// part. For more it needs the turn ([`crate::compaction`], `encode::Shared::turn`),
+/// which one part has at a time.
 ///
-/// `encode`: with a codec, whether the outputs have dictionaries, and the
-/// encode threads. The parts share those, one window of batches, and one
-/// trainer.
+/// With `(parts - 1) / parts` of the keys, parts that are apart by the same distance
+/// follow each other without a wait. It is four fifths of that: `keys` is an eighth
+/// more than the inputs promise, and a short wait is better than a part less.
+pub(crate) fn turn_keys(keys: u64, parts: u64) -> u64 {
+    let parts = parts.max(1);
+    (u128::from(keys) * u128::from(4 * (parts - 1)) / u128::from(5 * parts)) as u64
+}
+
+/// The bytes in which a part of a merge reads a value of more than that, if
+/// it reads `read_pages` pages ahead: as much, in whole pieces, and at most `most`.
+pub(crate) fn part_step(read_pages: u64, most: usize) -> usize {
+    let ahead = read_pages.saturating_mul(crate::page::PAGE_SIZE as u64);
+    let ahead = usize::try_from(ahead).unwrap_or(usize::MAX).min(most);
+    ahead.next_multiple_of(crate::frame::PIECE)
+}
+
+/// What the parts of a merge wait for each other for: what only the one that
+/// has the turn may hold (`encode::Shared::turn`), since the room for it in every part
+/// was not counted ([`parts_need`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waits {
+    /// Nothing: each has room for the most.
+    Never,
+    /// To train a dictionary, and to hand the first rows of an output on.
+    Train,
+    /// For that, and to hold the hashes of more than so many keys ([`turn_keys`]).
+    Hashes(u64),
+}
+
+impl Waits {
+    /// Whether a part needs the turn to train and to hand its first rows on.
+    pub(crate) fn to_train(self) -> bool {
+        self != Waits::Never
+    }
+
+    /// The keys whose hashes a part may hold without the turn.
+    pub(crate) fn free_keys(self) -> u64 {
+        match self {
+            Waits::Never | Waits::Train => u64::MAX,
+            Waits::Hashes(free) => free,
+        }
+    }
+}
+
+/// The most that `parts` parts of one compaction hold at once, each with one output of
+/// at most `keys` distinct keys open and `heads` merge heads, which share a read-ahead
+/// of `read_pages` pages ([`part_read_pages`]). They wait for each other as `waits` says.
 ///
-/// A part keeps no key hash of note while it fills its prefix buffer, so it
-/// needs room for the larger of the two. One part trains at a time
-/// (`compress::TRAINER_BYTES` and a copy of its samples), with a full prefix
-/// buffer, no key hashes and an empty window. So the most is the larger of two
-/// moments: one part trains and the others are at their most, or none trains.
+/// `encode`: with a codec, whether the outputs have dictionaries, and the encode
+/// threads, which the parts share.
 ///
-/// A part that ends its table holds the hashes and the filter and index made of
-/// them ([`PART_BUILT_BYTES`]), and has given back its window and its encoder.
+/// What a part holds, and the buffer in the code:
+///
+/// | Bytes | What |
+/// |---|---|
+/// | [`PART_FIXED`] | the chunk of hashes being filled, the current key |
+/// | `heads` × [`input_held`] | of each source: `TableIter`'s pages, its unpacked key block and value block |
+/// | two steps and 48 KiB | a long value on its way: `frames::Steps`, and the pages and the piece it is read from |
+/// | [`WRITE_BUFFER`] | the file's buffer |
+/// | [`held_most`](crate::frame::writer::held_most) | the lots, packed and unpacked |
+/// | [`ENC_DICT_BYTES`](crate::compress::ENC_DICT_BYTES) | the dictionary |
+/// | 8 for each key | the hashes |
+///
+/// The last four are not there while it gathers the first rows of an output. It may have
+/// the dictionary of the output before then, and an encoder to try it, which take their
+/// room from that of the first rows (`frames::TRY_ROOM`). The part that has the turn
+/// holds the most of three moments: it trains a dictionary (the first rows, a copy of
+/// them and the trainer, but no builder yet), it hands the first rows to the builder, or
+/// it has the hashes of all `keys`. If the parts never wait, each holds that.
+///
+/// Not in it, since other shares have them: the index entries, the note and the filter
+/// are charged to the metadata share as they grow; and the contexts of the encode
+/// threads, which flushes use too, are in the flush's term. Both jobs' terms count them,
+/// and a store has them once.
 pub(crate) fn parts_need(
-    o: &Options,
     encode: Option<(bool, usize)>,
     parts: u64,
     heads: u64,
     read_pages: u64,
     keys: u64,
+    waits: Waits,
 ) -> u64 {
+    use crate::compaction::frames::{FIRST_HELD, STEP};
     use crate::compress as c;
-    let head = head_cost(o.block_bytes as u64).saturating_add(
-        part_read_pages(read_pages, parts).saturating_mul(crate::page::PAGE_SIZE as u64),
-    );
-    let mut part = WRITE_BUFFER
-        .saturating_add(PART_FIXED)
-        .saturating_add(block_cost(o.block_bytes as u64))
-        .saturating_add(ilv_held(o))
-        .saturating_add(heads.saturating_mul(head));
-    let hashes = keys.saturating_mul(HASH_BYTES);
-    let built = keys.saturating_mul(PART_BUILT_BYTES);
-    let mut shared = 0;
-    let mut grow = parts.saturating_mul(hashes.saturating_add(built));
-    if let Some((dictionaries, threads)) = encode {
-        let threads = threads as u64;
-        let window = threads.saturating_mul(c::ENCODE_WINDOW_TERM);
-        part = part.saturating_add(c::ENCODER_CONTEXT_BYTES + c::ENCODE_SCRATCH_BYTES);
-        shared = threads.saturating_mul(c::ENCODER_CONTEXT_BYTES);
-        let own_window = window / parts.max(1);
-        let given_back = own_window.saturating_add(c::ENCODER_CONTEXT_BYTES);
-        let mut most = hashes.saturating_add(built.saturating_sub(given_back));
-        if dictionaries {
-            part = part.saturating_add(c::ENC_DICT_BYTES);
-            most = most.max(c::PREFIX_BUFFER_BYTES);
-        }
-        grow = parts.saturating_mul(most).saturating_add(window);
-        if dictionaries {
-            let training = parts
-                .saturating_sub(1)
-                .saturating_mul(most)
-                .saturating_add(c::PREFIX_BUFFER_BYTES)
-                .saturating_add(c::TRAINER_BYTES + c::PREFIX_BYTES as u64)
-                .saturating_add(window - own_window);
-            grow = grow.max(training);
-        }
+    let read_pages = part_read_pages(read_pages, parts);
+    let step = part_step(read_pages, STEP) as u64;
+    let base = PART_FIXED
+        .saturating_add(heads.saturating_mul(input_held(read_pages)))
+        .saturating_add(2 * step + (48 << 10));
+
+    let (dictionaries, threads) = encode.unwrap_or((false, 0));
+    let encoders = match threads {
+        0 => 0,
+        n => part_encoders(n, parts as usize),
+    };
+    let mut writes = WRITE_BUFFER + crate::frame::writer::held_most(encoders) as u64;
+    if encode.is_some() && threads == 0 {
+        writes += c::ENCODER_CONTEXT_BYTES;
+    }
+    let of = |keys: u64| keys.saturating_mul(HASH_BYTES);
+    let (mut turn, mut other) = (of(keys), of(waits.free_keys().min(keys)));
+    if dictionaries {
+        writes += c::ENC_DICT_BYTES;
+        turn = turn.max(FIRST_HELD);
+    }
+    turn = turn.saturating_add(writes);
+    other = other.saturating_add(writes);
+    if dictionaries {
+        let training = FILE_START + FIRST_HELD + c::TRAINER_BYTES + c::PREFIX_BYTES as u64;
+        turn = turn.max(training);
+        other = other.max(FILE_START + FIRST_HELD);
+    }
+    if waits == Waits::Never {
+        other = turn;
     }
     parts
-        .saturating_mul(part)
-        .saturating_add(shared)
-        .saturating_add(grow)
+        .saturating_mul(base)
+        .saturating_add(turn)
+        .saturating_add(parts.saturating_sub(1).saturating_mul(other))
+}
+
+/// What the last merge of this process that ran in parts was counted to need.
+static LAST_PARTS_NEED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_parts_need(bytes: u64) {
+    LAST_PARTS_NEED.store(bytes, Ordering::Relaxed);
+}
+
+/// The bytes that the last merge in parts at the same time was counted to hold at most,
+/// over every open store. For the measurement test.
+#[doc(hidden)]
+pub fn last_parts_need() -> u64 {
+    LAST_PARTS_NEED.load(Ordering::Relaxed)
 }
 
 /// The most a split compaction borrows from a metadata share of `metadata`
@@ -478,24 +551,30 @@ pub(crate) fn parts_loan(metadata: u64) -> u64 {
 pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
     (table_bytes / TINY_OUTPUT_ENTRY)
         .saturating_add(1)
-        .max(crate::filter::HASH_CHUNK as u64)
+        .max(crate::table_base::sink::HASH_CHUNK as u64)
 }
 
 /// The background share: the working buffers of the flush and compaction
 /// jobs that can run at once.
 ///
 /// ```text
-/// flush      = 1.5 MiB + 4 × block_bytes
+/// flush      = 1.5 MiB + builder
 ///              + 4.5 × max(0, list cap − 256 KiB)
-/// compaction = 1.5 MiB + 4 × block_bytes
-///              + (l0 stop + max_imms + 1) × (block_bytes + 8.5 KiB)
-///              + 8 × max(table_bytes / 48 + 1, 8192)
+/// compaction = the larger of
+///   the sum     1.5 MiB + builder + inputs × 12.5 KiB + hashes
+///   at once     1.7 MiB + builder + inputs × 292 KiB + hashes
+///   inputs      l0 stop + max_imms + 1
+///   hashes      8 × max(table_bytes / 48 + 1, 8192)
 /// reserve    = flush + compaction       every mode
 /// ```
 ///
-/// Under `ValueLayout::Interleaved { max_back }` each of the two also holds
-/// `(130 + max_back) × 4,096` bytes, and with compression on, the encoders
-/// and the window of batches of entries queued for them.
+/// `builder` is what the builder of a table holds: 1,338,160 B without
+/// compression, and with it the lots that its encoders work on. Compression also adds
+/// the encoders and, with dictionaries, their training to the sum. "At once" is what a
+/// merge of that many inputs holds at one time, with 64 pages read ahead of each and no
+/// buffers that it frees before it needs the next. It is the larger one without
+/// compression. With the other defaults and compression it is from an L0 stop of 25
+/// tables (the default is 20), and each table more then takes 292 KiB.
 ///
 /// One flush and one compaction can run at once in every mode: `Threads`
 /// has a worker for each, and in `Inline` and `Manual` modes two threads
@@ -503,19 +582,19 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// lock that excludes the other job). A second job of the same kind waits.
 ///
 /// 1.5 MiB is the job's file write buffer (1 MiB) and its fixed buffers
-/// (512 KiB); `4 × block_bytes` its block builder and encode buffer;
-/// each merge head holds a block; a compaction output keeps an 8-byte
+/// (512 KiB). A compaction output keeps an 8-byte
 /// filter hash per distinct key, and an output is cut at
 /// `max(table_bytes / 48 + 1, 8192)` keys: what fits it of the measured
 /// worst case (16-byte key and value), and at least one hash chunk.
-/// Defaults: 38.1 MiB (39,971,020 B): 14,657,712 B of the formula above,
-/// and the last two terms, for each of the two jobs. The list cap is
+/// Defaults: 39.8 MiB (41,728,684 B); without compression 23.0 MiB
+/// (24,129,808 B). The list cap is
 /// `memtable_range_del_bytes` in effect: a cap above the largest derived
 /// one (256 KiB) adds its range tombstone flush work's bound
 /// beyond that at 256 KiB.
 ///
 /// What a job builds that outlives it, the new table's index and filter,
-/// is charged to the metadata share as it is built. The formula depends
+/// is not in the formula: the metadata share has room for it. The builder of
+/// frames charges it there as it goes. The formula depends
 /// on the options only, never on the budget, and not on `memtable_bytes`
 /// (a flush keeps no per-key buffer).
 ///
@@ -523,18 +602,8 @@ pub(crate) fn output_key_limit(table_bytes: u64) -> u64 {
 /// (`output_key_limit`). Tests measure flushes and compactions of tiny
 /// entries against the terms.
 ///
-/// Large values (over 64 KiB). Neither job holds any: they
-/// stay in a compaction's inputs or a flush's memtable until the table is
-/// finished, which copies them through one 1 MiB buffer inside the job's
-/// term.
-///
-/// Accepted limits:
-///
-/// - what the builder keeps per large value until then is charged but has no
-///   term of its own: 8 bytes per 64 KiB and, for a flush, its key and
-///   about 150 bytes, so under 2% of the values even with 1 KiB keys;
-/// - a repair keeps an output's large values, and one more while it reads
-///   it.
+/// Large values (over 64 KiB). Neither job holds any: they are read out of a
+/// compaction's inputs or a flush's memtable in steps.
 pub fn background_reserve(o: &Options) -> u64 {
     let (flush, compaction) = reserve_terms(o);
     flush.saturating_add(compaction)
@@ -544,7 +613,7 @@ pub fn background_reserve(o: &Options) -> u64 {
 /// compaction's. For the measurement test.
 #[doc(hidden)]
 pub fn reserve_terms(o: &Options) -> (u64, u64) {
-    (flush_reserve(o), compaction_reserve(o))
+    (flush_reserve(o), compaction_reserve(o, true))
 }
 
 /// [`reserve_terms`] without the dictionary terms (the prefix buffer, the
@@ -554,7 +623,7 @@ pub fn reserve_terms(o: &Options) -> (u64, u64) {
 pub fn reserve_terms_no_dictionary(o: &Options) -> (u64, u64) {
     (
         flush_base(o).saturating_add(encode_term(o, false)),
-        compaction_base(o).saturating_add(encode_term(o, false)),
+        compaction_reserve(o, false),
     )
 }
 
@@ -714,6 +783,8 @@ pub(crate) struct Ledger {
     background_peak: AtomicU64,
     /// Retired memtables readers still hold, also counted in `metadata`.
     reader_memtables: AtomicU64,
+    /// What the store holds from its open to its close, also counted in `metadata`.
+    fixed: AtomicU64,
     room: Mutex<()>,
     freed: Condvar,
 }
@@ -739,6 +810,7 @@ impl Ledger {
             background: AtomicU64::new(0),
             background_peak: AtomicU64::new(0),
             reader_memtables: AtomicU64::new(0),
+            fixed: AtomicU64::new(0),
             room: Mutex::new(()),
             freed: Condvar::new(),
         }
@@ -895,6 +967,17 @@ impl Ledger {
     /// live bytes.
     pub(crate) fn reader_memtables(&self) -> u64 {
         self.reader_memtables.load(Ordering::Acquire)
+    }
+
+    /// Charges `bytes` of metadata that the store holds until it closes.
+    pub(crate) fn fixed_charge(self: &Arc<Self>, bytes: u64) -> Charge {
+        self.fixed.fetch_add(bytes, Ordering::Relaxed);
+        Charge::new(self, Kind::Metadata, bytes)
+    }
+
+    /// The bytes of every [`Ledger::fixed_charge`].
+    pub(crate) fn fixed(&self) -> u64 {
+        self.fixed.load(Ordering::Relaxed)
     }
 
     /// The live bytes of the shares this ledger counts: (memtables,
@@ -1288,12 +1371,57 @@ mod tests {
         let l = Limits::of(&o).unwrap();
         let room = reserve_terms(&o).1 + parts_loan(l.metadata);
         let encode = Some((true, usize::from(o.compression.threads)));
-        let need = |parts, keys| parts_need(&o, encode, parts, 5, 64, keys);
+        let need = |parts, keys| parts_need(encode, parts, 5, 64, keys, Waits::Never);
         assert!(need(2, 750_000) <= room, "{} > {room}", need(2, 750_000));
         // Outputs of the most keys, which raw inputs may give, do not.
         assert!(need(2, output_key_limit(o.table_bytes)) > room);
         // While one part trains, the others may be at their most keys.
         let keys = 1_000_000;
         assert!(need(3, keys) - need(2, keys) >= keys * HASH_BYTES);
+    }
+
+    /// Parts that all train at once count a trainer and its samples each, and the first
+    /// rows of each that are handed to its builder. Without dictionaries nothing changes.
+    #[test]
+    fn parts_that_never_wait_count_the_most_in_each() {
+        use crate::compress as c;
+        let need = |dict, parts, keys, waits| {
+            // The same read-ahead for each number of parts.
+            parts_need(Some((dict, 4)), parts, 5, parts, keys, waits)
+        };
+        // Few keys: the trainer is the most.
+        let keys = 10_000;
+        let trains = c::TRAINER_BYTES + c::PREFIX_BYTES as u64;
+        let never = |parts| need(true, parts, keys, Waits::Never);
+        let turns = |parts| need(true, parts, keys, Waits::Train);
+        assert_eq!(never(1), turns(1));
+        assert!(never(4) > 4 * trains && never(4) > turns(4));
+        // Many: the hashes are, in every part of both.
+        let keys = 1_000_000;
+        assert_eq!(
+            need(true, 4, keys, Waits::Never),
+            need(true, 4, keys, Waits::Train)
+        );
+        assert_eq!(
+            need(false, 4, keys, Waits::Never),
+            need(false, 4, keys, Waits::Train)
+        );
+    }
+
+    /// Rows that pack to 70 bytes give a million keys in an output. Two parts then
+    /// fit if one at a time has the hashes of all of them.
+    #[test]
+    fn two_parts_of_a_million_keys_fit_the_default_budget_in_turns() {
+        let o = Options::default();
+        let l = Limits::of(&o).unwrap();
+        let room = reserve_terms(&o).1 + parts_loan(l.metadata);
+        let encode = Some((true, usize::from(o.compression.threads)));
+        let keys = 1_050_000;
+        let need = |free| parts_need(encode, 2, 5, 64, keys, Waits::Hashes(free));
+        assert!(need(keys) > room);
+        assert_eq!(need(keys), parts_need(encode, 2, 5, 64, keys, Waits::Never));
+        let free = turn_keys(keys, 2);
+        assert_eq!(free, keys * 2 / 5);
+        assert!(need(free) <= room, "{} > {room}", need(free));
     }
 }

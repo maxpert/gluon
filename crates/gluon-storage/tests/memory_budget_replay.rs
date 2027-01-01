@@ -39,11 +39,10 @@ fn open(fs: &SimFs, o: Options) -> gluon_storage::Result<Db> {
 /// The first session's options: 8 MiB memtables, two sealed, 1 MiB WAL
 /// segments, `Manual` so nothing flushes: up to 24 MiB of memtables.
 fn big() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 2;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 4096;
     o.table_bytes = 4 << 20;
     o.block_cache_bytes = 0;
     o.background = Background::Manual;
@@ -185,16 +184,16 @@ fn a_crash_anywhere_in_a_flushing_replay_loses_nothing() {
     let steps = fs.mutating_ops() - before;
     assert!(db.shape().tables[0] > 0, "fixture: the replay flushed");
     drop(db);
-    assert!(steps > 100, "fixture: the open took only {steps} steps");
+    assert!(steps > 50, "fixture: the open took only {steps} steps");
 
-    // The open's steps are mostly the table's appends: cut at the first
-    // steps (directories, lock, table creation), the last ones (table
-    // sync, directory sync, WAL seal and segment, manifest, CURRENT,
-    // deletes), and at points spread through the table's appends.
+    // A table is appended in few, long runs, so every step can be cut in
+    // release (94 of them). In debug: the first steps (directories, lock, table
+    // creation), the last ones (table sync, directory sync, WAL seal and segment,
+    // manifest, CURRENT, deletes), and points spread through the table's appends.
     let (head, tail, spread) = if cfg!(debug_assertions) {
         (6, 24, 6)
     } else {
-        (16, 48, 24)
+        (steps, 0, 0)
     };
     let mut cuts: Vec<u64> = (0..head)
         .chain(steps.saturating_sub(tail)..steps)

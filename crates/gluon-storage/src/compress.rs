@@ -1,16 +1,14 @@
 //! The value-compression adapter: the only module of Gluon that names
 //! `simdlz`.
 //!
-//! - [`Codec`]: the codec ids (0 none, 4 simdlz; 1 retired, 2 and 3 reserved).
-//! - [`ValueEncoder::pack`] packs one value. It appends `varint(raw_len)` and
-//!   one simdlz block to the caller's buffer, keeps it only if `stored <=
-//!   raw - raw / 8` and the verify decode gives the value back, and otherwise
-//!   truncates the buffer back and answers [`Packed::Raw`]. It returns the
-//!   stored length and never places the value: the builder does.
-//! - [`unpack_append`], for a table's dictionary, and [`ZeroDecoder`], for none:
-//!   F6 on the varint ([`parse_raw_len`]), then one block decode of exactly
-//!   `raw_len` bytes into the result (F7 and F9 are simdlz's checks).
-//!   [`ValueDecoder`] is repair's.
+//! - [`Codec`]: the codec ids (0 none, 5 simdlz; 1 to 4 reserved).
+//! - `ValueEncoder::pack_block` packs one block, a value block of a frame or a
+//!   key block: it appends the block to the caller's buffer and keeps it only if
+//!   it is short enough and the verify decode gives the bytes back.
+//!   [`ValueEncoder::pack`] does it for one value, with its length in front, if
+//!   it saves an eighth: the keep rule of a dictionary counts with it.
+//! - `unpack_block_append`: one block decode of exactly `raw_len` bytes into
+//!   the result, with a table's dictionary or none.
 //! - [`train`] (wraps `simdlz::train_encoder_dictionary`) and the keep
 //!   rule's scoring, [`score_dictionary`] and [`KeepScore::keep`].
 //! - [`isa_for`]: the `GLUON_SIMD` level → `simdlz::Isa` mapping; the trainer
@@ -28,12 +26,12 @@ use gluon_simd::SimdLevel;
 
 use crate::coding::{SEED_FILE, put_varint, xxh3};
 use crate::error::{Error, Result};
-use crate::key::{Kind, MAX_KEY_LEN, Seq};
 
-/// Largest raw length of a packed value (F6; `simdlz::MAX_BLOCK_SIZE`).
+/// Largest raw length of a packed value: the most that simdlz takes with a
+/// dictionary.
 pub const MAX_RAW_LEN: usize = 65_536;
 
-/// Largest dictionary in bytes (`simdlz::MAX_DICT_SIZE`; F13's `len`).
+/// Largest dictionary in bytes (`simdlz::MAX_DICT_SIZE`).
 pub const MAX_DICT_LEN: usize = 65_535;
 
 /// Under this many candidate bytes (values above `min_value_bytes`), [`train`]
@@ -52,32 +50,31 @@ pub const HELD_OUT_BYTES: usize = 256 * 1024;
 /// Every context calls `reserve(CONTEXT_RESERVE)` when it is created.
 pub const CONTEXT_RESERVE: usize = 65_536;
 
-const _: () = assert!(MAX_RAW_LEN == simdlz::MAX_BLOCK_SIZE);
+const _: () = assert!(MAX_RAW_LEN == simdlz::MAX_BLOCK_SIZE_WITH_DICT);
 const _: () = assert!(MAX_DICT_LEN == simdlz::MAX_DICT_SIZE);
 
 /// How values are compressed ([`CompressionOptions::codec`]). The discriminant
-/// is the codec byte of a key page.
+/// is the number of the codec in the format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Codec {
     /// Values stored raw.
     None = 0,
     /// Compressed with simdlz, an LZ4-class block codec.
-    // A byte names one bitstream for ever: 1 was the block format of
-    // pre-release builds.
-    Simdlz = 4,
+    // A byte names one bitstream for ever.
+    Simdlz = 5,
 }
 
 impl Codec {
-    /// Parses the codec byte of a key page: 0 and 4; every other byte is
+    /// Parses the number of a codec: 0 and 5; every other byte is
     /// `Corruption`.
-    // 1 is retired, 2 and 3 are reserved.
+    // 1 to 4 are reserved.
     #[doc(hidden)]
     pub fn from_byte(b: u8) -> Result<Codec> {
         match b {
             0 => Ok(Codec::None),
-            4 => Ok(Codec::Simdlz),
-            1..=3 => Err(Error::corruption(format!("reserved codec byte {b}"))),
+            5 => Ok(Codec::Simdlz),
+            1..=4 => Err(Error::corruption(format!("reserved codec byte {b}"))),
             _ => Err(Error::corruption(format!("unknown codec byte {b}"))),
         }
     }
@@ -88,11 +85,7 @@ impl Codec {
 ///
 /// `SimdLevel::Avx512` maps to `Isa::Avx2`, the highest simdlz level at or
 /// below it (simdlz has no AVX-512 level; an AVX-512 CPU runs AVX2).
-pub fn isa_for(level: SimdLevel) -> Result<simdlz::Isa> {
-    Ok(isa_of(level))
-}
-
-fn isa_of(level: SimdLevel) -> simdlz::Isa {
+pub fn isa_for(level: SimdLevel) -> simdlz::Isa {
     match level {
         SimdLevel::Scalar => simdlz::Isa::Scalar,
         SimdLevel::Neon => simdlz::Isa::Neon,
@@ -109,7 +102,7 @@ fn context_isa(level: SimdLevel) -> Result<simdlz::Isa> {
             "SIMD level {level} is not available on this CPU"
         )));
     }
-    let isa = isa_for(level)?;
+    let isa = isa_for(level);
     if !isa.is_available() {
         return Err(Error::InvalidArgument(format!(
             "simdlz instruction set {} is not available on this CPU",
@@ -127,49 +120,6 @@ fn ctx_err(what: &str, e: simdlz::Error) -> Error {
 /// A simdlz error on the read path: always `Corruption`.
 fn read_err(e: simdlz::Error) -> Error {
     Error::corruption(format!("packed value: {e}"))
-}
-
-/// F6, before any simdlz call: reads the canonical LEB128 `raw_len` at the
-/// start of a packed value's stored bytes and checks it is in
-/// `2..=65,536` and greater than `stored.len()`. Returns `(raw_len,
-/// varint_len)`; the block is `stored[varint_len..]`. `Corruption` for
-/// anything else.
-///
-/// 65,536 needs 3 LEB128 bytes, so a varint that has not ended by its third
-/// byte is rejected without reading further (it is either over 65,536 or
-/// non-canonical).
-#[inline]
-pub fn parse_raw_len(stored: &[u8]) -> Result<(usize, usize)> {
-    let mut v: usize = 0;
-    let mut i = 0usize;
-    loop {
-        let Some(&b) = stored.get(i) else {
-            return Err(Error::corruption("packed value: truncated raw_len"));
-        };
-        v |= usize::from(b & 0x7F) << (7 * i);
-        i += 1;
-        if b & 0x80 == 0 {
-            if i > 1 && b == 0 {
-                return Err(Error::corruption("packed value: non-canonical raw_len"));
-            }
-            break;
-        }
-        if i == 3 {
-            return Err(Error::corruption("packed value: raw_len over 65,536"));
-        }
-    }
-    if !(2..=MAX_RAW_LEN).contains(&v) {
-        return Err(Error::corruption(format!(
-            "packed value: raw_len {v} outside 2..=65,536"
-        )));
-    }
-    if v <= stored.len() {
-        return Err(Error::corruption(format!(
-            "packed value: raw_len {v} not greater than its {} stored bytes",
-            stored.len()
-        )));
-    }
-    Ok((v, i))
 }
 
 /// What [`ValueEncoder::pack`] did with a value.
@@ -383,22 +333,25 @@ pub fn score_dictionary(
     s
 }
 
-/// The dictionary the verify context is bound to.
+/// The dictionary the verify context is bound to, by `(dict_id, length)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Bound {
-    /// No dictionary (slot 0).
-    None,
-    /// A dictionary, by `(dict_id, length)`.
-    Dict(u64, usize),
-}
+struct Bound(u64, usize);
 
-/// One per encode thread: a `simdlz::Compressor` and the verify
-/// `simdlz::DictDecompressor`, both after `reserve(CONTEXT_RESERVE)`.
+/// One per encode thread: a `simdlz::Compressor` after
+/// `reserve(CONTEXT_RESERVE)`, and what the verify decode needs.
 pub struct ValueEncoder {
     c: simdlz::Compressor,
-    verify: simdlz::DictDecompressor,
-    /// What `verify` is bound to (`None`: unknown); rebound (one copy of
-    /// the dictionary) only when `pack` is given another one.
+    /// The dictionary of the verify decode. It is read where it is, as in
+    /// [`unpack_block_append`]: a decoder that has it right before its output gives
+    /// other bytes for a match that runs over the end of the dictionary, which
+    /// no block may have, and would accept what no read returns.
+    dict: simdlz::Dict,
+    /// The same for a block without a dictionary: a table's encoder alternates.
+    plain: simdlz::Dict,
+    /// The verify decode's output, with room for the largest value.
+    decoded: Vec<u8>,
+    /// What `dict` is (`None`: nothing yet); made again (one copy of the
+    /// dictionary) only when `pack` is given another one.
     bound: Option<Bound>,
     verify_errors: u64,
 }
@@ -416,15 +369,12 @@ impl ValueEncoder {
         let mut c = simdlz::Compressor::with_isa(isa).map_err(|e| ctx_err("compressor", e))?;
         c.reserve(CONTEXT_RESERVE)
             .map_err(|e| ctx_err("compressor", e))?;
-        let mut verify = simdlz::DictDecompressor::with_isa(&TableDict::none().dict, isa)
-            .map_err(|e| ctx_err("verify decompressor", e))?;
-        verify
-            .reserve(CONTEXT_RESERVE)
-            .map_err(|e| ctx_err("verify decompressor", e))?;
         Ok(ValueEncoder {
             c,
-            verify,
-            bound: Some(Bound::None),
+            dict: TableDict::none().dict,
+            plain: TableDict::none().dict,
+            decoded: Vec::with_capacity(decoded_room(MAX_RAW_LEN)),
+            bound: None,
             verify_errors: 0,
         })
     }
@@ -434,24 +384,41 @@ impl ValueEncoder {
         self.c.isa()
     }
 
-    /// Binds the verify context to `dict` unless it already is. `false`
-    /// if it could not be bound (the verify then counts as a miss).
+    /// Whether `block` unpacks to `value` with `dict`, in the way every read
+    /// unpacks it.
     #[inline]
-    fn bind_verify(&mut self, dict: Option<&TableEncDict>) -> bool {
-        let want = match dict {
-            Some(d) => Bound::Dict(d.id, d.as_bytes().len()),
-            None => Bound::None,
+    fn verify(&mut self, block: &[u8], value: &[u8], dict: Option<&TableEncDict>) -> bool {
+        self.decoded.clear();
+        if dict.is_some_and(|d| !self.bind_verify(d)) {
+            return false;
+        }
+        let bytes = if dict.is_some() {
+            &self.dict
+        } else {
+            &self.plain
         };
+        simdlz::MultiDictDecompressor::with_isa(self.c.isa())
+            .and_then(|mut d| {
+                d.decompress_block_append(block, value.len(), bytes, &mut self.decoded)
+            })
+            .is_ok()
+            && verify_eq(&self.decoded, value)
+    }
+
+    /// Makes `self.dict` the bytes of `dict` unless it already is. `false`
+    /// if it could not be made (the verify then counts as a miss).
+    #[inline]
+    fn bind_verify(&mut self, dict: &TableEncDict) -> bool {
+        let want = Bound(dict.id, dict.as_bytes().len());
         self.bound == Some(want) || self.rebind_verify(dict, want)
     }
 
     #[cold]
     #[inline(never)]
-    fn rebind_verify(&mut self, dict: Option<&TableEncDict>, want: Bound) -> bool {
-        let bytes = dict.map_or(&[][..], |d| d.as_bytes());
-        match simdlz::Dict::new(bytes) {
+    fn rebind_verify(&mut self, dict: &TableEncDict, want: Bound) -> bool {
+        match simdlz::Dict::new(dict.as_bytes()) {
             Ok(d) => {
-                self.verify.rebind(&d);
+                self.dict = d;
                 self.bound = Some(want);
                 true
             }
@@ -466,12 +433,11 @@ impl ValueEncoder {
     /// Packs `value`. Raw when `value.len() <= min_value_bytes`; otherwise
     /// appends `varint(raw_len)` and one block (with `dict`'s index, or none)
     /// to `out` with `compress_block_append`, and keeps them only if `stored
-    /// <= raw - raw / 8` and the verify decode (`decompress_block_ref`) equals
-    /// `value`. On a miss `out` is truncated back to where it was (never
+    /// <= raw - raw / 8` and the verify decode equals `value`. On a miss `out` is truncated back to where it was (never
     /// cleared) and the answer is [`Packed::Raw`]; a verify miss or a simdlz
     /// error also counts one [`ValueEncoder::verify_errors`].
     ///
-    /// A value under 2 B or over 65,536 B (F6's range) is always Raw.
+    /// A value under 2 B or over 65,536 B is always Raw.
     pub fn pack(
         &mut self,
         value: &[u8],
@@ -486,6 +452,28 @@ impl ValueEncoder {
         let start = out.len();
         put_varint(out, n as u64);
         let vlen = out.len() - start;
+        // The 12.5% gate; `stored < n` follows from it for n >= 8, but is
+        // cheap to state. It also drops simdlz's raw blocks (`n` bytes).
+        let most = (n - n / 8).min(n - 1).saturating_sub(vlen);
+        if !self.pack_block(value, dict, most, out) {
+            out.truncate(start);
+            return Packed::Raw;
+        }
+        Packed::Stored(out.len() - start)
+    }
+
+    /// Appends one block of `value` to `out`, without its length, if it takes at
+    /// most `most` bytes and the verify decode equals `value`. Else `out` stays as
+    /// it was; a verify miss or a simdlz error also counts one
+    /// [`ValueEncoder::verify_errors`].
+    pub(crate) fn pack_block(
+        &mut self,
+        value: &[u8],
+        dict: Option<&TableEncDict>,
+        most: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let start = out.len();
         if self
             .c
             .compress_block_append(value, dict.map(|d| &d.enc), out)
@@ -493,26 +481,18 @@ impl ValueEncoder {
         {
             out.truncate(start);
             self.verify_errors += 1;
-            return Packed::Raw;
+            return false;
         }
-        let stored = out.len() - start;
-        // The 12.5% gate; `stored < n` (F6) follows from it for n >= 8, but is
-        // cheap to state. It also drops simdlz's raw blocks (`n` bytes).
-        if stored > n - n / 8 || stored >= n {
+        if out.len() - start > most {
             out.truncate(start);
-            return Packed::Raw;
+            return false;
         }
-        let ok = self.bind_verify(dict)
-            && match self.verify.decompress_block_ref(&out[start + vlen..], n) {
-                Ok(decoded) => verify_eq(decoded, value),
-                Err(_) => false,
-            };
-        if !ok {
+        if !self.verify(&out[start..], value, dict) {
             out.truncate(start);
             self.verify_errors += 1;
-            return Packed::Raw;
+            return false;
         }
-        Packed::Stored(stored)
+        true
     }
 
     /// Verify-after-encode failures so far (the error metric).
@@ -520,12 +500,15 @@ impl ValueEncoder {
         self.verify_errors
     }
 
-    /// The context's heap bytes, the `Compressor`'s and the verify
-    /// `DictDecompressor`'s `memory_bytes()`. Both reserve `CONTEXT_RESERVE`
-    /// at construction; each grows again only for a dictionary longer than any
-    /// before, which it copies ([`ENCODER_CONTEXT_BYTES`] at most).
+    /// The context's heap bytes: the `Compressor`'s, and the dictionary and the
+    /// output of the verify decode ([`ENCODER_CONTEXT_BYTES`] at most). It
+    /// grows only for a dictionary: the `Compressor` by its larger tables, once,
+    /// and the verify decode by a copy of the bytes.
     pub fn memory_bytes(&self) -> usize {
-        self.c.memory_bytes() + self.verify.memory_bytes()
+        self.c.memory_bytes()
+            + self.dict.memory_bytes()
+            + self.plain.memory_bytes()
+            + self.decoded.capacity()
     }
 }
 
@@ -549,257 +532,29 @@ impl std::fmt::Debug for ValueEncoder {
     }
 }
 
-/// A decoder that holds a copy of one dictionary: a `simdlz::DictDecompressor`
-/// after `reserve(CONTEXT_RESERVE)`. For repair, which decodes a whole table
-/// under one; the engine's reads take [`unpack_append`].
-pub struct ValueDecoder {
-    d: simdlz::DictDecompressor,
-    /// The bound dictionary is empty (slot 0): `unpack_into` then decodes
-    /// straight into a padded `out` (simdlz's full-speed slice path).
-    no_dict: bool,
-}
-
-impl ValueDecoder {
-    /// A context at the process's level, bound to `dict`.
-    pub fn new(dict: &TableDict) -> Result<ValueDecoder> {
-        ValueDecoder::with_level(dict, gluon_simd::kernels().level())
-    }
-
-    /// A context at `level`, bound to `dict`; `Err` when this CPU cannot
-    /// run the level.
-    pub fn with_level(dict: &TableDict, level: SimdLevel) -> Result<ValueDecoder> {
-        let isa = context_isa(level)?;
-        let mut d = simdlz::DictDecompressor::with_isa(&dict.dict, isa)
-            .map_err(|e| ctx_err("decompressor", e))?;
-        d.reserve(CONTEXT_RESERVE)
-            .map_err(|e| ctx_err("decompressor", e))?;
-        Ok(ValueDecoder {
-            d,
-            no_dict: dict.as_bytes().is_empty(),
-        })
-    }
-
-    /// A context at `level`, bound to a 65,535-byte (zero) dictionary after `reserve(CONTEXT_RESERVE)`, so its buffer
-    /// holds the largest dictionary and the largest block from the start
-    /// and no rebind or decode grows it ([`DECODER_CONTEXT_BYTES`]).
-    pub(crate) fn fixed(level: SimdLevel) -> Result<ValueDecoder> {
-        let isa = context_isa(level)?;
-        let room = simdlz::Dict::new(&[0u8; MAX_DICT_LEN])
-            .map_err(|e| ctx_err("decompressor dictionary", e))?;
-        let mut d = simdlz::DictDecompressor::with_isa(&room, isa)
-            .map_err(|e| ctx_err("decompressor", e))?;
-        d.reserve(CONTEXT_RESERVE)
-            .map_err(|e| ctx_err("decompressor", e))?;
-        Ok(ValueDecoder { d, no_dict: false })
-    }
-
-    /// The context's instruction set.
-    pub fn isa(&self) -> simdlz::Isa {
-        self.d.isa()
-    }
-
-    /// The context's heap bytes, its `DictDecompressor`'s `memory_bytes()`,
-    /// fixed from construction (it reserves `CONTEXT_RESERVE` there).
-    pub fn memory_bytes(&self) -> usize {
-        self.d.memory_bytes()
-    }
-
-    /// Binds the context to another dictionary (one copy of it).
-    pub fn rebind(&mut self, dict: &TableDict) {
-        self.d.rebind(&dict.dict);
-        self.no_dict = dict.as_bytes().is_empty();
-    }
-
-    /// F6 ([`parse_raw_len`]), then one block decode of exactly `raw_len`
-    /// bytes into `out`. `Corruption` on any failure.
-    ///
-    /// `out` is **replaced**: it is cleared, then holds exactly the decoded
-    /// value (its capacity is reused; no allocation once it has held
-    /// `raw_len` plus the decoder's working room). On error `out` is empty.
-    pub fn unpack_into(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        out.clear();
-        if canary::planted() == Some(canary::Canary::SkipF6) {
-            let (raw_len, at) = lenient_raw_len(stored);
-            let v = self
-                .d
-                .decompress_block_ref(&stored[at..], raw_len)
-                .map_err(read_err)?;
-            out.extend_from_slice(v);
-            return Ok(());
-        }
-        let (raw_len, at) = parse_raw_len(stored)?;
-        if !self.no_dict {
-            // With a dictionary the decode runs in the context's buffer; the
-            // value is copied out once, with no zero-fill of `out` first.
-            let v = self
-                .d
-                .decompress_block_ref(&stored[at..], raw_len)
-                .map_err(read_err)?;
-            out.extend_from_slice(v);
-            return Ok(());
-        }
-        // Without a dictionary a padded destination takes simdlz's
-        // full-speed path.
-        out.resize(simdlz::decompressed_buffer_len(raw_len), 0);
-        match self.d.decompress_block_into(&stored[at..], raw_len, out) {
-            Ok(_) => {
-                out.truncate(raw_len);
-                Ok(())
-            }
-            Err(e) => {
-                out.clear();
-                Err(read_err(e))
-            }
-        }
-    }
-
-    /// As [`ValueDecoder::unpack_into`], lending the decoded value from the
-    /// context's own buffer (zero-copy: verify, fsck, compaction).
-    pub fn unpack_ref(&mut self, stored: &[u8]) -> Result<&[u8]> {
-        let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
-            lenient_raw_len(stored)
-        } else {
-            parse_raw_len(stored)?
-        };
-        self.d
-            .decompress_block_ref(&stored[at..], raw_len)
-            .map_err(read_err)
-    }
-}
-
-/// Appends the value that `stored` packs with `dict` to `out`: F6
-/// ([`parse_raw_len`]), then one block decode of exactly `raw_len` bytes. The
-/// dictionary is read where it is, and the value written straight into `out`,
-/// which grows once, to [`decoded_room`]. Nothing is copied and no memory of a
-/// decoder is used. `Corruption` on any failure, with `out`'s length and bytes
-/// unchanged.
-pub fn unpack_append(stored: &[u8], dict: &TableDict, out: &mut Vec<u8>) -> Result<()> {
-    let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
-        lenient_raw_len(stored)
-    } else {
-        parse_raw_len(stored)?
-    };
-    decode_in_place(&stored[at..], raw_len, dict, out).map_err(read_err)
-}
-
-/// [`unpack_append`] with the rule a failure breaks, for verify.
-pub(crate) fn unpack_ruled(
-    stored: &[u8],
-    dict: &TableDict,
-    out: &mut Vec<u8>,
-) -> std::result::Result<(), DecodeFault> {
-    let (raw_len, at) = parse_raw_len(stored).map_err(|_| DecodeFault::F6)?;
-    decode_in_place(&stored[at..], raw_len, dict, out).map_err(|e| match e {
-        simdlz::Error::BadHeader | simdlz::Error::Unsupported => DecodeFault::F9,
-        _ => DecodeFault::F7,
-    })
-}
-
-/// One block, decoded at the process's level. A `MultiDictDecompressor` holds
-/// no memory for this, so each decode makes its own.
-fn decode_in_place(
+/// Decodes one block that was packed with `dict` and appends its `raw_len` bytes
+/// to `out`. The dictionary is read where it is, and the bytes written straight
+/// into `out`, which grows once, to [`decoded_room`]. Nothing is copied and no
+/// memory of a decoder is used: a `MultiDictDecompressor` holds none, so each
+/// decode makes its own. `Corruption` on any failure, with `out`'s length and
+/// bytes unchanged.
+pub(crate) fn unpack_block_append(
     block: &[u8],
     raw_len: usize,
     dict: &TableDict,
     out: &mut Vec<u8>,
-) -> std::result::Result<(), simdlz::Error> {
-    simdlz::MultiDictDecompressor::with_isa(isa_of(gluon_simd::kernels().level()))?
-        .decompress_block_append(block, raw_len, &dict.dict, out)
+) -> Result<()> {
+    simdlz::MultiDictDecompressor::with_isa(isa_for(gluon_simd::kernels().level()))
+        .and_then(|mut d| d.decompress_block_append(block, raw_len, &dict.dict, out))
+        .map_err(read_err)
 }
 
-/// Why a packed value did not decode, by the rule it breaks: F6 (`raw_len`,
-/// checked before any simdlz call), F9 (simdlz `BadHeader`, a block under 3
-/// bytes, and `Unsupported`, an op count of 0: its start is not one that simdlz
-/// reads), F7 (any other decoder error).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodeFault {
-    F6,
-    F7,
-    F9,
-}
-
-/// A
-/// slot-0 (no dictionary) decoder, a `simdlz::Decompressor` after
-/// `reserve(CONTEXT_RESERVE)`, which appends a block straight into the
-/// result (`decompress_block_append`: no zero-fill of the result, no copy
-/// out of a context buffer). Reader-held: its holder charges
-/// [`ZeroDecoder::memory_bytes`], fixed from construction.
-pub struct ZeroDecoder {
-    d: simdlz::Decompressor,
-}
-
-impl ZeroDecoder {
-    /// A decoder at the process's level.
-    pub fn new() -> Result<ZeroDecoder> {
-        let isa = context_isa(gluon_simd::kernels().level())?;
-        let mut d = simdlz::Decompressor::with_isa(isa).map_err(|e| ctx_err("decompressor", e))?;
-        d.reserve(CONTEXT_RESERVE)
-            .map_err(|e| ctx_err("decompressor", e))?;
-        Ok(ZeroDecoder { d })
-    }
-
-    /// Heap bytes held (the decoder's working room).
-    pub fn memory_bytes(&self) -> usize {
-        self.d.memory_bytes()
-    }
-
-    /// F6 ([`parse_raw_len`]), then one block decode of exactly `raw_len`
-    /// bytes appended to `out`, which grows once to `raw_len` plus the
-    /// decoder's room past it (`decompressed_buffer_len`). `Corruption` on
-    /// any failure, with `out`'s length and bytes unchanged.
-    pub fn unpack_append(&mut self, stored: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let (raw_len, at) = if canary::planted() == Some(canary::Canary::SkipF6) {
-            lenient_raw_len(stored)
-        } else {
-            parse_raw_len(stored)?
-        };
-        self.d
-            .decompress_block_append(&stored[at.min(stored.len())..], raw_len, out)
-            .map_err(read_err)
-    }
-}
-
-impl std::fmt::Debug for ZeroDecoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZeroDecoder").finish_non_exhaustive()
-    }
-}
-
-/// The room a packed value of `raw_len` bytes is
-/// decoded into (`raw_len` plus the slot-0 decoder's working room).
+/// The room a block of `raw_len` bytes is decoded into: `raw_len` and the
+/// decoder's working room.
 #[inline]
 pub fn decoded_room(raw_len: usize) -> usize {
     simdlz::decompressed_buffer_len(raw_len)
 }
-
-/// The `SkipF6` canary's varint read: no canonical, range or length check
-/// (at most 10 bytes, wrapping; never panics). A missing varint reads as 0.
-#[cfg_attr(not(gluon_canary), allow(dead_code))]
-fn lenient_raw_len(stored: &[u8]) -> (usize, usize) {
-    let mut v: u64 = 0;
-    let mut i = 0usize;
-    while let Some(&b) = stored.get(i) {
-        if i < 10 {
-            v |= u64::from(b & 0x7F).wrapping_shl(7 * i as u32);
-        }
-        i += 1;
-        if b & 0x80 == 0 || i == 10 {
-            break;
-        }
-    }
-    (usize::try_from(v).unwrap_or(usize::MAX), i)
-}
-
-impl std::fmt::Debug for ValueDecoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ValueDecoder").finish_non_exhaustive()
-    }
-}
-
-/// What `ValueDecoder::fixed` holds, from its creation: a `DictDecompressor`
-/// after `reserve(CONTEXT_RESERVE)` with room for a 65,535 B dictionary
-/// (the `simdlz_smoke` figure). No rebind grows it.
-pub const DECODER_CONTEXT_BYTES: usize = 131_391;
 
 // ───────────────────────────── the options ─────────────────────────────
 
@@ -825,8 +580,12 @@ pub struct CompressionOptions {
     /// The encoder threads that flushes and compactions share, `1..=16`.
     /// Default 4. They run only under
     /// [`Background::Threads`](crate::db::Background::Threads) with a codec
-    /// on. The number changes no byte on disk, unless it makes the open fall
-    /// back to [`WriteMode::NoDictionary`].
+    /// on. The number by itself changes no byte of a table, unless it makes the
+    /// open fall back to [`WriteMode::NoDictionary`]. But with
+    /// [`memtable_bytes`](crate::Options::memtable_bytes) of at most 32 MiB,
+    /// a flush uses the dictionary of the newest table of level 0, or trains
+    /// one if a merge has just emptied that level. So the bytes of its table
+    /// can then depend on timing, with any number of threads. The rows do not.
     pub threads: u8,
 }
 
@@ -930,305 +689,43 @@ pub const PREFIX_BYTES: usize = 4 << 20;
 /// The prefix buffer's bound, one output at a time.
 pub const PREFIX_BUFFER_BYTES: u64 = (PREFIX_BYTES + HELD_OUT_BYTES) as u64;
 
-/// The bytes the prefix buffer counts per entry besides its key and value (its
-/// header in the buffer), so the buffer is bounded whatever the entry sizes.
-/// The same per-entry estimate as a compaction's cut
-/// (`compaction::ENTRY_OVERHEAD`).
-pub const PREFIX_ENTRY_OVERHEAD: usize = 16;
-
-/// The `EncoderDict` (dictionary and indexes, 114,703 B measured) and the table
+/// The `EncoderDict` (dictionary and indexes, 114,735 B measured) and the table
 /// builder's copy of the dictionary bytes (at most 65,535 B).
-pub const ENC_DICT_BYTES: u64 = 114_703 + MAX_DICT_LEN as u64;
+pub const ENC_DICT_BYTES: u64 = 114_735 + MAX_DICT_LEN as u64;
 
 /// The trainer's own tables and output (671,799 B measured) and the list of
 /// samples it is given (16 B for each of [`MAX_TRAIN_SAMPLES`] at most, 393,216
 /// B), rounded up to 1,088 KiB. The rest is room for the held-out list.
 ///
-/// Not counted: the trainer also copies its samples into one buffer, up to
-/// [`PREFIX_BYTES`], for as long as it runs. No value of the table is encoded
-/// yet then, so the encode windows and the output buffer are empty and most
-/// encode contexts unused: that slack of the job's term carries the copy.
-/// The slack shrinks with `compression.threads`, so with dictionaries the term
-/// holds the contexts and windows of at least 2 threads, also for a job with
-/// one thread and for a repair, which has none (`budget::encode_term`).
+/// Not in this number: the trainer also copies its samples into one buffer, up to
+/// [`PREFIX_BYTES`], for as long as it runs. A job that writes frames charges
+/// that copy too. The terms of the reserve do not name it: the table has no
+/// builder yet then and encodes nothing, so the room of the builder and of most
+/// contexts carries the copy (`budget::encode_term`).
 /// `tests/memory_budget_reserve.rs` measures flushes and compactions with 1, 2
-/// and 4 threads, and a repair.
+/// and 4 threads.
 pub const TRAINER_BYTES: u64 = 1_088 << 10;
 
-/// One encode context ([`ValueEncoder`]: its `Compressor` and verify
-/// `DictDecompressor`) at its largest: after 64 KiB values and a bind to a
-/// 65,535 B dictionary. Measured 239,560 B fresh and 473,030 B at most
-/// (`encoder_context_bytes_cover_a_context`, NEON); rounded up to 480 KiB.
+/// The charge of one encode context ([`ValueEncoder`]). At its largest, after
+/// 64 KiB values and a bind to a 65,535 B dictionary, it holds 274,703 B, and
+/// 172,304 B before (`encoder_context_bytes_cover_a_context`). The rest helps
+/// to carry the trainer's copy of its samples ([`TRAINER_BYTES`]), so do not lower
+/// it without `tests/memory_budget_reserve.rs`.
 pub const ENCODER_CONTEXT_BYTES: u64 = 480 << 10;
 
-/// The encode-ahead window of one encode thread: the raw bytes (keys and
-/// values) a job may have queued for the workers per thread, in batches of
-/// `ENCODE_BATCH_BYTES`.
-pub const ENCODE_WINDOW_BYTES: usize = 256 << 10;
-
-/// What one encode thread's window can hold at once: [`ENCODE_WINDOW_BYTES`] of
-/// batches, each with room for its entries, their results (each at most its
-/// value plus the encoder's room) and its list of entries. The term is three
-/// windows and two entries of a 64 KiB value and a 1 KiB key, more than the
-/// batches take (checked at compile time beside `EncodeBatch`).
-pub const ENCODE_WINDOW_TERM: u64 = 3 * ENCODE_WINDOW_BYTES as u64 + 2 * (72 << 10);
-
-/// One job's own encode output buffer (a 64 KiB value's stored bytes and the
-/// encoder's room), and its decision's scratch.
-pub const ENCODE_SCRATCH_BYTES: u64 = 160 << 10;
-
-/// The raw bytes (keys and values) of one [`EncodeBatch`]. Handing a task to a
-/// worker costs a lock, a wake-up and a reply, several times the encode of a
-/// value of a few hundred bytes, so one task carries many values.
-pub(crate) const ENCODE_BATCH_BYTES: usize = 64 << 10;
-
-/// The most entries of one [`EncodeBatch`].
-const ENCODE_BATCH_ITEMS: usize = 512;
-
-/// The most batches a job with `threads` workers holds at once: queued, with a
-/// worker, encoded, being filled or spare.
-pub(crate) const fn window_batches(threads: usize) -> usize {
-    let threads = if threads == 0 { 1 } else { threads };
-    threads * (ENCODE_WINDOW_BYTES / ENCODE_BATCH_BYTES)
-}
-
-const _: () = assert!(
-    (window_batches(1) * EncodeBatch::HELD) as u64 <= ENCODE_WINDOW_TERM,
-    "a thread's batches fit its window's term"
-);
-
-/// One entry of an [`EncodeBatch`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BatchItem {
-    pub(crate) seq: Seq,
-    pub(crate) original: Seq,
-    vlen: u32,
-    /// The length of its result in `out`; 0: none, the value stays raw.
-    stored: u32,
-    klen: u16,
-    pub(crate) kind: Kind,
-    /// Whether the workers encode it.
-    pub(crate) candidate: bool,
-}
-
-/// A run of consecutive entries and their encodes. It goes to a worker and
-/// back whole, and is then filled again.
-///
-/// Its three buffers are allocated at their largest size when it is made, and
-/// nothing it takes makes them grow: a batch holds [`EncodeBatch::HELD`] bytes
-/// for as long as it lives.
-#[derive(Debug)]
-pub(crate) struct EncodeBatch {
-    /// Each entry's key, then its value, in order.
-    buf: Vec<u8>,
-    items: Vec<BatchItem>,
-    /// The results, in order.
-    out: Vec<u8>,
-}
-
-impl EncodeBatch {
-    /// The largest entry (key and value) a batch takes: a 64 KiB value under
-    /// the longest key.
-    pub(crate) const MAX_ENTRY: usize = MAX_RAW_LEN + MAX_KEY_LEN;
-
-    /// What `out` needs. A result kept is shorter than its value, so the ones
-    /// before a value take at most their values' bytes; the value being
-    /// encoded takes its length's varint (3 B), its bytes and the encoder's
-    /// room.
-    const OUT: usize = simdlz::compressed_buffer_len(EncodeBatch::MAX_ENTRY) + 3;
-
-    /// The bytes a batch holds.
-    pub(crate) const HELD: usize = EncodeBatch::MAX_ENTRY
-        + EncodeBatch::OUT
-        + ENCODE_BATCH_ITEMS * size_of::<BatchItem>()
-        + size_of::<EncodeBatch>();
-
-    pub(crate) fn new() -> EncodeBatch {
-        EncodeBatch {
-            buf: Vec::with_capacity(EncodeBatch::MAX_ENTRY),
-            items: Vec::with_capacity(ENCODE_BATCH_ITEMS),
-            out: Vec::with_capacity(EncodeBatch::OUT),
-        }
-    }
-
-    /// Whether an entry of `n` bytes (key and value) still goes in. An empty
-    /// batch takes any entry up to [`EncodeBatch::MAX_ENTRY`]: one that is
-    /// larger than [`ENCODE_BATCH_BYTES`] is a batch of its own.
-    pub(crate) fn takes(&self, n: usize) -> bool {
-        self.items.is_empty() && n <= EncodeBatch::MAX_ENTRY
-            || self.items.len() < ENCODE_BATCH_ITEMS && self.buf.len() + n <= ENCODE_BATCH_BYTES
-    }
-
-    /// Adds an entry the batch [`takes`](EncodeBatch::takes).
-    pub(crate) fn push(
-        &mut self,
-        key: &[u8],
-        seq: Seq,
-        original: Seq,
-        kind: Kind,
-        value: &[u8],
-        candidate: bool,
-    ) {
-        debug_assert!(self.takes(key.len() + value.len()));
-        self.buf.extend_from_slice(key);
-        self.buf.extend_from_slice(value);
-        self.items.push(BatchItem {
-            seq,
-            original,
-            // Both fit: `takes` bounds the entry by `MAX_ENTRY`, and a key is
-            // at most `MAX_KEY_LEN`.
-            vlen: value.len() as u32,
-            stored: 0,
-            klen: key.len() as u16,
-            kind,
-            candidate,
-        });
-    }
-
-    /// Encodes the candidates, in order, with `enc` (made on first use).
-    pub(crate) fn encode(
-        &mut self,
-        enc: &mut Option<ValueEncoder>,
-        dict: Option<&TableEncDict>,
-        min_value_bytes: usize,
-    ) -> Result<()> {
-        let enc = match enc {
-            Some(e) => e,
-            None => enc.insert(ValueEncoder::new()?),
-        };
-        self.out.clear();
-        let mut at = 0usize;
-        for it in &mut self.items {
-            let value = at + usize::from(it.klen);
-            at = value + it.vlen as usize;
-            it.stored = 0;
-            if it.candidate
-                && let Packed::Stored(n) =
-                    enc.pack(&self.buf[value..at], dict, min_value_bytes, &mut self.out)
-            {
-                it.stored = n as u32;
-            }
-        }
-        Ok(())
-    }
-
-    /// The entries, in order: each with its key, its value and, if it packed,
-    /// its result.
-    pub(crate) fn entries(&self) -> impl Iterator<Item = BatchEntry<'_>> {
-        let (mut buf, mut out) = (&self.buf[..], &self.out[..]);
-        self.items.iter().map(move |it| {
-            let (key, value, stored);
-            (key, buf) = buf.split_at(usize::from(it.klen));
-            (value, buf) = buf.split_at(it.vlen as usize);
-            (stored, out) = out.split_at(it.stored as usize);
-            BatchEntry {
-                item: *it,
-                key,
-                value,
-                stored: (it.stored > 0).then_some(stored),
-            }
-        })
-    }
-
-    /// Empties the batch; its buffers stay.
-    pub(crate) fn clear(&mut self) {
-        self.buf.clear();
-        self.items.clear();
-        self.out.clear();
-    }
-
-    /// Makes [`EncodeBatch::encode`] panic at its middle entry.
-    #[cfg(test)]
-    fn damage(&mut self) {
-        let mid = self.items.len() / 2;
-        self.items[mid].vlen = u32::MAX;
-        self.items[mid].candidate = true;
-    }
-
-    /// The bytes held now, by capacity ([`EncodeBatch::HELD`], always).
-    #[cfg(test)]
-    pub(crate) fn held(&self) -> usize {
-        self.buf.capacity()
-            + self.out.capacity()
-            + self.items.capacity() * size_of::<BatchItem>()
-            + size_of::<EncodeBatch>()
-    }
-}
-
-/// One entry of an [`EncodeBatch`], borrowed.
-pub(crate) struct BatchEntry<'a> {
-    pub(crate) item: BatchItem,
-    pub(crate) key: &'a [u8],
-    pub(crate) value: &'a [u8],
-    /// The value's encode; `None`: raw, or no candidate.
-    pub(crate) stored: Option<&'a [u8]>,
-}
-
-/// One batch for an encode worker. The batch travels to the worker and back
-/// ([`EncodeDone::batch`]), so a job holds one copy of its entries.
-pub(crate) struct EncodeTask {
-    /// The job's number ([`EncodePool::job`]).
-    pub(crate) job: u64,
-    pub(crate) ticket: u64,
-    pub(crate) batch: EncodeBatch,
-    pub(crate) dict: Option<std::sync::Arc<TableEncDict>>,
-    pub(crate) min_value_bytes: usize,
-    pub(crate) reply: std::sync::mpsc::Sender<EncodeDone>,
-}
-
-/// What an encode worker did with an [`EncodeTask`].
-pub(crate) struct EncodeDone {
-    pub(crate) ticket: u64,
-    pub(crate) batch: EncodeBatch,
-    /// `Err` when the worker could not make its encoder, or panicked: the
-    /// batch's results are then not to be used.
-    pub(crate) result: Result<()>,
-}
-
-/// Encodes `value` with `enc` (made on first use) into a new buffer.
-pub(crate) fn encode_one(
-    enc: &mut Option<ValueEncoder>,
-    value: &[u8],
-    dict: Option<&TableEncDict>,
-    min_value_bytes: usize,
-) -> Result<Option<Vec<u8>>> {
-    if value.len() <= min_value_bytes || value.len() > MAX_RAW_LEN {
-        return Ok(None);
-    }
-    if enc.is_none() {
-        *enc = Some(ValueEncoder::new()?);
-    }
-    let Some(e) = enc.as_mut() else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    Ok(match e.pack(value, dict, min_value_bytes, &mut out) {
-        Packed::Stored(_) => Some(out),
-        Packed::Raw => None,
-    })
-}
+/// Work for an encode worker, given the worker's encoder. It answers on its own,
+/// also when it panics, and then leaves no encoder behind.
+pub(crate) type EncodeJob = Box<dyn FnOnce(&mut Option<ValueEncoder>) + Send>;
 
 struct EncodeQueue {
-    tasks: std::collections::VecDeque<EncodeTask>,
+    /// Each with the number of its job.
+    tasks: std::collections::VecDeque<(u64, EncodeJob)>,
     closed: bool,
 }
 
 struct EncodeShared {
     queue: std::sync::Mutex<EncodeQueue>,
     ready: std::sync::Condvar,
-    /// What goes wrong with the next task a worker takes.
-    #[cfg(test)]
-    fault: std::sync::Mutex<Option<EncodeFault>>,
-}
-
-/// A fault a test plants in an encode worker ([`EncodePool::plant`]).
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EncodeFault {
-    /// The worker panics in the middle of the batch.
-    Panic,
-    /// The worker cannot make its encoder.
-    NoEncoder,
 }
 
 impl EncodeShared {
@@ -1241,12 +738,12 @@ impl EncodeShared {
 /// shared by its flush and compaction jobs. Started with the store (only
 /// under `Background::Threads`, never on a simulated file system), joined
 /// by [`EncodePool::shutdown`] when it closes or drops. Each worker makes
-/// its own [`ValueEncoder`] on its first task. A job queues batches of entries
-/// ahead of its builder in a bounded window and takes the results in entry
-/// order, so the bytes do not depend on the thread count.
+/// its own [`ValueEncoder`] on its first task. A job queues lots of rows
+/// ahead of its writer in a bounded window and takes the results in order,
+/// so the bytes do not depend on the thread count.
 ///
-/// The queue itself has no bound, so [`EncodePool::submit`] never waits; each
-/// job bounds what it queues ([`window_batches`]). Tasks are taken in the order
+/// The queue itself has no bound, so [`EncodePool::submit_job`] never waits;
+/// each job bounds what it queues. Tasks are taken in the order
 /// they came, so a job waits behind at most one window of each other job.
 pub(crate) struct EncodePool {
     shared: std::sync::Arc<EncodeShared>,
@@ -1274,8 +771,6 @@ impl EncodePool {
                     closed: false,
                 }),
                 ready: std::sync::Condvar::new(),
-                #[cfg(test)]
-                fault: std::sync::Mutex::new(None),
             }),
             handles: std::sync::Mutex::new(Vec::with_capacity(threads)),
             threads,
@@ -1321,26 +816,23 @@ impl EncodePool {
 
     /// Drops the tasks of `job` no worker has taken yet.
     pub(crate) fn withdraw(&self, job: u64) {
-        self.shared.lock().tasks.retain(|t| t.job != job);
+        self.shared.lock().tasks.retain(|(of, _)| *of != job);
     }
 
-    /// Queues `task`; gives it back once the pool is shut down (the caller
-    /// encodes it itself).
-    pub(crate) fn submit(&self, task: EncodeTask) -> std::result::Result<(), EncodeTask> {
+    /// Queues `run` for the job `job`; gives it back once the pool is shut down.
+    pub(crate) fn submit_job(
+        &self,
+        job: u64,
+        run: EncodeJob,
+    ) -> std::result::Result<(), EncodeJob> {
         let mut q = self.shared.lock();
         if q.closed {
-            return Err(task);
+            return Err(run);
         }
-        q.tasks.push_back(task);
+        q.tasks.push_back((job, run));
         drop(q);
         self.shared.ready.notify_one();
         Ok(())
-    }
-
-    /// The next task a worker takes meets `fault`.
-    #[cfg(test)]
-    pub(crate) fn plant(&self, fault: EncodeFault) {
-        *self.shared.fault.lock().unwrap() = Some(fault);
     }
 
     /// Stops the workers once the tasks queued are done, and joins them.
@@ -1362,13 +854,11 @@ impl Drop for EncodePool {
     }
 }
 
-/// One encode worker: takes tasks until the pool is closed and its queue
-/// empty. A panic while encoding answers that task with an error (the job
-/// fails) and the worker goes on with a new encoder.
+/// One encode worker: takes tasks until the pool is closed and its queue empty.
 fn encode_worker(shared: &EncodeShared) {
     let mut enc: Option<ValueEncoder> = None;
     loop {
-        let task = {
+        let (_, run) = {
             let mut q = shared.lock();
             loop {
                 if let Some(t) = q.tasks.pop_front() {
@@ -1380,42 +870,7 @@ fn encode_worker(shared: &EncodeShared) {
                 q = shared.ready.wait(q).unwrap_or_else(|p| p.into_inner());
             }
         };
-        let EncodeTask {
-            ticket,
-            mut batch,
-            dict,
-            min_value_bytes,
-            reply,
-            ..
-        } = task;
-        #[cfg(test)]
-        let fault = shared.fault.lock().unwrap().take();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(test)]
-            match fault {
-                Some(EncodeFault::Panic) => batch.damage(),
-                Some(EncodeFault::NoEncoder) => {
-                    return Err(Error::InvalidArgument("planted: no encoder".to_owned()));
-                }
-                None => {}
-            }
-            batch.encode(&mut enc, dict.as_deref(), min_value_bytes)
-        }))
-        .unwrap_or_else(|_| {
-            enc = None;
-            Err(Error::InvalidArgument(
-                "an encode worker panicked while encoding a batch".to_owned(),
-            ))
-        });
-        // Before the reply: a job with all its replies is the only one left
-        // holding its dictionary.
-        drop(dict);
-        // A job that ended (an error, a dropped output) no longer listens.
-        let _ = reply.send(EncodeDone {
-            ticket,
-            batch,
-            result,
-        });
+        run(&mut enc);
     }
 }
 
@@ -1429,12 +884,6 @@ pub mod canary {
     /// One planted bug.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Canary {
-        /// `unpack_into` and `unpack_ref` skip F6: they read the varint
-        /// without the canonical check and call the block decoder with
-        /// whatever `raw_len` it holds, without the `2..=65,536` and
-        /// `raw_len > stored.len()` checks. `parse_raw_len` is not
-        /// changed. The hostile suite must fail.
-        SkipF6,
         /// Fault injection, not a bug: `pack`'s verify step compares the
         /// decoded bytes with a copy of the value whose first byte is
         /// flipped, so every verify misses. `pack` must then answer `Raw`,
@@ -1463,7 +912,6 @@ pub mod canary {
 mod canary {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Canary {
-        SkipF6,
         VerifyMismatch,
     }
 
@@ -1476,78 +924,6 @@ mod canary {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The pinned constant is what a fixed context holds, before and after
-    /// rebinds to dictionaries of 0, 1 and 65,535 bytes and a decode.
-    #[test]
-    fn fixed_context_bytes_are_the_pinned_constant() {
-        let mut c = ValueDecoder::fixed(gluon_simd::kernels().level()).unwrap();
-        assert_eq!(c.memory_bytes(), DECODER_CONTEXT_BYTES);
-        for n in [0usize, 1, MAX_DICT_LEN, 7] {
-            let d = TableDict::new(&vec![b'x'; n]).unwrap();
-            c.rebind(&d);
-            let raw = vec![b'a'; 4_000];
-            let mut e = ValueEncoder::new().unwrap();
-            let mut stored = Vec::new();
-            assert!(matches!(
-                e.pack(&raw, None, 512, &mut stored),
-                Packed::Stored(_)
-            ));
-            let mut out = Vec::new();
-            c.unpack_into(&stored, &mut out).unwrap();
-            assert_eq!(out, raw);
-            assert_eq!(c.memory_bytes(), DECODER_CONTEXT_BYTES, "dictionary {n} B");
-        }
-    }
-
-    /// The largest decode,
-    /// 65,536 B (F6's bound), through `unpack_into` and `unpack_ref`, bound to
-    /// dictionaries of 0, 1 and 65,535 B (the slot-0 path decodes into a
-    /// padded `out`), leaves the context at the pinned constant.
-    #[test]
-    fn fixed_context_bytes_hold_through_a_65536_byte_decode() {
-        let mut c = ValueDecoder::fixed(gluon_simd::kernels().level()).unwrap();
-        let mut e = ValueEncoder::new().unwrap();
-        // A 251-byte unit repeated: packs far under the 12.5% gate.
-        let unit: Vec<u8> = (0..251u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-            .collect();
-        let raw: Vec<u8> = unit.iter().copied().cycle().take(MAX_RAW_LEN).collect();
-        for n in [0usize, 1, MAX_DICT_LEN] {
-            let src = vec![b'x'; n];
-            let enc = (n > 0).then(|| TableEncDict::from_bytes(&src).unwrap());
-            let d = match &enc {
-                Some(enc) => TableDict::new(enc.as_bytes()).unwrap(),
-                None => TableDict::none(),
-            };
-            c.rebind(&d);
-            let mut stored = Vec::new();
-            assert!(
-                matches!(
-                    e.pack(&raw, enc.as_ref(), 512, &mut stored),
-                    Packed::Stored(_)
-                ),
-                "test bug: the 65,536 B value does not pack (dictionary {n} B)"
-            );
-            let mut out = Vec::new();
-            c.unpack_into(&stored, &mut out).unwrap();
-            assert!(out == raw, "unpack_into, dictionary {n} B");
-            assert_eq!(
-                c.memory_bytes(),
-                DECODER_CONTEXT_BYTES,
-                "after unpack_into, dictionary {n} B"
-            );
-            assert!(
-                c.unpack_ref(&stored).unwrap() == &raw[..],
-                "unpack_ref, dictionary {n} B"
-            );
-            assert_eq!(
-                c.memory_bytes(),
-                DECODER_CONTEXT_BYTES,
-                "after unpack_ref, dictionary {n} B"
-            );
-        }
-    }
 
     /// An encode context at its largest (64 KiB
     /// values, bound to a 65,535 B dictionary, then back to none) stays
@@ -1581,139 +957,82 @@ mod tests {
                 most = most.max(e.memory_bytes() as u64);
             }
         }
-        eprintln!("ValueEncoder: {fresh} B fresh, {most} B at most");
         assert!(
             most <= ENCODER_CONTEXT_BYTES,
             "an encode context reached {most} B, over ENCODER_CONTEXT_BYTES {ENCODER_CONTEXT_BYTES}"
         );
     }
 
-    /// The pool's workers are counted from start to
-    /// join, encode what `encode_one` encodes, and a shut-down pool gives
-    /// a task back.
+    /// A match that starts in the dictionary and runs over its end: no read
+    /// gives the bytes that a decoder with the dictionary right before its
+    /// output does, so the verify decode refuses the block.
     #[test]
-    fn encode_pool_encodes_as_the_job_thread_and_joins() {
+    fn verify_refuses_a_match_over_the_end_of_the_dictionary() {
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i * i % 251) as u8).collect();
+        let dict = TableEncDict::from_bytes(&bytes).unwrap();
+        // 10 literals, then a match of 11 bytes that starts `before` bytes
+        // before the end of the dictionary, then 200 literals.
+        let block = |before: usize| {
+            let mut b = vec![1, 0];
+            b.extend(200..210u8);
+            b.extend((0..200u8).map(|i| i ^ 0x55));
+            b.extend(((10 + before) as u16).to_le_bytes());
+            b.push(167); // a new offset, 10 literals, a match of 11
+            b
+        };
+        let joined = |b: &[u8]| {
+            let d = simdlz::Dict::new(&bytes).unwrap();
+            let mut d = simdlz::DictDecompressor::new(&d);
+            d.decompress_block_ref(b, 221).unwrap().to_vec()
+        };
+        let mut e = ValueEncoder::new().unwrap();
+        for before in [11, 12, 100] {
+            let b = block(before);
+            assert!(e.verify(&b, &joined(&b), Some(&dict)), "{before} before");
+        }
+        for before in 1..11 {
+            let b = block(before);
+            assert!(!e.verify(&b, &joined(&b), Some(&dict)), "{before} before");
+        }
+    }
+
+    /// The pool's workers are counted from start to join, run what they are given,
+    /// each with an encoder of its own, and a shut-down pool gives a job back.
+    #[test]
+    fn encode_pool_runs_its_jobs_and_joins() {
         let pool = EncodePool::start(3).unwrap();
         assert_eq!(pool.threads(), 3);
         // Other tests may start and join pools meanwhile: at least these.
         assert!(encode_worker_threads() >= 3, "three workers counted");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let values: Vec<Vec<u8>> = (0..40)
-            .map(|i| {
-                let rec = format!("{{\"id\":{i},\"w\":\"value value\"}}\n");
-                rec.repeat(20 + i).into_bytes()
-            })
-            .chain([
-                vec![1u8; 100],
-                (0..2_000u32).map(|i| (i * 7919 % 251) as u8).collect(),
-            ])
-            .collect();
-        let task = |ticket: usize, values: &[Vec<u8>]| {
-            let mut batch = EncodeBatch::new();
-            for (i, v) in values.iter().enumerate() {
-                let key = [b'k'; 9];
-                batch.push(&key[..i % 9], 7, 8, Kind::Value, v, v.len() > 512);
-            }
-            EncodeTask {
-                job: 0,
-                ticket: ticket as u64,
-                batch,
-                dict: None,
-                min_value_bytes: 512,
-                reply: tx.clone(),
-            }
+        let pack = |enc: &mut ValueEncoder, i: usize| {
+            let value = format!("{{\"id\":{i},\"w\":\"value value\"}}\n").repeat(20 + i);
+            let mut out = Vec::new();
+            enc.pack(value.as_bytes(), None, 512, &mut out);
+            out
         };
-        let batches: Vec<&[Vec<u8>]> = values.chunks(5).collect();
-        for (i, b) in batches.iter().enumerate() {
-            assert!(pool.submit(task(i, b)).is_ok());
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..40 {
+            let tx = tx.clone();
+            let job: EncodeJob = Box::new(move |enc| {
+                let enc = enc.get_or_insert_with(|| ValueEncoder::new().unwrap());
+                tx.send((i, pack(enc, i))).unwrap();
+            });
+            assert!(pool.submit_job(pool.job(), job).is_ok());
         }
-        let mut got: Vec<Option<EncodeDone>> = batches.iter().map(|_| None).collect();
-        for _ in 0..batches.len() {
-            let d = rx.recv().unwrap();
-            let i = d.ticket as usize;
-            got[i] = Some(d);
-        }
-        let mut enc = None;
-        for (i, b) in batches.iter().enumerate() {
-            let d = got[i].take().unwrap();
-            assert!(d.result.is_ok());
-            assert_eq!(d.batch.entries().count(), b.len());
-            for (j, (e, v)) in d.batch.entries().zip(*b).enumerate() {
-                assert_eq!(e.key.len(), j, "batch {i}, entry {j}: its key");
-                assert_eq!((e.item.seq, e.item.original), (7, 8));
-                assert_eq!(e.value, v, "batch {i}, entry {j} comes back");
-                let want = encode_one(&mut enc, v, None, 512).unwrap();
-                assert_eq!(
-                    e.stored,
-                    want.as_deref(),
-                    "batch {i}, entry {j}: the worker's encode"
-                );
-            }
+        let mut own = ValueEncoder::new().unwrap();
+        let mut got: Vec<_> = (0..40).map(|_| rx.recv().unwrap()).collect();
+        got.sort();
+        for (i, (of, out)) in got.into_iter().enumerate() {
+            assert_eq!(of, i);
+            assert_eq!(out, pack(&mut own, i), "job {i}");
         }
         pool.shutdown();
-        assert!(
-            pool.submit(task(0, &[vec![0; 600]])).is_err(),
-            "a shut-down pool gives the task back"
-        );
-        drop(pool);
+        let late = pool.submit_job(0, Box::new(|_| ()));
+        assert!(late.is_err(), "a shut-down pool gives the job back");
     }
 
-    /// Nothing a batch takes makes its buffers grow: the largest entry, many
-    /// small ones, and results as large as the gate lets through with a value
-    /// that does not pack behind them.
-    #[test]
-    fn a_batch_never_grows() {
-        let mut x = 1u64;
-        let mut noise = |n: usize| -> Vec<u8> {
-            (0..n)
-                .map(|_| {
-                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                    (x >> 56) as u8
-                })
-                .collect()
-        };
-        let raw = vec![noise(MAX_RAW_LEN)];
-        let tail = noise(25_000);
-        // Just under 7/8 of it noise.
-        let mut close = |n: usize| {
-            let mut v = noise(n * 27 / 32);
-            v.resize(n, 0);
-            v
-        };
-        let largest = vec![close(MAX_RAW_LEN)];
-        let two = vec![close(30_000), close(35_000)];
-        let small: Vec<_> = (0..ENCODE_BATCH_ITEMS).map(|_| close(100)).collect();
-        let last = vec![close(20_000), close(20_000), tail];
-        let (mut b, mut enc) = (EncodeBatch::new(), None);
-        assert_eq!(b.held(), EncodeBatch::HELD);
-        let mut packed = 0;
-        for values in [&largest, &two, &small, &raw, &last, &largest] {
-            let key: &[u8] = if values.len() == 1 {
-                &[b'k'; MAX_KEY_LEN]
-            } else {
-                b"k"
-            };
-            for v in values {
-                assert!(b.takes(key.len() + v.len()));
-                b.push(key, 1, 1, Kind::Value, v, true);
-            }
-            assert!(!b.takes(ENCODE_BATCH_BYTES), "an entry is in it");
-            if values.len() == ENCODE_BATCH_ITEMS {
-                assert!(!b.takes(1), "full by its number of entries");
-            }
-            b.encode(&mut enc, None, 64).unwrap();
-            packed += b.entries().filter(|e| e.stored.is_some()).count();
-            b.clear();
-            assert_eq!(b.held(), EncodeBatch::HELD);
-        }
-        assert!(packed >= 6, "fixture: {packed} values packed");
-        assert!(!b.takes(EncodeBatch::MAX_ENTRY + 1));
-    }
-
-    /// What `pack` does with a
-    /// 4-byte unit repeated to 65 B and to 2,049 B at `min_value_bytes`
-    /// 64 and 2,048 (`ce_write::min_value_bytes_is_the_candidate_floor`'s
-    /// "packs at any length" values). Recorded, and the gate holds.
+    /// A 4-byte unit repeated to 65 B and to 2,049 B still packs at `min_value_bytes`
+    /// 64 and 2,048, the values of `ce_write::min_value_bytes_is_the_candidate_floor`.
     #[test]
     fn a_repeated_unit_just_over_the_floor() {
         let mut e = ValueEncoder::new().unwrap();
@@ -1724,7 +1043,6 @@ mod tests {
             let v: Vec<u8> = unit.iter().copied().cycle().take(min + 1).collect();
             let mut out = Vec::new();
             let r = e.pack(&v, None, min, &mut out);
-            eprintln!("min {min}: a {} B repeated unit: {r:?}", v.len());
             if let Packed::Stored(n) = r {
                 assert!(n <= v.len() - v.len() / 8);
             }

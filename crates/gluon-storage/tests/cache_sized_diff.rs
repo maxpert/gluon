@@ -13,7 +13,7 @@
 //!
 //! Seeds: `GLUON_CACHE_SIZED_DIFF_SEEDS` (default 6, every mode and size once);
 //! `GLUON_CACHE_SIZED_DIFF_SEED` replays one. The seed picks the mode,
-//! the block size and the cache size. Failure messages name the seed.
+//! the cache size. Failure messages name the seed.
 
 mod cache_sized_util;
 
@@ -31,27 +31,26 @@ const KIB: u64 = 1 << 10;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
-/// The seed's configuration: `(mode, block_bytes, cache bytes)`.
-fn config(seed: u64) -> (Mode, usize, u64) {
+/// The seed's configuration: `(mode, cache bytes)`.
+fn config(seed: u64) -> (Mode, u64) {
     let mode = if seed.is_multiple_of(2) {
         Mode::Aligned
     } else {
         Mode::Wide
     };
-    let (block, cache) = match (seed / 2) % 3 {
-        0 => (4096, 48 * KIB),
-        1 => (1024, 24 * KIB),
-        _ => (4096, 640 * KIB),
+    let cache = match (seed / 2) % 3 {
+        0 => 48 * KIB,
+        1 => 24 * KIB,
+        _ => 640 * KIB,
     };
-    (mode, block, cache)
+    (mode, cache)
 }
 
-fn opts(block: usize, cache: u64) -> Options {
+fn opts(cache: u64) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 48 << 10;
         o.wal_segment_bytes = 64 << 10;
-        o.block_bytes = block;
         o.table_bytes = 96 << 10;
         o.l0_compaction_trigger = 3;
         o.level_base_bytes = 256 << 10;
@@ -173,10 +172,10 @@ fn check(db: &Db, m: &Model, rng: &mut SimRng, cap: u64, ctx: &str, log: &mut Ve
 
 /// One seeded run; returns the transcript digest.
 fn run(seed: u64, mode: Mode) -> Vec<u64> {
-    let (_, block, cap) = config(seed);
-    let ctx = |phase: &str| format!("seed {seed}, {mode:?}, block {block}, cache {cap}: {phase}");
+    let (_, cap) = config(seed);
+    let ctx = |phase: &str| format!("seed {seed}, {mode:?}, cache {cap}: {phase}");
     let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
-    let mut db = Db::open(fs.arc(), Path::new(DIR), opts(block, cap)).unwrap();
+    let mut db = Db::open(fs.arc(), Path::new(DIR), opts(cap)).unwrap();
     let mut m = Model::new();
     let mut rng = SimRng::new(seed);
     let mut log = Vec::new();
@@ -210,7 +209,7 @@ fn run(seed: u64, mode: Mode) -> Vec<u64> {
         if step == 1500 {
             db.sync_wal().unwrap();
             drop(db);
-            db = Db::open(fs.arc(), Path::new(DIR), opts(block, cap)).unwrap();
+            db = Db::open(fs.arc(), Path::new(DIR), opts(cap)).unwrap();
             let mut crng = SimRng::new(seed ^ 0x5EED);
             check(&db, &m, &mut crng, cap, &ctx("after reopen"), &mut log);
         }
@@ -237,7 +236,7 @@ fn run(seed: u64, mode: Mode) -> Vec<u64> {
 #[test]
 fn oversized_reads_with_eviction_churn_match_the_model() {
     for seed in seeds("CACHE_SIZED_DIFF", 6) {
-        let (mode, _, _) = config(seed);
+        let (mode, _) = config(seed);
         let over = run(seed, mode);
         let exact = run(seed, Mode::Forward);
         assert!(
@@ -254,7 +253,7 @@ fn boundary_keys_under_oversized_reads() {
     for mode in [Mode::Aligned, Mode::Wide] {
         let fs = SizedFs::new(Arc::new(SimFs::new()), mode);
         let fs_dyn: Arc<dyn Fs> = fs.arc();
-        let db = Db::open(fs_dyn, Path::new(DIR), opts(4096, 32 * KIB)).unwrap();
+        let db = Db::open(fs_dyn, Path::new(DIR), opts(32 * KIB)).unwrap();
         let mut m = Model::new();
         m.insert(Vec::new(), b"empty key".to_vec());
         for i in 0..400u32 {

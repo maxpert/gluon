@@ -1,6 +1,6 @@
 //! What the store wrote, read without the engine's read paths: the
 //! manifest's tables (`manifest::recover`) and each table file opened by
-//! `Table2::open` with its identity, its fragments as plain data.
+//! `Table::open` with its identity, its fragments as plain data.
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use gluon_storage::key::Seq;
 use gluon_storage::manifest::{TableMeta, VersionState, recover};
 use gluon_storage::page::ObjectIdentity;
 use gluon_storage::range_del::FragList;
-use gluon_storage::table2::Table2;
+use gluon_storage::table::Table;
 
 use super::model::show;
 use super::{dir, dynfs};
@@ -90,7 +90,7 @@ pub fn table_path(number: u64) -> PathBuf {
 }
 
 /// Opens table `m`'s file with its identity.
-pub fn open_table(fs: &SimFs, m: &TableMeta) -> Table2 {
+pub fn open_table(fs: &SimFs, m: &TableMeta) -> Table {
     let id = ObjectIdentity {
         store_uuid: m.store_uuid,
         origin_shard: m.origin_shard,
@@ -98,8 +98,10 @@ pub fn open_table(fs: &SimFs, m: &TableMeta) -> Table2 {
         nonce: m.nonce,
     };
     let pages = u32::try_from(m.size / 4096).unwrap();
-    Table2::open(&dynfs(fs), &table_path(m.number), pages, id)
-        .unwrap_or_else(|e| panic!("Table2::open of table {}: {e}", m.number))
+    let file = dynfs(fs).open(&table_path(m.number));
+    let file = file.unwrap_or_else(|e| panic!("open the file of table {}: {e}", m.number));
+    Table::open(file, pages, &id)
+        .unwrap_or_else(|e| panic!("Table::open of table {}: {e}", m.number))
 }
 
 /// Table `m`'s fragments as plain data (empty with no section).

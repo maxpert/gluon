@@ -1,43 +1,31 @@
-//! **A corrupt metadata page read on demand is `Corruption`, never a
-//! panic.** Through `Db::get` and a scan of a table read as a shell (the
-//! metadata share at 16 KiB: below any Full table, so every table of the
-//! fixture loads as a shell; `meta_util::forge::check_paged`):
+//! **A corrupt metadata page read on demand is `Corruption`, never a panic.**
 //!
-//! - one flipped bit in the footer, the root, a level 0 page and a filter
-//!   page (small fixture), and a level 1 page (long keys): `Corruption`;
-//!   the get reads no region (the shell path); the bad page is not cached
-//!   (a repeat get fails again and reads it from the file again); a good
-//!   get on another table is right; a scan through the page is
-//!   `Corruption` too (not for the filter page: a scan reads no filter);
-//! - checksum-valid forgeries, resealed under the object seed (the index
-//!   pages re-encoded by the reference encoder of `g3a_util`): a separator
-//!   that is not its child's last entry (key; seq alone), a child's first
-//!   entry not after the previous separator, `CONT_PREV` wrong at a page
-//!   start, the wrong `ilevel`, `aux` outside the index region or past
-//!   `group_pages`, a level 0 value of 1 byte, `run` or `front`
-//!   disagreeing with the key page, a successor level 0 page out of order,
-//!   and a filter page with the wrong `planes`, `plane`, `n_blocks`,
-//!   `first_block` or `slots`, or a non-zero unused slot;
-//! - a level 0 page's first entry before the separator carried down from
-//!   its grandparent (long keys, `index_levels` ≥ 3), and a level 0
-//!   separator whose seq alone differs from its key page's last entry.
+//! Through `Db::get`, a scan and a walk in reverse over a table that is a shell (the
+//! metadata share at 1 byte, so every table is one):
 //!
-//! The same cases on a Full table (an unlimited share) still fail at load
-//! (`check_full`).
+//! - one flipped bit in the footer, the root, a level 0 page, a filter page and a
+//!   level 1 page (long keys);
+//! - pages exchanged and sealed anew, so that their checksums and all rules within
+//!   the page hold: neighbour pages of level 0, of two and of three levels, of level
+//!   1, and two filter pages.
+//!
+//! The `get` reads no region, so it goes through the shell; the bad page is not
+//! cached (a repeat reads it from the file again); a `get` of another table is right.
+//! The same cases fail a table that is loaded whole.
+//!
+//! What else an index page may say wrong is refused in the unit tests of
+//! `src/table/index.rs`, when a table is loaded whole.
 //!
 //! Run: `cargo test -p gluon-storage --release --test meta_corruption`.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod meta_util;
 
 #[path = "meta_util/forge.rs"]
 mod forge;
 
 use forge::{
-    check_full, check_paged, flips, forged_carried_bounds, forged_filters, forged_level0_seq,
-    forged_lower_bounds, forged_pages, forged_separators, forged_successor, judge,
+    check_full, check_paged, check_reverse, exchanged_filter_pages, exchanged_index_pages, flips,
+    judge,
 };
 
 #[test]
@@ -46,53 +34,24 @@ fn flipped_bits_through_a_shell() {
 }
 
 #[test]
-fn forged_separators_through_a_shell() {
-    judge(forged_separators(), check_paged);
+fn exchanged_index_pages_through_a_shell() {
+    judge(exchanged_index_pages(), check_paged);
 }
 
 #[test]
-fn forged_lower_bounds_through_a_shell() {
-    judge(forged_lower_bounds(), check_paged);
-}
-
-/// A page's first entry must be after the separator before it, with that
-/// bound carried from a grandparent page (`index_levels` ≥ 3).
-#[test]
-fn forged_carried_bounds_through_a_shell() {
-    judge(forged_carried_bounds(), check_paged);
-}
-
-/// A key page's last entry must equal its level 0 separator, in seq as
-/// well as in key.
-#[test]
-fn forged_level0_seq_through_a_shell() {
-    judge(forged_level0_seq(), check_paged);
+fn exchanged_filter_pages_through_a_shell() {
+    judge(exchanged_filter_pages(), check_paged);
 }
 
 #[test]
-fn forged_pages_through_a_shell() {
-    judge(forged_pages(), check_paged);
-}
-
-#[test]
-fn forged_successor_through_a_shell() {
-    judge(forged_successor(), check_paged);
-}
-
-#[test]
-fn forged_filter_pages_through_a_shell() {
-    judge(forged_filters(), check_paged);
+fn a_reverse_walk_over_exchanged_index_pages_gives_no_wrong_pair() {
+    judge(exchanged_index_pages(), check_reverse);
 }
 
 #[test]
 fn every_case_fails_a_full_table_at_load() {
     let mut all = flips();
-    all.extend(forged_separators());
-    all.extend(forged_lower_bounds());
-    all.extend(forged_pages());
-    all.extend(forged_successor());
-    all.extend(forged_filters());
-    all.extend(forged_carried_bounds());
-    all.extend(forged_level0_seq());
+    all.extend(exchanged_index_pages());
+    all.extend(exchanged_filter_pages());
     judge(all, check_full);
 }

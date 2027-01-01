@@ -2,9 +2,9 @@
 //! resident store and a `BTreeMap` model.
 //!
 //! Per seed, the data (`meta_util::named::diff_build`): plain keys with
-//! inline, run and large values (flushed to L0, then compacted); two hot
+//! short, long and large values (flushed to L0, then compacted); two hot
 //! keys with thousands of versions and a snapshot after each, so their
-//! `CONT_NEXT` chains cross key pages and index level 0 pages; deletes of
+//! `CONT_NEXT` chains cross frames and index level 0 pages; deletes of
 //! a tenth of the keys under a snapshot (tombstones kept); `compact_all`
 //! with every snapshot held. The store is built in the session it is
 //! checked in (snapshots do not survive a reopen), first at an unlimited

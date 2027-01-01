@@ -1,7 +1,6 @@
 //! A store a newer build wrote is refused with [`Error::UnsupportedVersion`]
 //! and left byte for byte as it was; it is never read as torn or damaged. So
-//! is one with the manifest version, the footer version or the codec byte of
-//! an older format (a whole such store: `old_format_refused.rs`).
+//! is one with a lower version number.
 //!
 //! One builder ([`base`]), one list of mutations ([`cases`]), each resealed,
 //! and one checker ([`refused_untouched`]): read-write opens, a read-only
@@ -9,8 +8,8 @@
 //! mutation's unsealed twin (the same edit, a checksum left stale) must read
 //! as torn or corrupt.
 //!
-//! Key pages are not read by an open, so they have their own test: the
-//! refusal shows in reads, compactions, verify and repair.
+//! A table's first index page is not read by the open of a shell, so it has its own test:
+//! the refusal shows in reads, compactions, verify and repair.
 //!
 //! The sweeps check the reverse: a cut or rotten WAL tail, of this version or
 //! a newer one, is never a newer store.
@@ -261,6 +260,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
     // WAL segment headers. Whose key a newer one holds does not matter.
     let other = Some(other_key(fs));
     for (what, at, v, key, found) in [
+        ("version 1", 0x08, 1, None, Found::Version(1, 2)),
         ("version 3", 0x08, 3, None, Found::Version(3, 2)),
         ("flag bit 0", 0x0C, 1, None, Found::Bit(1)),
         (
@@ -396,8 +396,8 @@ fn cases(fs: &SimFs) -> Vec<Case> {
     // The footer and an index page: (offset in the page, value, found).
     let t = table(fs);
     let footer = [
-        ("version 2", 0x08, 2, Found::Version(2, 3)),
-        ("version 4", 0x08, 4, Found::Version(4, 3)),
+        ("version 7", 0x08, 7, Found::Version(7, 8)),
+        ("version 9", 0x08, 9, Found::Version(9, 8)),
         (
             "flag bit 4",
             0x0C,
@@ -407,6 +407,7 @@ fn cases(fs: &SimFs) -> Vec<Case> {
         ("codec 2", 0xFF5, 2, Found::Is(2)),
         ("codec_mask bit 1", 0xF1, 2, Found::Bit(2)),
         ("codec_mask bit 2", 0xF1, 4, Found::Bit(4)),
+        ("codec_mask bit 4", 0xF1, 16, Found::Bit(16)),
     ];
     for (what, at, v, found) in footer {
         out.push(page_case(&t, t.footer_page(), "footer", what, at, v, found));
@@ -418,14 +419,15 @@ fn cases(fs: &SimFs) -> Vec<Case> {
     out
 }
 
-/// The edits of a key or index page whose flags' high byte is `hi`.
-fn page_edits(hi: u8) -> [(&'static str, usize, u8, Found); 5] {
+/// The edits of an index page whose flags' high byte is `hi`.
+fn page_edits(hi: u8) -> [(&'static str, usize, u8, Found); 6] {
     [
         ("layout 3", 0x00, 3, Found::Is(3)),
         ("flag bit 9", 0x03, hi | 2, Found::Bit(1 << 9)),
         ("flag bit 15", 0x03, hi | 0x80, Found::Bit(1 << 15)),
         ("codec 1", 0xFF5, 1, Found::Is(1)),
-        ("codec 5", 0xFF5, 5, Found::Is(5)),
+        ("codec 4", 0xFF5, 4, Found::Is(4)),
+        ("codec 6", 0xFF5, 6, Found::Is(6)),
     ]
 }
 
@@ -714,7 +716,7 @@ fn a_newer_file_without_current_is_refused_and_untouched() {
     bad.extend(repair_checks(&fs, &c));
 
     let base = base();
-    for c in cases(base).into_iter().chain(key_page_cases(base)) {
+    for c in cases(base) {
         if c.path.extension().is_some_and(|x| x == "gtb") {
             let fs = base.fork();
             install(&fs, &c.path, &c.sealed);
@@ -810,7 +812,7 @@ fn opened(fs: &SimFs, o: Options) -> Result<(usize, bool), String> {
     Ok((wal_keys(&db), db.get(FORGED).expect("get").is_some()))
 }
 
-/// FMT-W: a segment of another store is never replayed, wherever it lies
+/// A segment of another store is never replayed, wherever it lies
 /// off the chain. A repair moves it to `lost/`, names it in its report, and
 /// loses nothing of this store.
 #[test]
@@ -1094,27 +1096,39 @@ fn a_manifest_bit_a_reader_may_ignore_is_ignored() {
     }
 }
 
-/// The key page cases: the first key page of the L1 table, which holds
-/// `key(0)`.
-fn key_page_cases(fs: &SimFs) -> Vec<Case> {
+/// Options under which every table below L0 is a shell: it loads with the footer and the
+/// root of the index alone.
+fn shells(mut o: Options) -> Options {
+    o.metadata_limit = Some(1);
+    o
+}
+
+/// The cases of a page that the load of a shell does not read: the first page of the L1
+/// table's index, which leads to `key(0)`.
+fn index_page_cases(fs: &SimFs) -> Vec<Case> {
     let t = table(fs);
-    page_edits(t.page(0)[0x03])
+    assert!(t.footer.index_levels >= 2, "build: an index of one page");
+    let p = t.index_pages().start;
+    page_edits(t.page(p)[0x03])
         .into_iter()
-        .map(|(what, at, v, found)| page_case(&t, 0, "key page", what, at, v, found))
+        .map(|(what, at, v, found)| page_case(&t, p, "index page", what, at, v, found))
         .collect()
 }
 
-/// An open does not read key pages. A read and a compaction that
+/// The open of a shell does not read the pages below its root. A read and a compaction that
 /// meet a newer one return the refusal, the table is not isolated, and
 /// repair refuses before it changes anything.
 #[test]
-fn a_newer_key_page_is_refused_where_it_is_read() {
+fn a_newer_index_page_is_refused_where_it_is_read() {
     let base = base();
     let mut bad = Vec::new();
-    for c in key_page_cases(base) {
+    for c in index_page_cases(base) {
         let fs = base.fork();
         install(&fs, &c.path, &c.sealed);
-        for (how, o) in [("read-write", opts()), ("read-only", ro_opts())] {
+        for (how, o) in [
+            ("read-write", shells(opts())),
+            ("read-only", shells(ro_opts())),
+        ] {
             let db = open(&fs.fork(), o).unwrap_or_else(|e| panic!("{}: {how}: {e}", c.what));
             for (op, r) in [
                 ("get", db.get(&key(0)).map(|_| ())),
@@ -1130,7 +1144,7 @@ fn a_newer_key_page_is_refused_where_it_is_read() {
         }
 
         let f = fs.fork();
-        let db = open(&f, opts()).expect("open");
+        let db = open(&f, shells(opts())).expect("open");
         match db.compact_all() {
             Ok(()) => bad.push(format!("{}: compact_all: accepted", c.what)),
             Err(e) => {
@@ -1152,7 +1166,7 @@ fn a_newer_key_page_is_refused_where_it_is_read() {
         // The unsealed twin.
         let fs = base.fork();
         install(&fs, &c.path, &c.stale[0]);
-        let db = open(&fs, ro_opts()).expect("open");
+        let db = open(&fs, shells(ro_opts())).expect("open");
         match db.get(&key(0)) {
             Err(Error::Corruption(_)) => {}
             r => bad.push(format!("{}, unsealed: get: {r:?}", c.what)),
@@ -1161,19 +1175,48 @@ fn a_newer_key_page_is_refused_where_it_is_read() {
     report(&bad);
 }
 
-/// A compaction refused for a newer page neither poisons the store nor
+/// A damaged footer does not hide that another page is of a newer format: a repair
+/// refuses, and does not move the table away as a damaged one. Where the footer's own
+/// copy of the table's identity is damaged, only the manifest says whose page it is; a
+/// repair that rebuilds the manifest does not have that.
+#[test]
+fn a_newer_page_behind_a_damaged_footer_is_refused_and_untouched() {
+    const NONCE_AT: usize = 0x18;
+    let base = base();
+    let footer = table(base).footer_page() as usize * 4096;
+    let mut bad = Vec::new();
+    for mut c in index_page_cases(base) {
+        let page = c.what;
+        for (field, at, ways) in [("magic", 0, 3), ("nonce", NONCE_AT, 2)] {
+            c.what = format!("{page}, footer with a damaged {field}");
+            let mut b = c.sealed.clone();
+            b[footer + at] ^= 1;
+            let fs = base.fork();
+            install(&fs, &c.path, &b);
+            for (how, o) in repairs().into_iter().take(ways) {
+                bad.extend(refused_untouched(&fs, &c, how, |fs| {
+                    repair(arc(fs), dir(), &o)
+                }));
+            }
+        }
+    }
+    report(&bad);
+}
+
+/// A compaction refused for a newer page (of the index, which an open under
+/// [`shells`] does not read) neither poisons the store nor
 /// isolates the table. Writes, flushes and reads go on, in every background
 /// mode, and a write that only that compaction could let through is refused
 /// with the same error, not left waiting.
 #[test]
 fn a_refused_compaction_neither_poisons_nor_isolates() {
     let base = base();
-    for c in key_page_cases(base) {
+    for c in index_page_cases(base) {
         for background in [Background::Inline, Background::Threads] {
             let how = format!("{}, {background:?}", c.what);
             let fs = base.fork();
             install(&fs, &c.path, &c.sealed);
-            let mut o = opts();
+            let mut o = shells(opts());
             o.background = background;
             let db = open(&fs, o.clone()).expect("open");
             for _ in 0..2 {
@@ -1222,7 +1265,7 @@ fn a_refused_compaction_neither_poisons_nor_isolates() {
 fn verify_reports_a_newer_file_as_its_own_finding() {
     let base = base();
     let mut bad = Vec::new();
-    let all = cases(base).into_iter().chain(key_page_cases(base));
+    let all = cases(base).into_iter();
     // Verify reads the tables and the live segments, not the manifest;
     // `gluon-fsck` meets that one in its open.
     for c in all.filter(|c| {

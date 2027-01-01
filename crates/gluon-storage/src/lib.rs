@@ -81,10 +81,22 @@
 //!
 //! [`Db::iter`] returns a [`DbIter`], a cursor that moves forward and
 //! backward between optional bounds. [`Db::scan`] returns a range of pairs at
-//! once.
+//! once. [`Db::scan_into`] does the same into a [`RangeBuf`], one buffer for all
+//! rows that you can use again, and is the fastest way to copy many ranges.
 //!
-//! Do not hold either longer than needed. A snapshot keeps old versions on
-//! disk, and an iterator keeps replaced table files on disk.
+//! Do not hold a snapshot or an iterator longer than needed. A snapshot keeps old
+//! versions on disk, and an iterator keeps replaced table files on disk.
+//!
+//! # Reads without a copy
+//!
+//! [`Db::get`], [`Db::multi_get`], [`Db::get_part`] and [`Db::scan_into`] copy
+//! what they return. [`Db::get_pinned`], [`Db::multi_get_pinned`],
+//! [`Db::get_part_pinned`], [`Db::scan_pinned`] and [`Db::scan_rev_pinned`], which
+//! starts at the last row, return the same values where the
+//! block cache holds them, as a [`PinnedValue`] or in [`PinnedRows`]. They are the
+//! faster calls when values are long, or when the caller looks at them and lets
+//! them go. While such a result lives, it keeps its blocks in memory, outside the
+//! memory budget.
 //!
 //! # Range deletes
 //!
@@ -98,6 +110,9 @@
 //!
 //! [`Options::memory_budget`] bounds the engine's in-memory structures:
 //! memtables, block cache, table metadata and the buffers of background work.
+//! What a read returns belongs to the caller and is not part of it.
+//! [`Options::entry_cache_share`] of the block cache holds single rows that are
+//! read again and again.
 //! The default, 256 MiB, is also the minimum. [`Db::memory_usage`] shows each
 //! share.
 //!
@@ -108,8 +123,8 @@
 //!
 //! # Compression
 //!
-//! Values of more than 128 bytes are compressed by default.
-//! [`Options::compression`] holds the settings; this turns it off:
+//! Keys and values are compressed by default, in small blocks, where that saves
+//! space. [`Options::compression`] holds the settings; this turns it off:
 //!
 //! ```
 //! use gluon_storage::{Codec, Options};
@@ -155,7 +170,6 @@
 #![warn(missing_docs)]
 
 pub mod batch;
-mod block;
 mod bounds;
 pub mod budget;
 #[doc(hidden)]
@@ -170,7 +184,7 @@ pub mod entry_cache;
 pub mod error;
 #[doc(hidden)]
 pub mod fence;
-mod filter;
+mod frame;
 pub mod fs;
 mod iter;
 pub mod key;
@@ -180,14 +194,18 @@ pub mod manifest;
 pub mod memtable;
 #[doc(hidden)]
 pub mod page;
+mod pinned;
 #[doc(hidden)]
 pub mod pipeline;
 #[doc(hidden)]
+pub mod planted;
+#[doc(hidden)]
 pub mod range_del;
 pub mod repair;
-mod table;
 #[doc(hidden)]
-pub mod table2;
+pub mod table;
+#[doc(hidden)]
+pub mod table_base;
 pub mod table_cache;
 pub mod verify;
 #[doc(hidden)]
@@ -195,8 +213,7 @@ pub mod wal;
 
 pub use batch::WriteBatch;
 pub use db::{
-    Background, Codec, CompressionOptions, Db, DbIter, IterOptions, Options, Snapshot, ValueLayout,
+    Background, Codec, CompressionOptions, Db, DbIter, IterOptions, Options, RangeBuf, Snapshot,
 };
 pub use error::{Error, Result};
-#[doc(hidden)]
-pub use table::testing;
+pub use pinned::{PinnedRows, PinnedValue};

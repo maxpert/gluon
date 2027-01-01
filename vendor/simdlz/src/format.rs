@@ -1,6 +1,6 @@
 //! The block format (the format specification, section 1): limits, header, tokens. Plain Rust.
 
-use crate::{Error, MAX_BLOCK_SIZE};
+use crate::{Error, MAX_BLOCK_SIZE, MAX_BLOCK_SIZE_WITH_DICT};
 
 /// Bytes of the header of a coded block.
 pub(crate) const HEADER: usize = 2;
@@ -11,8 +11,12 @@ pub(crate) const NARROW: u16 = 1 << 15;
 pub(crate) const NARROW_MAX: usize = 4096;
 /// The shortest match with a new offset.
 pub(crate) const MIN_MATCH: usize = 5;
-/// The longest match of one op.
+/// The longest match of one op, but for the [`LONG`] ones.
 pub(crate) const MAX_OP_MATCH: usize = 32;
+/// The content of each part of a longer block; only the last part may have less.
+pub(crate) const PART: usize = 1 << 16;
+/// Bytes of the length in front of each part.
+pub(crate) const PART_HEAD: usize = 3;
 
 // ------------------------------------------------------------------ blocks
 
@@ -28,7 +32,18 @@ pub(crate) fn check_raw_len(n: usize) -> Result<(), Error> {
     }
 }
 
-/// What a block is, by its length and header.
+/// The same for a block with a dictionary: 1..=MAX_BLOCK_SIZE_WITH_DICT.
+#[inline]
+pub(crate) fn check_raw_len_with_dict(n: usize) -> Result<(), Error> {
+    check_raw_len(n)?;
+    if n > MAX_BLOCK_SIZE_WITH_DICT {
+        return Err(Error::InputTooLarge);
+    }
+    Ok(())
+}
+
+/// What a block of up to [`PART`] bytes of content is, or a part of a longer one, by its length and
+/// header.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kind {
     /// The content itself.
@@ -38,7 +53,7 @@ pub(crate) enum Kind {
     Ops { n_ops: usize, narrow: bool },
 }
 
-/// Tells the kind of the block `src` of `n` (1..=MAX_BLOCK_SIZE) decoded bytes. An op count of 0 is
+/// Tells the kind of the block or part `src` of `n` (1..=PART) decoded bytes. An op count of 0 is
 /// reserved for later kinds, which are to be told apart here.
 #[inline(always)]
 pub(crate) fn kind(src: &[u8], n: usize) -> Result<Kind, Error> {
@@ -64,6 +79,16 @@ pub(crate) fn kind(src: &[u8], n: usize) -> Result<Kind, Error> {
     Ok(Kind::Ops { n_ops, narrow })
 }
 
+/// Takes the next part of a block of more than [`PART`] bytes off `src`.
+#[inline]
+pub(crate) fn next_part<'a>(src: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let (head, rest) = src.split_first_chunk::<PART_HEAD>().ok_or(Error::Corrupt)?;
+    let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+    let (part, rest) = rest.split_at_checked(len).ok_or(Error::Corrupt)?;
+    *src = rest;
+    Ok(part)
+}
+
 /// Bytes of `n` stored offsets.
 #[inline(always)]
 pub(crate) const fn offsets_len(n: usize, narrow: bool) -> usize {
@@ -79,15 +104,15 @@ pub(crate) const fn offsets_len(n: usize, narrow: bool) -> usize {
 /// A row of [`ROWS`].
 type Row = (bool, u8, &'static [(u8, u8)]);
 
-/// The tokens with a match, 0 to 237: whether the match repeats the last offset, the literals, and
+/// The tokens with a match, 0 to 234: whether the match repeats the last offset, the literals, and
 /// ranges (both ends included) of match lengths.
 #[rustfmt::skip]
 const ROWS: [Row; 20] = [
     (false, 0, &[(5, 32)]),
     (false, 1, &[(5, 19), (30, 32)]),
     (false, 2, &[(5, 18), (30, 30), (32, 32)]),
-    (false, 3, &[(5, 20), (22, 22), (28, 28), (30, 32)]),
-    (false, 4, &[(5, 16), (18, 19), (21, 21), (30, 32)]),
+    (false, 3, &[(5, 20), (22, 22), (28, 28), (31, 32)]),
+    (false, 4, &[(5, 16), (18, 19), (21, 21), (32, 32)]),
     (false, 5, &[(5, 18), (20, 20), (25, 25), (29, 29), (32, 32)]),
     (false, 6, &[(5, 17), (19, 19), (25, 25), (28, 28)]),
     (false, 7, &[(5, 14), (16, 16)]),
@@ -105,50 +130,102 @@ const ROWS: [Row; 20] = [
     (true, 9, &[(7, 7)]),
 ];
 /// The first token of a match that repeats the last offset.
-pub(crate) const FIRST_REPEAT: u8 = 199;
+pub(crate) const FIRST_REPEAT: u8 = 196;
 /// The first token without a match.
-pub(crate) const FIRST_LITERAL: u8 = 238;
+pub(crate) const FIRST_LITERAL: u8 = 235;
 /// 32 literals, and 48.
-pub(crate) const LITERALS_32: u8 = 238;
-pub(crate) const LITERALS_48: u8 = 239;
+pub(crate) const LITERALS_32: u8 = 235;
+pub(crate) const LITERALS_48: u8 = 236;
 /// This token plus 1 to 16 is an op of that many literals.
-pub(crate) const LITERALS: u8 = 239;
+pub(crate) const LITERALS: u8 = 236;
+/// The first of three tokens with a byte `b` behind them, which counts as a token in the header. They are
+/// matches without literals, at an offset of at least 32: `33 + b` bytes with a new offset, as many at
+/// the last offset, and `256 * (1 + b)` at the last offset. The decoder finds them by a bit of their
+/// [`Op`].
+pub(crate) const LONG: u8 = 253;
+pub(crate) const LONG_NEW: u8 = 253;
+pub(crate) const LONG_LAST: u8 = 254;
+pub(crate) const LONG_256: u8 = 255;
+/// The longest match of the first two.
+pub(crate) const LONG_MOST: usize = 33 + 255;
 
-/// What a token stands for, as the decoder needs it. In bits 0..8 the length of the match; in 8..16
-/// the literals, but at most 16; in 16..18 the bytes of its offset, 0 or 2; in 18..24 the literals
-/// after the first 16; in 24..32 all of its output.
+/// The length of the match of a [`LONG`] token and the byte behind it.
+#[inline(always)]
+pub(crate) const fn long_len(token: u8, b: u8) -> usize {
+    if token == LONG_256 {
+        256 * (1 + b as usize)
+    } else {
+        33 + b as usize
+    }
+}
+
+/// What a token stands for, as the decoder needs it. There are two layouts, each the faster one on its
+/// CPUs. On x86-64, which takes each of the lowest two bytes and the highest one with one instruction,
+/// but needs up to three for other bits: in bits 0..8 the literals, but at most 16; in 8..16 the length
+/// of the match; in 16..24 the bytes of its offset, 0 or 2; in 24..31 the literals after the first 16.
+/// Elsewhere: in bits 0..8 the length of the match; in 8..16 the literals, but at most 16; in 16..18
+/// the bytes of its offset; in 18..24 the literals after the first 16; in 24..32 all of its output.
+///
+/// In both, bit 31 marks a [`LONG`] token, whose length is in the byte behind it: here it has
+/// [`MAX_OP_MATCH`] bytes, which its offset has to reach.
 #[derive(Clone, Copy)]
 pub(crate) struct Op(u32);
 
+/// Whether it is the layout for x86-64.
+const BYTES: bool = cfg!(target_arch = "x86_64");
+
 impl Op {
+    const LONG_BIT: u32 = 1 << 31;
     const fn new(lits: u32, more: u32, matched: u32, new: bool) -> Op {
         let offset = if new { 2 } else { 0 };
-        Op(matched | lits << 8 | offset << 16 | more << 18 | (lits + more + matched) << 24)
+        if BYTES {
+            Op(lits | matched << 8 | offset << 16 | more << 24)
+        } else {
+            Op(matched | lits << 8 | offset << 16 | more << 18 | (lits + more + matched) << 24)
+        }
     }
     /// The literals, at most 16.
     #[inline(always)]
     pub(crate) const fn lits(self) -> usize {
-        self.0 as usize >> 8 & 0xFF
+        self.0 as usize >> if BYTES { 0 } else { 8 } & 0xFF
     }
-    /// The literals after the first 16: 0, 16 or 32.
+    /// The literals after the first 16: 0, 16 or 32. Without the mark of a [`LONG`] token.
     #[inline(always)]
     pub(crate) const fn more_lits(self) -> usize {
-        self.0 as usize >> 18 & 63
+        if BYTES {
+            self.0 as usize >> 24 & 0x7F
+        } else {
+            self.0 as usize >> 18 & 63
+        }
     }
     /// The length of the match, 0 to 32.
     #[inline(always)]
     pub(crate) const fn matched(self) -> usize {
-        self.0 as usize & 0xFF
+        self.0 as usize >> if BYTES { 8 } else { 0 } & 0xFF
     }
-    /// The length of all of its output, 1 to 48.
+    /// The length of all of its output, 1 to 48. Not for a [`LONG`] token.
     #[inline(always)]
     pub(crate) const fn output(self) -> usize {
-        self.0 as usize >> 24
+        if BYTES {
+            self.lits() + self.matched() + self.more_lits()
+        } else {
+            self.0 as usize >> 24
+        }
+    }
+    /// For [`Op::is_long`]: whether one of the two is.
+    #[inline(always)]
+    pub(crate) const fn or(self, other: Op) -> Op {
+        Op(self.0 | other.0)
+    }
+    /// Whether this is a [`LONG`] token.
+    #[inline(always)]
+    pub(crate) const fn is_long(self) -> bool {
+        (self.0 as i32) < 0
     }
     /// 2 if the op takes a new offset, else 0.
     #[inline(always)]
     pub(crate) const fn offset_bytes(self) -> usize {
-        self.0 as usize >> 16 & 3
+        self.0 as usize >> 16 & if BYTES { 0xFF } else { 3 }
     }
 }
 
@@ -177,6 +254,11 @@ pub(crate) static OPS: [Op; 256] = {
     while n <= 16 {
         t[LITERALS as usize + n] = Op::new(n as u32, 0, 0, false);
         n += 1;
+    }
+    let mut at = LONG as usize;
+    while at < 256 {
+        t[at] = Op(Op::new(0, 0, MAX_OP_MATCH as u32, at == LONG_NEW as usize).0 | Op::LONG_BIT);
+        at += 1;
     }
     t
 };
@@ -267,6 +349,7 @@ mod tests {
     use super::*;
 
     /// The digest of the table in the format specification, section 1.4.
+    const DIGEST: u64 = 0x35DC_E434_98AD_CC91;
     #[test]
     fn the_token_table_is_that_of_the_format() {
         let mut b = Vec::new();
@@ -278,15 +361,26 @@ mod tests {
                 op.matched() as u8,
             ]);
         }
-        assert_eq!(xxhash_rust::xxh3::xxh3_64(&b), 0x6822_6743_4751_87B0);
-        for (t, n) in [(238, 32), (239, 48)]
+        assert_eq!(xxhash_rust::xxh3::xxh3_64(&b), DIGEST);
+        for (t, n) in [(235, 32), (236, 48)]
             .into_iter()
-            .chain((240..).zip(1..=16))
+            .chain((237..).zip(1..=16))
         {
             let op = OPS[t];
             assert_eq!((op.matched(), op.offset_bytes()), (0, 0));
             assert_eq!((op.output(), op.lits() + op.more_lits()), (n, n));
+            assert!(!op.is_long());
         }
+        for (t, new) in [(253, 2), (254, 0), (255, 0)] {
+            let op = OPS[t];
+            assert!(op.is_long());
+            assert_eq!((op.lits(), op.more_lits(), op.offset_bytes()), (0, 0, new));
+        }
+        let lengths = [(253, 0), (253, 255), (254, 7), (255, 0), (255, 255)];
+        assert_eq!(
+            lengths.map(|(t, b)| long_len(t, b)),
+            [33, 288, 40, 256, 65_536]
+        );
     }
 
     /// The tokens that the encoder takes stand for the literals and the match that it asks for.
@@ -317,6 +411,19 @@ mod tests {
         for m in 1..=MAX_OP_MATCH {
             let op = OPS[repeat_token(m) as usize];
             assert_eq!((op.lits(), op.matched(), op.offset_bytes()), (0, m, 0));
+        }
+    }
+
+    #[test]
+    fn parts() {
+        let block = [2, 0, 0, 8, 9, 0, 0, 0, 1, 0, 0, 7];
+        let mut src = &block[..];
+        assert_eq!(next_part(&mut src), Ok(&[8, 9][..]));
+        assert_eq!(next_part(&mut src), Ok(&[][..]));
+        assert_eq!(next_part(&mut src), Ok(&[7][..]));
+        assert!(src.is_empty());
+        for bad in [&[][..], &[0, 0], &[1, 0, 0], &[0, 0, 1, 5]] {
+            assert_eq!(next_part(&mut &bad[..]), Err(Error::Corrupt));
         }
     }
 

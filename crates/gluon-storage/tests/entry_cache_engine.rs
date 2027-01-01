@@ -388,24 +388,25 @@ fn entries_over_the_limit_are_not_cached() {
 
 /// Keys at their edges: empty, `00`, `FF` runs, and the longest key the engine accepts
 /// (`MAX_KEY_LEN`, 1 KiB). With the limit raised to 1 MiB every entry here fits, so every key is
-/// cached. By value class: a run value under the limit is cached, and a hit on it reads neither
-/// page of its group; a value in the large region (over 65,536 bytes) is never cached, even under a
+/// cached. A value under the limit is cached, and a hit on it reads no page of its frame; a value
+/// that is cut into pieces (over 65,536 bytes) is never cached, even under a
 /// limit that would admit its size. Both are read from tables that a compaction rewrote, so no page
 /// of theirs is in the page cache.
 ///
 /// Only the table case is tested for large values: whether a value over 65,536 bytes found in a
-/// memtable is cached is left open (it is not a `LargeValue` until it is flushed).
+/// memtable is cached is left open (it is cut only when it is flushed).
 #[test]
-fn run_values_are_cached_and_large_values_never() {
+fn long_values_are_cached_and_cut_values_never() {
     let mut opts = on(Background::Inline);
     opts.entry_cache_max_entry_bytes = 1 << 20;
     let (db, _fs, reads) = counted(opts, 300);
     let run = value("run", 600);
     let large = value("large", 70_000);
-    assert!(
-        run.len() > 512,
-        "above the default inline cutoff: a run value"
-    );
+    // Rows around it, so that it is less than half of the block that it is read from:
+    // a larger one is not held twice.
+    for k in [b"run-kex", b"run-kez"] {
+        db.put(k, &value("beside", 600)).unwrap();
+    }
     db.put(b"run-key", &run).unwrap();
     db.put(b"large-key", &large).unwrap();
     db.flush().unwrap();
@@ -414,7 +415,7 @@ fn run_values_are_cached_and_large_values_never() {
     assert_eq!(db.get(b"large-key").unwrap(), Some(large.clone()));
     let e = db
         .entry_cache_peek(b"run-key")
-        .expect("a run value under the limit is cached");
+        .expect("a value under the limit is cached");
     assert_eq!(e.value.as_deref(), Some(run.as_slice()));
     assert!(
         db.entry_cache_peek(b"large-key").is_none(),
@@ -512,7 +513,7 @@ fn the_share_is_carved_out_of_the_block_cache() {
     opts.memtable_bytes = 256 << 10;
     opts.table_bytes = 256 << 10;
     let db = open(Arc::new(SimFs::new()), opts).unwrap();
-    // About 7 MiB of data (1,000-byte values: run values at the default inline cutoff of 512),
+    // About 7 MiB of data (1,000-byte values),
     // scanned twice: user scans fill the page cache, and a full 8 MiB page cache would hold all of
     // it.
     let v = value("x", 1000);

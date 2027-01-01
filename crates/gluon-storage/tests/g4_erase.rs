@@ -1,17 +1,10 @@
-//! **A deleted table's cached pages leave the block cache**, their charges
+//! **A deleted table's cached entries leave the block cache**, their charges
 //! released.
 //!
-//! Without that, at `key_page_share` 100, the protected key pages of
-//! tables a compaction deleted kept their protection until other key pages
-//! displaced them: a cache filled with them bypassed every run page, so a
-//! store that compacts stopped caching values.
-//!
-//! - **Dead key pages give their room back:** at share 100 (set explicitly; the
-//!   default is 50), every group's key page of a table is read until the cache
-//!   holds nothing else (all protected); the store compacts, deleting that
-//!   table; then `get`s of run values of the new table, twice. The second pass
-//!   must read nothing (run pages cached), the deleted tables must have no page
-//!   left, and the protected charge must be the live tables' alone.
+//! - **Dead entries give their room back:** every row of a table is read until its
+//!   entries fill the cache; the store compacts, deleting that table; then rows of
+//!   the new table are read twice. The second pass must read nothing, and the
+//!   deleted tables must have no entry left.
 //! - **Readers during deletions:** 4 threads of `get`, `multi_get` and
 //!   scans, checked against the model, while the writer rewrites keys,
 //!   flushes and compacts (each compaction deletes its inputs). At
@@ -19,7 +12,6 @@
 //!   a page left.
 
 mod g3c_util;
-mod g3d_util;
 mod g4_util;
 
 use std::collections::BTreeSet;
@@ -32,14 +24,6 @@ use g3c_util::show;
 use g4_util::*;
 
 const CACHE: u64 = 512 << 10;
-
-/// [`read_opts`] at an explicit `key_page_share` of 100 (the default of 50 is
-/// tested in `kps_default.rs`).
-fn opts_at_full_share(cache: u64) -> gluon_storage::Options {
-    let mut o = read_opts(cache);
-    o.key_page_share = 100;
-    o
-}
 
 /// The table numbers in the store's directory.
 fn table_numbers(s: &Store) -> BTreeSet<u64> {
@@ -64,10 +48,9 @@ fn rewrite_and_flush(db: &Db, s: &Store, step: usize, ctx: &str) {
     db.flush().unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
 }
 
-/// `get(key)` checked against the model; the table reads it made, of any
-/// table (`get_logged` counts the first table's only).
-fn get_reads(db: &Db, log: &g3d_util::LogFs, s: &Store, key: &[u8], ctx: &str) -> usize {
-    log.take();
+/// `get(key)` checked against the model; the table reads it made.
+fn get_reads(db: &Db, log: &LogFs, s: &Store, key: &[u8], ctx: &str) -> usize {
+    log.take_log();
     let got = db
         .get(key)
         .unwrap_or_else(|e| panic!("{ctx}: get {}: {e}", show(key)));
@@ -76,59 +59,41 @@ fn get_reads(db: &Db, log: &g3d_util::LogFs, s: &Store, key: &[u8], ctx: &str) -
         "{ctx}: get {}: not the model's",
         show(key)
     );
-    log.take().len()
+    log.take_log().len()
 }
 
-/// Live tables' protected charge, the deleted tables' pages.
+/// No entry of a table that is gone: those of the live tables are all.
 fn check_only_live(db: &Db, s: &Store, dead: &BTreeSet<u64>, ctx: &str) {
     let live = table_numbers(s);
     for n in dead.difference(&live) {
         assert_eq!(
-            db.cache_usage_of_table(*n),
-            (0, 0),
-            "{ctx}: deleted table {n:x} still has (entries, protected bytes) in the cache"
+            db.cache_entries_of_table(*n),
+            0,
+            "{ctx}: entries of the deleted table {n:x}"
         );
     }
-    let live_protected: u64 = live.iter().map(|&n| db.cache_usage_of_table(n).1).sum();
+    let entries: u64 = live.iter().map(|&n| db.cache_entries_of_table(n)).sum();
     assert_eq!(
-        db.cache_protected_usage(),
-        live_protected,
-        "{ctx}: protected bytes are not the live tables' ({live:x?})"
+        db.cache_entries(),
+        entries,
+        "{ctx}: entries of the live tables"
     );
 }
 
 #[test]
-fn a_compactions_dead_key_pages_leave_the_cache_and_run_pages_are_cached_again() {
+fn a_compactions_dead_entries_leave_the_cache_and_new_ones_are_cached() {
     let ctx = "erase";
-    let s = Store::build(ctx, &[Region::new("a", 6_000, quarter_runs)]);
-    let cap = capacity_pages(CACHE);
-    let groups: Vec<u32> = (0..s.geo.groups())
-        .filter(|&o| s.run_pages(o) > 0)
-        .collect();
-    assert!(
-        groups.len() as u64 > cap,
-        "{ctx}: test bug: {} key pages with runs do not fill {cap} pages",
-        groups.len()
-    );
-    let (db, log) = s.open(opts_at_full_share(CACHE), ctx);
+    let s = Store::build(ctx, &[Region::new("a", 6_000, quarter_long)]);
+    let (db, log) = s.open(read_opts(CACHE), ctx);
 
-    // 1. The cache full of protected key pages (share 100, explicit).
-    let keys = inline_key_per_group(&s, &groups, usize::MAX);
+    // 1. The cache full of the entries of one table.
     for _ in 0..2 {
-        for k in &keys {
+        for k in &s.keys {
             get_logged(&db, &log, &s, k, ctx);
         }
     }
-    assert_eq!(
-        db.cache_entries(),
-        cap,
-        "{ctx}: test bug: the cache is not full"
-    );
-    assert_eq!(
-        db.cache_protected_usage(),
-        cap * PAGE_COST,
-        "{ctx}: test bug: the cache is not all protected key pages"
-    );
+    let full = db.cache_usage();
+    assert!(full * 10 > CACHE * 8, "{ctx}: test bug: {full} B cached");
 
     // 2. Compact: every table so far is rewritten and deleted.
     let before = table_numbers(&s);
@@ -141,49 +106,19 @@ fn a_compactions_dead_key_pages_leave_the_cache_and_run_pages_are_cached_again()
         dead.iter().all(|n| !after.contains(n)) && before.is_subset(&dead),
         "{ctx}: test bug: tables {dead:x?} not all deleted ({after:x?} remain)"
     );
+    check_only_live(&db, &s, &dead, ctx);
     assert_charge(&db, CACHE, ctx);
 
-    // 3. Run values of the new table, twice: the second pass is all hits.
-    let run_keys: Vec<Vec<u8>> = groups
-        .iter()
-        .step_by(4)
-        .filter_map(|&o| {
-            s.keys_of(o)
-                .into_iter()
-                .find(|k| s.model.contains_key(k) && !s.inline(k))
-        })
-        .take(40)
-        .collect();
-    assert!(
-        run_keys.len() >= 30,
-        "{ctx}: test bug: {} run keys",
-        run_keys.len()
-    );
-    let mut first = 0;
-    for k in &run_keys {
-        first += get_reads(&db, &log, &s, k, ctx);
-    }
-    assert!(first > 0, "{ctx}: test bug: the first pass read nothing");
-    let mut missed = Vec::new();
-    for k in &run_keys {
-        if get_reads(&db, &log, &s, k, ctx) > 0 {
-            missed.push(show(k));
-        }
-    }
-    assert!(
-        missed.is_empty(),
-        "{ctx}: {} of {} run-value gets read again on the second pass (their pages were \
-         not cached: {} B protected, {} entries, of {cap} pages): {missed:?}",
-        missed.len(),
-        run_keys.len(),
-        db.cache_protected_usage(),
-        db.cache_entries()
-    );
+    // 3. Rows of the new table, twice: the second pass is all hits.
+    let some: Vec<_> = s.keys.iter().step_by(150).collect();
+    let pass = || -> usize { some.iter().map(|k| get_reads(&db, &log, &s, k, ctx)).sum() };
+    assert!(pass() > 0, "{ctx}: test bug: the first pass read nothing");
+    assert_eq!(pass(), 0, "{ctx}: reads of the second pass");
 
-    // 4. Only live tables' pages, protected or not.
+    // 4. Only live tables' entries.
     check_only_live(&db, &s, &dead, ctx);
-    assert_charge(&db, CACHE, &format!("{ctx}: at the end"));
     g3c_util::check_gets(&db, &s.model, &s.keys, &format!("{ctx}: every key"));
+    assert_charge(&db, CACHE, &format!("{ctx}: at the end"));
     db.close().unwrap_or_else(|e| panic!("{ctx}: close: {e}"));
 }
 
@@ -193,9 +128,9 @@ fn readers_stay_correct_while_compactions_delete_their_tables() {
     let s = Store::build(
         "erase-concurrent",
         &[
-            Region::new("a", 3_000, quarter_runs),
+            Region::new("a", 3_000, quarter_long),
             Region::new("b", 1_500, mixed),
-            Region::new("c", 800, all_run),
+            Region::new("c", 800, all_long),
         ],
     );
     for seed in g4_seeds(2) {

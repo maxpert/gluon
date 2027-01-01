@@ -38,9 +38,8 @@ const DIR: &str = "/db";
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn opts(paranoid: bool) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.block_cache_bytes = 0;
     o.paranoid_checks = paranoid;
     o
@@ -111,10 +110,9 @@ fn show(v: &[Option<Vec<u8>>]) -> String {
     parts.join(" ")
 }
 
-/// The auditor's reproduction: three sync puts, one bit flipped in the
-/// middle record ("v1") of the tail segment, reopen with the default
-/// options. Open must fail with `Corruption` and leave the segment as it
-/// was (no seal rewrote it).
+/// Three sync puts, one bit flipped in the middle record ("v1") of the tail
+/// segment, reopen with the default options. Open must fail with `Corruption`
+/// and leave the segment as it was (no seal rewrote it).
 #[test]
 fn f3_flip_in_a_synced_tail_record_fails_open_by_default() {
     let (fs, seg) = acked_tail(3);

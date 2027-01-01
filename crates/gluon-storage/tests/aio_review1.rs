@@ -1,5 +1,4 @@
-//! Faulty samples must not derail the adaptive I/O controller, and tables read with the gate's live
-//! `g`.
+//! Faulty samples must not derail the adaptive I/O controller.
 //!
 //! **A stale closing sample.** A round's closing sample can carry a stale `done_ns` (measured, then
 //! held up before the gate's mutex while a whole round of other completions was fed): taken as is,
@@ -22,13 +21,6 @@
 //! 4. A one-round throughput spike (4× the rate, nothing waits): `Xmax` and
 //!    `T` back in the healthy band from the 10th Steady round after it.
 //!
-//! **The tables read the live `g`.**
-//!
-//! 5. On a store whose value runs make `g` matter, a live `g` forced to 0 and to 63
-//!    (`Db::force_io_gap`) changes the sizes of the table reads seen below the store (a logging
-//!    `CountingFs`): at 63 a key page that misses is read with its group's whole run (3 pages and
-//!    more), at 0 never. Fails if the tables do not read the gate's live `g`.
-//!
 //! "Back in the band": the healthy band is the least and greatest `T` (and
 //! `Xmax`) over Steady rounds 10 to 70 of a run of the same device without
 //! the fault, ProbeBW and ProbeMin rounds included, widened by 10% for
@@ -39,19 +31,7 @@
 //! Run: `cargo test -p gluon-storage --release --test aio_review1`, and the stale-sample tests also
 //! in debug: `cargo test -p gluon-storage --test aio_review1`.
 
-mod aio_util;
-
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
-
-use gluon_storage::Db;
-use gluon_storage::db::Background;
 use gluon_storage::fs::control::{ControlConfig, Controller, IoClass, IoKind, IoMode, Sample};
-use gluon_storage::fs::{SimDevice, SimRng};
-
-use aio_util::named::bytes_val;
-use aio_util::{CountingFs, DIR, a_key, drain, is_table, pick, put_manual, sim_with, small_opts};
 
 /// The controller's safety bound on `T`.
 const T_MAX: u32 = 1024;
@@ -110,10 +90,7 @@ struct Run {
 impl Run {
     fn new(ctx: &str) -> Run {
         Run {
-            c: Controller::new(ControlConfig {
-                adaptive: true,
-                gap_prior: 1,
-            }),
+            c: Controller::new(ControlConfig { adaptive: true }),
             t: 1_000_000,
             since: 0,
             round_start: 1_000_000,
@@ -337,75 +314,4 @@ fn a_throughput_spike_expires_from_xmax() {
     );
     r.until_steady_rounds(r.steady_rounds() + 45, d);
     back_in_band(&r, fault, d, true);
-}
-
-// ---------------------------------------------------------------------------
-// The tables read the live g
-
-const N: usize = 4_000;
-
-/// Table reads by size in pages, over `gets` random gets with the live `g`
-/// forced to `g`.
-fn read_sizes(g: u8) -> BTreeMap<u64, u64> {
-    let fs = sim_with(SimDevice::mac());
-    let cfs = CountingFs::logging(Arc::new(fs));
-    let mut o = small_opts(Background::Manual);
-    o.inline_value_max = 16;
-    o.read_gap_pages = 1;
-    let db = Db::open(cfs.arc(), Path::new(DIR), o).unwrap();
-    db.force_io_gap(Some(g));
-    for i in 0..N {
-        put_manual(&db, &a_key(i), &bytes_val(i, 0));
-    }
-    db.flush().unwrap();
-    drain(&db);
-    cfs.counts.take_log();
-    let mut rng = SimRng::new(0x6A9);
-    for _ in 0..3_000 {
-        let i = pick(&mut rng, N);
-        assert_eq!(
-            db.get(&a_key(i)).unwrap(),
-            Some(bytes_val(i, 0)),
-            "g {g}: get {i}"
-        );
-    }
-    let mut h = BTreeMap::new();
-    for (name, _, len) in cfs.counts.take_log() {
-        if is_table(Path::new(&name)) {
-            *h.entry(len.div_ceil(4096)).or_insert(0) += 1;
-        }
-    }
-    db.close().unwrap();
-    h
-}
-
-/// 5: a forced live `g` reaches the tables. With `R` = 2 (the option's
-/// `g` = 1), groups of small values have runs of 1 or 2 pages: at `g` = 63
-/// a key page that misses is read with its whole group (2 or 3 pages); at
-/// `g` = 0 a group is read whole only when its run is 1 page, so no read is
-/// 3 pages or more, and fewer reads are whole groups.
-#[test]
-fn a_forced_live_gap_changes_the_reads_below_the_store() {
-    let at0 = read_sizes(0);
-    let at63 = read_sizes(63);
-    let big = |h: &BTreeMap<u64, u64>| h.range(3..).map(|(_, n)| n).sum::<u64>();
-    let all = |h: &BTreeMap<u64, u64>| h.values().sum::<u64>();
-    assert!(all(&at0) > 0 && all(&at63) > 0, "fixture: no table read");
-    assert!(
-        at0 != at63,
-        "g 0 and g 63 read the same sizes: the tables do not read the live g: {at0:?}"
-    );
-    assert_eq!(big(&at0), 0, "g 0: reads of 3 pages or more: {at0:?}");
-    assert!(
-        big(&at63) * 10 >= all(&at63),
-        "g 63: only {} of {} reads are whole groups of 3 pages or more: {at63:?} (g 0: {at0:?})",
-        big(&at63),
-        all(&at63)
-    );
-    assert!(
-        all(&at63) < all(&at0),
-        "g 63 should need fewer reads than g 0: {} against {}",
-        all(&at63),
-        all(&at0)
-    );
 }

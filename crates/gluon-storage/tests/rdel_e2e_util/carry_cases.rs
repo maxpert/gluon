@@ -308,6 +308,13 @@ fn vv(rng: &mut SimRng, n: u64) -> Vec<u8> {
     v
 }
 
+/// 300 to 399 letters that hardly pack, so that a store of some hundred rows is cut
+/// into outputs of 4 KiB.
+fn noise(rng: &mut SimRng) -> Vec<u8> {
+    let len = 300 + rng.below(100) as usize;
+    (0..len).map(|_| b'!' + rng.below(90) as u8).collect()
+}
+
 /// Canonical fragments of `tombs`.
 fn frags(tombs: &[Tomb]) -> Vec<crate::rdel_fmt_util::Frag> {
     Raw::new(tombs.to_vec()).fragments()
@@ -358,7 +365,7 @@ pub fn rand_specs(rng: &mut SimRng) -> (Vec<Spec>, Seq) {
         keys.sort_unstable();
         keys.dedup();
         for k in keys {
-            let v = vv(rng, k);
+            let v = noise(rng);
             s = s.put(&kk(k), q, &v);
             q += 1;
         }
@@ -385,7 +392,7 @@ pub fn rand_specs(rng: &mut SimRng) -> (Vec<Spec>, Seq) {
         keys.sort_unstable();
         keys.dedup();
         for k in keys {
-            let v = vv(rng, k);
+            let v = noise(rng);
             s = s.put(&kk(k), q, &v);
             q += 1;
         }
@@ -406,7 +413,7 @@ pub fn fixed_specs(rng: &mut SimRng) -> (Vec<Spec>, Seq) {
     let mut q: Seq = 1;
     let mut l1a = spec(1, 10);
     for k in (0..500).step_by(5) {
-        let v = vv(rng, k);
+        let v = noise(rng);
         l1a = l1a.put(&kk(k), q, &v);
         q += 1;
     }
@@ -414,7 +421,7 @@ pub fn fixed_specs(rng: &mut SimRng) -> (Vec<Spec>, Seq) {
     q += 1;
     let mut l1b = spec(1, 11);
     for k in (500..1000).step_by(5) {
-        let v = vv(rng, k);
+        let v = noise(rng);
         l1b = l1b.put(&kk(k), q, &v);
         q += 1;
     }
@@ -422,7 +429,7 @@ pub fn fixed_specs(rng: &mut SimRng) -> (Vec<Spec>, Seq) {
     q += 2;
     let mut l0a = spec(0, 50);
     for k in (2..1000).step_by(50) {
-        let v = vv(rng, k);
+        let v = noise(rng);
         l0a = l0a.put(&kk(k), q, &v);
         q += 1;
     }
@@ -459,8 +466,15 @@ pub fn fixed_specs(rng: &mut SimRng) -> (Vec<Spec>, Seq) {
 
 /// One carry case: opens the built store, optionally holds a snapshot
 /// and writes range deletes and puts after it, runs `compact_all`, and
-/// checks the outputs, the reads before and after, and a reopen.
-pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bool, ctx: &str) {
+/// checks the outputs, the reads before and after, and a reopen. Returns how many
+/// outputs start inside a fragment that the one before them ends with.
+pub fn carry_case(
+    specs: &[Spec],
+    last: Seq,
+    rng: &mut SimRng,
+    with_snapshot: bool,
+    ctx: &str,
+) -> usize {
     let o = carry_opts(4096);
     let (fs, _) = built::store(specs, last);
     let db = store::open(&fs, o.clone()).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
@@ -488,7 +502,16 @@ pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bo
     // `oldest` goes.
     let want = expected_bottom(&tombs, oldest);
     let outs = check_outputs(&fs, 1, &want, &format!("{ctx} (oldest {oldest})"));
-    assert!(!outs.is_empty(), "{ctx}: no output");
+    // A range delete over every key may leave nothing to write.
+    let rows =
+        !m.live(m.last).is_empty() || snap.as_ref().is_some_and(|s| !m.live(s.seq()).is_empty());
+    assert_eq!(
+        outs.is_empty(),
+        !rows && want.is_empty(),
+        "{ctx}: {} outputs, for rows: {rows}, for {} fragments",
+        outs.len(),
+        want.len()
+    );
     check::full(
         &db,
         &m,
@@ -507,6 +530,11 @@ pub fn carry_case(specs: &[Spec], last: Seq, rng: &mut SimRng, with_snapshot: bo
     drop(db);
     let db = store::open(&fs, o).unwrap_or_else(|e| panic!("{ctx}: reopen (check_version): {e}"));
     check::full(&db, &m, At::latest(&db), &format!("{ctx}: reopened"));
+    let ends = |w: &&[Out]| match (w[0].frags.last(), w[1].frags.first()) {
+        (Some(a), Some(b)) => a.end.as_ref() == Some(&b.start) && a.seqs == b.seqs,
+        _ => false,
+    };
+    outs.windows(2).filter(ends).count()
 }
 
 /// Test-made tag 8 tables at L0 and L1, compacted (`compact_all`, outputs
@@ -522,22 +550,24 @@ pub fn compaction_carries_fragments() {
     let (specs, last) = fixed_specs(&mut rng);
     carry_case(&specs, last, &mut rng, false, "fixed store");
     let (specs, last) = fixed_specs(&mut rng);
-    carry_case(&specs, last, &mut rng, true, "fixed store, snapshot held");
+    let held = carry_case(&specs, last, &mut rng, true, "fixed store, snapshot held");
+    let cut = std::cell::Cell::new(held);
+    let seeds = crate::rdel_e2e_util::seeds_or(20);
     crate::rdel_e2e_util::for_each_seed(
         "compaction_carries_fragments",
         "GLUON_RDEL_SEED",
-        &crate::rdel_e2e_util::seeds_or(20),
+        &seeds,
         |seed| {
             let mut rng = SimRng::new(seed ^ 0x049d_ca11);
             let (specs, last) = rand_specs(&mut rng);
-            carry_case(
-                &specs,
-                last,
-                &mut rng,
-                seed % 2 == 1,
-                &format!("seed {seed}"),
-            );
+            let held = seed % 2 == 1;
+            cut.set(cut.get() + carry_case(&specs, last, &mut rng, held, &format!("seed {seed}")));
         },
+    );
+    assert!(
+        seeds.len() < 20 || cut.get() >= 5,
+        "fixture: only {} outputs start inside a fragment",
+        cut.get()
     );
 }
 
@@ -945,15 +975,15 @@ pub fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'sta
 
 /// The refusal's store: a snapshot held; `F` identical deletes of
 /// `[a, z)` and `M` single-key deletes inside it flushed to one L0 table,
-/// about `2·F·M` sequences (1.2 MB); one more delete of `[a, z)` flushed
-/// to a second. A compaction has room for 1.6 MB (the background share less
+/// about `2·F·M` sequences (1.8 MB); one more delete of `[a, z)` flushed
+/// to a second. A compaction has room for 2.9 MB (the background share less
 /// its reserves; the metadata share lends nothing):
 /// - while the snapshot, which is below every delete, is held, all sequences
 ///   stay. The first table alone needs its list and an output piece as large,
 ///   so merging L0 in parts, oldest first, does not help `compact()` either;
 /// - once it drops, the first step prunes that list, which it has room for,
 ///   to one sequence per fragment, and the merge fits.
-pub const F: u64 = 500;
+pub const F: u64 = 750;
 pub const M: u64 = 150;
 
 pub fn refusal_opts(mode: Background) -> Options {

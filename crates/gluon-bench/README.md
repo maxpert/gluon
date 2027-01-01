@@ -22,8 +22,9 @@ a file, and `gluon-bench report FILE` prints it as tables.
 
 RocksDB is behind a cargo feature, because it takes minutes to build and needs a
 C++ compiler and libclang. Build with `--features rocksdb` and pass
-`--engine rocksdb`. [BENCHMARKS.md](../../BENCHMARKS.md) has the published results
-and the settings behind them.
+`--engine rocksdb`. Values are random bytes, and RocksDB runs without compression.
+The results in [BENCHMARKS.md](../../BENCHMARKS.md) come from other programs. The published
+version of the one for YCSB is [`benchmarks/ycsb`](../../benchmarks/ycsb/README.md).
 
 ## gluon-soak
 
@@ -52,7 +53,8 @@ these first:
 - `stalls`, `stall_ms`: writers that waited for a flush or a compaction, since
   the load.
 - `rss`, `disk`, `fds` (without those of tables), `threads`, `write_amp`,
-  `latency`: what the end compares, the second `--window` with the last one.
+  `latency`. The end compares the second time window (`--window`, one hour by
+  default) with the last one.
 
 **`kill`**: a child writes and is killed, at a random time or at a chosen step
 of a flush, a compaction, a log rollover, a checkpoint or an open. The parent
@@ -80,5 +82,3 @@ copy of the store. `p99 of ...` compares latencies hours apart, so other work
 on the machine can cause it. With a `--window` of minutes, `disk growth` can
 fire on a healthy store: the load leaves no old versions and no deleted keys,
 and both build up at first.
-
-`tests/soak.rs` plants a fault for every check and tests that it is caught.

@@ -37,10 +37,9 @@ const CAP: u64 = 32;
 const KEYS: u64 = 10_000;
 
 fn options(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 10;
     o.wal_segment_bytes = 64 << 10;
-    o.block_bytes = 256;
     o.table_bytes = 2 << 10;
     o.l0_compaction_trigger = 2;
     o.l0_stop_trigger = 4;

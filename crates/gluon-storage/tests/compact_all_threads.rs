@@ -47,12 +47,13 @@ fn thread_name() -> String {
 
 fn build_options(mode: Background) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1 << 20;
-        o.block_bytes = 256;
         o.table_bytes = 1024;
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 4 << 30;
         // 16 outputs: with `table_bytes` 1 KiB an output is a 16 KiB file (a table has at least
         // four pages).
         o.level_base_bytes = 256 << 10;

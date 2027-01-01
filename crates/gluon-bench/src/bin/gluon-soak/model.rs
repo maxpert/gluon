@@ -864,6 +864,10 @@ pub fn check_iter(
                     it.prev()?;
                 }
             }
+            // A value that could not be read: the next move returns its error.
+            if it.valid() {
+                it.next()?;
+            }
             Ok(())
         };
         match walk() {

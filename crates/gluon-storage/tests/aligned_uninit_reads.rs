@@ -1,13 +1,11 @@
-//! The uncached `StdFs`'s aligned read buffer and `DataBlock::right_sized`'s copy are not
-//! zero-filled.
+//! The uncached `StdFs`'s aligned read buffer is not zero-filled.
 //!
 //! This binary installs a global allocator that forwards to `System` and, on the thread that armed
-//! it, counts `alloc_zeroed` calls and logs their sizes. Two allocations of a cold read through an
-//! uncached `StdFs` could zero memory that is then overwritten: the aligned buffer the OS read
-//! fills (`AlignedReadable::read_aligned`, through `AlignedBuf::for_read`) and the right-sized copy
-//! the block cache keeps (`DataBlock::right_sized`, through `AlignedBuf::copy_from`). So a cold
-//! `Table::get`, with or without a block cache, a `read_block` and a `read_exact_at` on a table
-//! file make no `alloc_zeroed` call at all. The bytes read are checked too.
+//! it, counts `alloc_zeroed` calls and logs their sizes. A read through an uncached `StdFs` could
+//! zero memory that is then overwritten: the aligned buffer the OS read fills
+//! (`AlignedReadable::read_aligned`, through `AlignedBuf::for_read`). So a `read_block` and a
+//! `read_exact_at` on a table file make no `alloc_zeroed` call at all. The bytes read are checked
+//! too.
 //!
 //! Not asserted: the default `ReadableFile::read_block` (`SimFs`, the cached `StdFs`), which may
 //! zero its buffer.
@@ -23,8 +21,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gluon_storage::fs::{Fs, StdFs};
-use gluon_storage::key::{Kind, MAX_SEQ};
-use gluon_storage::testing::{Table, TableBuilder, TableOptions, open_with_cache, table_path};
 use gluon_sys::{AlignedBuf, Alignment};
 
 // ---------------------------------------------------------------------------
@@ -125,17 +121,6 @@ impl Drop for TempDir {
     }
 }
 
-const N: usize = 2000;
-const NUMBER: u64 = 7;
-
-fn key(i: usize) -> Vec<u8> {
-    format!("key{i:06}").into_bytes()
-}
-
-fn value(i: usize) -> Vec<u8> {
-    (0..100 + i % 50).map(|j| (i * 7 + j) as u8).collect()
-}
-
 fn fixture(name: &str) -> (TempDir, Arc<dyn Fs>, PathBuf) {
     let dir = TempDir::new(name);
     let fs = StdFs::uncached_with_alignment(Alignment {
@@ -143,76 +128,24 @@ fn fixture(name: &str) -> (TempDir, Arc<dyn Fs>, PathBuf) {
         memory: 4096,
     })
     .unwrap();
-    let path = table_path(&dir.0, NUMBER);
-    let mut b = TableBuilder::new(
-        &fs,
-        &path,
-        NUMBER,
-        TableOptions {
-            block_bytes: 1024,
-            ..TableOptions::default()
-        },
-    )
-    .unwrap();
-    for i in 0..N {
-        b.add(&key(i), i as u64 + 1, Kind::Value, &value(i))
-            .unwrap();
-    }
-    b.finish().unwrap();
+    let path = dir.0.join("0000000000000007.gtb");
+    let bytes: Vec<u8> = (0..250_001u32).map(|i| (i % 251) as u8).collect();
+    let mut f = fs.create(&path).unwrap();
+    f.append(&bytes).unwrap();
+    f.sync().unwrap();
+    drop(f);
     (dir, fs, path)
-}
-
-/// Keys far apart, so each `get` reads a block no earlier one read.
-fn cold_keys() -> Vec<usize> {
-    (0..N).step_by(97).collect()
-}
-
-fn get_cold(t: &Table, ctx: &str) {
-    for i in cold_keys() {
-        let k = key(i);
-        let (got, sizes) = zeroed_during(|| t.get(&k, MAX_SEQ));
-        let got = got.unwrap_or_else(|e| panic!("{ctx}: get {i}: {e}"));
-        assert_eq!(
-            got,
-            Some((i as u64 + 1, Kind::Value, value(i))),
-            "{ctx}: get {i}"
-        );
-        assert!(
-            sizes.is_empty(),
-            "{ctx}: a cold get of key {i} zero-filled {} buffer(s) of {sizes:?} B",
-            sizes.len()
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 
-/// The counter sees a zeroing allocation (a control for the tests below).
+/// The counter sees a zeroing allocation (a control for the test below).
 #[test]
 fn control_a_zeroed_aligned_buffer_is_counted() {
     let (b, sizes) = zeroed_during(|| AlignedBuf::zeroed(8192, 4096).unwrap());
     assert_eq!(b.len(), 8192);
     assert_eq!(sizes, vec![8192]);
-}
-
-/// A cold `get` through a table with a block cache: the aligned read and
-/// the right-sized copy the cache keeps are both filled without zeroing.
-#[test]
-fn a_cold_cached_get_on_an_uncached_std_fs_zero_fills_nothing() {
-    let (_dir, fs, path) = fixture("cached");
-    let t = open_with_cache(&fs, &path, NUMBER, 64 << 20).unwrap();
-    get_cold(&t, "cached");
-    // And warm: served from the cache, still right.
-    get_cold(&t, "cached, warm");
-}
-
-/// A cold `get` through a table with no cache: the aligned read only.
-#[test]
-fn a_cold_uncached_get_on_an_uncached_std_fs_zero_fills_nothing() {
-    let (_dir, fs, path) = fixture("nocache");
-    let t = Table::open(&fs, &path, NUMBER).unwrap();
-    get_cold(&t, "no cache");
 }
 
 /// `read_block` and `read_exact_at` on a table file, at aligned and

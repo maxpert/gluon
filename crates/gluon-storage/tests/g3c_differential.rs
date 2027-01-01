@@ -1,11 +1,9 @@
-//! The engine on table v2 against a `BTreeMap` model, at `C`
-//! (`Options::inline_value_max`) in {0, 512, 2048}.
+//! The engine against a `BTreeMap` model.
 //!
 //! Each seed runs a random workload on `SimFs` (`Background::Inline`, small
 //! memtables and tables so that flushes and compactions run often and the
 //! data spreads over L0 and several levels): puts of values of 0, 100,
-//! 600, 5,000 and 70,000 bytes (inline, run and large at the different
-//! `C`), deletes, write batches, snapshots taken and dropped, explicit
+//! 600, 5,000 and 70,000 bytes, deletes, write batches, snapshots taken and dropped, explicit
 //! flushes and compactions, and reopens. Reads go through `get`,
 //! `multi_get` and forward `scan`s, and through `get_at` and `scan_at` at
 //! every live snapshot, and must equal the model (the model of a snapshot
@@ -13,16 +11,13 @@
 //! `FF` bytes and 1,024-byte keys.
 //!
 //! After every explicit flush, every reopen and at the end, every live
-//! table must be a table v2 written at the run's `C` (see
-//! `g3c_util::assert_store_v2_at`: whole pages, the `GLUONTB2` footer, and
-//! `Table2::open` under the manifest's identity). The run must have seen
+//! table must be a whole table under the manifest's identity
+//! (`g3c_util::assert_store`). The run must have seen
 //! L0 and at least two deeper levels non-empty at once.
 //!
-//! Seeds: `GLUON_G3C_SEEDS` per `C` (default 2), `GLUON_G3C_SEED` replays
+//! Seeds: `GLUON_G3C_SEEDS` (default 6), `GLUON_G3C_SEED` replays
 //! one; `GLUON_G3C_OPS` steps per seed (default 1,200). Every failure
-//! names `C`, the seed and the step.
-//!
-//! This file sets `Options::inline_value_max` itself.
+//! names the seed and the step.
 
 mod g3c_util;
 
@@ -33,8 +28,8 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::{Db, Options, Snapshot, WriteBatch};
 
-fn opts(c: u32) -> Options {
-    let mut o = Options::legacy_runs();
+fn opts() -> Options {
+    let mut o = Options::plain();
     o.memtable_bytes = 96 << 10;
     o.wal_segment_bytes = 64 << 10;
     o.table_bytes = 128 << 10;
@@ -43,11 +38,10 @@ fn opts(c: u32) -> Options {
     o.level_multiplier = 3;
     o.block_cache_bytes = 256 << 10;
     o.background = Background::Inline;
-    o.inline_value_max = c;
     o
 }
 
-/// A value length: mostly small, sometimes a run value, rarely large.
+/// A value length: mostly small, sometimes 5,000 bytes, rarely 70,000.
 fn pick_len(rng: &mut SimRng) -> usize {
     match rng.below(20) {
         0..=1 => VALUE_LENS[0],
@@ -59,7 +53,6 @@ fn pick_len(rng: &mut SimRng) -> usize {
 }
 
 struct Run {
-    c: u32,
     seed: u64,
     fs: Arc<dyn Fs>,
     db: Option<Db>,
@@ -76,8 +69,8 @@ impl Run {
 
     fn ctx(&self, step: usize, what: &str) -> String {
         format!(
-            "C {}, seed {} (replay with GLUON_G3C_SEED={}), step {step}, {what}",
-            self.c, self.seed, self.seed
+            "seed {} (replay with GLUON_G3C_SEED={}), step {step}, {what}",
+            self.seed, self.seed
         )
     }
 
@@ -87,11 +80,11 @@ impl Run {
         db.close()
             .unwrap_or_else(|e| panic!("{}: {e}", self.ctx(step, "close")));
         self.db = Some(
-            Db::open(Arc::clone(&self.fs), dir(), opts(self.c))
+            Db::open(Arc::clone(&self.fs), dir(), opts())
                 .unwrap_or_else(|e| panic!("{}: {e}", self.ctx(step, "reopen"))),
         );
         let ctx = self.ctx(step, "after reopen");
-        assert_store_v2_at(&self.fs, self.c as u16, None, &ctx);
+        assert_store(&self.fs, &ctx);
         check_all(self.db(), &self.m, &self.keys, &ctx);
     }
 
@@ -157,7 +150,7 @@ impl Run {
                 self.db()
                     .flush()
                     .unwrap_or_else(|e| panic!("{}: {e}", self.ctx(i, "flush")));
-                assert_store_v2_at(&self.fs, self.c as u16, None, &self.ctx(i, "after flush"));
+                assert_store(&self.fs, &self.ctx(i, "after flush"));
             }
             81..=83 => {
                 self.db()
@@ -200,13 +193,12 @@ impl Run {
     }
 }
 
-fn run(c: u32, seed: u64) {
+fn run(seed: u64) {
     let sim = SimFs::new();
     let fs: Arc<dyn Fs> = Arc::new(sim);
-    let db = Db::open(Arc::clone(&fs), dir(), opts(c))
-        .unwrap_or_else(|e| panic!("C {c}, seed {seed}: open: {e}"));
+    let db = Db::open(Arc::clone(&fs), dir(), opts())
+        .unwrap_or_else(|e| panic!("seed {seed}: open: {e}"));
     let mut r = Run {
-        c,
         seed,
         fs,
         db: Some(db),
@@ -215,7 +207,7 @@ fn run(c: u32, seed: u64) {
         keys: universe(300),
         multi_level: false,
     };
-    let mut rng = SimRng::new(seed ^ (u64::from(c) << 32) ^ 0x6733_6364);
+    let mut rng = SimRng::new(seed ^ 0x6733_6364);
     let ops = env_usize("GLUON_G3C_OPS", 1200);
     for i in 0..ops {
         r.step(i, &mut rng);
@@ -231,13 +223,13 @@ fn run(c: u32, seed: u64) {
     r.db()
         .flush()
         .unwrap_or_else(|e| panic!("{ctx}: flush: {e}"));
-    let ts = assert_store_v2_at(&r.fs, c as u16, None, &ctx);
+    let ts = assert_store(&r.fs, &ctx);
     assert!(!ts.is_empty(), "{ctx}: the store has no table");
     r.db()
         .compact_all()
         .unwrap_or_else(|e| panic!("{ctx}: compact_all: {e}"));
     let ctx = r.ctx(ops, "after compact_all");
-    assert_store_v2_at(&r.fs, c as u16, None, &ctx);
+    assert_store(&r.fs, &ctx);
     check_all(r.db(), &r.m, &r.keys, &ctx);
     for (s, sm) in &r.snaps {
         check_gets_at(r.db(), s, sm, &r.keys, &ctx);
@@ -246,48 +238,14 @@ fn run(c: u32, seed: u64) {
     r.reopen(ops + 1);
     assert!(
         r.multi_level,
-        "C {c}, seed {seed}: the workload never had L0 and two deeper levels at once; \
+        "seed {seed}: the workload never had L0 and two deeper levels at once; \
          the fixture must reach several levels"
     );
 }
 
 #[test]
-fn differential_at_c_0() {
-    for seed in seeds("GLUON_G3C_SEEDS", "GLUON_G3C_SEED", 2) {
-        run(0, seed);
+fn differential() {
+    for seed in seeds("GLUON_G3C_SEEDS", "GLUON_G3C_SEED", 6) {
+        run(seed);
     }
-}
-
-#[test]
-fn differential_at_c_512() {
-    for seed in seeds("GLUON_G3C_SEEDS", "GLUON_G3C_SEED", 2) {
-        run(512, seed);
-    }
-}
-
-#[test]
-fn differential_at_c_2048() {
-    for seed in seeds("GLUON_G3C_SEEDS", "GLUON_G3C_SEED", 2) {
-        run(2048, seed);
-    }
-}
-
-/// Under `Options::legacy_runs()` `C` is 512 and `O` is 0; a store opened with
-/// them writes tables that record them.
-#[test]
-fn legacy_options_write_c_512_and_o_0() {
-    let o = Options::legacy_runs();
-    assert_eq!(o.inline_value_max, 512, "legacy inline_value_max");
-    assert_eq!(o.old_version_inline_max, 0, "legacy old_version_inline_max");
-    assert_eq!(o.tie_min_fill, 75, "legacy tie_min_fill");
-    let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
-    let db = Db::open(Arc::clone(&fs), dir(), o).unwrap();
-    for i in 0..50u64 {
-        let k = format!("k{i:03}").into_bytes();
-        db.put(&k, &value(&k, i, VALUE_LENS[(i % 5) as usize]))
-            .unwrap();
-    }
-    db.flush().unwrap();
-    let ts = assert_store_v2_at(&fs, 512, Some(0), "legacy options");
-    assert_eq!(ts.len(), 1, "one flush, one table");
 }

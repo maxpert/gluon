@@ -48,7 +48,7 @@ const C: u64 = LEN + ENTRY_OVERHEAD;
 
 /// One shard holding `pages` entries, plus half an entry of room.
 fn cache(pages: u64) -> Cache {
-    let c = Cache::with_shares(pages * C + C / 2, 1, 100, 50);
+    let c = Cache::with_shards(pages * C + C / 2, 1);
     assert_eq!(c.shards(), 1);
     c
 }

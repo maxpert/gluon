@@ -48,10 +48,9 @@ const ACKED: usize = 12;
 const UNSYNCED: usize = 6;
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.table_bytes = 1 << 20;
     o.block_cache_bytes = 0;
     o.background = Background::Manual;

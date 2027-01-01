@@ -231,6 +231,8 @@ fn full_tables_are_demoted_before_any_shell_is_evicted() {
         o.memtable_bytes = 2 << 20;
         o.l0_compaction_trigger = 1000;
         o.l0_stop_trigger = 1000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 512 << 20;
     });
     fs.set_logging(false);
     db.check_table_cache().unwrap();

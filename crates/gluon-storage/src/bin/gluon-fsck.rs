@@ -2,7 +2,9 @@
 //! <bytes>]`: opens the store with `Options::read_only`, runs `Db::verify` and
 //! prints the report. Exit codes: 0 clean, 1 problems, 2 the store cannot be
 //! opened (the open error is printed to stderr, and with `--json` as
-//! `{"error": ...}` on stdout).
+//! `{"error": ...}` on stdout). A store with a table that another version wrote
+//! cannot be opened, nor repaired: the error names the table, and no file is
+//! changed.
 //!
 //! `gluon-fsck <dir> --repair [--dry-run] [--rebuild-manifest] [--json]`
 //! calls `gluon_storage::repair::repair` on the closed store and prints its
@@ -21,15 +23,12 @@
 //! The read-only open writes nothing; neither does `verify`. The JSON is
 //! written by hand: no dependency.
 //!
-//! The text prints one line per table, `table <file> ilv|runs key_pages=N
-//! value_pages=N shared_pages=N padded_bytes=N map_pages=N`, and a problem
-//! line names the first failing rule of an ILV table (`[I5 key_page=0
-//! page=2]`); the JSON gains `table_reports` (one object per table, those
-//! keys) and, per problem, `rule`, `key_page` and `page` (`null` when none).
-//! No new exit code. A table line ends `packed_values=N` (the packed values
-//! verify decoded) and a rule's brackets name ` slot=N` when it has one (F14,
-//! a failed decode); the JSON gains `packed_values` per table report and
-//! `slot` per problem.
+//! The text prints one line per table, `table <file> frames=N value_pages=N
+//! packed_values=N`: the frames, the pages in which none starts and the
+//! packed values that verify decoded. A problem with a dictionary says so before
+//! its detail: `[dictionary page=9 slot=1]`. The JSON has `table_reports` (one
+//! object per table with those keys) and, per problem, `fault` (`"dictionary"`),
+//! `page` and `slot` (`null` when none).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -38,7 +37,7 @@ use std::sync::Arc;
 
 use gluon_storage::fs::StdFs;
 use gluon_storage::repair::{KeyRange, LeftOutReason, RepairOptions, RepairReport, repair};
-use gluon_storage::verify::{ProblemKind, Rule, RuleFault, VerifyReport};
+use gluon_storage::verify::{DictionaryFault, ProblemKind, VerifyReport};
 use gluon_storage::{Db, Error, Options};
 
 const USAGE: &str = "usage: gluon-fsck <dir> [--json] [--memory-budget <bytes>] [--memtable-bytes \
@@ -110,14 +109,14 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     // A check writes no table, so its budget holds no writer's reserve
-    // beyond the plain table's; a repair writes tables with the default layout
-    // and codec. Neither starts a worker thread: the check opens read-only,
+    // beyond the plain options'; a repair writes tables with the default
+    // codec. Neither starts a worker thread: the check opens read-only,
     // and `repair` opens no `Db` and encodes on this thread, so the default
     // `Background::Threads` has no effect on it.
     let mut opts = if do_repair {
         Options::default()
     } else {
-        Options::legacy_runs()
+        Options::plain()
     };
     opts.read_only = !do_repair;
     if let Some(n) = memory_budget {
@@ -261,13 +260,6 @@ fn repair_text(dir: &std::path::Path, r: &RepairReport) -> String {
         for kr in &t.lost_ranges {
             let _ = writeln!(s, "  key range lost: {}", show_range(kr));
         }
-        if t.unreferenced_value_bytes > 0 {
-            let _ = writeln!(
-                s,
-                "  value pages no surviving key page covers: {} bytes",
-                t.unreferenced_value_bytes
-            );
-        }
     }
     let _ = writeln!(
         s,
@@ -350,66 +342,9 @@ fn kind_name(k: ProblemKind) -> &'static str {
     }
 }
 
-/// A rule's name (`I5`, `M1`, `P3`).
-fn rule_name(r: Rule) -> &'static str {
-    match r {
-        Rule::I1 => "I1",
-        Rule::I2 => "I2",
-        Rule::I3 => "I3",
-        Rule::I4 => "I4",
-        Rule::I5 => "I5",
-        Rule::I6 => "I6",
-        Rule::I7 => "I7",
-        Rule::I8 => "I8",
-        Rule::M1 => "M1",
-        Rule::M2 => "M2",
-        Rule::M3 => "M3",
-        Rule::M4 => "M4",
-        Rule::M5 => "M5",
-        Rule::M6 => "M6",
-        Rule::M7 => "M7",
-        Rule::P1 => "P1",
-        Rule::P2 => "P2",
-        Rule::P3 => "P3",
-        Rule::P4 => "P4",
-        Rule::P5 => "P5",
-        Rule::F1 => "F1",
-        Rule::F2 => "F2",
-        Rule::F3 => "F3",
-        Rule::F4 => "F4",
-        Rule::F5 => "F5",
-        Rule::F6 => "F6",
-        Rule::F7 => "F7",
-        Rule::F8 => "F8",
-        Rule::F9 => "F9",
-        Rule::F10 => "F10",
-        Rule::F11 => "F11",
-        Rule::F12 => "F12",
-        Rule::F13 => "F13",
-        Rule::F14 => "F14",
-        Rule::F15 => "F15",
-        Rule::F16 => "F16",
-        Rule::F17 => "F17",
-    }
-}
-
-/// A problem's rule for the text, ` [I5 key_page=0 page=2 count=5]`.
-fn rule_text(f: &RuleFault) -> String {
-    let mut s = format!(" [{}", rule_name(f.rule));
-    for (k, v) in [
-        ("key_page", f.key_page),
-        ("other_key_page", f.other_key_page),
-        ("page", f.page),
-        ("count", f.count),
-        // F14's slot, a failed decode's slot.
-        ("slot", f.slot.map(u32::from)),
-    ] {
-        if let Some(v) = v {
-            let _ = write!(s, " {k}={v}");
-        }
-    }
-    s.push(']');
-    s
+/// A damaged dictionary for the text, ` [dictionary page=9 slot=1]`.
+fn fault_text(f: &DictionaryFault) -> String {
+    format!(" [dictionary page={} slot={}]", f.page, f.slot)
 }
 
 fn to_text(dir: &std::path::Path, r: &VerifyReport) -> String {
@@ -429,24 +364,16 @@ fn to_text(dir: &std::path::Path, r: &VerifyReport) -> String {
     for t in &r.table_reports {
         let _ = writeln!(
             s,
-            "table {} {} key_pages={} value_pages={} shared_pages={} padded_bytes={} map_pages={} \
-             packed_values={}",
-            t.file,
-            if t.ilv { "ilv" } else { "runs" },
-            t.key_pages,
-            t.value_pages,
-            t.shared_pages,
-            t.padded_bytes,
-            t.map_pages,
-            t.packed_values
+            "table {} frames={} value_pages={} packed_values={}",
+            t.file, t.frames, t.value_pages, t.packed_values
         );
     }
     for p in &r.problems {
         let at = p.offset.map_or(String::new(), |o| format!(" at {o}"));
-        let rule = p.rule.as_ref().map_or(String::new(), rule_text);
+        let fault = p.fault.as_ref().map_or(String::new(), fault_text);
         let _ = writeln!(
             s,
-            "problem: {} {}{at}{rule}: {}",
+            "problem: {} {}{at}{fault}: {}",
             kind_name(p.kind),
             p.file,
             p.detail
@@ -533,28 +460,16 @@ fn to_json(dir: &std::path::Path, r: &VerifyReport) -> String {
         }
         s.push_str(",\"detail\":");
         push_str(&mut s, &p.detail);
-        // The rule, its key page and its page.
-        s.push_str(",\"rule\":");
-        match &p.rule {
-            Some(f) => push_str(&mut s, rule_name(f.rule)),
-            None => s.push_str("null"),
-        }
-        let rf = p.rule.as_ref();
-        for (k, v) in [
-            ("key_page", rf.and_then(|f| f.key_page)),
-            ("other_key_page", rf.and_then(|f| f.other_key_page)),
-            ("page", rf.and_then(|f| f.page)),
-            ("count", rf.and_then(|f| f.count)),
-            ("slot", rf.and_then(|f| f.slot.map(u32::from))),
-        ] {
-            match v {
-                Some(v) => {
-                    let _ = write!(s, ",\"{k}\":{v}");
-                }
-                None => {
-                    let _ = write!(s, ",\"{k}\":null");
-                }
+        // A damaged dictionary, its page and its slot.
+        match &p.fault {
+            Some(f) => {
+                let _ = write!(
+                    s,
+                    ",\"fault\":\"dictionary\",\"page\":{},\"slot\":{}",
+                    f.page, f.slot
+                );
             }
+            None => s.push_str(",\"fault\":null,\"page\":null,\"slot\":null"),
         }
         s.push('}');
     }
@@ -568,17 +483,45 @@ fn to_json(dir: &std::path::Path, r: &VerifyReport) -> String {
         push_str(&mut s, &t.file);
         let _ = write!(
             s,
-            ",\"ilv\":{},\"key_pages\":{},\"value_pages\":{},\"shared_pages\":{},\
-             \"padded_bytes\":{},\"map_pages\":{},\"packed_values\":{}}}",
-            t.ilv,
-            t.key_pages,
-            t.value_pages,
-            t.shared_pages,
-            t.padded_bytes,
-            t.map_pages,
-            t.packed_values
+            ",\"frames\":{},\"value_pages\":{},\"packed_values\":{}}}",
+            t.frames, t.value_pages, t.packed_values
         );
     }
     s.push_str("]}");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gluon_storage::verify::Problem;
+
+    /// Only a problem with a dictionary names one, in the text and in the JSON.
+    #[test]
+    fn a_damaged_dictionary_is_named() {
+        let mut r = VerifyReport::default();
+        for fault in [Some(DictionaryFault { page: 9, slot: 1 }), None] {
+            r.problems.push(Problem {
+                file: "000007.sst".into(),
+                kind: ProblemKind::Checksum,
+                offset: Some(36_864),
+                detail: "why".into(),
+                fault,
+            });
+        }
+        let text = to_text("db".as_ref(), &r);
+        assert_eq!(
+            text.matches(" [dictionary page=9 slot=1]: why").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("dictionary").count(), 1, "{text}");
+        let json = to_json("db".as_ref(), &r);
+        for want in [
+            "\"fault\":\"dictionary\",\"page\":9,\"slot\":1}",
+            "\"fault\":null,\"page\":null,\"slot\":null}",
+        ] {
+            assert_eq!(json.matches(want).count(), 1, "{want} in {json}");
+        }
+    }
 }

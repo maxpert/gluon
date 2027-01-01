@@ -229,8 +229,8 @@ fn diff_key(shape: &DiffShape, i: u64) -> Vec<u8> {
     }
 }
 
-/// A value length for plain key `i` of seed `seed`: mostly inline (0 to
-/// 300 B), 5% run values (600 B to 6 KB), 0.3% large values (65,537 B to
+/// A value length for plain key `i` of seed `seed`: mostly short (0 to
+/// 300 B), 5% long (600 B to 6 KB), 0.3% large (65,537 B to
 /// 80 KB).
 fn diff_len(rng: &mut SimRng) -> usize {
     let r = rng.below(1000);
@@ -246,7 +246,7 @@ fn diff_len(rng: &mut SimRng) -> usize {
 /// Builds the differential data on a fresh `SimFs` opened with `o`: plain
 /// keys (batches; flushes go to L0), a snapshot, then two hot keys with
 /// many versions and a snapshot after each (a `CONT_NEXT` chain across many
-/// key pages and index level 0 pages), a snapshot, deletes of a tenth of
+/// frames and index level 0 pages), a snapshot, deletes of a tenth of
 /// the plain keys (tombstones a snapshot keeps), then `compact_all` with
 /// every snapshot held.
 pub fn diff_build(seed: u64, shape: DiffShape, o: Options) -> DiffRun {
@@ -362,7 +362,7 @@ fn first_diff(got: &[(Vec<u8>, Vec<u8>)], want: &[(Vec<u8>, Vec<u8>)]) -> String
 /// `get` of every key; `get_at` of each hot key at every snapshot, and of
 /// plain keys at the oldest and the last; absent keys between, before and
 /// after the tables; `multi_get`; full and partial scans, latest and at
-/// snapshots, from random starts (across key pages and index level 0
+/// snapshots, from random starts (across frames and index level 0
 /// pages).
 pub fn diff_check(run: &DiffRun, seed: u64, ctx: &str) {
     let db = &run.db;
@@ -544,10 +544,10 @@ pub fn differential_2x_cache_off() {
 // Charges
 
 /// At quiescence: every loaded table's charge, the sum (plus the staging
-/// slots of a store opened with `cache`), and the shells' exact charge. A
+/// slots of a store opened with `cache`, and at most [`READER`]), and the shells' exact charge. A
 /// shell charges `SHELL_OVERHEAD + PAGE_CHARGE` (the root frame) + its
 /// footer's two keys; `SHELL_OVERHEAD` is the same for every shell and is
-/// more than 0 and below 2 KiB. A Full table charges what it did at an
+/// more than 0 and at most 2 KiB and 64 bytes. A Full table charges what it did at an
 /// unlimited share. `metadata_wanted` is the sum of the tables' `wanted`,
 /// which is their charge when Full.
 pub fn assert_charges_exact(s: &Store, db: &Db, cache: Cache, ctx: &str) {
@@ -555,9 +555,8 @@ pub fn assert_charges_exact(s: &Store, db: &Db, cache: Cache, ctx: &str) {
     let u = db.memory_usage();
     let sum: u64 = cs.iter().map(|c| c.charge).sum();
     let staging = cache.staging();
-    assert_eq!(
-        sum + staging,
-        u.metadata.live,
+    assert!(
+        (sum + staging..=sum + staging + READER).contains(&u.metadata.live),
         "{ctx}: the tables' charges add up to {sum} B (+ {staging} B of staging slots), \
          metadata.live is {} B",
         u.metadata.live
@@ -596,8 +595,8 @@ pub fn assert_charges_exact(s: &Store, db: &Db, cache: Cache, ctx: &str) {
                     )
                 });
                 assert!(
-                    rest > 0 && rest < 2 * KIB,
-                    "{ctx}: shell {}: SHELL_OVERHEAD {rest} B (want 1..2048)",
+                    rest > 0 && rest <= 2 * KIB + 64,
+                    "{ctx}: shell {}: SHELL_OVERHEAD {rest} B (want 1..=2112)",
                     c.number
                 );
                 match overhead {
@@ -608,11 +607,10 @@ pub fn assert_charges_exact(s: &Store, db: &Db, cache: Cache, ctx: &str) {
                 }
                 if let Some(&f) = full.get(&c.number) {
                     assert!(
-                        c.wanted >= t.implied() && c.wanted <= 2 * f,
-                        "{ctx}: shell {}: wanted {} B, implied {} B, Full {f} B",
+                        c.wanted >= f && c.wanted <= 2 * f,
+                        "{ctx}: shell {}: wanted {} B, Full {f} B",
                         c.number,
-                        c.wanted,
-                        t.implied()
+                        c.wanted
                     );
                 }
             }

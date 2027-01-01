@@ -3,7 +3,7 @@
 //! The store: [`KEYS`] keys, merged by `compact_all` into L1 (several
 //! tables: `table_bytes` is well below the data), nothing in L0, built
 //! once per test binary and forked per test ([`fresh`]). The tests rot one
-//! key page of one L1 table at rest ([`rot_key_page`]); open reads no key
+//! frame of one L1 table at rest ([`rot_frame`]); open reads no key
 //! page, so the store opens, and the first compaction that reads the page
 //! isolates the table.
 
@@ -16,7 +16,7 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{Rot, SimFs};
 
 use crate::isolate_util::{key_index, open_with, write_synced};
-use crate::verify_util::{self, PAGE, TableInfo, fill, in_page, key, key_page_near, rot_in};
+use crate::verify_util::{self, PAGE, TableInfo, fill, frame_near, in_page, key, rot_in};
 
 /// Keys of the base store: `key(0..KEYS)`.
 pub const KEYS: u64 = 4_000;
@@ -96,9 +96,9 @@ pub fn l1_tables(fs: &SimFs) -> Vec<TableInfo> {
         .collect()
 }
 
-/// Rots one bit of the key page near `frac` of `t`.
-pub fn rot_key_page(fs: &SimFs, t: &TableInfo, frac: f64) -> (u32, Rot) {
-    let p = key_page_near(t, frac);
+/// Rots one bit of the frame near `frac` of `t`.
+pub fn rot_frame(fs: &SimFs, t: &TableInfo, frac: f64) -> (u32, Rot) {
+    let p = frame_near(t, frac);
     (p, rot_in(fs, &t.path, in_page(p, 0, PAGE)))
 }
 

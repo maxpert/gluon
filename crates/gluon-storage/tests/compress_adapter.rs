@@ -2,23 +2,19 @@
 //!
 //! | Clause | Tests |
 //! |---|---|
-//! | `Codec` 0 / 4; 1 retired, 2 and 3 reserved | `codec_ids` |
+//! | `Codec` 0 / 5; 1 to 4 reserved | `codec_ids` |
 //! | `GLUON_SIMD` → `Isa` | `isa_mapping` |
-//! | Round trip through `pack` and `unpack_*` at 513..65,536 B, with and without a dictionary (slot 0 is `Dict::new(&[])`) | `roundtrip_513_to_65536_with_and_without_dictionary`, `roundtrip_ff_and_zero_values`, `pack_matches_model_differential` |
+//! | Round trip through `pack` and a decode by simdlz at 513..65,536 B, with and without a dictionary (slot 0 is `Dict::new(&[])`) | `roundtrip_513_to_65536_with_and_without_dictionary`, `roundtrip_ff_and_zero_values`, `pack_matches_model_differential` |
 //! | `pack`'s bytes: varint(`raw_len`) then one simdlz block | `pack_matches_model_differential`, `golden_pack_bytes` |
 //! | `min_value_bytes` is an argument | `min_value_bytes_is_an_argument`, `train_min_value_bytes_is_an_argument` |
 //! | `out` is appended to, never cleared, and truncated back on Raw | `pack_appends_and_truncates_back_on_raw` |
 //! | An incompressible value returns Raw | `incompressible_value_is_raw` |
 //! | Stored lengths on both sides of the 12.5% cutoff | `gate_cutoff_both_sides` |
-//! | Hostile varints (non-canonical, 0, 1, > 65,536, ≥ stored) and bytes that are no block of `raw_len` (rules F6, F7, F9 of `verify`) | `parse_raw_len_rules`, `hostile_stored_values` |
-//! | Corrupt input is an error, never a panic | `corrupt_stored_bytes_never_panic`, `wrong_dictionary_never_panics`, `oversize_and_tiny_values_are_raw` |
 //! | Identical bytes across levels and contexts | `identical_bytes_across_levels_and_contexts` |
 //! | `train()` wraps `train_encoder_dictionary` on the candidates, 24,576 at most; small tables get none | `train_wraps_trainer_on_candidates`, `train_takes_at_most_24576_samples`, `train_small_table_threshold` |
 //! | `dict_id` = XXH3-64(`SEED_FILE`) of the bytes | `dictionary_types` |
 //! | Keep rule: keeps on compressible, drops on random; "more than twice its length" | `keep_rule_compressible_and_random`, `keep_rule_threshold_exact` |
-//! | A canary that skips F6 must fail | `canary::skip_f6_fails_the_hostile_suite` (cfg `gluon_canary`) |
 //! | Verify-after-encode: a miss stores raw and counts the error metric | `canary::verify_mismatch_stores_raw` (cfg `gluon_canary`) |
-//! | Encode and decode ns per value against direct calls of simdlz, same run | `compress_adapter_bench` (`#[ignore]`) |
 //!
 //! ```sh
 //! cargo test -p gluon-storage --release --test compress_adapter
@@ -27,18 +23,13 @@
 //! # The canaries (a separate target dir: the cfg rebuilds everything):
 //! RUSTFLAGS='--cfg gluon_canary' CARGO_TARGET_DIR=<separate dir> \
 //!   cargo test -p gluon-storage --release --test compress_adapter canary::
-//! # The speed comparison (a long benchmark: run it by hand; RAM disk, nothing else
-//! # heavy running):
-//! cargo test -p gluon-storage --release \
-//!   --test compress_adapter -- --ignored --nocapture --exact compress_adapter_bench
 //! ```
 
 use gluon_simd::SimdLevel;
 use gluon_storage::Error;
 use gluon_storage::compress::{
     Codec, HELD_OUT_BYTES, KeepScore, MAX_DICT_LEN, MAX_RAW_LEN, MIN_TRAIN_BYTES, Packed,
-    TableDict, TableEncDict, ValueDecoder, ValueEncoder, isa_for, parse_raw_len, score_dictionary,
-    train,
+    TableDict, TableEncDict, ValueEncoder, isa_for, score_dictionary, train,
 };
 use gluon_storage::fs::SimRng;
 use simdlz::{Compressor, EncoderDict, Isa};
@@ -160,39 +151,33 @@ fn is_corruption<T: std::fmt::Debug>(r: &Result<T, Error>) -> bool {
     matches!(r, Err(Error::Corruption(_)))
 }
 
-/// Unpacks `stored` through both entries of `d` and checks the value.
-#[track_caller]
-fn check_unpack(d: &mut ValueDecoder, stored: &[u8], value: &[u8], what: &str) {
-    let mut out = Vec::new();
-    d.unpack_into(stored, &mut out)
-        .unwrap_or_else(|e| panic!("{what}: unpack_into: {e}"));
-    assert!(out == value, "{what}: unpack_into returned other bytes");
-    let r = d
-        .unpack_ref(stored)
-        .unwrap_or_else(|e| panic!("{what}: unpack_ref: {e}"));
-    assert!(r == value, "{what}: unpack_ref returned other bytes");
+/// Reads a varint: the number and its length.
+fn read_leb(s: &[u8]) -> (usize, usize) {
+    let (mut n, mut i) = (0usize, 0);
+    loop {
+        let b = s[i];
+        n |= usize::from(b & 0x7F) << (7 * i);
+        i += 1;
+        if b & 0x80 == 0 {
+            return (n, i);
+        }
+    }
 }
 
-/// Both entries of `d` reject `stored` with `Corruption`; `unpack_into` leaves `out` empty (`out`
-/// starts non-empty here, so neither stale bytes nor a partial decode may remain).
+/// A decode context of simdlz at `level`, bound to `dict`.
+fn decoder(dict: &[u8], level: SimdLevel) -> simdlz::DictDecompressor {
+    let dict = simdlz::Dict::new(dict).unwrap();
+    simdlz::DictDecompressor::with_isa(&dict, isa_for(level)).unwrap()
+}
+
+/// `stored` is a varint of the value's length and a simdlz block that decodes to `value`.
 #[track_caller]
-fn check_rejects(d: &mut ValueDecoder, stored: &[u8], what: &str) {
-    let mut out = b"stale bytes from an earlier value".to_vec();
-    let a = d.unpack_into(stored, &mut out);
-    assert!(
-        is_corruption(&a),
-        "{what}: unpack_into gave {a:?}, want Corruption"
-    );
-    assert!(
-        out.is_empty(),
-        "{what}: unpack_into left {} bytes in out on an error",
-        out.len()
-    );
-    let b = d.unpack_ref(stored).map(|v| v.len());
-    assert!(
-        is_corruption(&b),
-        "{what}: unpack_ref gave {b:?}, want Corruption"
-    );
+fn check_unpack(d: &mut simdlz::DictDecompressor, stored: &[u8], value: &[u8], what: &str) {
+    let (n, at) = read_leb(stored);
+    let r = d
+        .decompress_block_ref(&stored[at..], n)
+        .unwrap_or_else(|e| panic!("{what}: decode: {e}"));
+    assert!(r == value, "{what}: the decode returned other bytes");
 }
 
 /// Searches `random(r) ++ zeros(n - r)` values (over r, then over seeds)
@@ -218,55 +203,45 @@ fn value_with_stored_len(n: usize, want: usize) -> Vec<u8> {
 #[test]
 fn codec_ids() {
     assert_eq!(Codec::None as u8, 0);
-    assert_eq!(Codec::Simdlz as u8, 4);
+    assert_eq!(Codec::Simdlz as u8, 5);
     assert_eq!(Codec::from_byte(0).unwrap(), Codec::None);
-    assert_eq!(Codec::from_byte(4).unwrap(), Codec::Simdlz);
-    for b in (1..=255u8).filter(|b| *b != 4) {
+    assert_eq!(Codec::from_byte(5).unwrap(), Codec::Simdlz);
+    for b in (1..=255u8).filter(|b| *b != 5) {
         let r = Codec::from_byte(b);
         assert!(
             is_corruption(&r),
-            "codec byte {b} gave {r:?} (1 is retired, 2 and 3 are reserved)"
+            "codec byte {b} gave {r:?} (1 to 4 are reserved)"
         );
     }
 }
 
 #[test]
 fn isa_mapping() {
-    assert_eq!(isa_for(SimdLevel::Scalar).unwrap(), Isa::Scalar);
-    assert_eq!(isa_for(SimdLevel::Neon).unwrap(), Isa::Neon);
-    assert_eq!(isa_for(SimdLevel::Sse42).unwrap(), Isa::Sse42);
-    assert_eq!(isa_for(SimdLevel::Avx2).unwrap(), Isa::Avx2);
+    assert_eq!(isa_for(SimdLevel::Scalar), Isa::Scalar);
+    assert_eq!(isa_for(SimdLevel::Neon), Isa::Neon);
+    assert_eq!(isa_for(SimdLevel::Sse42), Isa::Sse42);
+    assert_eq!(isa_for(SimdLevel::Avx2), Isa::Avx2);
     // AVX-512 runs simdlz's AVX2 level.
-    assert_eq!(isa_for(SimdLevel::Avx512).unwrap(), Isa::Avx2);
+    assert_eq!(isa_for(SimdLevel::Avx512), Isa::Avx2);
 
     // The process level: GLUON_SIMD if set, else detected (read once, where
     // gluon-simd reads it).
-    let process = isa_for(gluon_simd::kernels().level()).unwrap();
+    let process = isa_for(gluon_simd::kernels().level());
     assert_eq!(ValueEncoder::new().unwrap().isa(), process);
-    assert_eq!(
-        ValueDecoder::new(&TableDict::none()).unwrap().isa(),
-        process
-    );
 
     for l in levels() {
-        let isa = isa_for(l).unwrap();
+        let isa = isa_for(l);
         assert!(
             isa.is_available(),
             "{l}: mapped to an unavailable {}",
             isa.name()
         );
         assert_eq!(ValueEncoder::with_level(l).unwrap().isa(), isa, "{l}");
-        let d = ValueDecoder::with_level(&TableDict::none(), l).unwrap();
-        assert_eq!(d.isa(), isa, "{l}");
     }
     for l in [SimdLevel::Neon, SimdLevel::Sse42, SimdLevel::Avx2] {
         if !l.is_available() {
             assert!(
                 ValueEncoder::with_level(l).is_err(),
-                "{l}: unavailable level accepted"
-            );
-            assert!(
-                ValueDecoder::with_level(&TableDict::none(), l).is_err(),
                 "{l}: unavailable level accepted"
             );
         }
@@ -278,11 +253,7 @@ fn dictionary_types() {
     let bytes = dict_bytes(1);
     let enc = TableEncDict::from_bytes(&bytes).unwrap();
     assert_eq!(enc.as_bytes(), &bytes[..]);
-    assert_eq!(
-        enc.id(),
-        xxh3_64_with_seed(&bytes, SEED_FILE),
-        "dict_id (F14)"
-    );
+    assert_eq!(enc.id(), xxh3_64_with_seed(&bytes, SEED_FILE), "dict_id");
     assert!(TableEncDict::from_bytes(&vec![7u8; MAX_DICT_LEN + 1]).is_err());
     assert!(TableEncDict::from_bytes(&bytes[..1]).is_ok());
 
@@ -327,18 +298,14 @@ fn roundtrip_513_to_65536_with_and_without_dictionary() {
         );
     }
     let enc = TableEncDict::from_bytes(&db).unwrap();
-    let dict = TableDict::new(&db).unwrap();
-    let none = TableDict::none();
     let mut e = ValueEncoder::new().unwrap();
-    let mut decoders: Vec<(SimdLevel, ValueDecoder, ValueDecoder)> = levels()
+    let mut decoders: Vec<(
+        SimdLevel,
+        simdlz::DictDecompressor,
+        simdlz::DictDecompressor,
+    )> = levels()
         .into_iter()
-        .map(|l| {
-            (
-                l,
-                ValueDecoder::with_level(&dict, l).unwrap(),
-                ValueDecoder::with_level(&none, l).unwrap(),
-            )
-        })
+        .map(|l| (l, decoder(&db, l), decoder(&[], l)))
         .collect();
     for (i, n) in sizes().into_iter().enumerate() {
         let mut rng = SimRng::new(0xC2_0000 + i as u64);
@@ -382,10 +349,9 @@ fn roundtrip_ff_and_zero_values() {
         }
     }
     let enc = TableEncDict::from_bytes(&db).unwrap();
-    let dict = TableDict::new(&db).unwrap();
     let mut e = ValueEncoder::new().unwrap();
-    let mut dd = ValueDecoder::new(&dict).unwrap();
-    let mut d0 = ValueDecoder::new(&TableDict::none()).unwrap();
+    let mut dd = decoder(&db, SimdLevel::Scalar);
+    let mut d0 = decoder(&[], SimdLevel::Scalar);
     for byte in [0xFFu8, 0x00] {
         for n in [513usize, 4096, 65_535, 65_536] {
             let value = vec![byte; n];
@@ -431,7 +397,7 @@ fn min_value_bytes_is_an_argument() {
         assert_eq!(m.is_some(), packs, "fixture min {min}, {n} B: model {m:?}");
     }
     let mut e = ValueEncoder::new().unwrap();
-    let mut d = ValueDecoder::new(&TableDict::none()).unwrap();
+    let mut d = decoder(&[], SimdLevel::Scalar);
     for (min, n, packs) in cases {
         let value = value_of(n);
         let mut out = vec![1, 2, 3];
@@ -514,14 +480,14 @@ fn incompressible_value_is_raw() {
 #[test]
 fn oversize_and_tiny_values_are_raw() {
     let mut rng = SimRng::new(0x0E);
-    // Past MAX_BLOCK_SIZE: F6 caps raw_len at 65,536, so it cannot pack.
+    // Past MAX_RAW_LEN: such a value is never packed.
     let big = text(&mut rng, MAX_RAW_LEN + 1);
     let mut e = ValueEncoder::new().unwrap();
     let mut out = vec![4u8];
     assert_eq!(e.pack(&big, None, MIN, &mut out), Packed::Raw);
     assert_eq!(out, vec![4u8]);
-    // Under min_value_bytes 0: an empty value and a 1-byte value (F6 needs
-    // raw_len >= 2 and a packed value shorter than raw) are Raw, no panic.
+    // Under min_value_bytes 0: an empty value and a 1-byte value (a packed value has a
+    // raw length of 2 or more and is shorter than it) are Raw, no panic.
     for v in [&[][..], &[0xFF][..], &[0xFF, 0xFF][..]] {
         assert_eq!(e.pack(v, None, 0, &mut out), Packed::Raw, "{} B", v.len());
         assert_eq!(out, vec![4u8]);
@@ -545,7 +511,7 @@ fn gate_cutoff_both_sides() {
         })
         .collect();
     let mut e = ValueEncoder::new().unwrap();
-    let mut d = ValueDecoder::new(&TableDict::none()).unwrap();
+    let mut d = decoder(&[], SimdLevel::Scalar);
     for (n, cut, at, over) in fixtures {
         let mut out = Vec::new();
         assert_eq!(
@@ -564,294 +530,6 @@ fn gate_cutoff_both_sides() {
         assert!(out.is_empty());
     }
     assert_eq!(e.verify_errors(), 0);
-}
-
-// ---------------------------------------------------------------- F6, F7, F9
-
-#[test]
-fn parse_raw_len_rules() {
-    // Accepted: canonical, 2..=65,536, raw_len > stored.len().
-    let mut s = leb(1000);
-    s.resize(500, 0xAA);
-    assert_eq!(parse_raw_len(&s).unwrap(), (1000, 2));
-    let mut s = leb(65_536);
-    s.resize(100, 0);
-    assert_eq!(parse_raw_len(&s).unwrap(), (65_536, 3));
-    assert_eq!(
-        parse_raw_len(&[0x02]).unwrap(),
-        (2, 1),
-        "raw_len 2 over 1 stored byte"
-    );
-    assert_eq!(parse_raw_len(&[0x7F]).unwrap(), (127, 1));
-    let mut s = leb(16_384);
-    s.resize(16_383, 0);
-    assert_eq!(
-        parse_raw_len(&s).unwrap(),
-        (16_384, 3),
-        "stored one under raw_len"
-    );
-
-    let reject: Vec<(&str, Vec<u8>)> = vec![
-        ("empty", vec![]),
-        ("truncated varint", vec![0x80]),
-        ("truncated 3-byte varint", vec![0x80, 0x80]),
-        ("raw_len 0", vec![0x00]),
-        ("raw_len 1", vec![0x01]),
-        ("raw_len 1, non-canonical", vec![0x81, 0x00]),
-        ("raw_len 1000, non-canonical (3 bytes)", {
-            let mut v = vec![0xE8, 0x87, 0x00];
-            v.resize(400, 0);
-            v
-        }),
-        ("raw_len 2, non-canonical", vec![0x82, 0x80, 0x00]),
-        ("raw_len 65,537", {
-            let mut v = leb(65_537);
-            v.resize(100, 0);
-            v
-        }),
-        ("raw_len 2^32", {
-            let mut v = leb(1 << 32);
-            v.resize(100, 0);
-            v
-        }),
-        ("raw_len u64::MAX (10 bytes)", {
-            let mut v = leb(u64::MAX);
-            v.resize(100, 0);
-            v
-        }),
-        (
-            "11-byte varint",
-            vec![
-                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
-            ],
-        ),
-        ("10th byte > 1 (overflow)", {
-            let mut v = vec![0xFF; 9];
-            v.push(0x02);
-            v
-        }),
-        ("raw_len == stored", {
-            let mut v = leb(1000);
-            v.resize(1000, 0);
-            v
-        }),
-        ("raw_len < stored", {
-            let mut v = leb(1000);
-            v.resize(1001, 0);
-            v
-        }),
-        ("raw_len 2 over 2 stored bytes", vec![0x02, 0x00]),
-        ("raw_len 65,536 over 65,536 stored bytes", {
-            let mut v = leb(65_536);
-            v.resize(65_536, 0);
-            v
-        }),
-    ];
-    for (what, s) in reject {
-        let r = parse_raw_len(&s);
-        assert!(is_corruption(&r), "{what}: gave {r:?}, want Corruption");
-    }
-}
-
-/// A block of `raw_len` in 11..=4,096 incompressible bytes, written by hand (the encoder stores
-/// such a value raw): 10 literals, one match of `m` (5 to 11) bytes at offset 10, the rest as
-/// literals. It is `raw_len + 5 - m` bytes long. Returns the value and the block.
-fn hand_block(raw_len: usize, m: usize) -> (Vec<u8>, Vec<u8>) {
-    let mut v = random(&mut SimRng::new(0x7A2), raw_len);
-    v.copy_within(0..m, 10);
-    // The op count; bit 15 clear: offsets of two bytes.
-    let mut b = 1u16.to_le_bytes().to_vec();
-    b.extend_from_slice(&v[..10]);
-    b.extend_from_slice(&v[10 + m..]);
-    b.extend_from_slice(&10u16.to_le_bytes());
-    // The token: a new offset, 10 literals, a match of 5 + (token - 164).
-    b.push(164 + (m - 5) as u8);
-    (v, b)
-}
-
-/// Hostile stored values, built around blocks simdlz decodes (F6) or damaged so that simdlz always
-/// refuses them (F7, F9). Shared with the SkipF6 canary.
-fn hostile_suite() {
-    let db = dict_bytes(5);
-    let model_enc = EncoderDict::new(&db).unwrap();
-    let mut rng = SimRng::new(0x4057);
-    let value = text(&mut rng, 1000);
-    let blk = direct_block(&value, None);
-    let blk_d = direct_block(&value, Some(&model_enc));
-    assert!(
-        leb(1000).len() + blk.len() < 1000,
-        "test value must compress"
-    );
-    let one = direct_block(&[0x5A], None);
-    let big = vec![0xFFu8; 65_536];
-    let big_blk = direct_block(&big, None);
-    // stored >= raw_len: a simdlz raw block (the value itself) of a random
-    // value, and a coded block whose entry is exactly raw_len bytes long.
-    let noise = random(&mut SimRng::new(0x7A1), 1000);
-    let raw_blk = direct_block(&noise, None);
-    assert_eq!(raw_blk, noise, "simdlz stores random input as it is");
-    let (eq, eq_blk) = hand_block(1000, 7);
-    // simdlz itself decodes every block below: only the adapter's checks
-    // (F6) reject the entries built on them.
-    let sd = |b: &[u8], n: usize| simdlz::block::decompress(b, n).ok();
-    assert_eq!(sd(&blk, 1000).as_deref(), Some(&value[..]));
-    assert_eq!(sd(&one, 1).as_deref(), Some(&[0x5A][..]));
-    assert_eq!(sd(&big_blk, 65_536).as_deref(), Some(&big[..]));
-    assert_eq!(sd(&raw_blk, 1000).as_deref(), Some(&noise[..]));
-    assert_eq!(sd(&eq_blk, 1000).as_deref(), Some(&eq[..]));
-    // F7 and F9 are simdlz's own checks: it rejects another raw_len.
-    assert!(sd(&blk, 999).is_none() && sd(&blk, 1001).is_none());
-    let mut dsd = simdlz::DictDecompressor::new(&simdlz::Dict::new(&db).unwrap());
-    assert!(dsd.decompress_block_ref(&blk_d, 1000).ok() == Some(&value[..]));
-
-    let dict = TableDict::new(&db).unwrap();
-    for l in levels() {
-        let mut d0 = ValueDecoder::with_level(&TableDict::none(), l).unwrap();
-        let mut dd = ValueDecoder::with_level(&dict, l).unwrap();
-        let at = |what: &str| format!("{what} ({l})");
-
-        // The well-formed value decodes (the baseline of every case).
-        let mut good = leb(1000);
-        good.extend_from_slice(&blk);
-        check_unpack(&mut d0, &good, &value, &at("well-formed"));
-        let mut good_d = leb(1000);
-        good_d.extend_from_slice(&blk_d);
-        check_unpack(&mut dd, &good_d, &value, &at("well-formed, dict"));
-
-        // Non-canonical varint before a valid block.
-        let mut s = vec![0xE8, 0x87, 0x00];
-        s.extend_from_slice(&blk);
-        check_rejects(&mut d0, &s, &at("non-canonical raw_len 1000"));
-        let mut s = vec![0xE8, 0x87, 0x00];
-        s.extend_from_slice(&blk_d);
-        check_rejects(&mut dd, &s, &at("non-canonical raw_len 1000, dict"));
-
-        // raw_len 0, and raw_len 1 over a valid 1-byte block.
-        let mut s = vec![0x00];
-        s.extend_from_slice(&blk);
-        check_rejects(&mut d0, &s, &at("raw_len 0"));
-        let mut s = vec![0x01];
-        s.extend_from_slice(&one);
-        check_rejects(&mut d0, &s, &at("raw_len 1 over a 1-byte block"));
-
-        // raw_len > 65,536 before a valid 65,536-byte block.
-        let mut s = leb(65_537);
-        s.extend_from_slice(&big_blk);
-        check_rejects(&mut d0, &s, &at("raw_len 65,537"));
-        let mut s = leb(1 << 40);
-        s.extend_from_slice(&big_blk);
-        check_rejects(&mut d0, &s, &at("raw_len 2^40"));
-
-        // stored >= raw_len.
-        let mut s = leb(1000);
-        s.extend_from_slice(&raw_blk);
-        check_rejects(&mut d0, &s, &at("raw block, stored = raw_len + 2"));
-        let mut s = leb(1000);
-        s.extend_from_slice(&eq_blk);
-        assert_eq!(s.len(), 1000);
-        check_rejects(&mut d0, &s, &at("stored == raw_len"));
-
-        // F7: a valid block of 1000 bytes under raw_len 999 and 1001.
-        for wrong in [999u64, 1001] {
-            let mut s = leb(wrong);
-            s.extend_from_slice(&blk);
-            check_rejects(
-                &mut d0,
-                &s,
-                &at(&format!("raw_len {wrong} over a 1000 B block")),
-            );
-            let mut s = leb(wrong);
-            s.extend_from_slice(&blk_d);
-            check_rejects(&mut dd, &s, &at(&format!("raw_len {wrong}, dict")));
-        }
-
-        // F9: no block at all: cut to the varint and at most two bytes, or
-        // an op count of 0 (bit 15 of the header is a flag at this length).
-        for (g, d, tag) in [(&good, &mut d0, "slot 0"), (&good_d, &mut dd, "dict")] {
-            for cut in 0..=4 {
-                check_rejects(d, &g[..cut], &at(&format!("truncated to {cut}, {tag}")));
-            }
-            let mut s = g.clone();
-            s[2] = 0;
-            s[3] &= 0x80;
-            check_rejects(d, &s, &at(&format!("op count 0, {tag}")));
-        }
-    }
-}
-
-#[test]
-fn hostile_stored_values() {
-    hostile_suite();
-}
-
-#[test]
-fn corrupt_stored_bytes_never_panic() {
-    let db = dict_bytes(6);
-    let mut rng = SimRng::new(0xF11);
-    let value = text(&mut rng, 1536);
-    let me = EncoderDict::new(&db).unwrap();
-    assert!(
-        model_pack(&value, Some(&me), MIN).is_some() && model_pack(&value, None, MIN).is_some()
-    );
-    let enc = TableEncDict::from_bytes(&db).unwrap();
-    let dict = TableDict::new(&db).unwrap();
-    let mut e = ValueEncoder::new().unwrap();
-    let s = pack_stored(&mut e, &value, Some(&enc));
-    let s0 = pack_stored(&mut e, &value, None);
-    for l in levels() {
-        let mut dd = ValueDecoder::with_level(&dict, l).unwrap();
-        let mut d0 = ValueDecoder::with_level(&TableDict::none(), l).unwrap();
-        for (good, d) in [(&s, &mut dd), (&s0, &mut d0)] {
-            for i in 0..good.len() {
-                for x in [0x01u8, 0x80, 0xFF] {
-                    let mut bad = good.clone();
-                    bad[i] ^= x;
-                    // A block has no checksum: a flip may decode to other bytes; it must never
-                    // panic, and a failure is Corruption.
-                    let mut out = Vec::new();
-                    match d.unpack_into(&bad, &mut out) {
-                        Ok(()) => assert!(out.len() <= MAX_RAW_LEN, "{l}: byte {i} ^ {x:#x}"),
-                        Err(Error::Corruption(_)) => {}
-                        Err(other) => panic!("{l}: byte {i} ^ {x:#x}: {other:?}, want Corruption"),
-                    }
-                    match d.unpack_ref(&bad) {
-                        Ok(v) => assert!(v.len() <= MAX_RAW_LEN),
-                        Err(Error::Corruption(_)) => {}
-                        Err(other) => panic!("{l}: byte {i} ^ {x:#x}: {other:?}, want Corruption"),
-                    }
-                }
-            }
-            // The context still decodes good input after all of that.
-            check_unpack(d, good, &value, &format!("{l}: after the corrupt sweep"));
-        }
-    }
-}
-
-#[test]
-fn wrong_dictionary_never_panics() {
-    let a = dict_bytes(7);
-    let b = dict_bytes(8);
-    let mut rng = SimRng::new(0xD1C7);
-    let values: Vec<Vec<u8>> = (0..8).map(|_| text(&mut rng, 2000)).collect();
-    let ma = EncoderDict::new(&a).unwrap();
-    assert!(
-        values
-            .iter()
-            .all(|v| model_pack(v, Some(&ma), MIN).is_some())
-    );
-    let enc_a = TableEncDict::from_bytes(&a).unwrap();
-    let mut e = ValueEncoder::new().unwrap();
-    for value in values {
-        let s = pack_stored(&mut e, &value, Some(&enc_a));
-        for other in [TableDict::new(&b).unwrap(), TableDict::none()] {
-            let mut d = ValueDecoder::new(&other).unwrap();
-            let r = d.unpack_ref(&s).map(|v| v.len());
-            assert!(
-                matches!(r, Ok(2000) | Err(Error::Corruption(_))),
-                "a value packed with another dictionary gave {r:?}"
-            );
-        }
-    }
 }
 
 // ---------------------------------------------------------------- determinism
@@ -874,8 +552,6 @@ fn identical_bytes_across_levels_and_contexts() {
     }
     let ea = TableEncDict::from_bytes(&da).unwrap();
     let eb = TableEncDict::from_bytes(&dbb).unwrap();
-    let ta = TableDict::new(&da).unwrap();
-    let tb = TableDict::new(&dbb).unwrap();
     let pick = |i: usize| match i % 3 {
         0 => Some(&ea),
         1 => Some(&eb),
@@ -899,21 +575,18 @@ fn identical_bytes_across_levels_and_contexts() {
         }
         assert_eq!(e.verify_errors(), 0, "{l}");
         // One reused decoder, rebound per value, against fresh ones.
-        let mut d = ValueDecoder::with_level(&TableDict::none(), l).unwrap();
+        let empty: &[u8] = &[];
+        let mut d = decoder(empty, l);
         for (i, v) in values.iter().enumerate() {
-            let t = match i % 3 {
-                0 => ta.clone(),
-                1 => tb.clone(),
-                _ => TableDict::none(),
-            };
-            d.rebind(&t);
+            let t = [da.as_slice(), dbb.as_slice(), empty][i % 3];
+            d.rebind(&simdlz::Dict::new(t).unwrap());
             check_unpack(
                 &mut d,
                 &reference[i],
                 v,
                 &format!("{l}: value {i}, rebound"),
             );
-            let mut fresh = ValueDecoder::with_level(&t, l).unwrap();
+            let mut fresh = decoder(t, l);
             check_unpack(
                 &mut fresh,
                 &reference[i],
@@ -929,11 +602,12 @@ fn pack_matches_model_differential() {
     let da = dict_bytes(11);
     let ea = TableEncDict::from_bytes(&da).unwrap();
     let ma = EncoderDict::new(&da).unwrap();
-    let ta = TableDict::new(&da).unwrap();
+    let ta = simdlz::Dict::new(&da).unwrap();
+    let none = simdlz::Dict::new(&[]).unwrap();
     for seed in seeds() {
         let mut rng = SimRng::new(0xD1FF_0000 ^ seed);
         let mut e = ValueEncoder::new().unwrap();
-        let mut d = ValueDecoder::new(&TableDict::none()).unwrap();
+        let mut d = decoder(&[], SimdLevel::Scalar);
         let mut out = Vec::new();
         let mut placed: Vec<(usize, usize, Vec<u8>, bool)> = Vec::new();
         for step in 0..64 {
@@ -978,7 +652,6 @@ fn pack_matches_model_differential() {
         assert_eq!(e.verify_errors(), 0, "seed {seed}");
         // Every placed value decodes from its range of the shared buffer.
         for (i, (start, k, value, with)) in placed.iter().enumerate() {
-            let none = TableDict::none();
             d.rebind(if *with { &ta } else { &none });
             check_unpack(
                 &mut d,
@@ -993,7 +666,7 @@ fn pack_matches_model_differential() {
 /// Golden: XXH3-64 of the stored bytes of `golden_input()` with and then without the dictionary,
 /// pinned to the vendored simdlz revision (an encoder golden: regenerated only when simdlz is
 /// updated).
-const GOLDEN_PACK_XXH3: u64 = 0x3834_2ee7_562e_c6d5;
+const GOLDEN_PACK_XXH3: u64 = 0x4df7_a279_5960_c5fe;
 
 fn golden_input() -> (Vec<u8>, Vec<u8>) {
     let d = dict_bytes(0x601D);
@@ -1072,7 +745,7 @@ fn train_wraps_trainer_on_candidates() {
     // bytes: pack with it equals the direct trained encoder's bytes.
     let mut e = ValueEncoder::new().unwrap();
     let mut rng = SimRng::new(0x7A7A);
-    let mut d = ValueDecoder::new(&TableDict::new(t.as_bytes()).unwrap()).unwrap();
+    let mut d = decoder(t.as_bytes(), SimdLevel::Scalar);
     for i in 0..16 {
         let v = text(&mut rng, 513 + 211 * i);
         let s = pack_stored(&mut e, &v, Some(&t));
@@ -1316,35 +989,22 @@ fn keep_rule_strict_with_a_fractional_scaled_saving() {
 }
 
 /// The simdlz context sizes `simdlz_smoke` pins.
-const COMPRESSOR_BYTES: usize = 173_704;
-const COMPRESSOR_DICT_64K_BYTES: usize = 341_639;
-const DICT_DECOMPRESSOR_EMPTY_BYTES: usize = 65_856;
-const DICT_DECOMPRESSOR_64K_BYTES: usize = 131_391;
+const COMPRESSOR_BYTES: usize = 106_528;
+const COMPRESSOR_DICT_64K_BYTES: usize = 122_912;
+/// What the encoder's verify decode holds: room for a value of 65,536 B, and two dictionaries of
+/// 48 B, both empty here: the table's, and one that stays empty for blocks packed without it.
+const VERIFY_BYTES: usize = 65_536 + 192 + 2 * 48;
 
 /// Each context reserves its buffers at construction, so `memory_bytes` is its full size right
-/// after `new`, before any value: the encoder's `Compressor` plus its verify `DictDecompressor`
-/// (empty), the decoder's `DictDecompressor` (empty, or with its 65,535 B dictionary).
+/// after `new`, before any value: the encoder's `Compressor` plus what its verify decode holds.
 #[test]
 fn contexts_reserve_at_creation() {
     for l in levels() {
         let e = ValueEncoder::with_level(l).unwrap();
         assert_eq!(
             e.memory_bytes(),
-            COMPRESSOR_BYTES + DICT_DECOMPRESSOR_EMPTY_BYTES,
+            COMPRESSOR_BYTES + VERIFY_BYTES,
             "{l}: ValueEncoder::memory_bytes after with_level"
-        );
-        let d = ValueDecoder::with_level(&TableDict::none(), l).unwrap();
-        assert_eq!(
-            d.memory_bytes(),
-            DICT_DECOMPRESSOR_EMPTY_BYTES,
-            "{l}: ValueDecoder::memory_bytes, no dictionary"
-        );
-        let td = TableDict::new(&dict_bytes(20)).unwrap();
-        let d = ValueDecoder::with_level(&td, l).unwrap();
-        assert_eq!(
-            d.memory_bytes(),
-            DICT_DECOMPRESSOR_64K_BYTES,
-            "{l}: ValueDecoder::memory_bytes, a 65,535 B dictionary"
         );
     }
     // Packing does not grow the encoder; both of its contexts grow once, on
@@ -1360,7 +1020,7 @@ fn contexts_reserve_at_creation() {
     e.pack(&v, Some(&enc), MIN, &mut out);
     assert_eq!(
         e.memory_bytes(),
-        COMPRESSOR_DICT_64K_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
+        COMPRESSOR_DICT_64K_BYTES + VERIFY_BYTES + 65_535,
         "after a value with a 65,535 B dictionary"
     );
     out.clear();
@@ -1368,8 +1028,8 @@ fn contexts_reserve_at_creation() {
     e.pack(&v, None, MIN, &mut out);
     assert_eq!(
         e.memory_bytes(),
-        COMPRESSOR_DICT_64K_BYTES + DICT_DECOMPRESSOR_64K_BYTES,
-        "no further growth"
+        COMPRESSOR_DICT_64K_BYTES + VERIFY_BYTES + 65_535,
+        "a value without a dictionary: the verify decode keeps its copy for the next one with it"
     );
 }
 
@@ -1379,35 +1039,9 @@ fn contexts_reserve_at_creation() {
 /// applies to the planting thread only).
 #[cfg(gluon_canary)]
 mod canary {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     use gluon_storage::compress::canary::{Canary, plant};
 
     use super::*;
-
-    fn passes(f: &dyn Fn()) -> Result<(), String> {
-        catch_unwind(AssertUnwindSafe(f)).map_err(|e| {
-            e.downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| e.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "non-string panic".into())
-        })
-    }
-
-    #[test]
-    fn skip_f6_fails_the_hostile_suite() {
-        plant(None);
-        if let Err(e) = passes(&hostile_suite) {
-            panic!("hostile_suite must pass with nothing planted, failed: {e}");
-        }
-        plant(Some(Canary::SkipF6));
-        let got = passes(&hostile_suite);
-        plant(None);
-        assert!(
-            got.is_err(),
-            "canary SkipF6: the hostile suite must fail, but it passed"
-        );
-    }
 
     #[test]
     fn verify_mismatch_stores_raw() {
@@ -1427,220 +1061,4 @@ mod canary {
         assert!(matches!(e.pack(&v, None, MIN, &mut out), Packed::Stored(_)));
         assert_eq!(e.verify_errors(), 2);
     }
-}
-
-// ---------------------------------------------------------------- speed comparison
-
-/// The same work without the adapter: varint + `compress_block_append`, the 12.5% gate, the verify
-/// `decompress_block_ref` and compare, written against simdlz directly.
-fn i1_pack(
-    c: &mut Compressor,
-    verify: &mut simdlz::DictDecompressor,
-    value: &[u8],
-    enc: Option<&EncoderDict>,
-    out: &mut Vec<u8>,
-) -> Option<usize> {
-    // The varint into a stack buffer: no `Vec` per value on either side of the comparison.
-    let start = out.len();
-    let n = value.len();
-    let mut vb = [0u8; 10];
-    let mut vlen = 0;
-    let mut x = n as u64;
-    loop {
-        let b = (x & 0x7F) as u8;
-        x >>= 7;
-        if x == 0 {
-            vb[vlen] = b;
-            vlen += 1;
-            break;
-        }
-        vb[vlen] = b | 0x80;
-        vlen += 1;
-    }
-    out.extend_from_slice(&vb[..vlen]);
-    if c.compress_block_append(value, enc, out).is_err() {
-        out.truncate(start);
-        return None;
-    }
-    let stored = out.len() - start;
-    if stored > n - n / 8 || verify.decompress_block_ref(&out[start + vlen..], n) != Ok(value) {
-        out.truncate(start);
-        return None;
-    }
-    Some(stored)
-}
-
-/// The decode of one value without the adapter: the varint, then `decompress_block_ref`.
-fn i1_unpack_ref<'a>(d: &'a mut simdlz::DictDecompressor, stored: &[u8]) -> Option<&'a [u8]> {
-    let mut n = 0usize;
-    let mut i = 0;
-    loop {
-        let b = *stored.get(i)?;
-        n |= usize::from(b & 0x7F) << (7 * i);
-        i += 1;
-        if b & 0x80 == 0 {
-            break;
-        }
-    }
-    d.decompress_block_ref(&stored[i..], n).ok()
-}
-
-/// Encode and decode ns per value, the adapter against direct calls of simdlz. `#[ignore]`: run it
-/// by hand, release, on a RAM disk, nothing else heavy running. A is simdlz called directly
-/// ([`i1_pack`], [`i1_unpack_ref`]), B is the adapter; both in this binary, passes alternating A/B
-/// order, the median of `GLUON_COMPRESS_BENCH_PASSES` (default 7) passes. Corpus:
-/// `GLUON_COMPRESS_BENCH_VALUES` (default 20,000) 1,536 B text values with a 65,535 B trained
-/// dictionary. Rows: `compress_adapter_bench row: cell=<cell> a_ns=<A> b_ns=<B> b_over_a=<B/A>`.
-#[test]
-#[ignore]
-fn compress_adapter_bench() {
-    use std::hint::black_box;
-
-    let env = |k: &str, d: usize| {
-        std::env::var(k)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(d)
-    };
-    let passes = env("GLUON_COMPRESS_BENCH_PASSES", 7);
-    let count = env("GLUON_COMPRESS_BENCH_VALUES", 20_000);
-    let prefix = prefix_values(0xBE4C, 2800); // ~4 MiB of candidates
-    let refs: Vec<&[u8]> = prefix.iter().map(|v| v.as_slice()).collect();
-    let cands: Vec<&[u8]> = refs.iter().copied().filter(|v| v.len() > MIN).collect();
-    let direct = simdlz::train_encoder_dictionary(&cands, 65_535).unwrap();
-    let t = train(&refs, MIN).unwrap().unwrap();
-    assert_eq!(t.as_bytes(), direct.as_bytes());
-    let dict = simdlz::Dict::new(direct.as_bytes()).unwrap();
-    let td = TableDict::new(direct.as_bytes()).unwrap();
-    let mut rng = SimRng::new(0xBE4C_0001);
-    let values: Vec<Vec<u8>> = (0..count).map(|_| text(&mut rng, 1536)).collect();
-    let raw_bytes: usize = values.iter().map(Vec::len).sum();
-
-    let mut c = Compressor::new();
-    c.reserve(65_536).unwrap();
-    let mut verify = simdlz::DictDecompressor::new(&dict);
-    verify.reserve(65_536).unwrap();
-    let mut ad = simdlz::DictDecompressor::new(&dict);
-    ad.reserve(65_536).unwrap();
-    let mut e = ValueEncoder::new().unwrap();
-    let mut bd = ValueDecoder::new(&td).unwrap();
-
-    // The stored values, once, for the decode cells (A and B decode the
-    // same bytes; the encode cells check they are the same).
-    let mut stored: Vec<Vec<u8>> = Vec::with_capacity(count);
-    for v in &values {
-        let mut o = Vec::new();
-        i1_pack(&mut c, &mut verify, v, Some(&direct), &mut o).expect("bench value packs");
-        stored.push(o);
-    }
-    for (v, s) in values.iter().zip(&stored).take(256) {
-        let mut o = Vec::new();
-        assert_eq!(e.pack(v, Some(&t), MIN, &mut o), Packed::Stored(s.len()));
-        assert!(&o == s, "A and B must write the same bytes");
-        assert!(bd.unpack_ref(s).unwrap() == &v[..]);
-    }
-
-    type Cell<'a> = Box<dyn FnMut() + 'a>;
-    let mut cells: Vec<(&str, f64, f64)> = Vec::new();
-    {
-        let mut out = Vec::with_capacity(4096);
-        let mut a_enc: Cell = Box::new(|| {
-            for v in &values {
-                out.clear();
-                black_box(i1_pack(&mut c, &mut verify, v, Some(&direct), &mut out));
-            }
-        });
-        let mut out_b = Vec::with_capacity(4096);
-        let mut b_enc: Cell = Box::new(|| {
-            for v in &values {
-                out_b.clear();
-                black_box(e.pack(v, Some(&t), MIN, &mut out_b));
-            }
-        });
-        let (a, b) = time_ab(passes, count, &mut a_enc, &mut b_enc);
-        cells.push(("encode", a, b));
-    }
-    {
-        let mut a_ref: Cell = Box::new(|| {
-            for s in &stored {
-                black_box(i1_unpack_ref(&mut ad, s).map(|v| v.len()));
-            }
-        });
-        let mut b_ref: Cell = Box::new(|| {
-            for s in &stored {
-                black_box(bd.unpack_ref(s).map(|v| v.len()).ok());
-            }
-        });
-        let (a, b) = time_ab(passes, count, &mut a_ref, &mut b_ref);
-        cells.push(("decode_ref", a, b));
-    }
-    {
-        let mut ad2 = simdlz::DictDecompressor::new(&dict);
-        ad2.reserve(65_536).unwrap();
-        let mut bd2 = ValueDecoder::new(&td).unwrap();
-        let mut va: Vec<u8> = Vec::with_capacity(65_536);
-        let mut vb: Vec<u8> = Vec::with_capacity(65_536);
-        let mut a_into: Cell = Box::new(|| {
-            for s in &stored {
-                va.clear();
-                va.resize(1536, 0);
-                black_box(ad2.decompress_block_into(&s[2..], 1536, &mut va).ok());
-            }
-        });
-        let mut b_into: Cell = Box::new(|| {
-            for s in &stored {
-                vb.clear();
-                black_box(bd2.unpack_into(s, &mut vb).ok());
-            }
-        });
-        let (a, b) = time_ab(passes, count, &mut a_into, &mut b_into);
-        cells.push(("decode_into", a, b));
-    }
-    println!(
-        "compress_adapter_bench: {count} values, {raw_bytes} raw B, dict {} B, isa {}",
-        t.as_bytes().len(),
-        e.isa().name()
-    );
-    for (cell, a, b) in cells {
-        println!(
-            "compress_adapter_bench row: cell={cell} a_ns={a:.1} b_ns={b:.1} b_over_a={:.4}",
-            b / a
-        );
-    }
-}
-
-/// Median ns per value of A and B over `passes` passes, alternating which
-/// runs first.
-fn time_ab(
-    passes: usize,
-    count: usize,
-    a: &mut Box<dyn FnMut() + '_>,
-    b: &mut Box<dyn FnMut() + '_>,
-) -> (f64, f64) {
-    use std::time::Instant;
-    a();
-    b(); // warm-up
-    let (mut ta, mut tb) = (Vec::new(), Vec::new());
-    for p in 0..passes {
-        let order: [bool; 2] = if p % 2 == 0 {
-            [true, false]
-        } else {
-            [false, true]
-        };
-        for first_a in order {
-            let t0 = Instant::now();
-            if first_a {
-                a()
-            } else {
-                b()
-            }
-            let ns = t0.elapsed().as_nanos() as f64 / count as f64;
-            if first_a { ta.push(ns) } else { tb.push(ns) }
-        }
-    }
-    let med = |v: &mut Vec<f64>| {
-        v.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        v[v.len() / 2]
-    };
-    (med(&mut ta), med(&mut tb))
 }

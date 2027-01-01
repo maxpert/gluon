@@ -1,4 +1,4 @@
-//! Regression for the Linux-only `flush_drop_crash` failure (rule 3 window).
+//! Regression for the Linux-only `flush_drop_crash` failure.
 //!
 //! In `Background::Threads`, `Db::flush` returns once the flush's manifest
 //! edit is synced and installed; the flush worker deletes the WAL segments
@@ -12,10 +12,10 @@
 //! flush's, with `log[edit..removed]` panicking on `removed < edit`.
 //!
 //! This test forces that interleaving with a gate: the worker is held at the
-//! first flush's WAL deletion until the second flush's seal has created its
-//! WAL segment. It then checks rule 3 over the whole log (every deletion of
-//! segment `s` follows a manifest sync that follows the creation of a
-//! segment above `s`, which is the edit recording that log number), and that
+//! first flush's WAL deletion until the second flush's seal has created its WAL
+//! segment. It then checks the order of deletions over the whole log (every
+//! deletion of segment `s` follows a manifest sync that follows the creation of
+//! a segment above `s`, which is the edit recording that log number), and that
 //! the window `flush_drop_crash` uses (from the flush's own table creation)
 //! holds only the second flush's deletions, while the window from the hook's
 //! installation does not.
@@ -69,13 +69,15 @@ fn threads_wal_deletion_after_flush_returns_is_ordered_and_outside_the_next_wind
     let fs = HookFs::over(&sim);
     let opts = {
         // `Options` is `#[non_exhaustive]`.
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = Background::Threads;
         o.memtable_bytes = 8 << 20;
         // Only seals create WAL segments.
         o.wal_segment_bytes = 64 << 20;
         o.l0_compaction_trigger = 10_000;
         o.l0_stop_trigger = 10_000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 4 << 30;
         o.level_base_bytes = 1 << 40;
         o.sync_writes = false;
         o.block_cache_bytes = 0;

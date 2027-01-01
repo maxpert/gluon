@@ -31,7 +31,7 @@ use gluon_bench::workload::{
 };
 use gluon_storage::budget;
 use gluon_storage::compress::Codec;
-use gluon_storage::db::{Background, ValueLayout};
+use gluon_storage::db::Background;
 use gluon_storage::fs::StdFs;
 use gluon_storage::fs::gate::IoStats;
 use gluon_storage::{Db, Options};
@@ -62,13 +62,11 @@ RUN:
   --write-ops N             writes for the writers of a read-only workload (default: 5% of --ops);
                             also cuts a workload's own writes to the first N
 ENGINE (sizes take K/M/G suffixes):
-  --memtable-bytes --wal-segment-bytes --block-bytes --table-bytes
+  --memtable-bytes --wal-segment-bytes --table-bytes
   --l0-trigger --level-base-bytes --level-multiplier --sync-writes
   --gluon-background inline|threads  (threads) where Gluon flushes and compacts; RocksDB
                             always uses background threads
   --max-imms N (2)  --l0-stop-trigger N (20)   Gluon write-stall limits
-  --key-page-share P        Gluon: the percent of the block cache key pages with runs may
-                            hold protected (default 50)
   --meta-page-share P       Gluon: the percent of each block cache shard paged index and
                             filter pages may hold at the Meta priority (default 50)
   --metadata-limit B        Gluon: caps the metadata share at B bytes (a test and bench knob,
@@ -76,22 +74,13 @@ ENGINE (sizes take K/M/G suffixes):
   --entry-cache-share P     Gluon: the entry cache's percent of --block-cache, carved out of
                             it (default 0, off; at most 50, at least 4M). The
                             cache report adds the entry cache's counters
-  --read-gap G              Gluon: the reader gap in pages, 0..=63 (default 1);
-                            the writer's run cap is min(G + 1, 64)
   --adaptive-io on|off      Gluon: the adaptive I/O controller (default on). The
                             meta line's io object holds io_stats at the end of the warm-up
                             and of the run; stderr gets one adaptive-io: line per run
   --wire-frames on|off      Gluon: block cache frames from a frame arena wired slab by slab
                             (default on); off boxes each frame
   --lean-pages on|off       Gluon: Options::lean_pages (default on): seq 0 at the
-                            bottom and no empty vend column
-  --inline-value-max C      Gluon: the inline cutoff C of table v2 (default 1024; 0..=2048)
-  --old-inline-max O        Gluon: the inline cutoff O for older versions (default 0; 0..=C)
-  --value-layout runs|interleaved
-                            Gluon: Options::value_layout (default interleaved)
-  --ilv-max-back N          Gluon: the interleaved layout's max_back, 1..=16 (default 4);
-                            not with --value-layout runs
-  --ilv-get-pages N         Gluon: Options::interleave_get_pages, 1..=64 (default 8)
+                            bottom
   --codec none|simdlz       Gluon: compression.codec (default simdlz)
   --bottommost-codec none|simdlz
                             Gluon: compression.bottommost_codec (default unset: the same
@@ -269,9 +258,6 @@ fn engine_options(a: &mut Args) -> Result<Options, Failure> {
     if let Some(v) = a.num("wal-segment-bytes")? {
         o.wal_segment_bytes = v;
     }
-    if let Some(v) = a.num("block-bytes")? {
-        o.block_bytes = to_usize(v, "--block-bytes")?;
-    }
     if let Some(v) = a.num("table-bytes")? {
         o.table_bytes = v;
     }
@@ -367,9 +353,6 @@ struct EngineSel {
     settle: Settle,
     /// `--memory-budget`: Gluon's budget; `None` for [`default_budget`].
     memory_budget: Option<u64>,
-    /// `--key-page-share`: Gluon's `Options::key_page_share`; `None` for its
-    /// default.
-    key_page_share: Option<u8>,
     /// `--meta-page-share`: Gluon's `Options::meta_page_share`; `None` for its
     /// default.
     meta_page_share: Option<u8>,
@@ -377,10 +360,8 @@ struct EngineSel {
     /// the share as the budget makes it.
     metadata_limit: Option<u64>,
     /// `--entry-cache-share`: Gluon's `Options::entry_cache_share`; `None` for
-    /// its default, 0 (off).
+    /// its default.
     entry_cache_share: Option<u8>,
-    /// `--read-gap`: Gluon's `Options::read_gap_pages`.
-    read_gap: Option<u8>,
     /// `--adaptive-io on|off`: Gluon's `Options::adaptive_io`; `None` for its
     /// default (on).
     adaptive_io: Option<bool>,
@@ -390,15 +371,6 @@ struct EngineSel {
     /// `--lean-pages on|off`: Gluon's `Options::lean_pages`; `None` for its
     /// default (on).
     lean_pages: Option<bool>,
-    /// `--inline-value-max`: Gluon's `Options::inline_value_max` (`C`).
-    inline_value_max: Option<u32>,
-    /// `--old-inline-max`: Gluon's `Options::old_version_inline_max` (`O`).
-    old_inline_max: Option<u32>,
-    /// `--value-layout` with `--ilv-max-back`: Gluon's
-    /// `Options::value_layout`.
-    value_layout: Option<ValueLayout>,
-    /// `--ilv-get-pages`: Gluon's `Options::interleave_get_pages`.
-    ilv_get_pages: Option<u8>,
     /// `--codec`: Gluon's `compression.codec`.
     codec: Option<Codec>,
     /// `--bottommost-codec`: Gluon's `compression.bottommost_codec`.
@@ -424,29 +396,6 @@ fn flag_codec(a: &mut Args, flag: &str) -> Result<Option<Codec>, Failure> {
         Some("none") => Ok(Some(Codec::None)),
         Some("simdlz") => Ok(Some(Codec::Simdlz)),
         Some(v) => Err(format!("--{flag}: unknown codec {v:?} (none or simdlz)")),
-    }
-}
-
-/// The interleaved layout's `max_back` when `--ilv-max-back` is not given.
-const ILV_MAX_BACK_DEFAULT: u8 = 4;
-
-/// `--value-layout` and `--ilv-max-back`. `--ilv-max-back` is the interleaved
-/// layout's: refused with `--value-layout runs`. Alone it keeps the default
-/// layout, which is interleaved.
-fn flag_layout(a: &mut Args) -> Result<Option<ValueLayout>, Failure> {
-    let back = flag_u8(a, "ilv-max-back", "value_layout max_back (1..=16)")?;
-    match (a.take("value-layout").as_deref(), back) {
-        (None, None) => Ok(None),
-        (Some("runs"), None) => Ok(Some(ValueLayout::Runs)),
-        (Some("interleaved") | None, b) => Ok(Some(ValueLayout::Interleaved {
-            max_back: b.unwrap_or(ILV_MAX_BACK_DEFAULT),
-        })),
-        (Some("runs"), Some(_)) => Err(
-            "--ilv-max-back is the interleaved layout's: not with --value-layout runs".to_string(),
-        ),
-        (Some(v), _) => Err(format!(
-            "--value-layout: unknown layout {v:?} (runs or interleaved)"
-        )),
     }
 }
 
@@ -513,10 +462,6 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         rocks_row_cache: a.num("rocks-row-cache")?.unwrap_or(0),
         rocks_jobs: a.num("rocks-jobs")?,
         memory_budget: a.num("memory-budget")?,
-        key_page_share: a
-            .num("key-page-share")?
-            .map(|v| u8::try_from(v).map_err(|_| format!("--key-page-share: {v} above 255")))
-            .transpose()?,
         meta_page_share: a
             .num("meta-page-share")?
             .map(|v| u8::try_from(v).map_err(|_| format!("--meta-page-share: {v} above 255")))
@@ -525,10 +470,6 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         entry_cache_share: a
             .num("entry-cache-share")?
             .map(|v| u8::try_from(v).map_err(|_| format!("--entry-cache-share: {v} above 255")))
-            .transpose()?,
-        read_gap: a
-            .num("read-gap")?
-            .map(|v| u8::try_from(v).map_err(|_| format!("--read-gap: {v} above 255")))
             .transpose()?,
         adaptive_io: match a.take("adaptive-io").as_deref() {
             None => None,
@@ -548,16 +489,6 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
             Some("off") => Some(false),
             Some(v) => return Err(format!("--lean-pages: {v:?} is not on or off")),
         },
-        inline_value_max: a
-            .num("inline-value-max")?
-            .map(|v| u32::try_from(v).map_err(|_| format!("--inline-value-max: {v} too large")))
-            .transpose()?,
-        old_inline_max: a
-            .num("old-inline-max")?
-            .map(|v| u32::try_from(v).map_err(|_| format!("--old-inline-max: {v} too large")))
-            .transpose()?,
-        value_layout: flag_layout(a)?,
-        ilv_get_pages: flag_u8(a, "ilv-get-pages", "interleave_get_pages (1..=64)")?,
         codec: flag_codec(a, "codec")?,
         bottommost_codec: flag_codec(a, "bottommost-codec")?,
         min_value_bytes: a
@@ -585,9 +516,6 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
     {
         return Err("--rocks-* options need --engine rocksdb".to_string());
     }
-    if sel.rocksdb && sel.key_page_share.is_some() {
-        return Err("--key-page-share is Gluon's".to_string());
-    }
     if sel.rocksdb && (sel.meta_page_share.is_some() || sel.metadata_limit.is_some()) {
         return Err("--meta-page-share and --metadata-limit are Gluon's".to_string());
     }
@@ -604,23 +532,13 @@ fn engine_sel(a: &mut Args) -> Result<EngineSel, Failure> {
         return Err("--lean-pages is Gluon's".to_string());
     }
     if sel.rocksdb
-        && (sel.read_gap.is_some()
-            || sel.inline_value_max.is_some()
-            || sel.old_inline_max.is_some())
-    {
-        return Err("--read-gap, --inline-value-max and --old-inline-max are Gluon's".to_string());
-    }
-    if sel.rocksdb
-        && (sel.value_layout.is_some()
-            || sel.ilv_get_pages.is_some()
-            || sel.codec.is_some()
+        && (sel.codec.is_some()
             || sel.bottommost_codec.is_some()
             || sel.min_value_bytes.is_some()
             || sel.compression_threads.is_some())
     {
         return Err(
-            "--value-layout, --ilv-max-back, --ilv-get-pages, --codec, --bottommost-codec, \
-             --min-value-bytes and --compression-threads are Gluon's"
+            "--codec, --bottommost-codec, --min-value-bytes and --compression-threads are Gluon's"
                 .to_string(),
         );
     }
@@ -763,14 +681,8 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         return open_rocks(dir, opts, sel);
     }
     opts.block_cache_bytes = sel.block_cache;
-    // The layout and compression knobs, before the default budget (the
+    // The compression knobs, before the default budget (the
     // background reserve depends on them).
-    if let Some(l) = sel.value_layout {
-        opts.value_layout = l;
-    }
-    if let Some(n) = sel.ilv_get_pages {
-        opts.interleave_get_pages = n;
-    }
     if let Some(c) = sel.codec {
         opts.compression.codec = c;
     }
@@ -784,9 +696,6 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
         opts.compression.threads = n;
     }
     opts.memory_budget = sel.memory_budget.unwrap_or_else(|| default_budget(&opts));
-    if let Some(s) = sel.key_page_share {
-        opts.key_page_share = s;
-    }
     if let Some(s) = sel.meta_page_share {
         opts.meta_page_share = s;
     }
@@ -796,9 +705,6 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     if let Some(s) = sel.entry_cache_share {
         opts.entry_cache_share = s;
     }
-    if let Some(g) = sel.read_gap {
-        opts.read_gap_pages = g;
-    }
     if let Some(on) = sel.adaptive_io {
         opts.adaptive_io = on;
     }
@@ -807,12 +713,6 @@ fn open_store(dir: &Path, mut opts: Options, sel: &EngineSel) -> Result<Store, F
     }
     if let Some(on) = sel.lean_pages {
         opts.lean_pages = on;
-    }
-    if let Some(c) = sel.inline_value_max {
-        opts.inline_value_max = c;
-    }
-    if let Some(o) = sel.old_inline_max {
-        opts.old_version_inline_max = o;
     }
     let base = if sel.uncached {
         StdFs::uncached()
@@ -875,14 +775,12 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
     [
         ("memtable_bytes", o.memtable_bytes.to_string()),
         ("wal_segment_bytes", o.wal_segment_bytes.to_string()),
-        ("block_bytes", o.block_bytes.to_string()),
         ("table_bytes", o.table_bytes.to_string()),
         ("l0_compaction_trigger", o.l0_compaction_trigger.to_string()),
         ("level_base_bytes", o.level_base_bytes.to_string()),
         ("level_multiplier", o.level_multiplier.to_string()),
         ("sync_writes", o.sync_writes.to_string()),
         ("block_cache_bytes", o.block_cache_bytes.to_string()),
-        ("key_page_share", o.key_page_share.to_string()),
         ("meta_page_share", o.meta_page_share.to_string()),
         (
             "metadata_limit",
@@ -894,32 +792,10 @@ fn gluon_settings(o: &Options, sel: &EngineSel) -> Vec<(String, String)> {
             "entry_cache_max_entry_bytes",
             o.entry_cache_max_entry_bytes.to_string(),
         ),
-        ("read_gap_pages", o.read_gap_pages.to_string()),
         ("adaptive_io", o.adaptive_io.to_string()),
         ("wire_frames", o.wire_frames.to_string()),
         ("lean_pages", o.lean_pages.to_string()),
-        ("inline_value_max", o.inline_value_max.to_string()),
-        (
-            "old_version_inline_max",
-            o.old_version_inline_max.to_string(),
-        ),
-        // Every layout and compression knob, under its `Options` field's path.
-        (
-            "value_layout",
-            match o.value_layout {
-                ValueLayout::Runs => "runs",
-                ValueLayout::Interleaved { .. } => "interleaved",
-            }
-            .to_string(),
-        ),
-        (
-            "ilv_max_back",
-            match o.value_layout {
-                ValueLayout::Runs => "none".to_string(),
-                ValueLayout::Interleaved { max_back } => max_back.to_string(),
-            },
-        ),
-        ("interleave_get_pages", o.interleave_get_pages.to_string()),
+        // Every compression knob, under its `Options` field's path.
         (
             "compression.codec",
             codec_name(o.compression.codec).to_string(),
@@ -1344,7 +1220,7 @@ struct IoReport {
     run: IoSnapshot,
 }
 
-/// One `Db::io_stats` reading. `T`, `B`, `g`, `P_c`, `Xmax` and `lmin`
+/// One `Db::io_stats` reading. `T`, `B`, `P_c`, `Xmax` and `lmin`
 /// are the values then; `waits_per_op` covers the phase (open to the end
 /// of the warm-up, then the timed pass); `fg_in_flight_avg` and
 /// `bg_in_flight_avg` are time-averaged from open.
@@ -1353,7 +1229,6 @@ struct IoSnapshot {
     mode: String,
     target: u32,
     bg_cap: u32,
-    gap: u8,
     compaction_read_pages: u32,
     t_bdp: f64,
     queue_allowance: u32,
@@ -1361,12 +1236,6 @@ struct IoSnapshot {
     handoff_ns: u64,
     lmin_ns: Vec<u64>,
     rounds: u64,
-    gap_changes: u64,
-    /// The `g` of each round in the controller's trace (its last 64
-    /// rounds), distinct and sorted: the held `g` and the climb's probes.
-    /// Empty for older lines.
-    #[serde(default)]
-    gaps_in_trace: Vec<u8>,
     promotions: u64,
     fg_ops: u64,
     bg_ops: u64,
@@ -1390,7 +1259,6 @@ impl IoSnapshot {
             mode: format!("{:?}", s.mode),
             target: s.target,
             bg_cap: s.bg_cap,
-            gap: s.gap,
             compaction_read_pages: s.compaction_read_pages,
             t_bdp: finite(s.t_bdp),
             queue_allowance: s.queue_allowance,
@@ -1398,8 +1266,6 @@ impl IoSnapshot {
             handoff_ns: s.handoff_ns,
             lmin_ns: s.lmin_ns.to_vec(),
             rounds: s.rounds,
-            gap_changes: s.gap_changes,
-            gaps_in_trace: Vec::new(),
             promotions: s.promotions,
             fg_ops: s.fg.ops,
             bg_ops: s.bg.ops,
@@ -1429,42 +1295,32 @@ fn format_io(io: &IoReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9} {:>8} {:>8} {:>10}  g_in_trace",
-        "io", "mode", "T", "B", "g", "P_c", "waits/op", "fg_infl", "bg_infl", "xmax/s"
+        "{:<8} {:>8} {:>5} {:>5} {:>4} {:>9} {:>8} {:>8} {:>10}",
+        "io", "mode", "T", "B", "P_c", "waits/op", "fg_infl", "bg_infl", "xmax/s"
     );
     for (phase, s) in [("warm-up", &io.warmup), ("run", &io.run)] {
         let _ = writeln!(
             out,
-            "{:<8} {:>8} {:>5} {:>5} {:>3} {:>4} {:>9.4} {:>8.2} {:>8.2} {:>10.0}  {:?}",
+            "{:<8} {:>8} {:>5} {:>5} {:>4} {:>9.4} {:>8.2} {:>8.2} {:>10.0}",
             phase,
             s.mode,
             s.target,
             s.bg_cap,
-            s.gap,
             s.compaction_read_pages,
             s.waits_per_op,
             s.fg_in_flight_avg,
             s.bg_in_flight_avg,
             s.xmax_per_s,
-            s.gaps_in_trace,
         );
     }
     out
 }
 
-/// The distinct `g` of the controller's traced rounds, sorted.
-fn trace_gaps(db: &Db) -> Vec<u8> {
-    let mut g: Vec<u8> = db.io_trace().iter().map(|r| r.gap).collect();
-    g.sort_unstable();
-    g.dedup();
-    g
-}
-
 /// The run's stderr line.
 fn io_line(s: &IoStats) -> String {
     format!(
-        "adaptive-io: T={} B={} g={} Pc={} xmax={:.0} lmin={:?}",
-        s.target, s.bg_cap, s.gap, s.compaction_read_pages, s.xmax_per_s, s.lmin_ns
+        "adaptive-io: T={} B={} Pc={} xmax={:.0} lmin={:?}",
+        s.target, s.bg_cap, s.compaction_read_pages, s.xmax_per_s, s.lmin_ns
     )
 }
 
@@ -1780,21 +1636,16 @@ fn cmd_run(mut a: Args) -> Result<(), Failure> {
     let table_cache = |db: Option<&Arc<Db>>| -> Option<TableCacheReport> {
         Some(TableCacheReport::new(tc_before?, db?, spec.op_count))
     };
-    let io_warm = store
-        .gluon_db
-        .as_ref()
-        .map(|d| (d.io_stats(), trace_gaps(d)));
+    let io_warm = store.gluon_db.as_ref().map(|d| d.io_stats());
     // The `io` object and the stderr line, at the end of the run.
     let io_report = |db: Option<&Arc<Db>>| -> Option<IoReport> {
-        let (db, (warm, warm_gaps)) = (db?, io_warm.as_ref()?);
+        let (db, warm) = (db?, io_warm.as_ref()?);
         let end = db.io_stats();
-        let end_gaps = trace_gaps(db);
-        eprintln!("{} gaps_in_trace={end_gaps:?}", io_line(&end));
-        let mut warmup = IoSnapshot::new(warm, None);
-        warmup.gaps_in_trace.clone_from(warm_gaps);
-        let mut run = IoSnapshot::new(&end, Some(warm));
-        run.gaps_in_trace = end_gaps;
-        Some(IoReport { warmup, run })
+        eprintln!("{}", io_line(&end));
+        Some(IoReport {
+            warmup: IoSnapshot::new(warm, None),
+            run: IoSnapshot::new(&end, Some(warm)),
+        })
     };
     let warm_meta = |m: &mut MetaLine| {
         m.warmup_ops = warmup_ops;
@@ -2004,8 +1855,7 @@ fn write_cache_trace(
 ) -> Result<(), Failure> {
     use gluon_storage::cache::{InsertOutcome, Priority, TraceKind};
     let prio = |p: Priority| match p {
-        Priority::Protected => 0u8,
-        Priority::Normal => 1,
+        Priority::Normal => 1u8,
         Priority::Low => 2,
         Priority::Meta => 3,
     };

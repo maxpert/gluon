@@ -133,13 +133,3 @@ pub fn canon(frags: Vec<Frag>) -> Vec<Frag> {
     }
     out
 }
-
-/// The answer of a plain fragment list at `k` and `snapshot`: the first
-/// sequence `<= snapshot` of the fragment holding `k`, or 0.
-pub fn frags_cover(frags: &[Frag], k: &[u8], snapshot: Seq) -> Seq {
-    frags
-        .iter()
-        .find(|f| contains(&f.start, f.end.as_deref(), k))
-        .and_then(|f| f.seqs.iter().copied().find(|&s| s <= snapshot))
-        .unwrap_or(0)
-}

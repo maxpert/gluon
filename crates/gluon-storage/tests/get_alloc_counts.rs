@@ -69,8 +69,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gluon_storage::fs::{Fs, SimFs, SimRng};
-use gluon_storage::key::key_hash;
-use gluon_storage::table2::Table2;
+use gluon_storage::key::MAX_SEQ;
+use gluon_storage::table::{Got, Reader, Table};
 use gluon_storage::{Db, Options, WriteBatch};
 
 // ---------------------------------------------------------------------------
@@ -172,10 +172,8 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 /// Value length of the cached fixtures; odd, so no buffer of `u64`s or
 /// pointers, nor any block buffer, has it.
 const VLEN: usize = 99;
-/// Value length of the uncached fixture: about 7 entries per 4 KiB key page.
-/// The value is inline at the default `C` = 512, so an uncached `get` reads one
-/// page (a run value would read its run pages too); odd, so no other allocation
-/// has its length.
+/// Value length of the uncached fixture: about 7 rows per frame of one page, which
+/// an uncached `get` reads; odd, so no other allocation has its length.
 const VLEN_BIG: usize = 501;
 /// Allocations a read that misses the block cache may add per block: the
 /// block buffer and the cache entry.
@@ -205,7 +203,7 @@ fn value(i: u32, tag: u8, len: usize) -> Vec<u8> {
 /// test put it.
 fn opts() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.l0_compaction_trigger = 64;
         o
     }
@@ -242,54 +240,39 @@ impl Store {
 
     /// Every live table of the store, opened on its own (no cache) under its
     /// manifest identity.
-    fn tables(&self) -> Vec<Arc<Table2>> {
-        g3c_util::assert_store_v2(&self.fs, "tables")
+    fn tables(&self) -> Vec<Arc<Table>> {
+        g3c_util::assert_store(&self.fs, "tables")
             .into_iter()
-            .map(|t| Arc::new(t.table))
+            .map(|t| Arc::new(t.open))
             .collect()
     }
 }
 
-/// Whether some table of `tables` covering `k` passes its filter.
-fn filter_positive(tables: &[Arc<Table2>], k: &[u8]) -> bool {
-    let h = key_hash(k);
-    tables.iter().any(|t| covers(t, k) && t.may_contain(h))
-}
-
-/// Whether `k` lies inside `t`'s key range: from its first key to the
-/// last key (the footer's `smallest` and `largest`).
-fn covers(t: &Arc<Table2>, k: &[u8]) -> bool {
-    let f = t.footer();
-    f.smallest.as_slice() <= k && k <= f.largest.as_slice()
-}
-
-/// An absent key in `0..n` that some table's filter passes (a false
-/// positive), so the read reaches a block and searches it.
-fn false_positive(tables: &[Arc<Table2>], n: u32) -> Vec<u8> {
-    for j in 0..200 {
-        for i in 0..n - 1 {
-            let k = absent(i, j);
-            if filter_positive(tables, &k) {
-                return k;
-            }
+/// An absent key in `0..n` that some table's filter passes or, if not `passes`,
+/// that every filter rejects. A table answers a key that its filter rejects
+/// without a read.
+fn absent_that(s: &Store, n: u32, passes: bool) -> Vec<u8> {
+    let tables = s.tables();
+    let (mut r, mut out) = (Reader::default(), Vec::new());
+    for (j, i) in (0..200).flat_map(|j| (0..n - 1).map(move |i| (j, i))) {
+        let k = absent(i, j);
+        let before = s.io.reads();
+        for t in &tables {
+            assert_eq!(t.get(&k, MAX_SEQ, &mut r, &mut out).unwrap(), Got::Absent);
         }
-    }
-    panic!(
-        "no filter false positive among {} candidates",
-        200 * (n - 1)
-    );
-}
-
-/// An absent key in `0..n` that every table's filter rejects.
-fn filter_negative(tables: &[Arc<Table2>], n: u32) -> Vec<u8> {
-    let h = |k: &[u8]| key_hash(k);
-    for i in 0..n - 1 {
-        let k = absent(i, 0);
-        if tables.iter().all(|t| !t.may_contain(h(&k))) {
+        if (s.io.reads() > before) == passes {
             return k;
         }
     }
-    panic!("no filter-negative absent key");
+    panic!("no absent key that the filters pass: {passes}");
+}
+
+fn false_positive(s: &Store, n: u32) -> Vec<u8> {
+    absent_that(s, n, true)
+}
+
+fn filter_negative(s: &Store, n: u32) -> Vec<u8> {
+    absent_that(s, n, false)
 }
 
 /// Asserts a hit: `want`, with exactly one allocation, the value.
@@ -398,7 +381,7 @@ fn l0_hit_cached_allocates_only_the_value() {
 #[test]
 fn l0_miss_filter_positive_cached_allocates_nothing() {
     let s = flushed(false);
-    let k = false_positive(&s.tables(), N);
+    let k = false_positive(&s, N);
     assert_none("L0 miss past the filter", steady(|| s.db.get(&k).unwrap()));
 }
 
@@ -458,7 +441,7 @@ fn l1_hit_cached_allocates_only_the_value() {
 #[test]
 fn l1_miss_filter_positive_cached_allocates_nothing() {
     let s = flushed(true);
-    let k = false_positive(&s.tables(), N);
+    let k = false_positive(&s, N);
     assert_none("L1 miss past the filter", steady(|| s.db.get(&k).unwrap()));
 }
 
@@ -497,7 +480,7 @@ fn l1_many_tables_hit_and_miss() {
         steady(|| s.db.get(&k).unwrap()),
         &value(1999, 0, VLEN),
     );
-    let k = false_positive(&tables, N);
+    let k = false_positive(&s, N);
     assert_none(
         "L1 miss past a filter, many tables",
         steady(|| s.db.get(&k).unwrap()),
@@ -512,7 +495,7 @@ fn filter_negative_miss_allocates_nothing() {
     let s = flushed(true);
     s.put_range((0..N).filter(|i| i % 2 == 0), 1, VLEN);
     s.db.flush().unwrap();
-    let k = filter_negative(&s.tables(), N);
+    let k = filter_negative(&s, N);
     assert_none(
         "filter-negative miss in L0 and L1",
         steady(|| s.db.get(&k).unwrap()),
@@ -805,8 +788,8 @@ fn multi_get_scratch_is_constant() {
     }
 }
 
-/// Keys of one block (key page) are read with one block read. With the cache
-/// off every key page is read from the file, so `Fs` reads count block reads.
+/// Keys of one frame are read with one read. With the cache off every frame is
+/// read from the file.
 #[test]
 fn multi_get_reads_each_block_once() {
     let s = Store::open({
@@ -817,15 +800,11 @@ fn multi_get_reads_each_block_once() {
     s.put_range(0..UN / 4, 0, VLEN_BIG);
     s.db.flush().unwrap();
     s.db.compact().unwrap();
-    let t = &s.tables()[0];
-    // Every key of key page 5: those after page 4's last key, up to page 5's.
-    let lo = t.group_last(4).unwrap().0.to_vec();
-    let hi = t.group_last(5).unwrap().0.to_vec();
-    let keys: Vec<Vec<u8>> = (0..UN / 4)
-        .map(key)
-        .filter(|k| *k > lo && *k <= hi)
-        .collect();
-    assert!(keys.len() >= 3, "block 5 holds {} keys", keys.len());
+    // Every key of the frame number 5.
+    let t = &g3c_util::assert_store(&s.fs, "one table")[0].table;
+    let keys: Vec<Vec<u8>> = t.frames[5].rows.iter().map(|r| r.key.clone()).collect();
+    // Frames hold at least 3 of these values, which pack.
+    assert!(keys.len() >= 3, "frame 5 holds {} keys", keys.len());
     // Twice each, out of order.
     let mut refs: Vec<&[u8]> = keys.iter().chain(&keys).map(Vec::as_slice).collect();
     refs.reverse();
@@ -857,7 +836,7 @@ fn get_cached_ns_and_allocs_per_op() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1_000_000);
     let s = Store::open({
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.block_cache_bytes = 1 << 30;
         // These shares exceed the 256 MiB default budget.
         o.memory_budget = 1 << 40;

@@ -5,8 +5,8 @@
 //! - **A held resident never demoted**:
 //!   `refusal_ends_when_held_resident_released_{manual, threads}`. The case of
 //!   `rdel_e2e_review3::m1_case`, sized so that no held resident is ever
-//!   demoted: L1 holds 3,300,000 small keys in 8 MiB tables (written under a
-//!   roomy metadata share, then reopened with a 12 MiB one), every L1 table
+//!   demoted: L1 holds 9,000,000 small keys in 8 MiB tables (written under a
+//!   roomy metadata share, then reopened with a smaller one), every L1 table
 //!   loads Full and is held by one positioned reader, about half of them
 //!   unpinned. Under a snapshot (so GC drops nothing), disjoint range deletes
 //!   in L0 tables of 6,000 (a 1 MiB list cap) until L0's pick at its stop
@@ -59,14 +59,12 @@
 //!
 //! Run: `cargo test -p gluon-storage --release --test rdel_gc_limits`.
 
-mod g1_util;
-mod g2_util;
-mod g3a_util;
 mod g3b_util;
 mod rdel_e2e_util;
 mod rdel_fmt_util;
 mod rdel_gc_util;
 mod rdel_util;
+mod table_util;
 
 #[path = "rdel_e2e_util/built.rs"]
 mod built;
@@ -97,27 +95,27 @@ fn ddel(db: &Db, i: u64) -> gluon_storage::Result<u64> {
 
 /// Options for the held-resident case: 8 MiB memtables, 256 KiB tables, L0's
 /// trigger and stop at 8, everything below in L1, no reserve file, a 1 MiB
-/// memtable list cap (so 8 L0 tables carry enough to pass the room) and a 12
+/// memtable list cap (so 8 L0 tables carry enough to pass the room) and an 18.75
 /// MiB metadata share.
 fn held_opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = mode;
     o.memtable_bytes = 8 << 20;
-    o.max_imms = 4;
+    o.max_imms = 1;
     o.table_bytes = 256 << 10;
     o.l0_compaction_trigger = 8;
     o.l0_stop_trigger = 8;
     o.level_base_bytes = 1 << 40;
     o.memtable_range_del_bytes = MIB;
     o.table_range_del_bytes = 16 << 10;
-    o.metadata_limit = Some(12 * MIB);
+    o.metadata_limit = Some(18 * MIB + 3 * MIB / 4);
     o.reserve_bytes = Some(0);
     o
 }
 
 /// Keys in L1, and the deletes in each L0 table (a list of about 450 KB,
 /// below the 1 MiB cap).
-const HELD_L1: u64 = 3_300_000;
+const HELD_L1: u64 = 9_000_000;
 const HELD_PER_L0: u64 = 6_000;
 
 fn bkey(i: u64) -> Vec<u8> {
@@ -138,7 +136,7 @@ fn held_resident_case(mode: Background) {
     watch(&name, Duration::from_secs(90), move |step| {
         let ctx = ctx_name.as_str();
         let fs = SimFs::new();
-        step.at("L1 of 3,300,000 keys in 8 MiB tables, under a roomy metadata share");
+        step.at("L1 of 9,000,000 keys in 8 MiB tables, under a roomy metadata share");
         {
             let mut o = held_opts(Background::Manual);
             o.table_bytes = 8 << 20;
@@ -348,7 +346,7 @@ fn large_carry_metadata_overrun_bounded() {
         let ctx = name;
         const N: u64 = 110_000;
         const SEED: u64 = 49_044;
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = Background::Manual;
         o.l0_compaction_trigger = 64;
         o.l0_stop_trigger = 64;
@@ -448,14 +446,14 @@ struct SectionCase {
 /// the derived memtable list cap (so the flush term has no range
 /// tombstone part to absorb an overrun), and a snapshot below `n`
 /// disjoint deletes with 100-byte bounds (random order, seed 49_047),
-/// flushed every `n / 10` (each flush's triggered L0 pick carries every
+/// flushed every `n / 20` (each flush's triggered L0 pick carries every
 /// fragment so far into one L1 section), then `compact()`. Sampled at
 /// every table create, append and sync (the sections' pages included). A
 /// refused write, flush or `compact()` ends the case; it must be
 /// `OverBudget`, and a refused `compact()` writes no table.
 fn section_case(n: u64, step: &rdel_gc_util::Step, ctx: &str) -> SectionCase {
     const SEED: u64 = 49_047;
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Manual;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;
@@ -467,7 +465,7 @@ fn section_case(n: u64, step: &rdel_gc_util::Step, ctx: &str) -> SectionCase {
     o.table_range_del_bytes = 16 << 20;
     o.reserve_bytes = Some(0);
     let (_, comp_term) = reserve_terms(&o);
-    let every = n / 10;
+    let every = n / 20;
     let fs = SimFs::new();
     let (db, probe) = open_probed(&fs, &o, ctx);
     let snap = db.snapshot();
@@ -478,7 +476,7 @@ fn section_case(n: u64, step: &rdel_gc_util::Step, ctx: &str) -> SectionCase {
             Err(e) => panic!("{ctx}: {what}: {e}"),
         }
     };
-    step.at("deletes, a flush (and its triggered L0 pick) every n / 10");
+    step.at("deletes, a flush (and its triggered L0 pick) every n / 20");
     probe.arm();
     let mut refused = None;
     let mut acked = 0;
@@ -547,8 +545,8 @@ fn section_case(n: u64, step: &rdel_gc_util::Step, ctx: &str) -> SectionCase {
     }
 }
 
-/// 9,200 deletes, whose list and output piece fit the carry's room but whose
-/// section's pages (about 1.94 MB) pass the output builder's term (about 1.77
+/// 16,800 deletes, whose list and output piece fit the carry's room but whose
+/// section's pages (about 3.5 MB) pass the output builder's term (about 3.1
 /// MB). The background share stays within its limit at every sample: the job
 /// either fits with the page buffer admitted (every fragment carried) or is
 /// refused before any output (`OverBudget`, counted, no poison).
@@ -557,7 +555,7 @@ fn section_buffer_within_terms_at_min_compaction_term() {
     let name = "limit 4: a section past the builder's term at a small compaction term";
     watch(name, Duration::from_secs(60), move |step| {
         let ctx = name;
-        const N: u64 = 9_200;
+        const N: u64 = 16_800;
         let c = section_case(N, step, ctx);
         let u = c.usage;
         match &c.refused {

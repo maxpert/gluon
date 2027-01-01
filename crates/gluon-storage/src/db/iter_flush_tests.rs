@@ -26,7 +26,7 @@ fn opts(background: Background) -> Options {
         reserve_bytes: Some(0),
         adaptive_io: false,
         background,
-        ..Options::legacy_runs()
+        ..Options::plain()
     }
 }
 
@@ -587,6 +587,8 @@ fn replaced_tables_do_not_count_in_the_cap() {
         max_imms: 1,
         l0_compaction_trigger: 1000,
         l0_stop_trigger: 1000,
+        // A merge of that many tables has a large reserve.
+        memory_budget: 512 << 20,
         ..opts(Background::Manual)
     });
     let limit = db.memory_usage().memtables.limit;
@@ -721,13 +723,13 @@ fn an_unreadable_table_at_the_switch() {
 #[cfg(gluon_canary)]
 #[test]
 fn planted_bugs_are_caught() {
-    use crate::page::canary::plant;
+    use crate::planted::canary::plant;
     use std::panic::catch_unwind;
-    let cases: [(PageCanary, fn()); 4] = [
-        (PageCanary::IterSeqOutsideLock, seq_registered_as_loaded),
-        (PageCanary::FlushPointsIgnoreIters, points_an_iterator_reads),
-        (PageCanary::FlushRangesIgnoreIters, ranges_an_iterator_reads),
-        (PageCanary::IterResumeSkipsKey, swap_inside_a_refill),
+    let cases: [(Canary, fn()); 4] = [
+        (Canary::IterSeqOutsideLock, seq_registered_as_loaded),
+        (Canary::FlushPointsIgnoreIters, points_an_iterator_reads),
+        (Canary::FlushRangesIgnoreIters, ranges_an_iterator_reads),
+        (Canary::IterResumeSkipsKey, swap_inside_a_refill),
     ];
     for (bug, scenario) in cases {
         plant(Some(bug));

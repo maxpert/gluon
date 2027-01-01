@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! tag 6  Identity: 16 B store_uuid, u32 origin_shard, u32 0, u64 writer_epoch
-//! tag 7  AddTable2: u8 level, u64 number, u32 pages, u64 nonce,
+//! tag 7  AddTable: u8 level, u64 number, u32 pages, u64 nonce,
 //!        16 B store_uuid, u32 origin_shard, bytes smallest, bytes largest,
 //!        u64 min_seq, u64 max_seq, u64 entries
 //! ```
@@ -100,13 +100,11 @@ pub enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(u64),
-    /// Tag 4, the oldest `AddTable`: `size` in bytes, no nonce.
-    Add4(u8, TableMeta),
     Remove(u8, u64),
     /// Tag 6.
     Ident(Identity),
     /// Tag 7.
-    Add2(u8, TableMeta),
+    Add(u8, TableMeta),
     /// Raw payload bytes, for malformed and hostile cases.
     Raw(Vec<u8>),
 }
@@ -149,24 +147,13 @@ pub fn payload(tags: &[Tag]) -> Vec<u8> {
                 p.push(3);
                 put_u64(&mut p, *v);
             }
-            Tag::Add4(level, m) => {
-                p.push(4);
-                p.push(*level);
-                put_u64(&mut p, m.number);
-                put_u64(&mut p, m.size);
-                put_bytes(&mut p, &m.smallest);
-                put_bytes(&mut p, &m.largest);
-                put_u64(&mut p, m.min_seq);
-                put_u64(&mut p, m.max_seq);
-                put_u64(&mut p, m.entries);
-            }
             Tag::Remove(level, n) => {
                 p.push(5);
                 p.push(*level);
                 put_u64(&mut p, *n);
             }
             Tag::Ident(id) => p.extend_from_slice(&ident_bytes(id, 0)),
-            Tag::Add2(level, m) => {
+            Tag::Add(level, m) => {
                 p.push(7);
                 p.push(*level);
                 put_u64(&mut p, m.number);
@@ -300,7 +287,7 @@ impl Rd<'_> {
     }
 }
 
-/// Decodes one payload: tags 1 to 7, strictly (tag 6's reserved field must
+/// Decodes one payload: tags 1 to 3 and 5 to 7, strictly (tag 6's reserved field must
 /// be zero here; what recovery does with a non-zero one is a test).
 pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
     let mut r = Rd { b: p, at: 0 };
@@ -310,32 +297,6 @@ pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
             1 => Tag::LogNumber(r.u64()?),
             2 => Tag::NextFile(r.u64()?),
             3 => Tag::LastSeq(r.u64()?),
-            4 => {
-                let level = r.u8()?;
-                let number = r.u64()?;
-                let size = r.u64()?;
-                let smallest = r.bytes()?;
-                let largest = r.bytes()?;
-                let min_seq = r.u64()?;
-                let max_seq = r.u64()?;
-                let entries = r.u64()?;
-                Tag::Add4(
-                    level,
-                    TableMeta {
-                        number,
-                        size,
-                        smallest,
-                        largest,
-                        min_seq,
-                        max_seq,
-                        entries,
-                        nonce: 0,
-                        store_uuid: [0; 16],
-                        origin_shard: 0,
-                        rd: None,
-                    },
-                )
-            }
             5 => {
                 let level = r.u8()?;
                 Tag::Remove(level, r.u64()?)
@@ -366,7 +327,7 @@ pub fn decode_payload(p: &[u8]) -> Result<Vec<Tag>, String> {
                 let min_seq = r.u64()?;
                 let max_seq = r.u64()?;
                 let entries = r.u64()?;
-                Tag::Add2(
+                Tag::Add(
                     level,
                     TableMeta {
                         number,
@@ -471,8 +432,7 @@ fn parse_prefix(b: &[u8]) -> Result<(u64, u64, Vec<Rec>, usize), String> {
 }
 
 /// What the format requires of the identity in `m`: tag 6 is the first tag
-/// of record 0 and appears nowhere else, and no record holds tag 4.
-/// Returns the identity.
+/// of record 0 and appears nowhere else. Returns the identity.
 pub fn check_identity_placement(m: &ManFile) -> Result<Identity, String> {
     let Some(first) = m.records.first() else {
         return Err("no snapshot record".into());
@@ -491,12 +451,6 @@ pub fn check_identity_placement(m: &ManFile) -> Result<Identity, String> {
                 Tag::Ident(_) if r.index == 0 && i == 0 => {}
                 Tag::Ident(_) => {
                     return Err(format!("Identity again in record {} at tag {i}", r.index));
-                }
-                Tag::Add4(_, m) => {
-                    return Err(format!(
-                        "record {} adds table {} with tag 4",
-                        r.index, m.number
-                    ));
                 }
                 _ => {}
             }
@@ -664,19 +618,6 @@ pub fn ident_of(edits: &[Vec<Tag>]) -> Identity {
     }
 }
 
-/// The oldest form of a manifest: the `Identity` dropped and every table added
-/// with tag 4.
-pub fn to_m0(edits: &mut [Vec<Tag>]) {
-    for e in edits.iter_mut() {
-        e.retain(|t| !matches!(t, Tag::Ident(_)));
-        for t in e.iter_mut() {
-            if let Tag::Add2(l, m) = t {
-                *t = Tag::Add4(*l, m.clone());
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // An `Fs` that logs nonces
 
@@ -807,10 +748,9 @@ pub fn uuid_halves(u: &[u8; 16]) -> (u64, u64) {
 /// compactions; `max_manifest_bytes` at its 64 KiB minimum so that 1 KiB
 /// keys roll the manifest every few dozen flushes.
 pub fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 512;
     o.table_bytes = 4096;
     o.l0_compaction_trigger = 3;
     o.level_base_bytes = 16 << 10;

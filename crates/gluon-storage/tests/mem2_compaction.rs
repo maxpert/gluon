@@ -1,29 +1,31 @@
-//! A compaction leaves large values in its inputs until `finish` copies them.
+//! A compaction copies large values from its inputs in steps.
 //!
 //! Two tests measure its memory:
 //!
 //! - `a_compaction_of_large_values_stays_in_its_reserve`;
 //! - `values_at_the_edges_compact_within_the_reserve`.
 //!
-//! The others check what copying late could break:
+//! The others check what copying in steps could break:
 //!
-//! - `a_damaged_large_value_is_isolated`: a bit flipped in a segment or in a
-//!   directory page, in an L0 input, in the first L1 input and in the last
+//! - `a_damaged_large_value_is_isolated`: a bit flipped in a piece, in an L0 input, in the first L1 input and in the last
 //!   one, where the damage is met only after other outputs of the same
 //!   compaction are finished. The error names that input table and no other,
 //!   the outputs are removed, no `build-` file is left, the store is not
 //!   poisoned;
-//! - `inputs_evicted_while_finish_runs` and `inputs_pinned_by_an_iterator`:
-//!   the read side of `finish`: an input whose metadata the table cache let
+//! - `a_damaged_list_of_lengths_loses_no_value`;
+//! - `a_value_with_the_pieces_of_another_is_isolated`;
+//! - `inputs_evicted_while_values_are_copied` and `inputs_pinned_by_an_iterator`:
+//!   an input whose metadata the table cache let
 //!   go, or that an iterator holds, still serves its large values;
 //! - `a_whole_level_compaction_keeps_metadata_in_its_share`: many inputs
 //!   with one output, a small metadata share and a small `max_open_files`:
-//!   an output that held its inputs' `Table2`s would pass the share.
+//!   an output that held its inputs' tables would pass the share.
 
 mod audit_util;
 mod bg_util;
 mod isolate_util;
 mod mem2_util;
+mod repair_util;
 mod verify_util;
 
 use std::path::Path;
@@ -40,7 +42,8 @@ use isolate_util::{
     names_table,
 };
 use mem2_util::*;
-use verify_util::{PAGE, TableInfo, in_page, rot_in, sim_tables};
+use repair_util::{CutValue, cut_values};
+use verify_util::{PAGE, TableInfo, rot_in, sim_tables};
 
 // ───────────────────────────── memory ─────────────────────────────
 
@@ -91,10 +94,8 @@ fn values_at_the_edges_compact_within_the_reserve() {
 
 // ───────────────────────────── a damaged value ─────────────────────────────
 
-/// The damage fixture's values: two segments (16 pages and 9), so an extent
-/// is 26 pages with its directory page.
+/// The damage fixture's values: each is cut in 7 pieces.
 const LEN: usize = 100_000;
-const EXTENT: u32 = 26;
 const KEYS: u64 = 40;
 /// Written again after the first compaction, so in the L0 table: the L0 table
 /// spans L1.
@@ -124,50 +125,32 @@ fn tag(i: u64, round: u64) -> u64 {
     i | round << 32
 }
 
-/// The keys of `t`'s large values, in the order of their extents.
-fn extent_keys(t: &TableInfo) -> Vec<u64> {
-    let n = t.footer.entries;
+/// The values of `t` in key order, each with its key's number.
+fn values(t: &TableInfo) -> Vec<(u64, CutValue)> {
+    let of = |v: &CutValue| (0..KEYS).find(|&i| key(i) == v.key).expect("a key");
+    let all: Vec<_> = cut_values(t).into_iter().map(|v| (of(&v), v)).collect();
     assert_eq!(
-        u64::from(t.footer.large_pages),
-        n * u64::from(EXTENT),
+        all.len() as u64,
+        t.footer.entries,
         "test bug: {} holds other values than {LEN} B ones",
         t.name
     );
-    if t.level == 0 {
-        return AGAIN.to_vec();
-    }
-    let first = (0..KEYS)
-        .find(|&i| key(i) == t.meta.smallest)
-        .expect("test bug: a table's smallest key");
-    (first..first + n).collect()
+    all
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum At {
-    /// The second page of the extent's second segment.
-    Segment,
-    /// The extent's directory page.
-    Directory,
-}
-
-/// Flips a bit of a large value that the compaction keeps in `t`, compacts,
+/// Flips a bit in a piece of a large value that the compaction keeps in `t`, compacts,
 /// and checks that the table is isolated and the job leaves nothing behind.
 /// Returns how many outputs were finished (synced) before the job failed.
 #[track_caller]
-fn damaged(fs: &SimFs, t: &TableInfo, at: At) -> u64 {
+fn damaged(fs: &SimFs, t: &TableInfo) -> u64 {
     // An L1 value written again in L0 is dropped, so it may never be read.
-    let (j, bad) = extent_keys(t)
+    let (bad, v) = values(t)
         .into_iter()
-        .enumerate()
-        .find(|(_, i)| t.level == 0 || !AGAIN.contains(i))
+        .find(|(i, _)| t.level == 0 || !AGAIN.contains(i))
         .expect("test bug: a table with no kept value");
-    let dir_page = t.footer.large_first + j as u32 * EXTENT;
-    let page = match at {
-        At::Directory => dir_page,
-        At::Segment => dir_page + 1 + 16 + 1,
-    };
-    let rot = rot_in(fs, &t.path, in_page(page, 0, PAGE));
-    let ctx = format!("{at:?} of key {bad} in {} (L{}), {rot:?}", t.name, t.level);
+    let middle = v.pieces.start + v.pieces.len() / 2;
+    let rot = rot_in(fs, &t.path, middle as u64..middle as u64 + 100);
+    let ctx = format!("a piece of key {bad} in {} (L{}), {rot:?}", t.name, t.level);
 
     let rec = Recorder::over(fs);
     let synced = Arc::new(AtomicU64::new(0));
@@ -239,86 +222,100 @@ fn a_damaged_large_value_is_isolated() {
     let l1: Vec<&TableInfo> = ts.iter().filter(|t| t.level == 1).collect();
     assert!(l1.len() >= 3, "test bug: {} L1 tables", l1.len());
     let l0 = ts.iter().find(|t| t.level == 0).expect("an L0 table");
-    for at in [At::Segment, At::Directory] {
-        damaged(&base.fork(), l0, at);
-        damaged(&base.fork(), l1[0], at);
-        let finished = damaged(&base.fork(), l1[l1.len() - 1], at);
-        assert!(
-            finished >= 2,
-            "test bug: {at:?} in the last input: {finished} outputs were finished before the \
-             damage was found, want 2"
-        );
+    damaged(&base.fork(), l0);
+    damaged(&base.fork(), l1[0]);
+    let finished = damaged(&base.fork(), l1[l1.len() - 1]);
+    assert!(
+        finished >= 2,
+        "test bug: the last input: {finished} outputs were finished before the damage was \
+         found, want 2"
+    );
+}
+
+/// The lengths of a value's pieces are in its frame and in the table's note. A
+/// compaction takes them from the note, so one over a damaged list in the frame keeps
+/// every value, and the damage goes with the input.
+#[test]
+fn a_damaged_list_of_lengths_loses_no_value() {
+    let base = damage_store();
+    for t in &sim_tables(&base) {
+        let fs = base.fork();
+        let list = values(t).swap_remove(0).1.list;
+        let rot = rot_in(&fs, &t.path, list.start as u64..list.end as u64);
+        let ctx = format!("{rot:?}");
+        let db = verify_util::open_rw(&fs);
+        db.compact()
+            .unwrap_or_else(|e| panic!("{ctx}: compact: {e}"));
+        for i in 0..KEYS {
+            let want = noise(tag(i, u64::from(AGAIN.contains(&i))), LEN);
+            let got = db
+                .get(&key(i))
+                .unwrap_or_else(|e| panic!("{ctx}: get {i}: {e}"));
+            assert!(got.as_deref() == Some(&want[..]), "{ctx}: key {i}");
+        }
+        let r = db.verify().expect("verify");
+        assert!(r.is_clean(), "{ctx}: {:?}", r.problems);
+        db.close().expect("close");
     }
 }
 
-// ───────────────────────────── a forged reference ─────────────────────────────
+// ───────────────────────────── the pieces of another value ─────────────────────────────
 
-#[derive(Debug, Clone, Copy)]
-enum Forge {
-    /// One bit of the reference's `check` is wrong.
-    Check,
-    /// The reference names the extent of the table's next value: sealed, of
-    /// the same length and under its own directory, but another value.
-    Extent,
-}
-
-/// Forges the reference of `t`'s extent `j` in its key page, which is sealed
-/// again, so that only `check` against the directory tells.
+/// Gives value `j` of `t` the bytes of the table's next one behind its first page, or
+/// all of them, its frame sealed again: only the checksums of the pieces, which name
+/// their key, tell.
 #[track_caller]
-fn forge_reference(fs: &SimFs, t: &TableInfo, j: usize, how: Forge) {
-    let first = j as u32 * EXTENT;
-    // `first_page`, `len`, `check` (FORMAT.md section 5.6).
-    let mut head = first.to_le_bytes().to_vec();
-    head.extend_from_slice(&(LEN as u32).to_le_bytes());
+fn take_another(fs: &SimFs, t: &TableInfo, j: usize, whole: bool) {
+    let all = values(t);
+    let (to, from) = (&all[j].1, &all[j + 1].1);
+    assert_eq!(
+        to.pieces.len(),
+        from.pieces.len(),
+        "test bug: other lengths"
+    );
     let mut bytes = t.bytes.clone();
-    let mut found = 0;
-    for (p, _) in t.key_pages() {
-        let at = p as usize * PAGE as usize;
-        let page = &mut bytes[at..at + PAGE as usize];
-        let hits: Vec<usize> = (0..page.len() - 16)
-            .filter(|&i| page[i..].starts_with(&head))
-            .collect();
-        for &i in &hits {
-            match how {
-                Forge::Check => page[i + 8] ^= 1,
-                Forge::Extent => page[i..i + 4].copy_from_slice(&(first + EXTENT).to_le_bytes()),
-            }
-        }
-        if !hits.is_empty() {
-            verify_util::reseal(page, t.identity().seed());
-        }
-        found += hits.len();
-    }
-    assert_eq!(found, 1, "test bug: references of extent {j} in {}", t.name);
+    let page = PAGE as usize;
+    let at = t.frames()[j].at;
+    let skip = if whole {
+        0
+    } else {
+        (at / page + 1) * page - to.pieces.start
+    };
+    bytes.copy_within(
+        from.pieces.start + skip..from.pieces.end,
+        to.pieces.start + skip,
+    );
+    bytes.copy_within(from.list.clone(), to.list.start);
+    verify_util::reseal_frame(&mut bytes, at, t.identity().seed());
+    assert!(bytes != t.bytes, "test bug: nothing changed");
     verify_util::rewrite(fs, &t.path, &bytes);
 }
 
-/// A key page that is sealed correctly but whose reference does not match
-/// its directory: the compaction must not reseal it into an output that
-/// looks valid and then delete the input. Outcome as for a damaged value.
+/// A value whose bytes are sealed correctly but are those of another: the compaction
+/// must not seal them into an output that looks valid and then delete the input.
+/// Outcome as for a damaged value.
 #[test]
-fn a_reference_that_does_not_match_its_directory_is_isolated() {
+fn a_value_with_the_pieces_of_another_is_isolated() {
     let base = damage_store();
     let ts = sim_tables(&base);
     let l0 = ts.iter().find(|t| t.level == 0).expect("an L0 table");
     let last = ts.iter().rfind(|t| t.level == 1).expect("an L1 table");
-    for (t, how) in [
-        (l0, Forge::Check),
-        (last, Forge::Check),
-        (l0, Forge::Extent),
-        (last, Forge::Extent),
-    ] {
+    for (t, whole) in [(l0, false), (last, false), (l0, true), (last, true)] {
         let fs = base.fork();
-        // Extent 0 is kept by the compaction: L0's is the newest version,
+        // The first value is kept by the compaction (L0's is the first it reads, so
+        // it is found before any output is begun): L0's is the newest version,
         // and the last L1 table's first key is not written again.
-        let bad = extent_keys(t)[0];
+        let bad = values(t)[0].0;
         assert!(
             t.level == 0 || !AGAIN.contains(&bad),
             "test bug: key {bad} is dropped"
         );
-        forge_reference(&fs, t, 0, how);
+        take_another(&fs, t, 0, whole);
         let input = fs.read_all(&t.path).expect("read");
-        let ctx = format!("{how:?} of key {bad} in {} (L{})", t.name, t.level);
+        let ctx = format!(
+            "the pieces of another (whole: {whole}) for key {bad} in {} (L{})",
+            t.name, t.level
+        );
 
         let hook = HookFs::over(&fs);
         let started = Arc::new(AtomicU64::new(0));
@@ -348,7 +345,7 @@ fn a_reference_that_does_not_match_its_directory_is_isolated() {
         assert_eq!(bad_numbers(&db), vec![t.meta.number], "{ctx}: isolated");
         assert_bad(&db, t.meta.number, t.level, &ctx);
         assert!(
-            started.load(Ordering::SeqCst) > 0,
+            started.load(Ordering::SeqCst) > 0 || t.level == 0,
             "test bug: {ctx}: no output was begun"
         );
         assert_eq!(
@@ -380,7 +377,7 @@ fn a_reference_that_does_not_match_its_directory_is_isolated() {
     }
 }
 
-// ───────────────────────────── the inputs while finish reads ─────────────────────────────
+// ───────────────────────────── the inputs while values are copied ─────────────────────────────
 
 /// L1 in several tables and one L0 table over all of them, `Manual`. The
 /// metadata share holds nothing and few files stay open, so no L1 table is
@@ -407,27 +404,32 @@ fn reader_store(fs: &Arc<HookFs>) -> (Arc<Db>, Load) {
     (db, load)
 }
 
-/// Empties the table cache before every append to an output: each output's
-/// `finish` then finds the metadata of the inputs already passed gone.
-/// Returns the count of tables let go.
+/// Empties the table cache before every append to an output, so that the metadata of
+/// the inputs that nothing reads is gone. Returns the count of appends that found fewer
+/// tables loaded then than the job has inputs.
 fn evict_on_appends(fs: &HookFs, db: &Arc<Db>) -> Arc<AtomicU64> {
-    let evicted = Arc::new(AtomicU64::new(0));
-    let (n, w) = (Arc::clone(&evicted), Watch::new(db, 0));
+    let gone = Arc::new(AtomicU64::new(0));
+    let (n, w) = (Arc::clone(&gone), Watch::new(db, 0));
+    let inputs: usize = db.shape().tables.iter().sum();
     fs.set_hook(move |ev| {
         if let Ev::Append { path, .. } = ev
             && is_build(path)
             && let Some(db) = w.db()
         {
-            n.fetch_add(db.empty_table_cache(), Ordering::SeqCst);
+            db.empty_table_cache();
+            n.fetch_add(
+                u64::from(db.table_charges().len() < inputs),
+                Ordering::SeqCst,
+            );
         }
         Ok(())
     });
-    evicted
+    gone
 }
 
 #[test]
-fn inputs_evicted_while_finish_runs() {
-    let ctx = "inputs evicted during finish";
+fn inputs_evicted_while_values_are_copied() {
+    let ctx = "inputs evicted during the copy";
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
     let (db, load) = reader_store(&fs);
@@ -437,7 +439,7 @@ fn inputs_evicted_while_finish_runs() {
     r.unwrap_or_else(|e| panic!("{ctx}: {e}"));
     assert!(
         evicted.load(Ordering::SeqCst) > 0,
-        "test bug: {ctx}: no table was evicted"
+        "test bug: {ctx}: the tables stayed loaded"
     );
     assert_eq!(l0(&db), 0, "{ctx}: L0 was compacted");
     check_gets(&db, &load.model, ctx);
@@ -474,7 +476,7 @@ fn inputs_pinned_by_an_iterator() {
         r.unwrap_or_else(|e| panic!("{ctx}: {e}"));
         assert!(
             evicted.load(Ordering::SeqCst) > 0,
-            "test bug: {ctx}: no table was evicted"
+            "test bug: {ctx}: the tables stayed loaded"
         );
         assert_eq!(l0(&db), 0, "{ctx}: L0 was compacted");
         // The inputs are gone from the version and still serve the iterator.

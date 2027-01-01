@@ -349,13 +349,11 @@ fn flushes_and_compactions_count_once_with_their_bytes_and_time() {
 /// it is asked for; what ran before it counts once.
 #[test]
 fn a_compaction_refused_for_damage_is_not_counted() {
-    use verify_util::{
-        PAGE, fresh, in_page, key_page_near, open_rw, rot_in, sim_tables, table_where,
-    };
+    use verify_util::{PAGE, frame_near, fresh, in_page, open_rw, rot_in, sim_tables, table_where};
     let fs = fresh();
     let ts = sim_tables(&fs);
     let t = table_where(&ts, "L1+", |t| t.level > 0);
-    rot_in(&fs, &t.path, in_page(key_page_near(&t, 0.4), 0, PAGE));
+    rot_in(&fs, &t.path, in_page(frame_near(&t, 0.4), 0, PAGE));
     let db = open_rw(&fs);
     db.compact_all().expect_err("a damaged input");
     let first = db.stats().background;
@@ -387,6 +385,48 @@ fn the_backlog_is_what_the_triggers_ask_for() {
     let s = db.shape();
     assert_eq!((s.tables[0], s.tables.len()), (0, 2));
     assert_eq!(db.stats().compaction_backlog_bytes, s.bytes[1] - 1);
+}
+
+/// The levels count their tables, the bytes of their files and those not loaded, and
+/// asking loads none.
+#[test]
+fn the_levels_count_their_tables() {
+    let r = rig();
+    let mut o = opts(Background::Manual);
+    o.metadata_limit = Some(1);
+    let db = open(Arc::clone(&r.fs), o).expect("open");
+    for round in 0..3 {
+        for i in 0..200 {
+            let key = format!("{round}{i:03}");
+            db.put(key.as_bytes(), &[round; 700]).expect("put");
+        }
+        db.flush().expect("flush");
+        if round == 0 {
+            db.compact_all().expect("compact_all");
+        }
+    }
+    let shape = db.shape();
+    assert!(shape.tables[0] == 2 && shape.tables.len() >= 2, "{shape:?}");
+    let same = |loaded: bool| {
+        let levels = db.stats().levels;
+        assert_eq!(levels.len(), shape.tables.len());
+        for (l, s) in levels.iter().enumerate() {
+            assert_eq!(
+                (s.tables, s.bytes),
+                (shape.tables[l] as u64, shape.bytes[l])
+            );
+            // Those of L0 stay loaded until a compaction replaces them.
+            let missing = if loaded || l == 0 { 0 } else { s.tables };
+            assert_eq!(s.tables_not_loaded, missing, "L{l}");
+        }
+    };
+    db.empty_table_cache();
+    r.hook.set_hook(|ev| match ev {
+        Ev::Open(p) if is_table(p) => Err(io::Error::other("stats opened a table")),
+        _ => Ok(()),
+    });
+    same(false);
+    r.hook.set_hook(|_| Ok(()));
 }
 
 // ───────────────────────────── stalls ─────────────────────────────

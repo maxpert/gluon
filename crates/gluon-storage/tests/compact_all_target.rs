@@ -47,13 +47,14 @@ const MODES: [Background; 3] = [Background::Inline, Background::Manual, Backgrou
 
 fn options(mode: Background, base: u64, mult: u64) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1 << 20;
         o.wal_segment_bytes = 64 << 20;
-        o.block_bytes = 256;
         o.table_bytes = 1024;
         o.l0_compaction_trigger = 1000;
         o.l0_stop_trigger = 1000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 512 << 20;
         o.level_base_bytes = base;
         o.level_multiplier = mult;
         o.sync_writes = false;

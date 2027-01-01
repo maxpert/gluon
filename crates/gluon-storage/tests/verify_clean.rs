@@ -1,5 +1,5 @@
 //! A clean store verifies clean with counts equal to the store's; one flipped
-//! key page byte is one `Checksum` problem and leaves the store writable;
+//! frame byte is one `Checksum` problem and leaves the store writable;
 //! `lost/` and orphan files are listed, not problems.
 //!
 //! The fixture is `verify_util`'s (module docs there).
@@ -13,7 +13,7 @@ use gluon_storage::fs::{Fs, SimFs};
 use gluon_storage::verify::ProblemKind;
 
 use verify_util::{
-    PAGE, arc, dir, fixture_report, fresh, in_page, key_page_near, live_segments, open, open_ro,
+    PAGE, arc, dir, fixture_report, frame_near, fresh, in_page, live_segments, open, open_ro,
     open_rw, opts, rot_in, show, sim_tables, state, table_name, table_where, verify, wal_records,
 };
 
@@ -36,7 +36,7 @@ fn fixture_has_every_region() {
     fixture_report(&fs, &db);
 }
 
-/// A store with L0 and L1+ tables, value and run pages, range
+/// A store with L0 and L1+ tables, value and value pages, range
 /// deletes in the memtable and in tables, and a live WAL verifies clean,
 /// read-write and read-only, and its counts are the store's.
 #[test]
@@ -109,19 +109,19 @@ fn empty_store_is_clean() {
     );
 }
 
-/// One flipped byte of one key page near 40% of an L1 table, at rest before
+/// One flipped byte of one frame near 40% of an L1 table, at rest before
 /// open. Open succeeds; `verify` reports exactly one problem, `Checksum`, that
 /// table, an offset in the flipped page; the store is not poisoned: a write
 /// and `close` succeed, and a reopen sees the write and the same one problem.
 #[test]
-fn poc_one_flipped_key_page_byte() {
+fn one_flipped_frame_byte() {
     let fs = fresh();
     let ts = sim_tables(&fs);
     let t = table_where(&ts, "L1+", |t| t.level > 0);
-    let p = key_page_near(&t, 0.4);
+    let p = frame_near(&t, 0.4);
     let page = in_page(p, 0, PAGE);
     let rot = rot_in(&fs, &t.path, page.clone());
-    let ctx = format!("{rot:?}: key page {p} of {} (L{})", t.name, t.level);
+    let ctx = format!("{rot:?}: frame {p} of {} (L{})", t.name, t.level);
     let db = open(&fs, opts()).unwrap_or_else(|e| panic!("{ctx}: open must succeed: {e}"));
     let r = verify(&db);
     assert_eq!(r.problems_total, 1, "{ctx}: one problem; {}", show(&r));

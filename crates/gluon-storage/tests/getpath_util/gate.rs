@@ -814,7 +814,7 @@ pub fn engine_leaves_startup_with_exact_counts() {
     let sim = SimFs::new();
     sim.set_device(Some(device(0, 0)));
     let cf = ClassCountFs::over(Arc::new(sim));
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 20;
     o.background = Background::Manual;
     o.block_cache_bytes = 0;
@@ -855,7 +855,7 @@ pub fn engine_leaves_startup_with_exact_counts() {
 pub fn engine_trace(seed: u64) -> (Vec<IoRound>, IoStats) {
     let sim = SimFs::new();
     sim.set_device(Some(device(10, seed)));
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 256 << 10;
     o.max_imms = 2;
     o.l0_compaction_trigger = 4;
@@ -1238,64 +1238,4 @@ pub fn a_new_read_does_not_overtake_a_promoted_background_waiter() {
         &|g| g.set_stalled(true),
         &|g| g.set_stalled(false),
     );
-}
-
-/// **`op_done`'s batch flush.** Through an adaptive gate (outside
-/// Static, where `op_done` counts), observed as `IoStats::user_ops` (the
-/// ops handed to the controller):
-///
-/// - in Startup, 5 ops done on a thread reach the controller at that
-///   thread's next (sampled) read;
-/// - 7 more ops done on it reach it at the first sample after the
-///   thread's exit;
-/// - in Steady, 3 ops done on a fresh thread reach it by the thread's
-///   first sample (within `FG_SAMPLE` reads).
-pub fn op_done_reaches_the_controller_at_a_sample_and_at_thread_exit() {
-    let (_fs, g, f) = script_gate();
-    let user_ops = || g.stats().user_ops;
-    assert_ne!(
-        g.stats().mode,
-        IoMode::Steady,
-        "test bug: a fresh gate in Steady"
-    );
-    let mut buf = [0u8; 1];
-    on_fresh_thread(|| {
-        let mut buf = [0u8; 1];
-        g.op_done(5);
-        read(&f, IoClass::Foreground, 0, &mut buf);
-        assert_eq!(
-            user_ops(),
-            5,
-            "op_done: 5 ops done, then a sampled read on the same thread (Startup)"
-        );
-        g.op_done(7);
-    });
-    read(&f, IoClass::Foreground, 0, &mut buf);
-    assert_eq!(
-        user_ops(),
-        12,
-        "op_done: 7 more ops done on a thread that then exited, then a sampled read"
-    );
-    to_steady(&g, &f, "op_done");
-    let before = user_ops();
-    on_fresh_thread(|| {
-        let mut buf = [0u8; 1];
-        g.op_done(3);
-        let s0 = g.stats().fg.samples;
-        let mut n = 0;
-        while g.stats().fg.samples == s0 {
-            read(&f, IoClass::Foreground, 0, &mut buf);
-            n += 1;
-            assert!(
-                n <= u64::from(FG_SAMPLE),
-                "op_done: no sample within {FG_SAMPLE} reads in Steady"
-            );
-        }
-        assert_eq!(
-            user_ops() - before,
-            3,
-            "op_done: 3 ops done in Steady, then this thread's reads up to a sample \
-             ({n} reads)"
-        );
-    });
 }

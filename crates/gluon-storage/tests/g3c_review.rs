@@ -1,5 +1,4 @@
-//! Merges, corrupt run pages in a compaction, duplicate detection in `lost/`,
-//! and the charge of a cached page.
+//! Merges, damaged value pages in a compaction, and duplicate detection in `lost/`.
 //!
 //! - **A merge holds at most one table per level.**
 //!   [`a_scan_and_a_whole_level_compaction_hold_one_table_per_level`] samples
@@ -25,9 +24,9 @@
 //!   before the old one drops). Two per level is the slack for that
 //!   hand-off; a merge that keeps every table it passed exceeds the bound
 //!   by tens of MiB here.
-//! - **Compaction rejects a corrupt run page.**
-//!   [`compaction_rejects_a_corrupt_run_page_and_installs_nothing`]: one byte
-//!   of a run page of an L0 table flipped (on a process-crash image, as
+//! - **Compaction rejects a corrupt value page.**
+//!   [`compaction_rejects_a_corrupt_value_page_and_installs_nothing`]: one byte
+//!   of a page of a long value of an L0 table flipped (on a process-crash image, as
 //!   `g3c_cache.rs` does); `compact_all` is `Corruption` naming the input table
 //!   (`{n:016x}`), which `bad_tables()` then lists, alone, at level 0 (the
 //!   store isolates it and is not poisoned, so a write after the failure
@@ -35,22 +34,10 @@
 //!   table file on disk holds the flipped bytes, and after a reopen the key
 //!   whose value is on that page still reads as `Corruption` while the others
 //!   read their values.
-//! - **`lost/`'s compare masks exactly the identity bytes.** Through
-//!   the public behaviour (the mask is private to `db.rs`): an
-//!   unreferenced table whose bytes, the masked ones left out, equal a
-//!   file in `lost/` is deleted at open; one that differs is moved into
-//!   `lost/` (`Db::lost_files`). For each masked range (each page's
-//!   trailer `object_id` `0xFE8..0xFF0` and checksum `0xFF8..0x1000`; the
-//!   footer's `object_id` and `nonce` `0x10..0x20`), in a key page and in
-//!   the footer: a flip just before or just after the range is a
-//!   difference, a flip inside it is not. `0x10..0x20` of a key page is
-//!   not masked. A torn orphan (whole pages, but its last page is not a
-//!   footer) gets no footer mask: a flip at `0x10..0x20` of its last page
-//!   is a difference.
-//! - **Each cached page charges exactly** `PAGE_CHARGE + ENTRY_OVERHEAD` (what
-//!   one cached page holds: its `Arc<CachedPage>` and its separate 4
-//!   KiB-aligned frame; and the entry overhead), so `cache_usage() ==
-//!   cache_entries() × that`, over many pages and after each `get`.
+//! - **`lost/` deletes only what it has**
+//!   ([`lost_compare_keeps_a_table_that_differs_in_any_byte`]): an unreferenced
+//!   table whose bytes equal a file in `lost/` is deleted at open; one that
+//!   differs anywhere is moved into `lost/` (`Db::lost_files`).
 
 mod g3c_util;
 
@@ -61,13 +48,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use g3c_util::*;
-use gluon_storage::cache::{ENTRY_OVERHEAD, PAGE_CHARGE};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{
     BlockBuf, CrashKind, FileLock, Fs, ReadableFile, SimFs, SimRng, WritableFile,
 };
-use gluon_storage::key::MAX_SEQ;
-use gluon_storage::table2::{FOOTER_MAGIC, PAGE_SIZE, PageCache, ValueLoc};
+use gluon_storage::table::MAGIC;
+use gluon_storage::table_base::pages::PAGE_SIZE;
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 const MIB: u64 = 1 << 20;
@@ -220,7 +206,7 @@ fn small_value(id: u64, v: u8) -> [u8; 16] {
 /// most), 1 MiB tables, L0 compacted at 2 tables, L1's target large (the
 /// data stays in L1), with `budget` and `cache` as given.
 fn m1_opts(mode: Background, budget: u64, cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.max_imms = 1;
     o.table_bytes = 1 << 20;
@@ -306,8 +292,8 @@ fn a_scan_and_a_whole_level_compaction_hold_one_table_per_level() {
     let v_of = |id: u64| if id.is_multiple_of(64) { 2 } else { 1 };
 
     // 2. Each table's metadata charge m(t). The engine documents it as
-    //    what `Table2` keeps resident, the footer's two keys and a fixed
-    //    handle overhead (`Db::memory_usage`); the overhead is derived
+    //    what `Table` keeps resident, the footer's two keys among it, and a
+    //    fixed handle overhead (`Db::memory_usage`); the overhead is derived
     //    from the total `live` of a store that has loaded every table
     //    with nothing evicted (a share far larger than the metadata).
     let (l0_meta, max_l1, total_l1, l1_tables) = {
@@ -318,17 +304,14 @@ fn a_scan_and_a_whole_level_compaction_hold_one_table_per_level() {
         let st = db.table_cache_stats();
         assert_eq!(st.evicted, 0, "{ctx}: fixture: the probe evicted; {st:?}");
         db.close().unwrap();
-        let ts = assert_store_v2(&fs, &ctx);
+        let ts = assert_store(&fs, &ctx);
         assert_eq!(ts.len() as u64, count, "{ctx}: fixture: table count");
-        let base = |t: &LiveTable| {
-            let f = t.table.footer();
-            t.table.resident_bytes() + (f.smallest.len() + f.largest.len()) as u64
-        };
+        let base = |t: &LiveTable| t.open.resident_bytes() as u64;
         let bases: u64 = ts.iter().map(base).sum();
         assert!(
             total >= bases && total - bases <= count * (64 << 10),
             "{ctx}: fixture: {total} B of metadata for {count} tables whose resident bytes \
-             and footer keys are {bases} B: not a fixed overhead per table"
+             are {bases} B: not a fixed overhead per table"
         );
         let overhead = (total - bases).div_ceil(count);
         let m = |t: &LiveTable| base(t) + overhead;
@@ -444,23 +427,23 @@ fn a_scan_and_a_whole_level_compaction_hold_one_table_per_level() {
 }
 
 // ===========================================================================
-// Compaction rejects a corrupt run page
+// Compaction rejects a corrupt value page
 
 fn m5_key(i: u32) -> Vec<u8> {
     format!("r{i:04}").into_bytes()
 }
 
-/// 5,000 bytes (a run value at the default `C` = 512, over two run
-/// pages) for most keys, 100 bytes (inline) for every fourth.
+/// 9,000 bytes, which fill a page behind their frame, for most keys, 100 bytes for
+/// every fourth.
 fn m5_value(i: u32) -> Vec<u8> {
-    let len = if i % 4 == 3 { 100 } else { 5_000 };
+    let len = if i % 4 == 3 { 100 } else { 9_000 };
     value(&m5_key(i), u64::from(i), len)
 }
 
 const M5_KEYS: u32 = 120;
 
 fn m5_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -479,7 +462,7 @@ fn table_files(fs: &dyn Fs) -> BTreeSet<String> {
 }
 
 #[test]
-fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
+fn compaction_rejects_a_corrupt_value_page_and_installs_nothing() {
     let base = SimFs::new();
     {
         let db = Db::open(Arc::new(base.clone()), dir(), m5_opts()).unwrap();
@@ -494,38 +477,21 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
     assert_eq!(before.len(), 1, "fixture: one table");
     let (level, input) = (before[0].0, before[0].1.clone());
     assert_eq!(level, 0, "fixture: the table is in L0");
-    let t = &assert_store_v2(&fs, "corrupt run page fixture")[0].table;
+    let t = &assert_store(&fs, "corrupt value page fixture")[0].table;
 
-    // The first run page of a group with a run, and the keys whose value
-    // it holds.
-    let g = (0..t.footer().key_pages)
-        .filter_map(|o| t.group(o))
-        .find(|g| g.run > 0)
-        .expect("fixture: a group with a run");
-    let run_page = g.page + 1;
-    let mut on_page = Vec::new();
-    for i in 0..M5_KEYS {
-        let f = t
-            .get(&m5_key(i), MAX_SEQ, &mut PageCache::new())
-            .unwrap()
-            .unwrap();
-        if let ValueLoc::Run { start, end } = f.value
-            && f.group.page == g.page
-            && start / PAGE_SIZE as u32 == 0
-            && end > 0
-        {
-            on_page.push(i);
-        }
-    }
-    assert!(
-        !on_page.is_empty(),
-        "fixture: no value on run page {run_page}"
-    );
+    // A page behind a frame that holds the rest of its last value, and that key.
+    let split = |f: &&g3c_util::format::Frame| f.value.is_some() && f.end > f.at + 2 * PAGE_SIZE;
+    let f = t.frames.iter().find(split);
+    let f = f.expect("fixture: a value that fills a page behind its frame");
+    let value_page = f.page() as u64 + 1;
+    let key = &f.rows.last().unwrap().key;
+    let on_page = Vec::from_iter((0..M5_KEYS).find(|&i| m5_key(i) == *key));
+    assert_eq!(on_page.len(), 1, "fixture: {key:?}");
 
-    // Flip a byte in the middle of the run page (value bytes), on a
+    // Flip a byte in the middle of the page (value bytes), on a
     // process-crash image.
     let path = table_path(input.number);
-    let at = u64::from(run_page) * PAGE + 0x800;
+    let at = value_page * PAGE + 0x800;
     let img = base.crash(CrashKind::Process, &mut SimRng::new(0));
     let mut bytes = img.read_all(&path).unwrap();
     bytes[at as usize] ^= 0x20;
@@ -538,7 +504,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
     img.sync_dir(dir()).unwrap();
     let ifs: Arc<dyn Fs> = Arc::new(img.clone());
     let ctx = format!(
-        "run page {run_page} of table {}, byte {at:#x} flipped",
+        "page {value_page} of table {}, byte {at:#x} flipped",
         input.number
     );
 
@@ -547,7 +513,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
     let r = db.compact_all();
     assert!(
         matches!(r, Err(Error::Corruption(_))),
-        "{ctx}: compact_all over a corrupt run page returned {r:?}, not Corruption"
+        "{ctx}: compact_all over a corrupt value page returned {r:?}, not Corruption"
     );
     // The input is isolated, not the store poisoned.
     let msg = r.unwrap_err().to_string();
@@ -594,7 +560,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
         let b = ifs.read_all(&dir().join(&name)).unwrap();
         assert!(
             !b.windows(window.len()).any(|w| w == window.as_slice()),
-            "{ctx}: output {name} holds the corrupt run page's bytes"
+            "{ctx}: output {name} holds the corrupt value page's bytes"
         );
     }
     drop(db);
@@ -632,7 +598,7 @@ fn compaction_rejects_a_corrupt_run_page_and_installs_nothing() {
 // lost/'s compare masks exactly the identity bytes
 
 fn l2_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -640,7 +606,7 @@ fn l2_opts() -> Options {
     o
 }
 
-/// A store with one table of several key pages; returns the file system
+/// A store with one table of several frames; returns the file system
 /// and the table's number and bytes.
 fn l2_base() -> (SimFs, u64, Vec<u8>) {
     let sim = SimFs::new();
@@ -654,18 +620,10 @@ fn l2_base() -> (SimFs, u64, Vec<u8>) {
         db.close().unwrap();
     }
     let fs: Arc<dyn Fs> = Arc::new(sim.clone());
-    let ts = assert_store_v2(&fs, "lost/ fixture");
+    let ts = assert_store(&fs, "lost/ fixture");
     assert_eq!(ts.len(), 1, "lost/ fixture: one table");
     let t = &ts[0];
-    assert_eq!(
-        t.table.group(0).map(|g| g.page),
-        Some(0),
-        "lost/ fixture: page 0 is a key page"
-    );
-    assert!(
-        t.table.footer().key_pages >= 3,
-        "lost/ fixture: several key pages"
-    );
+    assert!(t.table.frames.len() >= 3, "lost/ fixture: several frames");
     let bytes = fs.read_all(&table_path(t.meta.number)).unwrap();
     assert!(bytes.len() as u64 >= 6 * PAGE && (bytes.len() as u64).is_multiple_of(PAGE));
     (sim, t.meta.number, bytes)
@@ -729,151 +687,52 @@ fn flip(bytes: &[u8], at: u64) -> Vec<u8> {
     b
 }
 
+/// A file is deleted only if `lost/` has its bytes. A flip in any part of a table (of
+/// a frame its checksum, its header and its end; of an index page and of the footer
+/// their first and last bytes) makes it another one, which is kept.
 #[test]
-fn lost_compare_masks_exactly_the_identity_ranges() {
+fn lost_compare_keeps_a_table_that_differs_in_any_byte() {
     let (base, number, t) = l2_base();
     let len = t.len() as u64;
     let footer = len - PAGE;
-    assert_eq!(
-        &t[footer as usize..footer as usize + 8],
-        &FOOTER_MAGIC,
-        "fixture: footer"
-    );
-
-    // A baseline: the same bytes are the same.
+    assert_eq!(&t[footer as usize..][..8], &MAGIC, "fixture: footer");
     assert!(
         lost_finds_same(&base, number, &t, &t, "identical copy"),
         "identical copy: an unreferenced table equal to one in lost/ was moved, not deleted"
     );
-
-    // (page, offset in the page, expected same).
-    let mut cases: Vec<(&str, u64, u64, bool)> = Vec::new();
-    for (what, page) in [("key page 0", 0u64), ("footer", footer)] {
-        // Trailer object_id 0xFE8..0xFF0.
-        cases.push((what, page, 0xFE7, false));
-        cases.push((what, page, 0xFE8, true));
-        cases.push((what, page, 0xFEF, true));
-        cases.push((what, page, 0xFF0, false));
-        // Trailer checksum 0xFF8..0x1000.
-        cases.push((what, page, 0xFF7, false));
-        cases.push((what, page, 0xFF8, true));
-        cases.push((what, page, 0xFFF, true));
-    }
-    // Just after the key page's checksum: the next page's first byte.
-    cases.push(("key page 0", 0, 0x1000, false));
-    // The footer's object_id and nonce 0x10..0x20.
-    cases.push(("footer", footer, 0x0F, false));
-    cases.push(("footer", footer, 0x10, true));
-    cases.push(("footer", footer, 0x17, true));
-    cases.push(("footer", footer, 0x18, true));
-    cases.push(("footer", footer, 0x1F, true));
-    cases.push(("footer", footer, 0x20, false));
-    // ... which is not masked in a key page.
-    cases.push(("key page 0", 0, 0x10, false));
-    cases.push(("key page 0", 0, 0x1F, false));
-
     let mut wrong = Vec::new();
-    for (what, page, off, want_same) in cases {
-        let ctx = format!("{what}, byte {off:#x} flipped");
-        let same = lost_finds_same(&base, number, &t, &flip(&t, page + off), &ctx);
-        if same != want_same {
-            wrong.push(format!(
-                "{ctx}: compared {}, want {}",
-                if same { "the same" } else { "different" },
-                if want_same { "the same" } else { "different" }
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "lost/ compare:\n{}", wrong.join("\n"));
-}
-
-#[test]
-fn a_torn_orphan_whose_last_page_is_not_a_footer_gets_no_footer_mask() {
-    let (base, number, t) = l2_base();
-    let pages = t.len() as u64 / PAGE;
-    let mut wrong = Vec::new();
-    // Cut before the footer (the last page is an index page), and after
-    // two key pages.
-    for keep in [pages - 1, 2] {
-        let torn = &t[..(keep * PAGE) as usize];
-        let last = (keep - 1) * PAGE;
-        assert_ne!(
-            &torn[last as usize..last as usize + 8],
-            &FOOTER_MAGIC,
-            "fixture: the torn copy's last page is not a footer"
-        );
-        for off in [0x10u64, 0x18, 0x1F] {
-            let ctx =
-                format!("torn after {keep} of {pages} pages, last page byte {off:#x} flipped");
-            if lost_finds_same(&base, number, torn, &flip(torn, last + off), &ctx) {
-                wrong.push(format!(
-                    "{ctx}: compared the same: the footer mask was applied to a page that \
-                     is not a footer"
-                ));
+    for (what, page) in [
+        ("frame", 0),
+        ("frame", PAGE),
+        ("index", footer - PAGE),
+        ("footer", footer),
+    ] {
+        for off in [0, 0x0F, 0x10, 0x20, 0x800, 0xFE7, 0xFE8, 0xFF7, 0xFFF] {
+            let ctx = format!("{what} at {page}, byte {off:#x} flipped");
+            if lost_finds_same(&base, number, &t, &flip(&t, page + off), &ctx) {
+                wrong.push(ctx);
             }
         }
     }
-    assert!(wrong.is_empty(), "lost/ compare:\n{}", wrong.join("\n"));
-}
-
-// ===========================================================================
-// Each cached page charges exactly its allocation plus the overhead
-
-fn l4_key(i: u32) -> Vec<u8> {
-    format!("c{i:04}").into_bytes()
-}
-
-/// 100 bytes (inline) or 5,000 bytes (a run value).
-fn l4_value(i: u32) -> Vec<u8> {
-    value(
-        &l4_key(i),
-        u64::from(i),
-        if i.is_multiple_of(2) { 100 } else { 5_000 },
-    )
-}
-
-#[test]
-fn each_cached_page_charges_its_allocation_plus_the_entry_overhead() {
-    // The page bytes are a separate frame, so the per-entry
-    // charge is the public `PAGE_CHARGE` (the `Arc<CachedPage>` and its
-    // frame) plus the entry overhead, exactly.
-    let per = PAGE_CHARGE + ENTRY_OVERHEAD;
-    eprintln!(
-        "per-entry charge {per} B (PAGE_CHARGE {PAGE_CHARGE} + ENTRY_OVERHEAD {ENTRY_OVERHEAD})"
-    );
-    let mut o = l2_opts();
-    o.block_cache_bytes = 64 << 20;
-    let db = Db::open(Arc::new(SimFs::new()), dir(), o).unwrap();
-    for i in 0..300 {
-        db.put(&l4_key(i), &l4_value(i)).unwrap();
+    // A torn one: whole pages, but no footer.
+    for keep in [len / PAGE - 1, 2] {
+        let torn = &t[..(keep * PAGE) as usize];
+        for off in [0x10, 0xFE8, 0xFFF] {
+            let ctx = format!("torn after {keep} pages, last page byte {off:#x} flipped");
+            if lost_finds_same(
+                &base,
+                number,
+                torn,
+                &flip(torn, (keep - 1) * PAGE + off),
+                &ctx,
+            ) {
+                wrong.push(ctx);
+            }
+        }
     }
-    db.flush().unwrap();
-    db.check_table_cache().unwrap();
-    assert_eq!(db.cache_entries(), 0, "fixture: flush filled the cache");
-    for i in 0..300 {
-        let (e0, u0) = (db.cache_entries(), db.cache_usage());
-        let got = db.get(&l4_key(i)).unwrap();
-        assert_eq!(got, Some(l4_value(i)), "get {i}");
-        let (e1, u1) = (db.cache_entries(), db.cache_usage());
-        assert!(
-            e1 >= e0,
-            "get {i}: an entry was evicted from a 64 MiB cache"
-        );
-        assert_eq!(
-            u1 - u0,
-            (e1 - e0) * per,
-            "get {i}: {} new entries charged {} B, want {per} B each \
-             (PAGE_CHARGE + ENTRY_OVERHEAD)",
-            e1 - e0,
-            u1 - u0
-        );
-    }
-    let (e, u) = (db.cache_entries(), db.cache_usage());
-    assert!(e >= 100, "fixture: {e} pages cached");
-    assert_eq!(
-        u,
-        e * per,
-        "{e} cached pages charge {u} B, want {per} B each"
+    assert!(
+        wrong.is_empty(),
+        "deleted, though they differ:\n{}",
+        wrong.join("\n")
     );
-    db.close().unwrap();
 }

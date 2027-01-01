@@ -50,7 +50,7 @@
 //!   first misses enter the ghost set; an entry evicted from ring M, borrowed
 //!   or not, does not.
 //! - Admission:
-//!   - **Borrow (A).** A fill goes to M when it is a ghost hit, or when S
+//!   - **Borrow.** A fill goes to M when it is a ghost hit, or when S
 //!     cannot place it without evicting and M can place it without
 //!     evicting (`ByteRing::place`: contiguous free bytes, so a wrap gap
 //!     can send a fill to S while M still has scattered room). A borrowed
@@ -84,10 +84,12 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use gluon_simd::Kernels;
+use gluon_simd::{Kernels, prefetch_read};
 
+use crate::coding::{get_u16, get_u32, get_u64};
 use crate::error::{Error, Result};
 use crate::key::Seq;
+use crate::table_base::pages::{put16, put32, put64};
 
 /// Ways per bucket.
 pub const WAYS: usize = 16;
@@ -95,15 +97,18 @@ pub const WAYS: usize = 16;
 pub const BUCKET_BYTES: u64 = 128;
 /// Bytes of an entry's header before the key.
 pub const ENTRY_HEADER_BYTES: u64 = 32;
-/// Slots in the stamp table, `M = 2^16`.
+/// The most slots of the stamp table, `M = 2^16`: a cache of 4 MiB and more has
+/// them. A smaller one has the power of two whose table is at most 1/8 of its share.
 pub const STAMP_SLOTS: usize = 1 << 16;
-/// Bytes of the stamp table: `M` atomic `u64` (512 KiB).
+/// Bytes of the largest stamp table: `M` atomic `u64` (512 KiB).
 pub const STAMP_TABLE_BYTES: u64 = (STAMP_SLOTS as u64) * 8;
 /// The smallest share when the cache is on.
-pub const MIN_SHARE_BYTES: u64 = 4 << 20;
+pub const MIN_SHARE_BYTES: u64 = 512 << 10;
 /// The largest share, in percent of the cache pool.
 pub const MAX_SHARE_PERCENT: u8 = 50;
-/// The default `entry_cache_max_entry_bytes`: a quarter page.
+/// The longest value a row of the cache can hold.
+pub(crate) const MAX_VALUE: usize = 65_536;
+/// `entry_cache_max_entry_bytes` of `Options::plain`: a quarter page.
 pub const DEFAULT_MAX_ENTRY_BYTES: u32 = 1024;
 /// Frequency saturates here.
 pub const MAX_FREQ: u8 = 3;
@@ -150,7 +155,8 @@ pub fn bucket_of(hash: u64, buckets: u64) -> u64 {
     ((u128::from(hash) * u128::from(buckets)) >> 64) as u64
 }
 
-/// The stamp-table slot of `hash`: `(hash >> 16) mod M`.
+/// The slot of `hash` in the largest stamp table: `(hash >> 16) mod M`. A smaller
+/// table takes the low bits of it.
 #[inline]
 pub fn stamp_slot(hash: u64) -> usize {
     ((hash >> 16) % STAMP_SLOTS as u64) as usize
@@ -181,7 +187,8 @@ pub fn probe_mask(k: &Kernels, tags: &[u8; WAYS], checks: &[u16; WAYS], hash: u6
     out
 }
 
-/// The scalar oracle of [`probe_mask`]: a loop over the 16 ways.
+/// For tests. The scalar oracle of [`probe_mask`]: a loop over the 16 ways.
+#[doc(hidden)]
 pub fn probe_mask_scalar(tags: &[u8; WAYS], checks: &[u16; WAYS], hash: u64) -> u16 {
     let (t, c) = (tag_of(hash), check_of(hash));
     let mut out = 0u16;
@@ -398,7 +405,7 @@ pub mod canary {
         /// An absent key's first miss fills an `Absent` entry in ring S. Must
         /// fail `entry_cache_policy`'s test 6.
         FillAbsentOnFirstMiss,
-        /// The default filter density, the one `Table2Options::default()`
+        /// The default filter density, the one `TableOptions::default()`
         /// gives and so every table a flush or compaction writes, is 10,000
         /// millibits per key. Must fail `filter_density`'s test 5.
         Density10Bits,
@@ -703,21 +710,13 @@ impl Header {
     }
 }
 
-fn le64(b: &[u8], at: usize) -> u64 {
-    let mut x = [0u8; 8];
-    x.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(x)
-}
-
 fn header(buf: &[u8], at: usize) -> Header {
-    let mut v = [0u8; 4];
-    v.copy_from_slice(&buf[at + 24..at + 28]);
     Header {
-        hash: le64(buf, at),
-        as_of: le64(buf, at + 8),
-        vseq: le64(buf, at + 16),
-        vlen: u32::from_le_bytes(v),
-        klen: u16::from_le_bytes([buf[at + 28], buf[at + 29]]),
+        hash: get_u64(buf, at),
+        as_of: get_u64(buf, at + 8),
+        vseq: get_u64(buf, at + 16),
+        vlen: get_u32(buf, at + 24),
+        klen: get_u16(buf, at + 28),
         kind: buf[at + 30],
         state: buf[at + 31],
     }
@@ -725,11 +724,11 @@ fn header(buf: &[u8], at: usize) -> Header {
 
 /// Writes an entry at `at` (its bytes were allocated).
 fn write_entry(buf: &mut [u8], at: usize, h: &Header, key: &[u8], value: &[u8]) {
-    buf[at..at + 8].copy_from_slice(&h.hash.to_le_bytes());
-    buf[at + 8..at + 16].copy_from_slice(&h.as_of.to_le_bytes());
-    buf[at + 16..at + 24].copy_from_slice(&h.vseq.to_le_bytes());
-    buf[at + 24..at + 28].copy_from_slice(&h.vlen.to_le_bytes());
-    buf[at + 28..at + 30].copy_from_slice(&h.klen.to_le_bytes());
+    put64(buf, at, h.hash);
+    put64(buf, at + 8, h.as_of);
+    put64(buf, at + 16, h.vseq);
+    put32(buf, at + 24, h.vlen);
+    put16(buf, at + 28, h.klen);
     buf[at + 30] = h.kind;
     buf[at + 31] = h.state;
     let k = at + ENTRY_HEADER_BYTES as usize;
@@ -767,6 +766,9 @@ struct StripeSlot {
     /// precedes its stamp load, a writer's stamp store precedes its load
     /// of this count, so one of the two sees the other.
     linked: AtomicU64,
+    /// The address of the first of the stripe's buckets, and their number, which never
+    /// change: for [`EntryCache::prefetch`] only, which takes no lock.
+    buckets: (usize, u64),
     lock: RwLock<Stripe>,
 }
 
@@ -846,6 +848,12 @@ impl Stripe {
     fn unlink(&mut self, w: Way, linked: &AtomicU64) {
         let (m, off) = self.loc(w);
         self.ring_mut(m).buf[off + 31] = DEAD;
+        self.clear_way(w, linked);
+    }
+
+    /// Empties way `w`, which links an entry.
+    #[inline]
+    fn clear_way(&mut self, w: Way, linked: &AtomicU64) {
         let b = &mut self.buckets[w.bucket];
         b.tag[w.way] = 0;
         b.check[w.way] = 0;
@@ -968,7 +976,8 @@ impl Stripe {
                         *b.meta[w.way].get_mut() = META_M | (freq - 1);
                     }
                     None => {
-                        self.unlink_popped(w, linked);
+                        self.clear_way(w, linked);
+                        self.c.evictions += 1;
                     }
                 }
             } else {
@@ -977,17 +986,6 @@ impl Stripe {
                 self.c.evictions += 1;
             }
         }
-    }
-
-    /// Unlinks way `w` whose entry was already popped from its ring.
-    fn unlink_popped(&mut self, w: Way, linked: &AtomicU64) {
-        let b = &mut self.buckets[w.bucket];
-        b.tag[w.way] = 0;
-        b.check[w.way] = 0;
-        b.slot[w.way] = 0;
-        *b.meta[w.way].get_mut() = 0;
-        linked.fetch_sub(1, Ordering::SeqCst);
-        self.c.evictions += 1;
     }
 
     /// Room for `n` bytes at ring S's head: walks S's tail, copying entries
@@ -1053,7 +1051,7 @@ fn plan(share: u64, stripes: u32) -> Result<(Layout, Plan, u64)> {
     let bad = |m: String| Err(Error::InvalidArgument(m));
     if share < MIN_SHARE_BYTES {
         return bad(format!(
-            "entry cache share {share} B below the minimum {MIN_SHARE_BYTES} B (4 MiB)"
+            "entry cache share {share} B below the minimum {MIN_SHARE_BYTES} B (512 KiB)"
         ));
     }
     if stripes == 0 || !stripes.is_power_of_two() {
@@ -1067,8 +1065,10 @@ fn plan(share: u64, stripes: u32) -> Result<(Layout, Plan, u64)> {
         ));
     }
     let slots = n * size_of::<StripeSlot>() as u64;
+    // The largest power of two that takes at most 1/8 of the share.
+    let stamp_bytes = (1 << (share / 8).ilog2()).min(STAMP_TABLE_BYTES);
     let Some(rest) = share
-        .checked_sub(STAMP_TABLE_BYTES + n * buckets * BUCKET_BYTES)
+        .checked_sub(stamp_bytes + n * buckets * BUCKET_BYTES)
         .and_then(|r| r.checked_sub(slots))
     else {
         return bad(format!(
@@ -1097,7 +1097,7 @@ fn plan(share: u64, stripes: u32) -> Result<(Layout, Plan, u64)> {
     };
     let layout = Layout {
         stripes,
-        stamp_bytes: STAMP_TABLE_BYTES,
+        stamp_bytes,
         buckets: n * buckets,
         bucket_bytes: n * buckets * BUCKET_BYTES,
         ghost_bytes: n * ghost_lines * GHOST_LINE_BYTES,
@@ -1170,12 +1170,8 @@ pub(crate) fn check_share(share_bytes: u64) -> Result<()> {
 }
 
 /// [`EntryCache::get`]'s miss for an entry filled before the last range
-/// delete. Rare, and `#[cold]` says so: as a plain `return None` the extra
-/// branch halved the hit path's static frequency, and LLVM then left the hit's
-/// `RawVecInner::try_allocate_in` (the `to_vec`) and the stripe's
-/// `RwLockReadGuard` drop out of line in `Db::get`, two calls per hit.
-/// `inline(never)` keeps the call, and so the hint, until the branch weights
-/// are set.
+/// delete. Cold and never inlined, so that the hit path stays inline in
+/// `Db::get`.
 #[cold]
 #[inline(never)]
 fn refused_by_epoch() -> Option<Option<Vec<u8>>> {
@@ -1197,17 +1193,22 @@ impl EntryCache {
         stripes: u32,
     ) -> Result<EntryCache> {
         let (layout, p, allocated) = plan(share_bytes, stripes)?;
-        let stamps: Box<[AtomicU64]> = (0..STAMP_SLOTS).map(|_| AtomicU64::new(0)).collect();
+        let stamps = (0..layout.stamp_bytes / 8).map(|_| AtomicU64::new(0));
+        let stamps: Box<[AtomicU64]> = stamps.collect();
         let slots: Box<[StripeSlot]> = (0..stripes)
-            .map(|_| StripeSlot {
-                linked: AtomicU64::new(0),
-                lock: RwLock::new(Stripe {
-                    buckets: (0..p.buckets).map(|_| Bucket::empty()).collect(),
-                    ghost: vec![GhostLine::EMPTY; p.ghost_lines as usize].into_boxed_slice(),
-                    s: ByteRing::new(p.ring_s as usize),
-                    m: ByteRing::new(p.ring_m as usize),
-                    c: Counters::default(),
-                }),
+            .map(|_| {
+                let buckets: Box<[Bucket]> = (0..p.buckets).map(|_| Bucket::empty()).collect();
+                StripeSlot {
+                    linked: AtomicU64::new(0),
+                    buckets: (buckets.as_ptr() as usize, buckets.len() as u64),
+                    lock: RwLock::new(Stripe {
+                        buckets,
+                        ghost: vec![GhostLine::EMPTY; p.ghost_lines as usize].into_boxed_slice(),
+                        s: ByteRing::new(p.ring_s as usize),
+                        m: ByteRing::new(p.ring_m as usize),
+                        c: Counters::default(),
+                    }),
+                }
             })
             .collect();
         Ok(EntryCache {
@@ -1267,11 +1268,6 @@ impl EntryCache {
         self.allocated
     }
 
-    /// The largest entry this cache keeps, in ring bytes.
-    pub fn max_entry_bytes(&self) -> u32 {
-        self.max_entry_bytes
-    }
-
     /// Whether an entry of a `klen`-byte key and a `vlen`-byte value (0 for
     /// an absent one) may be cached: the checks [`EntryCache::fill`] makes
     /// before it locks anything.
@@ -1282,6 +1278,13 @@ impl EntryCache {
             && vlen <= u32::MAX as usize
             && n <= u64::from(self.max_entry_bytes)
             && n <= self.ring_s_cap
+    }
+
+    /// The stamp of the keys that share a slot with `hash`.
+    #[inline]
+    fn stamp_of(&self, hash: u64) -> &AtomicU64 {
+        // A power of two of them.
+        &self.stamps[stamp_slot(hash) & (self.stamps.len() - 1)]
     }
 
     fn slot(&self, hash: u64) -> &StripeSlot {
@@ -1310,6 +1313,16 @@ impl EntryCache {
         if let Some(h) = h {
             h(p);
         }
+    }
+
+    /// Asks the processor for the bucket of `hash`, for a [`EntryCache::get`] soon after.
+    #[inline]
+    pub(crate) fn prefetch(&self, hash: u64) {
+        let (first, n) = self.slot(hash).buckets;
+        let at = first + bucket_of(hash, n) as usize * size_of::<Bucket>();
+        // A bucket is one or two cache lines.
+        prefetch_read(at as *const u8);
+        prefetch_read((at + 64) as *const u8);
     }
 
     /// A reader at `s` probes for `key`: `Some(Some(v))` a value hit,
@@ -1483,7 +1496,7 @@ impl EntryCache {
         self.hook(Point::FillInserted);
 
         // 2-3. The stamp: above `as_of`, a write the fill did not see.
-        let stamp = self.stamps[stamp_slot(hash)].load(Ordering::SeqCst);
+        let stamp = self.stamp_of(hash).load(Ordering::SeqCst);
         #[cfg(gluon_canary)]
         if canary::stops_at_stamp() {
             self.hook(Point::CanaryStampLoaded);
@@ -1524,7 +1537,8 @@ impl EntryCache {
     ) -> Fill {
         drop(st);
         self.hook(Point::FillInserted);
-        let stale = self.stamps[stamp_slot(hash)]
+        let stale = self
+            .stamp_of(hash)
             .load(Ordering::SeqCst)
             .max(self.range_epoch())
             > as_of;
@@ -1552,7 +1566,7 @@ impl EntryCache {
     /// The writer's step 1 for one key: `stamp[slot] = seq`.
     #[inline]
     pub fn stamp(&self, hash: u64, seq: Seq) {
-        self.stamps[stamp_slot(hash)].store(seq, Ordering::SeqCst);
+        self.stamp_of(hash).store(seq, Ordering::SeqCst);
         self.stamp_stores.fetch_add(1, Ordering::Relaxed);
     }
 

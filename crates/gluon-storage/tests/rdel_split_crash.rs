@@ -5,7 +5,7 @@
 //! **The store** ([`base`]): L2 holds more small range deletes than one
 //! compaction can, over live, deleted and overwritten keys. L1 holds a table
 //! of wide range deletes, overwrites and point deletes over all of that, and
-//! 400 small deletes beside it. [`Writes`] adds two L0 tables, a full
+//! 900 small deletes beside it. [`Writes`] adds two L0 tables, a full
 //! memtable and a few writes in the next one, under a snapshot, every write
 //! synced. Once the full one is flushed, L0 is due for a compaction that does
 //! not fit. So L1's wide table must go first, and it does not fit beside L2
@@ -54,13 +54,13 @@ use rdel_gc_util::{dkey, no_fragments, shuffled};
 const DEFAULT_SEEDS: u64 = 5;
 /// Indexes `0..DEEP` have a small delete each in L2, `DEEP..ALL` in L1.
 const DEEP: u64 = 1_500;
-const ALL: u64 = DEEP + 400;
+const ALL: u64 = DEEP + 900;
 /// The small deletes that fill a memtable under the snapshot. A compaction
 /// cannot hold them beside L1's, and must hold them alone: L0 is never done in
 /// parts. Alone they take their list up to three times over once nothing keeps
 /// them (the merge, its droppable ones dropped, neighbours joined).
 const TOP: usize = 150;
-/// The bounds of a small delete: a compaction holds about 500 of them.
+/// The bounds of a small delete: a compaction holds about 1,000 of them.
 const BOUND: usize = 1_000;
 /// Above every key of the model.
 const MARKER: &[u8] = b"zz-marker";
@@ -120,7 +120,7 @@ fn mixed(rng: &mut SimRng, n: u64, (puts, dels, wides): (u64, u64, u64), tag: &s
     ops
 }
 
-/// A compaction holds what the background share has free, about 1.5 MiB.
+/// A compaction holds what the background share has free, about 3 MiB.
 fn opts(mode: Background) -> Options {
     let mut o = small(mode);
     o.memtable_bytes = 8 << 20;

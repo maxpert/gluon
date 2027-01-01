@@ -3,10 +3,11 @@
 //! source's buffer grew, and a switch must do the same.
 //!
 //! A switch re-seeks every source (`seek_rev_before` turning back, `seek`
-//! turning forward). A source the switch re-seeks onto an entry larger
-//! than any it held before grows its buffers there (the entry copied into
-//! its cursor and, for a value across pages, the table iterator's value
-//! buffer). A value over 64 KiB is not read by a seek, so [`BIG`] is below.
+//! turning forward). Turning back, a source may enter a frame that it has not
+//! read, and reads it with its last value: its buffer grows by [`BIG`].
+//! Turning forward, a source comes to a frame that it read before or reads one
+//! page of it, so nothing grows; there the charge must be the one that a seek to
+//! the same key makes.
 //! The test: right after the switching call returns, the iterator's charge
 //! The test: right after the switching call returns, the iterator's charge
 //! (observed as `memory_usage().metadata.live`) already includes that growth,
@@ -31,7 +32,7 @@ use gluon_storage::{Db, DbIter, IterOptions};
 
 use iter_util::*;
 
-/// The big value's length: the largest a source copies as it steps.
+/// The big value's length.
 const BIG: usize = 60 << 10;
 
 fn val(tag: &str, len: usize) -> Vec<u8> {
@@ -47,7 +48,6 @@ fn store(small: &[u8], big: &[u8]) -> (SimFs, Db) {
     let mut o = pin_opts(Background::Inline);
     o.l0_compaction_trigger = 8;
     o.l0_stop_trigger = 16;
-    o.block_cache_bytes = 8 << 20;
     let db = open_on(Arc::new(sim.clone()), &o, "switch charge");
     for i in 0..100u32 {
         db.put(
@@ -66,8 +66,8 @@ fn store(small: &[u8], big: &[u8]) -> (SimFs, Db) {
         Some(2),
         "test bug: want two L0 tables, the shape is {shape:?}"
     );
-    // Load both tables (Full) and warm the cache, so that the walks below
-    // change only the iterator's own charge.
+    // Load both tables (Full), so that the walks below change only the iterator's
+    // own charge. No block cache: a cached frame is not read, and no buffer grows.
     for _ in 0..2 {
         let mut it = db.iter(IterOptions::default()).unwrap();
         assert_eq!(walk_all(&mut it).unwrap().len(), 102);
@@ -85,10 +85,10 @@ fn at(it: &DbIter<'_>) -> Option<String> {
 
 /// Turning forward: `seek_for_prev(a/060)` (`t2` lands on `a/040x`, its
 /// small entry), `prev` to `a/059`, then `next`. The switch re-seeks `t2`
-/// to its first entry `>= a/059`, `a/070x`, whose value is [`BIG`]; `t2`
-/// is not stepped after that seek (the winner is `t1`'s `a/060`).
+/// to its first entry `>= a/059`, `a/070x`, whose value is [`BIG`] and is not
+/// read; `t2` is not stepped after that seek (the winner is `t1`'s `a/060`).
 #[test]
-fn a_forward_switch_charges_the_growth_of_a_reseeked_source() {
+fn a_forward_switch_charges_what_a_seek_does() {
     let (_sim, db) = store(b"a/040x", b"a/070x");
     let mut it = db.iter(IterOptions::default()).unwrap();
     it.seek_for_prev(b"a/060").unwrap();
@@ -107,17 +107,9 @@ fn a_forward_switch_charges_the_growth_of_a_reseeked_source() {
         "forward switch: charge before {before} B, right after the switch {after_switch} B, \
          after a seek to the same key {after_seek} B"
     );
-    assert!(
-        after_seek - before >= BIG as i64,
-        "test bug: the re-seek onto the {BIG}-byte value grew the charge by only {} B",
-        after_seek - before
-    );
-    assert!(
-        after_switch - before >= BIG as i64,
-        "the forward switch grew a source by at least {BIG} B (a seek to the same key charges \
-         +{} B), but the charge right after it moved by {} B: the switch's growth is uncharged",
-        after_seek - before,
-        after_switch - before
+    assert_eq!(
+        after_switch, after_seek,
+        "the charge right after the forward switch is not what a seek to the same key charges"
     );
     drop(it);
     db.close().unwrap();

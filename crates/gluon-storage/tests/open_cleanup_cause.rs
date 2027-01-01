@@ -125,7 +125,7 @@ fn the_cause_is_there(first: Fails) {
         inner: Arc::clone(&hook),
         close: Arc::clone(&close),
     });
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Threads;
     o.l0_compaction_trigger = 2;
     o.block_cache_bytes = 0;

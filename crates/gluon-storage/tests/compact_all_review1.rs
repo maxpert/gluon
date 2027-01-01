@@ -33,13 +33,14 @@ fn a_background_failure_while_compact_all_waits_is_reported() {
     let hook = HookFs::over(&sim);
     let fs: Arc<dyn Fs> = hook.clone();
     let opts = {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1 << 20;
-        o.block_bytes = 256;
         o.table_bytes = 1024;
         // The second flush triggers a background L0 → L1 compaction.
         o.l0_compaction_trigger = 2;
         o.l0_stop_trigger = 10_000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 4 << 30;
         o.level_base_bytes = 1 << 30;
         o.level_multiplier = 16;
         o.block_cache_bytes = 0;

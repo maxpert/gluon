@@ -68,7 +68,7 @@ fn eio_on_a_footer_does_not_fail_the_repair() {
     let t = ts
         .iter()
         .filter(|t| t.level > 0 && t.footer.rd.is_none() && t.footer.entries > 0)
-        .max_by_key(|t| t.footer.key_pages)
+        .max_by_key(|t| t.footer.frames)
         .cloned()
         .expect("test bug: no L1+ table without range deletes");
     let lost = dir().join("lost");

@@ -1,14 +1,15 @@
-//! Values above 64 KiB, which a table keeps apart in extents of their own.
+//! Values above 64 KiB, which a table keeps behind their frame, cut into pieces.
 //!
 //! - **A scan reads such a value only when it is asked for**: a walk over keys,
 //!   a hidden version and a skipped entry read none of its bytes from the
-//!   device. `value()` reads it once. `Db::scan` reads the values it returns
+//!   device. `value()` reads it once. (A value that fits one read of 256 KiB with
+//!   its frame may come with it.) `Db::scan` reads the values it returns
 //!   and no other.
 //! - **Errors follow the read**: a damaged value, or a read that fails, shows
 //!   at `value()` (`None`, then the error from the next call that moves the
 //!   iterator), and does not stop a walk that never asks for the value.
 //! - **Memory**: a get, and a scan's pair, allocate the value once and nothing
-//!   else of its size. An iterator holds at most the one it lends, charged
+//!   else of its size: a value of 5 MB is read in steps of 1 MiB. An iterator holds at most the one it lends, charged
 //!   to the budget, and lets it go when it moves.
 //! - **The bytes are the same** as a model's, for gets, scans both ways,
 //!   seeks, direction switches and snapshots, with lengths at the limits.
@@ -29,7 +30,7 @@ use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, StdFs, Writ
 use gluon_storage::{Db, DbIter, Error, IterOptions, Options, WriteBatch};
 
 const MIB: usize = 1 << 20;
-/// Room for the key pages, index and filter a walk reads besides values.
+/// Room for the frames, index and filter a walk reads besides values.
 const PAGES: u64 = 256 << 10;
 
 // ───────────────────────── the allocator ─────────────────────────
@@ -102,7 +103,7 @@ enum Harm {
 struct State {
     /// Bytes read from table files.
     read: AtomicU64,
-    /// The first bytes of a value, and what reading them does.
+    /// Some bytes of a value, and what reading them does.
     harm: Mutex<Option<(Vec<u8>, Harm)>>,
 }
 
@@ -129,8 +130,10 @@ impl Watch {
         (self.st.read.load(Ordering::Relaxed) - before, r)
     }
 
+    /// Harms what is read of `value` from byte 100,000 on: that is past its first
+    /// piece, which may lie in the page of its keys.
     fn harm(&self, value: &[u8], how: Harm) {
-        *self.st.harm.lock().unwrap() = Some((value[..64].to_vec(), how));
+        *self.st.harm.lock().unwrap() = Some((value[100_000..100_064].to_vec(), how));
     }
 
     fn heal(&self) {
@@ -151,13 +154,10 @@ impl WatchFile {
         let Some((mark, how)) = harm.as_ref() else {
             return Ok(());
         };
-        // A value's extent keeps it from a page boundary on.
-        for page in b.chunks_mut(4096) {
-            if page.starts_with(mark) {
-                match how {
-                    Harm::Fail => return Err(io::Error::other("planted read error")),
-                    Harm::Flip => page[100] ^= 4,
-                }
+        if let Some(at) = b.windows(mark.len()).position(|w| w == mark) {
+            match how {
+                Harm::Fail => return Err(io::Error::other("planted read error")),
+                Harm::Flip => b[at + 10] ^= 4,
             }
         }
         Ok(())
@@ -479,18 +479,18 @@ fn check(db: &Db, m: &Model, snap: Option<&gluon_storage::Snapshot>, ctx: &str) 
 }
 
 /// Gets, scans, walks, seeks and turns against a model, now and at a
-/// snapshot, from the memtable, from L0 and compacted; both value layouts,
+/// snapshot, from the memtable, from L0 and compacted; with the plain and the default options,
 /// with a block cache and without, through [`SimFs`] and direct reads.
 #[test]
 fn contents_match_a_model() {
-    for (cache, runs, direct) in [
+    for (cache, plain, direct) in [
         (0, false, false),
         (8 << 20, false, true),
         (8 << 20, true, false),
         (0, true, true),
     ] {
-        let mut o = if runs {
-            Options::legacy_runs()
+        let mut o = if plain {
+            Options::plain()
         } else {
             Options::default()
         };
@@ -536,7 +536,7 @@ fn contents_match_a_model() {
                 "compacted" => db.compact_all().unwrap(),
                 _ => {}
             }
-            let ctx = format!("cache {cache}, runs {runs}, direct {direct}, {stage}");
+            let ctx = format!("cache {cache}, plain {plain}, direct {direct}, {stage}");
             check(&db, &m, None, &ctx);
             check(&db, &old.1, Some(&old.0), &format!("{ctx}, snapshot"));
         }
@@ -599,7 +599,8 @@ fn merges_and_scans_keep_large_versions_apart_from_empty_ones() {
 }
 
 /// `value()` twice at one position lends the same bytes, in the same place,
-/// and reads the device once.
+/// and reads the device once. The value may have come with a step before, so the bytes
+/// are counted over the walk.
 #[test]
 fn a_value_asked_for_twice_is_read_once() {
     let (w, db) = sim(&opts(0));
@@ -607,26 +608,32 @@ fn a_value_asked_for_twice_is_read_once() {
         db.put(&key(i), &value(i as u64, 100_000)).unwrap();
     }
     db.flush().unwrap();
-    let mut it = db.iter(IterOptions::default()).unwrap();
     for back in [false, true] {
-        if back {
-            it.seek_to_last()
-        } else {
-            it.seek_to_first()
-        }
-        .unwrap();
-        for step in 0..3 {
-            let i = if back { 2 - step } else { step };
-            let (first, a) = w.during(|| it.value().unwrap());
-            let (second, b) = w.during(|| it.value().unwrap());
-            assert!(a == value(i as u64, 100_000), "back {back}, key {i}");
-            assert!(std::ptr::eq(a, b), "back {back}, key {i}: moved");
-            assert!(first >= 100_000, "back {back}, key {i}: {first} B read");
-            assert_eq!(second, 0, "back {back}, key {i}: read again");
-            if back { it.prev() } else { it.next() }.unwrap();
-        }
+        // A new one: it holds nothing of the walk before.
+        let mut it = db.iter(IterOptions::default()).unwrap();
+        let (total, ()) = w.during(|| {
+            if back {
+                it.seek_to_last()
+            } else {
+                it.seek_to_first()
+            }
+            .unwrap();
+            for step in 0..3 {
+                let i = if back { 2 - step } else { step };
+                let a = it.value().unwrap();
+                let (second, b) = w.during(|| it.value().unwrap());
+                assert!(a == value(i as u64, 100_000), "back {back}, key {i}");
+                assert!(std::ptr::eq(a, b), "back {back}, key {i}: moved");
+                assert_eq!(second, 0, "back {back}, key {i}: read again");
+                if back { it.prev() } else { it.next() }.unwrap();
+            }
+        });
+        // No value twice.
+        assert!(
+            (300_000..400_000).contains(&total),
+            "back {back}: {total} B read for 3 values"
+        );
     }
-    drop(it);
     db.close().unwrap();
 }
 
@@ -777,24 +784,29 @@ impl Drop for Scratch {
 }
 
 /// A get allocates the value and no second buffer of its size, with direct
-/// reads and with ordinary ones. So does a scan, for its pair.
+/// reads and with ordinary ones, besides the buffer that it reads the pieces of a longer
+/// value into, 1 MiB at a time. So does a scan, for its pair. With a block cache
+/// there may be one more: the entry that the cache admits, inside its own capacity.
 #[test]
 fn a_read_holds_one_copy_of_the_value() {
-    for direct in [true, false] {
+    for (direct, cache) in [(true, 0), (false, 0), (true, 8 << 20), (false, 8 << 20)] {
         let tmp = Scratch::new("peak");
         let fs: Arc<dyn Fs> = if direct {
             StdFs::uncached()
         } else {
             Arc::new(StdFs)
         };
-        let db = Db::open(fs, &tmp.0.join("db"), opts(8 << 20)).unwrap();
+        let db = Db::open(fs, &tmp.0.join("db"), opts(cache)).unwrap();
         let lens = [65_537, MIB, MIB + 5, 5_000_000];
         for (i, len) in lens.into_iter().enumerate() {
             db.put(&key(i), &value(i as u64, len)).unwrap();
         }
         db.flush().unwrap();
         for (i, len) in lens.into_iter().enumerate() {
-            let ctx = format!("direct {direct}, {len} B");
+            let ctx = format!("direct {direct}, cache {cache}, {len} B");
+            let copies = if cache > 0 { 2 * len } else { len };
+            // The buffer of a get shows only for a value of several steps.
+            let step = if len > 2 * MIB { MIB } else { 0 };
             db.get(&key(i)).unwrap();
             let (get, v) = peak(|| db.get(&key(i)).unwrap().unwrap());
             assert!(v == value(i as u64, len), "{ctx}");
@@ -803,9 +815,12 @@ fn a_read_holds_one_copy_of_the_value() {
             let (scan, v) = peak(|| db.scan(&key(i), None, 1).unwrap());
             assert!(v[0].1 == value(i as u64, len), "{ctx}: scan");
             eprintln!("{ctx}: peak {get} B in a get, {scan} B in a scan");
-            assert!(get < len + (32 << 10), "{ctx}: get held {get} B");
-            // Its read-ahead and entry buffers besides.
-            assert!(scan < len + (64 << 10), "{ctx}: scan held {scan} B");
+            assert!(get < copies + step + (32 << 10), "{ctx}: get held {get} B");
+            // Its read and entry buffers besides.
+            assert!(
+                scan < copies + MIB + (64 << 10),
+                "{ctx}: scan held {scan} B"
+            );
         }
         db.close().unwrap();
     }

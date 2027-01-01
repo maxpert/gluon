@@ -34,11 +34,10 @@ pub fn open(fs: Arc<dyn Fs>, opts: Options) -> gluon_storage::Result<Db> {
 /// cache and small sizes, so flushes and compactions happen often. `entry_cache_util::on` adds the
 /// share.
 ///
-/// `Options` is `#[non_exhaustive]`, so it is built field by field from the default. `block_bytes`
-/// is not set: table v2 ignores it. `inline_value_max` stays at its default, 512: values above it
-/// are run values, and values above 65,536 bytes large values.
+/// `Options` is `#[non_exhaustive]`, so it is built field by field from the default. Values
+/// above 65,536 bytes are large values.
 pub fn base(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 10;
     o.wal_segment_bytes = 32 << 10;
     o.table_bytes = 16 << 10;
@@ -79,7 +78,7 @@ pub fn value(tag: &str, len: usize) -> Vec<u8> {
 
 /// A fixed workload: puts, deletes, batches, gets (which fill the entry
 /// cache when it is on), snapshot reads, scans, flushes, compactions and
-/// reopens. Values up to 1,200 bytes: inline and run values.
+/// reopens. Values up to 1,200 bytes.
 pub fn workload(opts: Options) -> SimFs {
     let fs = SimFs::new();
     let mut rng = SimRng::new(0x0025_0FF0);

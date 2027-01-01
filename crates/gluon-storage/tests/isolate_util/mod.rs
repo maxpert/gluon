@@ -2,7 +2,7 @@
 //! corrupt page is isolated while the store stays open.
 //!
 //! The corrupt tables come from the fixture and rot of `verify_util`: one
-//! flipped bit of one key page, at rest before open (open reads no key
+//! flipped bit of one frame, at rest before open (open reads no key
 //! page, so it succeeds), or in place under an open store. The named tests
 //! the canaries plant bugs under are in [`named`].
 //!
@@ -32,7 +32,6 @@ use std::time::Duration;
 
 use gluon_storage::db::{Background, BadTable};
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::page::{Cutoffs, TableContext, parse_key_page};
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 use crate::bg_util::{Ev, HookFs, is_table};
@@ -97,33 +96,19 @@ pub fn key_index(k: &[u8]) -> Option<u64> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-/// The distinct user keys of key page `p` of `t`, parsed from the bytes
-/// `t` captured (before any rot).
+/// The distinct user keys of the frame that starts in page `p` of `t`, from the
+/// bytes `t` captured (before any rot).
 #[track_caller]
 pub fn page_keys(t: &TableInfo, p: u32) -> Vec<Vec<u8>> {
-    let f = &t.footer;
-    let ctx = TableContext {
-        object_id: t.meta.number,
-        seed: t.identity().seed(),
-        cutoffs: Cutoffs::new(usize::from(f.inline_max), usize::from(f.old_inline_max))
-            .unwrap_or_else(|e| panic!("test bug: cutoffs of {}: {e}", t.name)),
-        group_pages: f.group_pages,
-        large_pages: f.large_pages,
-        ilv: false,
-        codec: gluon_storage::page::CodecContext::NONE,
-    };
-    let kp = parse_key_page(&t.page(p), p, &ctx)
-        .unwrap_or_else(|e| panic!("test bug: key page {p} of {}: {e}", t.name));
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for e in kp.entries() {
-        if out.last() != Some(&e.key) {
-            out.push(e.key.clone());
-        }
-    }
+    let mut frames = t.frames().into_iter();
+    let f = frames.find(|f| f.page() as u32 == p);
+    let f = f.unwrap_or_else(|| panic!("test bug: no frame starts in page {p} of {}", t.name));
+    let mut out: Vec<Vec<u8>> = f.rows.into_iter().map(|r| r.key).collect();
+    out.dedup();
     out
 }
 
-/// The fixture key indices of key page `p` of `t` whose newest version is
+/// The fixture key indices of frame `p` of `t` whose newest version is
 /// in `t` (not rewritten later) and live.
 pub fn page_live_indices(t: &TableInfo, p: u32) -> Vec<u64> {
     page_keys(t, p)

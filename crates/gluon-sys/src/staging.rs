@@ -6,25 +6,13 @@
 //! ([`StagingSlots::claim`], an atomic bitmap updated by compare-exchange
 //! on an `AtomicU64`), reads a page into it, copies the page out, and
 //! drops the [`SlotGuard`], which frees the slot. The lowest-free rule
-//! packs concurrent readers into the fewest VM pages (evidence 3 and 4).
+//! packs concurrent readers into the fewest VM pages.
 //!
 //! The allocation is wired with `mlock` when asked and possible (macOS); a
 //! failure to wire is ignored.
 //!
 //! Every `unsafe` block of the staging arena lives in this file, with a `//
 //! SAFETY:` comment.
-//!
-//! # The interface under test
-//!
-//! ```text
-//! StagingSlots::SLOTS = 64, StagingSlots::SLOT_BYTES = 4096
-//! StagingSlots::new(wire) -> io::Result<StagingSlots>
-//! StagingSlots::claim(&self) -> Option<SlotGuard<'_>>   lowest free slot
-//! StagingSlots::available(&self) -> usize                free slots now
-//! StagingSlots::region(&self) -> Range<usize>            the allocation's slots
-//! SlotGuard: Deref/DerefMut<Target = [u8; 4096]>, Drop frees the slot
-//! SlotGuard::index(&self) -> usize, SlotGuard::addr(&self) -> usize
-//! ```
 //!
 //! # Design
 //!

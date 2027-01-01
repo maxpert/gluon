@@ -38,10 +38,9 @@ impl Drop for TempDir {
 
 fn opts() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 256 << 10;
         o.wal_segment_bytes = 256 << 10;
-        o.block_bytes = 4096;
         o.table_bytes = 512 << 10;
         o.l0_compaction_trigger = 4;
         o.level_base_bytes = 2 << 20;

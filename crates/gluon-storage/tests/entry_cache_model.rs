@@ -157,14 +157,13 @@ fn rand_value(rng: &mut SimRng, key: &[u8]) -> Vec<u8> {
     rand_bytes(rng, n)
 }
 
-/// The seed draws the inline cutoff, which decides how values are laid out (inline, run pages).
-/// Values over 65,536 bytes would be large values; none is written here (the largest is 1,499
-/// bytes), so `entry_cache_engine.rs` covers them.
+/// The largest value here has 1,499 bytes; `entry_cache_engine.rs` covers those that are cut
+/// into pieces.
 fn options(mode: Background, rng: &mut SimRng) -> Options {
     let mut o = on(mode);
     o.memtable_bytes = 32 << 10;
     o.table_bytes = 32 << 10;
-    o.inline_value_max = [0, 64, 512, 2048][rng.below(4) as usize];
+    let _ = rng.below(4); // a seed keeps the draws after it
     o.l0_compaction_trigger = 3 + rng.below(3) as usize;
     o.max_imms = 8;
     o.l0_stop_trigger = 64;

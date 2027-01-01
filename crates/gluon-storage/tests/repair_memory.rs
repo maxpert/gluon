@@ -1,9 +1,9 @@
 //! Repair streams: its memory does not grow with the store. A counting
 //! `GlobalAlloc` (forwarding to `System`; the only test in this binary, so
 //! nothing else allocates meanwhile) measures the peak heap of `repair` on two
-//! stores built with the same options, one about 6 MiB and one at least ten
+//! stores built with the same options, one about 7 MiB and one at least ten
 //! times the background share repair is charged to
-//! (`budget::background_reserve` of `RepairOptions::open`, about 3.2 MiB here;
+//! (`budget::background_reserve` of `RepairOptions::open`, about 7.8 MiB here;
 //! see `repair_util`):
 //!
 //! - the large store's peak is within the share plus a fixed allowance
@@ -58,12 +58,13 @@ const ALLOWANCE: u64 = 4 << 20;
 const GROWTH: u64 = 1 << 20;
 
 const SMALL_KEYS: u64 = 16_000;
-const LARGE_KEYS: u64 = 120_000;
+/// Ten times the share (8,226,400 B) at 478 B of tables a key is 172,100 keys.
+const LARGE_KEYS: u64 = 180_000;
 
 /// The stores' and the repair's options: a background share near its
 /// floor, 256 KiB output tables.
 fn mem_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 4 << 20;
     o.max_imms = 2;
     o.l0_compaction_trigger = 2;
@@ -82,7 +83,7 @@ fn key(i: u64) -> Vec<u8> {
     format!("key{i:08}-{h:016x}{:016x}", h.rotate_left(17)).into_bytes()
 }
 
-/// Inline values (100 to 400 bytes), a run value (1,000 bytes) every
+/// Short values (100 to 400 bytes), a long one (1,000 bytes) every
 /// tenth key.
 fn val(i: u64, round: u64) -> Vec<u8> {
     let mut r = SimRng::new(i ^ (round << 40));

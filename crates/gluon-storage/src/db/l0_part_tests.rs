@@ -10,10 +10,10 @@ use super::seam::{Point, at_seam};
 use super::*;
 use crate::fs::{CrashKind, SimFs, SimRng};
 
-/// The tables of L0. A compaction holds the range deletes of 8.
+/// The tables of L0. A compaction holds the range deletes of some of them.
 const TABLES: u64 = 12;
 /// The disjoint range deletes of each.
-const DELETES: u64 = 50;
+const DELETES: u64 = 150;
 /// The point keys that every table writes, deletes or range deletes.
 const POINTS: u64 = 24;
 
@@ -24,15 +24,17 @@ fn opts(background: Background) -> Options {
         memtable_bytes: 32 << 20,
         // One memtable holds what `one_table_too_large_is_refused` writes.
         memtable_range_del_bytes: 4 << 20,
-        table_range_del_bytes: 64 << 10,
+        table_range_del_bytes: 192 << 10,
         wal_segment_bytes: 32 << 20,
         l0_compaction_trigger: 1_000,
         l0_stop_trigger: 1_000,
+        // A merge of that many tables has a large reserve.
+        memory_budget: 512 << 20,
         level_base_bytes: 1 << 40,
         metadata_limit: Some(1),
         reserve_bytes: Some(0),
         background,
-        ..Options::legacy_runs()
+        ..Options::plain()
     }
 }
 
@@ -264,7 +266,7 @@ fn one_table_too_large_is_refused() {
 #[test]
 fn the_last_table_does_not_wait_for_l1_tables_it_does_not_overlap() {
     // Any two of the tables do not fit one compaction.
-    const MANY: u64 = 180;
+    const MANY: u64 = 330;
     let o = Options {
         // A table each.
         table_range_del_bytes: 4 << 20,

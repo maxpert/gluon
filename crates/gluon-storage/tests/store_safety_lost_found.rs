@@ -102,10 +102,9 @@ fn dir() -> &'static Path {
 fn opts(mode: Background) -> Options {
     {
         // `Options` is `#[non_exhaustive]`.
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 3 << 10;
         o.wal_segment_bytes = 2 << 10;
-        o.block_bytes = 256;
         o.table_bytes = 3 << 10;
         o.l0_compaction_trigger = 3;
         o.level_base_bytes = 12 << 10;

@@ -32,10 +32,9 @@ fn spec(seed: u64) -> WorkloadSpec {
 
 fn small() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 8 << 10;
         o.wal_segment_bytes = 64 << 10;
-        o.block_bytes = 256;
         o.table_bytes = 16 << 10;
         o.l0_compaction_trigger = 2;
         o.level_base_bytes = 32 << 10;

@@ -2,7 +2,7 @@
 //! `GlobalAlloc` that forwards to `System` (copied from `iter_alloc.rs`).
 //!
 //! - **`prev` allocates nothing after warm-up** over hidden versions,
-//!   tombstones, and visible inline and run values, from tables (a warm
+//!   tombstones, and visible short and long values, from tables (a warm
 //!   cache that holds them all), from the memtable, and from both.
 //! - **10,000 versions of one key across sources** (an L0 table, a second
 //!   L0 table and the memtable, all kept by a snapshot): a warm reverse
@@ -209,7 +209,7 @@ fn prev_allocates_nothing_after_warm_up() {
         assert_eq!(
             n, 0,
             "{source}: {n} allocations over {steps} warm `prev` calls (hidden versions, \
-             tombstones, inline and run values)"
+             tombstones, short and long values)"
         );
         drop(it);
         drop(snap);

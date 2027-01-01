@@ -51,7 +51,7 @@
 //!   removes `number` from `level`; a level is compared as a set of tables.
 //!
 //! Every manifest starts with tag 6 `Identity` (the first tag of record 0,
-//! nowhere else), and tables are added with tag 7 `AddTable2` (`u32 pages`, a
+//! nowhere else), and tables are added with tag 7 `AddTable` (`u32 pages`, a
 //! nonce, the writer's uuid and shard). `Model` carries the identity, table
 //! sizes are whole 4 KiB pages, and random `NextFile` values never fall (a
 //! falling one is `Corruption`).
@@ -152,7 +152,7 @@ enum Tag {
     LogNumber(u64),
     NextFile(u64),
     LastSeq(Seq),
-    /// Tag 7 `AddTable2`.
+    /// Tag 7 `AddTable`.
     Add(u8, TableMeta),
     Remove(u8, u64),
     /// Tag 6 `Identity`.
@@ -1237,7 +1237,7 @@ fn spec_encoder_golden() {
     let mut want = vec![1, 9, 0, 0, 0, 0, 0, 0, 0, 2, 0x24, 0, 0, 0, 0, 0, 0, 0, 3];
     want.extend_from_slice(&1000u64.to_le_bytes());
     assert_eq!(p, want);
-    // Tag 7 `AddTable2` (level, number, u32 pages, nonce, uuid, shard, keys,
+    // Tag 7 `AddTable` (level, number, u32 pages, nonce, uuid, shard, keys,
     // seqs, entries) and tag 6 `Identity` (uuid, shard, u32 0, epoch).
     let p = payload(&[Remove(6, 0x0102), Add(2, meta(7, 8, b"k", b"", 9, 10, 11))]);
     let want: Vec<u8> = [
@@ -2131,9 +2131,9 @@ fn with_bad_record(bad: Vec<u8>, last: bool) -> SimFs {
 /// An unknown tag in an authentic record is another build's.
 #[test]
 fn unknown_edit_tag_is_unsupported() {
-    // Tags 6, 7 and 8 are known (`Identity`, `AddTable2`, `AddTable3`): a
-    // malformed one is corruption.
-    for tag in [0u8, 8, 0x80, 0xFF] {
+    // Tag 4 is reserved. Tags 6, 7 and 8 are known (`Identity`, `AddTable`,
+    // `AddTableRd`): a malformed one is corruption.
+    for tag in [0u8, 4, 8, 9, 0x80, 0xFF] {
         let mut alone = vec![tag];
         alone.extend_from_slice(&[0; 8]);
         let mut after_valid = payload(&[LogNumber(10), LastSeq(5)]);
@@ -2155,8 +2155,7 @@ fn unknown_edit_tag_is_unsupported() {
 
 #[test]
 fn malformed_payload_is_corruption() {
-    // Tables are added with tag 7 (tag 4 after an `Identity` is refused
-    // whatever follows it), so the cases use its fixed fields.
+    // Tables are added with tag 7, so the cases use its fixed fields.
     let add_prefix = |level: u8| {
         let mut p = vec![7, level];
         put_u64(&mut p, 0x30);
@@ -2246,7 +2245,7 @@ fn failed_append_poisons_the_writer() {
 }
 
 // ---------------------------------------------------------------------------
-// Tag 8 (`AddTable3`) in the test encoder and in the random edits: these wrap
+// Tag 8 (`AddTableRd`) in the test encoder and in the random edits: these wrap
 // `rand_meta` and `rand_edit`.
 // ---------------------------------------------------------------------------
 

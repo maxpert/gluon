@@ -1,14 +1,14 @@
-//! How a compaction's `finish` copies the large values it left in its
-//! inputs, beyond what `mem2_compaction.rs` checks.
+//! How a compaction copies large values from its inputs, beyond what
+//! `mem2_compaction.rs` checks.
 //!
-//! - `finish_copies_in_pieces`: no read of an input and no append to an
-//!   output is over 1 MiB, and values up to 64 MiB come out whole;
+//! - `values_are_copied_in_steps`: no read of an input and no append to an
+//!   output is much over 256 KiB, and values up to 64 MiB come out whole;
 //! - `an_io_error_in_finish_blames_no_input`: a failed append to the output,
-//!   or a failed read of an input, while `finish` copies: the store is
+//!   or a failed read of an input, while the values are copied: the store is
 //!   poisoned, as for any other I/O error of a job, and no table is
 //!   isolated;
-//! - `damage_behind_the_dictionary_prefix`: a damaged large value whose
-//!   reference went through the dictionary prefix buffer: the input is
+//! - `damage_behind_the_dictionary_prefix`: a damaged large value among
+//!   the rows that the first dictionary is trained on: the input is
 //!   named and isolated, and the next compaction is refused for it without
 //!   poisoning the store.
 
@@ -16,6 +16,7 @@ mod audit_util;
 mod bg_util;
 mod isolate_util;
 mod mem2_util;
+mod repair_util;
 mod verify_util;
 
 use std::io;
@@ -31,6 +32,7 @@ use isolate_util::{
     assert_no_stray_tables, assert_writable, bad_numbers, is_corruption, names_table,
 };
 use mem2_util::*;
+use repair_util::cut_values;
 use verify_util::{PAGE, in_page, rot_in, sim_tables};
 
 fn inline() -> Options {
@@ -61,7 +63,7 @@ fn two_tables(db: &Db, lens: &[usize]) -> Model {
 }
 
 #[test]
-fn finish_copies_in_pieces() {
+fn values_are_copied_in_steps() {
     let sim = SimFs::new();
     let fs = HookFs::over(&sim);
     let db = open_dyn(&fs, inline());
@@ -82,9 +84,10 @@ fn finish_copies_in_pieces() {
     });
     db.compact().expect("compact");
     fs.clear_hook();
-    // A piece is 1 MiB: the longest of a value of 2 MiB or more is that.
-    assert_eq!(read.load(Ordering::SeqCst), MIB, "the longest read");
-    assert_eq!(appended.load(Ordering::SeqCst), MIB, "the longest append");
+    // A step of 256 KiB starts and ends in the middle of a page.
+    assert_eq!(read.load(Ordering::SeqCst), 66 * PAGE, "the longest read");
+    let appended = appended.load(Ordering::SeqCst);
+    assert!(appended <= 256 * KIB, "the longest append: {appended} B");
     check_gets(&db, &m, "compacted");
     let r = db.verify().expect("verify");
     assert!(r.is_clean(), "{:?}", r.problems);
@@ -103,9 +106,8 @@ fn an_io_error_in_finish_blames_no_input() {
         let f = Arc::clone(&fired);
         fs.set_hook(move |ev| {
             let fail = match ev {
-                // With only large values the first append of a whole piece
-                // is `finish`'s.
-                Ev::Append { path, len } if is_build(path) && *len as u64 >= MIB / 2 => {
+                // With only large values the first append is of their pieces.
+                Ev::Append { path, .. } if is_build(path) => {
                     copying.swap(true, Ordering::SeqCst) && !fail_read
                 }
                 Ev::Read { path, .. } if is_table(path) && !is_build(path) => {
@@ -172,9 +174,11 @@ fn damage_behind_the_dictionary_prefix() {
     let ts = sim_tables(&sim);
     let t = ts
         .iter()
-        .find(|t| t.footer.large_pages > 0)
+        .find(|t| !cut_values(t).is_empty())
         .expect("test bug: no large value");
-    rot_in(&sim, &t.path, in_page(t.footer.large_first + 20, 0, PAGE));
+    let v = cut_values(t).swap_remove(0);
+    let page = (v.pieces.start + v.pieces.len() / 2) as u32 / PAGE as u32;
+    rot_in(&sim, &t.path, in_page(page, 0, PAGE));
     let db = open_dyn(&fs, o);
     let e = db.compact().expect_err("a compaction over a damaged value");
     assert!(

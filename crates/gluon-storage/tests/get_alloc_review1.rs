@@ -12,9 +12,8 @@
 //! Every store runs with the block cache off, so each block read is a file
 //! read. Same counting allocator as `get_alloc_counts`.
 //!
-//! Block reads are counted as `Fs` reads; a "block" is a key page (index level
-//! 0); the values are [`VLEN`] = 501 bytes, so they are inline at the default
-//! `C` = 512 and a key's read is one page.
+//! Block reads are counted as `Fs` reads; a "block" is a frame, which has one page:
+//! the values are [`VLEN`] = 501 bytes.
 
 mod g3c_util;
 
@@ -24,8 +23,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gluon_storage::fs::{Fs, SimFs};
-use gluon_storage::key::key_hash;
-use gluon_storage::table2::Table2;
 use gluon_storage::{Db, Options, WriteBatch};
 
 // ---------------------------------------------------------------------------
@@ -112,7 +109,7 @@ fn steady<R>(mut f: impl FnMut() -> R) -> (Allocs, R) {
 // ---------------------------------------------------------------------------
 // Fixtures
 
-/// Value length: about 7 entries per 4 KiB block or key page.
+/// Value length: about 7 rows per frame.
 const VLEN: usize = 501;
 const DIR: &str = "/db";
 const N: u32 = 2000;
@@ -139,7 +136,7 @@ impl Store {
         let io = g3c_util::IoFs::over(Arc::new(SimFs::new()));
         let fs: Arc<dyn Fs> = io.arc();
         let opts = {
-            let mut o = Options::legacy_runs();
+            let mut o = Options::plain();
             o.block_cache_bytes = 0;
             o.table_bytes = table_bytes;
             o.l0_compaction_trigger = 64;
@@ -157,17 +154,16 @@ impl Store {
         self.db.write(&b, false).unwrap();
     }
 
-    /// Every live table, opened on its own as a table v2, with its key
-    /// bounds, in key order.
-    fn tables(&self) -> Vec<(Arc<Table2>, Vec<u8>, Vec<u8>)> {
-        let mut v: Vec<_> = g3c_util::assert_store_v2(&self.fs, "tables")
+    /// Every live table, with its key bounds, in key order.
+    fn tables(&self) -> Vec<(g3c_util::LiveTable, Vec<u8>, Vec<u8>)> {
+        let mut v: Vec<_> = g3c_util::assert_store(&self.fs, "tables")
             .into_iter()
             .map(|t| {
                 let (first, last) = (
-                    t.table.footer().smallest.clone(),
-                    t.table.footer().largest.clone(),
+                    t.table.footer.smallest.clone(),
+                    t.table.footer.largest.clone(),
                 );
-                (Arc::new(t.table), first, last)
+                (t, first, last)
             })
             .collect();
         v.sort_by(|a, b| a.1.cmp(&b.1));
@@ -175,13 +171,42 @@ impl Store {
     }
 }
 
-/// `base ‖ "g" ‖ j` for the first `j` whose hash `t`'s filter passes.
-fn false_positive_after(t: &Table2, base: &[u8]) -> Option<Vec<u8>> {
-    (0..20_000u32).find_map(|j| {
-        let mut k = base.to_vec();
-        k.extend_from_slice(format!("g{j}").as_bytes());
-        t.may_contain(key_hash(&k)).then_some(k)
-    })
+/// 2,000 absent keys `base ‖ "g" ‖ j`.
+fn behind(base: &[u8]) -> Vec<Vec<u8>> {
+    let key = |j: u32| [base, format!("g{j}").as_bytes()].concat();
+    (0..2_000).map(key).collect()
+}
+
+/// A filter passes some of 2,000 absent keys: those inside the key range of a table
+/// that make it read are some, but not all.
+fn assert_filters_pass_some(s: &Store, inside: &[u8]) {
+    let before = s.io.reads();
+    for k in behind(inside) {
+        assert_eq!(s.db.get(&k).unwrap(), None);
+    }
+    let passed = s.io.reads() - before;
+    assert!(
+        (1..200).contains(&passed),
+        "test bug: {passed} of 2,000 pass"
+    );
+}
+
+/// `get` and `multi_get` of `keys`, which lie in no table, read nothing, and `get`
+/// allocates nothing.
+fn assert_not_read(s: &Store, keys: &[Vec<u8>], what: &str) {
+    let r0 = s.io.reads();
+    let (a, found) = steady(|| {
+        let get = |k: &Vec<u8>| s.db.get(k).unwrap().is_some();
+        keys.iter().filter(|k| get(k)).count()
+    });
+    assert_eq!(found, 0, "{what}: get");
+    assert_eq!(a.total, 0, "{what}: get allocates; sizes {:?}", a.sizes);
+    let of: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    assert!(s.db.multi_get(&of).unwrap().iter().all(Option::is_none));
+    for k in &of {
+        assert_eq!(s.db.multi_get(&[*k]).unwrap(), [None], "{what}");
+    }
+    assert_eq!(s.io.reads(), r0, "{what}: reads of get and multi_get");
 }
 
 // ---------------------------------------------------------------------------
@@ -197,9 +222,8 @@ fn multi_get_interleaved_blocks_reads_each_block_once() {
     assert_eq!(tables.len(), 1);
     let t = &tables[0].0;
     let block = |b: usize| -> Vec<Vec<u8>> {
-        let lo = t.group_last(b as u32 - 1).unwrap().0.to_vec();
-        let hi = t.group_last(b as u32).unwrap().0.to_vec();
-        (0..N).map(key).filter(|k| *k > lo && *k <= hi).collect()
+        let rows = &t.table.frames[b].rows;
+        rows.iter().map(|r| r.key.clone()).collect()
     };
     let (b4, b5, b6) = (block(4), block(5), block(6));
     assert!(b4.len() >= 3 && b5.len() >= 3 && b6.len() >= 3);
@@ -210,7 +234,7 @@ fn multi_get_interleaved_blocks_reads_each_block_once() {
     }
     let r0 = s.io.reads();
     let (a, got) = steady(|| s.db.multi_get(&keys).unwrap());
-    // Three calls (two to warm up), the same reads each.
+    // Three calls (two to warm up), one read of the 3 blocks each.
     let reads = s.io.reads() - r0;
     assert!(got.iter().all(Option::is_some));
     eprintln!(
@@ -219,8 +243,8 @@ fn multi_get_interleaved_blocks_reads_each_block_once() {
     );
     assert_eq!(
         reads,
-        9,
-        "{} keys interleaving 3 blocks must read each block once per call (3 calls); sizes {:?}",
+        3,
+        "{} keys interleaving 3 neighbouring blocks must read them at once per call (3 calls); sizes {:?}",
         keys.len(),
         a.sizes
     );
@@ -229,8 +253,8 @@ fn multi_get_interleaved_blocks_reads_each_block_once() {
 // ---------------------------------------------------------------------------
 // Gap keys skip the table without probing it
 
-/// A key between two adjacent L1 tables that the upper table's filter
-/// passes. Neither `get` nor `multi_get` may read a block for it.
+/// Keys between two adjacent L1 tables, some of which the filters would pass.
+/// Neither `get` nor `multi_get` may read a block for them.
 #[test]
 fn gap_between_l1_tables_reads_no_block() {
     let s = Store::open(16 << 10);
@@ -239,41 +263,20 @@ fn gap_between_l1_tables_reads_no_block() {
     s.db.compact().unwrap();
     let tables = s.tables();
     assert!(tables.len() >= 8, "only {} L1 tables", tables.len());
-    // The gap after table w's last key, before table w + 1's first.
-    let gap = tables
-        .windows(2)
-        .find_map(|w| {
-            let k = false_positive_after(&w[1].0, &w[0].2)?;
-            assert!(w[0].2 < k && k < w[1].1, "not a gap key");
-            Some(k)
-        })
-        .expect("no filter false positive in any L1 gap");
-
-    let (a, got) = steady(|| s.db.get(&gap).unwrap());
-    assert_eq!(got, None);
-    eprintln!("get of an L1 gap key: sizes {:?}", a.sizes);
-    assert_eq!(
-        a.total, 0,
-        "an L1 gap key read a table; sizes {:?}",
-        a.sizes
-    );
-
-    let keys: Vec<&[u8]> = vec![gap.as_slice()];
-    let r0 = s.io.reads();
-    let (a, got) = steady(|| s.db.multi_get(&keys).unwrap());
-    // Three calls (two to warm up), the same reads each.
-    let reads = s.io.reads() - r0;
-    assert_eq!(got, vec![None]);
-    eprintln!("multi_get of an L1 gap key: sizes {:?}", a.sizes);
-    assert_eq!(
-        reads, 0,
-        "multi_get of an L1 gap key read a block; sizes {:?}",
-        a.sizes
-    );
+    assert_filters_pass_some(&s, &tables[3].1);
+    // Behind table w's last key, before table w + 1's first.
+    for w in tables.windows(2).take(3) {
+        let keys = behind(&w[0].2);
+        assert!(
+            keys.iter().all(|k| w[0].2 < *k && *k < w[1].1),
+            "not in a gap"
+        );
+        assert_not_read(&s, &keys, "a gap of L1");
+    }
 }
 
-/// A key below the only L0 table's smallest key that its filter passes.
-/// Neither `get` nor `multi_get` may read a block for it.
+/// Keys below the only L0 table's smallest key, some of which its filter would pass.
+/// Neither `get` nor `multi_get` may read a block for them.
 #[test]
 fn key_below_l0_table_reads_no_block() {
     let s = Store::open(64 << 20);
@@ -281,29 +284,8 @@ fn key_below_l0_table_reads_no_block() {
     s.db.flush().unwrap();
     let tables = s.tables();
     assert_eq!(tables.len(), 1);
-    let (t, first, _) = &tables[0];
-    let below = false_positive_after(t, &key(500)).expect("no filter false positive");
-    assert!(below < *first);
-
-    let (a, got) = steady(|| s.db.get(&below).unwrap());
-    assert_eq!(got, None);
-    eprintln!("get below an L0 table: sizes {:?}", a.sizes);
-    assert_eq!(
-        a.total, 0,
-        "a key below the L0 table read it; sizes {:?}",
-        a.sizes
-    );
-
-    let keys: Vec<&[u8]> = vec![below.as_slice()];
-    let r0 = s.io.reads();
-    let (a, got) = steady(|| s.db.multi_get(&keys).unwrap());
-    // Three calls (two to warm up), the same reads each.
-    let reads = s.io.reads() - r0;
-    assert_eq!(got, vec![None]);
-    eprintln!("multi_get below an L0 table: sizes {:?}", a.sizes);
-    assert_eq!(
-        reads, 0,
-        "multi_get of a key below the L0 table read a block; sizes {:?}",
-        a.sizes
-    );
+    assert_filters_pass_some(&s, &tables[0].1);
+    let keys = behind(&key(500));
+    assert!(keys.iter().all(|k| *k < tables[0].1));
+    assert_not_read(&s, &keys, "below the L0 table");
 }

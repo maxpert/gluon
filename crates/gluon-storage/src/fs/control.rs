@@ -11,25 +11,14 @@
 //! - **Estimators:** `lmin[k]` per size bucket (a windowed minimum, BBR's
 //!   RTprop), `Xmax` (the maximum of the work rate `W` over the last 10
 //!   Startup and Steady rounds, every round entering, BBR's BtlBw), `H` (the
-//!   median hand-off), and the occupancy fit `occ(p) = a + b·p` for the reader
-//!   gap `g` and the compaction read size `P_c`.
+//!   median hand-off), and the occupancy fit `occ(p) = a + b·p` for the
+//!   compaction read size `P_c`.
 //! - **Depth `T`:** `ceil(Xmax × (lmin[0] + H)) + q`, within `[1, 2 ×
 //!   ceil(T_bdp)]`, with Vegas's queue allowance `q`; Startup doubles `T`
 //!   from 1 until `Xmax` stops growing; ProbeBW runs one Steady round in 8
 //!   at 1.25 × `T`; ProbeMin one round at a foreground limit of 1 when
 //!   `lmin[0]` is 64 rounds old.
 //! - **Background cap `B`:** AIMD on the foreground latency ratio.
-//! - **Reader gap `g`:** the fit's `floor(a / b)` sets the held `g` only in
-//!   the first 8 Steady rounds. After that a measured hill climb moves it: in
-//!   each cycle of 8 Steady rounds, slot 2 runs at `g/2`, slot 4 is the
-//!   cycle's `g` round and slot 6 runs at `max(1, 2g)` (clamped to 63), each
-//!   measuring foreground user ops ([`Controller::on_op`]) per clock ns; after
-//!   slot 6 the held `g` moves to the best probe if it beats the `g` round by
-//!   2%, never on a cycle with a round of no ops. Slots 0 and 1 are ProbeBW's
-//!   round and the one after it, so a probe never runs at ProbeBW's raised
-//!   `T`; ProbeMin rounds are not Steady and do not advance the cycle.
-//!   [`Controller::gap`] is the `g` in force, a probe's included;
-//!   [`IoStats::gap`] is the held `g`.
 //!
 //! Choices are noted where they are made: the no-reference fallback of `B`
 //! (1), `ceil`/`floor` ignoring float noise below `1e-6`, writes ignored by
@@ -62,14 +51,14 @@ pub enum IoKind {
 pub enum IoMode {
     /// It does not adapt: [`Options::adaptive_io`](crate::Options::adaptive_io)
     /// is off, or the file system has no clock. Nothing waits at the gate.
-    // `T` = 32, `B` = `T`, `g` = the option, `P_c` = 64.
+    // `T` = 32, `B` = `T`, `P_c` = 64.
     #[default]
     Static,
     /// It looks for the device's limit: the target depth doubles while the
     /// read rate grows.
     Startup,
     /// It follows the device in small steps.
-    // Vegas/AIMD on `T`, AIMD on `B`, the gap fit, ProbeBW.
+    // Vegas/AIMD on `T`, AIMD on `B`, the occupancy fit, ProbeBW.
     Steady,
     /// One round at a low depth, to measure the device's latency again.
     // The foreground limit is 1, to refresh `lmin`.
@@ -122,16 +111,11 @@ pub struct Occupancy {
 pub struct ControlConfig {
     /// `Options::adaptive_io`. False: [`IoMode::Static`] for good.
     pub adaptive: bool,
-    /// `Options::read_gap_pages`: the prior `g`, and `g` in static mode.
-    pub gap_prior: u8,
 }
 
 impl Default for ControlConfig {
     fn default() -> Self {
-        ControlConfig {
-            adaptive: true,
-            gap_prior: crate::pipeline::point::DEFAULT_READ_GAP_PAGES,
-        }
+        ControlConfig { adaptive: true }
     }
 }
 
@@ -191,15 +175,6 @@ pub struct IoStats {
     /// What `target` allows above `t_bdp`.
     // `q`.
     pub queue_allowance: u32,
-    /// The reader gap in force, in pages: how many pages a point read moves
-    /// without needing them, rather than split the read.
-    // The held `g`.
-    pub gap: u8,
-    /// The gap the store started with,
-    /// [`Options::read_gap_pages`](crate::Options::read_gap_pages).
-    pub gap_prior: u8,
-    /// How many times `gap` changed.
-    pub gap_changes: u64,
     /// The measured cost of one read, whatever its length, ns.
     // The occupancy fit's `a`.
     pub fit_a_ns: f64,
@@ -225,9 +200,6 @@ pub struct IoStats {
     /// Background ops that ran at foreground rank, because a write was
     /// waiting for them.
     pub promotions: u64,
-    /// Foreground operations (such as gets) reported to the controller so
-    /// far; it is told in batches, and not in [`IoMode::Static`].
-    pub user_ops: u64,
     /// Foreground ops: table reads of gets, scans and iterators.
     pub fg: ClassStats,
     /// Background ops: table reads and writes of flushes and compactions.
@@ -247,8 +219,6 @@ pub struct IoRound {
     pub target: u32,
     /// `B` at its end.
     pub bg_cap: u32,
-    /// `g` at its end.
-    pub gap: u8,
     /// `W`, 1-page reads per second.
     pub work_rate: f64,
     /// `r_fg`.
@@ -300,7 +270,7 @@ const QUEUE_RATIO: f64 = 1.25;
 /// Startup's growth test (BBR's full-pipe test): 25% in 3 rounds.
 const GROWTH: f64 = 1.25;
 const FULL_ROUNDS: u8 = 3;
-/// Samples a bucket needs in a round to enter the gap fit.
+/// Samples a bucket needs in a round to enter the occupancy fit.
 const FIT_MIN_SAMPLES: u32 = 64;
 /// Hand-off samples kept per round for its median (the round's last ones).
 const HANDOFF_SAMPLES: usize = 16;
@@ -310,31 +280,8 @@ const STATIC_T: u32 = 32;
 /// of `budget::compaction_reserve`.
 const PC_MIN: u32 = 16;
 const PC_MAX: u32 = 64;
-/// The largest reader gap (`pipeline::point::MAX_READ_GAP_PAGES`).
-const GAP_MAX: u8 = 63;
 /// `Xmax` is the maximum over this many rounds.
 const XMAX_ROUNDS: usize = 10;
-
-/// The model sets the held `g` only in the first 8 Steady rounds.
-const MODEL_ROUNDS: u64 = 8;
-/// The climb moves only on a win of at least 2%.
-const CLIMB_MARGIN: f64 = 1.02;
-/// The slots of the climb's 8-round cycle (Steady rounds): `g/2`, the
-/// cycle's `g` round, then `2g`. Slot 0 is ProbeBW's round and slot 1 the
-/// one after it, so a probe never shares a round with ProbeBW's raised `T`.
-const SLOT_LO: u64 = 2;
-const SLOT_REF: u64 = 4;
-const SLOT_HI: u64 = 6;
-
-/// The climb's probes around `g`: `g/2` rounded down, `g`, and
-/// `max(1, 2g)` clamped to 63.
-fn probe_set(g: u8) -> [u8; 3] {
-    [
-        g / 2,
-        g,
-        (u16::from(g) * 2).clamp(1, u16::from(GAP_MAX)) as u8,
-    ]
-}
 
 /// Slack below an integer that `ceil` and `floor` ignore, so that a value
 /// a float sum leaves at `8.000000001` or `3.9999999` counts as its integer.
@@ -480,7 +427,7 @@ pub(crate) fn wake_class(l: &Limits, o: &Occupancy) -> Option<IoClass> {
 // ---------------------------------------------------------------------------
 // The controller
 
-/// One size bucket's samples in the current round, for the gap fit.
+/// One size bucket's samples in the current round, for the occupancy fit.
 #[derive(Debug, Clone, Copy, Default)]
 struct FitBucket {
     n: u32,
@@ -506,9 +453,6 @@ struct RoundAcc {
     /// The round's last hand-offs, ns, and how many it had.
     handoff: [u32; HANDOFF_SAMPLES],
     handoff_n: u32,
-    /// Foreground user ops finished ([`Controller::on_op`]), for the `g`
-    /// climb.
-    ops: u64,
     /// The longest latency among the round's samples: the least span the
     /// round may have.
     max_latency_ns: u64,
@@ -565,7 +509,6 @@ fn median<T: Copy + Default + PartialOrd>(v: &mut [T]) -> T {
 /// fit over at most 9 buckets per round.
 #[derive(Debug, Clone)]
 pub struct Controller {
-    cfg: ControlConfig,
     mode: IoMode,
     /// `T` for the round running, ProbeBW's gain included.
     target: u32,
@@ -595,22 +538,10 @@ pub struct Controller {
     /// Startup's full-pipe test.
     full_bw: f64,
     full_count: u8,
-    /// The smoothed fit (`a`, `b`), whether any, and `a / b`.
+    /// The smoothed fit (`a`, `b`), and whether any.
     fit_a: f64,
     fit_b: f64,
     fitted: bool,
-    /// The held `g`: the model's in the first [`MODEL_ROUNDS`] Steady
-    /// rounds, then the climb's.
-    gap: u8,
-    /// The climb's probe in force this round (`g/2` or `2g`), if any.
-    probe: Option<u8>,
-    /// This cycle's foreground ops per clock ns at `g/2`, `g` and `2g`.
-    climb: [Option<f64>; 3],
-    /// The last fit's proposal: +1 up, -1 down, 0 none.
-    gap_vote: i8,
-    gap_changes: u64,
-    /// The user ops [`Controller::on_ops`] has counted (`IoStats::user_ops`).
-    user_ops: u64,
     compaction_pages: u32,
     rounds: u64,
     steady_rounds: u64,
@@ -626,7 +557,7 @@ pub struct Controller {
 
 impl Controller {
     /// A controller in [`IoMode::Startup`] with `T` = 1 (adaptive), or in
-    /// [`IoMode::Static`]; `g` = `cfg.gap_prior`.
+    /// [`IoMode::Static`].
     pub fn new(cfg: ControlConfig) -> Controller {
         let (mode, t) = if cfg.adaptive {
             (IoMode::Startup, 1)
@@ -634,7 +565,6 @@ impl Controller {
             (IoMode::Static, STATIC_T)
         };
         Controller {
-            cfg,
             mode,
             target: t,
             base: t,
@@ -656,12 +586,6 @@ impl Controller {
             fit_a: 0.0,
             fit_b: 0.0,
             fitted: false,
-            gap: cfg.gap_prior.min(GAP_MAX),
-            probe: None,
-            climb: [None; 3],
-            gap_vote: 0,
-            gap_changes: 0,
-            user_ops: 0,
             compaction_pages: PC_MAX,
             rounds: 0,
             steady_rounds: 0,
@@ -780,8 +704,6 @@ impl Controller {
 
     fn end_round(&mut self, now: u64) {
         let ran = self.mode;
-        // The `g` in force during the round that ran (a probe's included).
-        let ran_gap = self.gap();
         self.rounds += 1;
         let acc = std::mem::take(&mut self.acc);
         // A stale closing `done_ns` (a sample measured, then held up before
@@ -886,20 +808,12 @@ impl Controller {
                 self.target = p.max(base.saturating_add(1)).min(T_MAX).max(base);
             }
         }
-        // The `g` climb: a Steady round past the model's measures its slot of
-        // the cycle; then the next round's probe.
-        if ran == IoMode::Steady && self.steady_rounds > MODEL_ROUNDS {
-            let rate = (acc.ops > 0).then_some(acc.ops as f64 / span as f64);
-            self.climb_round(rate);
-        }
-        self.probe = self.next_probe();
         let i = ((self.rounds - 1) % CONTROL_TRACE_ROUNDS as u64) as usize;
         self.trace[i] = IoRound {
             round: self.rounds,
             clock_ns: now,
             target: self.target,
             bg_cap: self.bg_cap,
-            gap: ran_gap,
             work_rate: w,
             r_fg,
             mode: ran,
@@ -932,10 +846,9 @@ impl Controller {
         }
     }
 
-    /// The gap fit ("Reader gap"), once per Steady round: least squares of
-    /// `occ(p) = a + b·p` over the buckets with at least 64 samples, smoothed
-    /// (EWMA 1/8); `g` follows `floor(a / b)` once two rounds in a row ask to
-    /// move it the same way, by at most ×2 or ÷2.
+    /// The occupancy fit, once per Steady round: least squares of `occ(p) =
+    /// a + b·p` over the buckets with at least 64 samples, smoothed (EWMA
+    /// 1/8). It sets `P_c`.
     fn fit(&mut self, acc: &RoundAcc) {
         let mut xs = [0.0f64; BUCKETS];
         let mut ys = [0.0f64; BUCKETS];
@@ -972,35 +885,14 @@ impl Controller {
         } else {
             (self.fit_a, self.fit_b, self.fitted) = (a, b, true);
         }
-        let g_raw = (self.fit_a / self.fit_b).max(0.0);
+        let ratio = (self.fit_a / self.fit_b).max(0.0);
         // P_c: the smallest power of two p with b·p / (a + b·p) ≥ 0.95,
-        // that is p ≥ 19 × g_raw, within [16, 64].
+        // that is p ≥ 19 × a / b, within [16, 64].
         let mut p = PC_MIN;
-        while p < PC_MAX && f64::from(p) < 19.0 * g_raw - EPS {
+        while p < PC_MAX && f64::from(p) < 19.0 * ratio - EPS {
             p *= 2;
         }
         self.compaction_pages = p;
-        // The model gives only the starting `g`.
-        if self.steady_rounds > MODEL_ROUNDS {
-            return;
-        }
-        let want = (g_raw + EPS).floor().min(f64::from(GAP_MAX)) as u8;
-        let vote: i8 = match want.cmp(&self.gap) {
-            std::cmp::Ordering::Greater => 1,
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-        };
-        if vote != 0 && vote == self.gap_vote {
-            self.gap = if vote > 0 {
-                want.min(self.gap.saturating_mul(2).max(1))
-            } else {
-                want.max(self.gap / 2)
-            };
-            self.gap_changes += 1;
-            self.gap_vote = 0;
-        } else {
-            self.gap_vote = vote;
-        }
     }
 
     /// [`Controller::on_complete`] for a sample that stands
@@ -1057,81 +949,6 @@ impl Controller {
         }
     }
 
-    /// One user op of `class` finished (a `get`, one key of a `multi_get`,
-    /// a scan step...): the signal of the `g` hill climb, which measures
-    /// foreground ops completed per clock ns over a round. Called after the
-    /// [`Controller::on_complete`] of the op's last I/O; the round's clock
-    /// span comes from the samples' `done_ns`.
-    pub fn on_op(&mut self, class: IoClass) {
-        self.on_ops(class, 1);
-    }
-
-    /// [`Controller::on_op`] for `n` ops at once (the gate drains its
-    /// count under its mutex).
-    pub(crate) fn on_ops(&mut self, class: IoClass, n: u64) {
-        if self.mode != IoMode::Static && class == IoClass::Foreground {
-            self.acc.ops = self.acc.ops.saturating_add(n);
-            self.user_ops = self.user_ops.saturating_add(n);
-        }
-    }
-
-    /// The climb's probe for the next round: `g/2` in slot
-    /// [`SLOT_LO`] of the 8-round cycle and `2g` in [`SLOT_HI`], once
-    /// the model's rounds are over and only in Steady.
-    fn next_probe(&self) -> Option<u8> {
-        if self.mode != IoMode::Steady {
-            return None;
-        }
-        let s = self.steady_rounds + 1;
-        if s <= MODEL_ROUNDS {
-            return None;
-        }
-        let [lo, _, hi] = probe_set(self.gap);
-        match (s - 1) % PROBE_EVERY {
-            SLOT_LO => Some(lo),
-            SLOT_HI => Some(hi),
-            _ => None,
-        }
-    }
-
-    /// Records a climbing Steady round's rate in its slot; after the last
-    /// slot, moves the held `g` to the best of `g/2`, `g` and `2g` if it
-    /// beats the cycle's `g` round by [`CLIMB_MARGIN`], and only when all
-    /// three rounds measured ops.
-    fn climb_round(&mut self, rate: Option<f64>) {
-        match (self.steady_rounds - 1) % PROBE_EVERY {
-            SLOT_LO => self.climb[0] = rate,
-            SLOT_REF => self.climb[1] = rate,
-            SLOT_HI => {
-                self.climb[2] = rate;
-                let cycle = std::mem::take(&mut self.climb);
-                let [Some(r_lo), Some(r_g), Some(r_hi)] = cycle else {
-                    return;
-                };
-                let [lo, g, hi] = probe_set(self.gap);
-                let mut best = (g, r_g);
-                for (p, r) in [(lo, r_lo), (hi, r_hi)] {
-                    if p != g && r > best.1 {
-                        best = (p, r);
-                    }
-                }
-                #[cfg(gluon_canary)]
-                let margin = if canary_is(canary::Canary::GNoMargin) {
-                    1.0
-                } else {
-                    CLIMB_MARGIN
-                };
-                #[cfg(not(gluon_canary))]
-                let margin = CLIMB_MARGIN;
-                if best.0 != g && best.1 >= r_g * margin {
-                    self.gap = best.0;
-                    self.gap_changes += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Overrides `T` and `B` (`Some((t, b))`) until cleared (`None`); the
     /// estimators keep running (`force_limits`).
     pub fn force_limits(&mut self, limits: Option<(u32, u32)>) {
@@ -1156,15 +973,6 @@ impl Controller {
     /// `B` (the forced one while limits are forced).
     pub fn bg_cap(&self) -> u32 {
         self.forced.map_or(self.bg_cap, |(_, b)| b.max(1))
-    }
-
-    /// The `g` in force: the held `g`, or the climb's probe during a
-    /// probe round. [`IoStats::gap`] is the held `g`.
-    pub fn gap(&self) -> u8 {
-        if self.mode == IoMode::Static {
-            return self.gap;
-        }
-        self.probe.unwrap_or(self.gap)
     }
 
     /// `P_c`, in pages: within [16, 64].
@@ -1197,9 +1005,6 @@ impl Controller {
             bg_cap: self.bg_cap(),
             t_bdp: self.t_bdp,
             queue_allowance: self.queue,
-            gap: self.gap,
-            gap_prior: self.cfg.gap_prior,
-            gap_changes: self.gap_changes,
             fit_a_ns: self.fit_a,
             fit_b_ns_per_page: self.fit_b,
             compaction_read_pages: self.compaction_read_pages(),
@@ -1207,7 +1012,6 @@ impl Controller {
             xmax_per_s: self.xmax,
             handoff_ns: self.handoff,
             rounds: self.rounds,
-            user_ops: self.user_ops,
             ..IoStats::default()
         }
     }
@@ -1304,10 +1108,6 @@ pub mod canary {
         LeakPermitOnErr,
         /// `lmin` is the mean of the latencies, not their minimum.
         LminMean,
-        /// The writer's `R` follows the online `g`.
-        RFollowsGap,
-        /// The `g` hill climb moves on any win: no 2% margin.
-        GNoMargin,
         /// The gate never takes a sample, so the controller
         /// is never fed (the engine never leaves Startup).
         GNeverSamples,

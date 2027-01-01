@@ -1,12 +1,9 @@
-//! Microbenchmarks of the entry cache's admission and the filter probe (measurement; reports only,
+//! Microbenchmarks of the entry cache's admission (measurement; reports only,
 //! asserts no time). Run once on a baseline commit and once on the working tree, and compare:
 //!
 //! - **Absent `Db::get` ns/op with the entry cache on** (a first absent miss does not fill).
 //!   Uniform gets of keys never written, between the written ones, so each is decided by a filter.
 //!   Also prints table reads per get and the entry cache's counters.
-//! - **Filter probe ns at 10 and 11 bits per key**: `GF1` filters over the same keys at explicit
-//!   densities 10,000 and 11,000, probed with precomputed absent hashes; also prints the
-//!   false-positive rate of each.
 //! - **Cached-hit `get` ns/op** (expect within 2% of the baseline): gets cycling over 1,000 keys,
 //!   after warming them into the entry cache.
 //!
@@ -37,8 +34,6 @@ use std::time::Instant;
 use entry_cache_util::env_u64;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{SimRng, StdFs};
-use gluon_storage::key::key_hash;
-use gluon_storage::testing::{FilterReader, build_filter};
 use gluon_storage::{Db, Options, WriteBatch};
 
 const VALUE: usize = 100;
@@ -75,7 +70,7 @@ fn store(n: u64) -> PathBuf {
 }
 
 fn opts(cache: u64, share: u8) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.block_cache_bytes = cache;
     o.entry_cache_share = share;
     o.background = Background::Inline;
@@ -333,35 +328,4 @@ fn cached_hit_get_ns() {
     let ns = t.elapsed().as_nanos() as f64 / s.ops as f64;
     eprintln!("cached hit get: {ns:.0} ns/op over {HOT} keys ({cached} of them cached)");
     db.close().unwrap();
-}
-
-#[test]
-#[ignore = "benchmark: GLUON_EC_POLICY_BENCH=1, run with --release --ignored --nocapture"]
-fn filter_probe_ns_at_10_and_11_bits_per_key() {
-    if !enabled() {
-        return;
-    }
-    let n = env_u64("GLUON_EC_POLICY_BENCH_KEYS", 1_000_000);
-    let probes = env_u64("GLUON_EC_POLICY_BENCH_OPS", 1_000_000) * 10;
-    let hashes: Vec<u64> = (0..n).map(|j| key_hash(&key(2 * j))).collect();
-    let absent: Vec<u64> = (0..probes).map(|j| key_hash(&key(2 * j + 1))).collect();
-    eprintln!("{n} keys, {probes} absent probes (hashes precomputed)");
-    for mb in [10_000u32, 11_000] {
-        let f = build_filter(&hashes, mb);
-        let r = FilterReader::parse(&f).unwrap();
-        // Warm the filter's lines.
-        let mut fp = absent.iter().filter(|&&h| r.may_contain(h)).count();
-        let t = Instant::now();
-        let mut hits = 0usize;
-        for &h in &absent {
-            hits += usize::from(black_box(r.may_contain(black_box(h))));
-        }
-        let ns = t.elapsed().as_nanos() as f64 / probes as f64;
-        fp = fp.max(hits);
-        eprintln!(
-            "{mb} millibits per key: {} filter bytes, {ns:.2} ns/probe, FP {:.4}%",
-            f.len(),
-            fp as f64 * 100.0 / probes as f64
-        );
-    }
 }

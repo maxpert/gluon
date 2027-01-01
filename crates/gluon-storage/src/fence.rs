@@ -1,13 +1,8 @@
-//! In-memory SIMD fence index over a table's index block.
+//! In-memory SIMD fence index over a sorted list of entries, and the heads of a
+//! table's frames (`Heads`).
 //!
-//! Built at `Table::open` from the verified index entries (each data
-//! block's last internal key); no format change. It answers the two index
-//! searches with exactly the results of `partition_point`:
-//!
-//! - [`FenceIndex::search_get`]: the number of entries `(k, s)` with
-//!   `cmp_internal(k, s, key, snapshot) == Less`;
-//! - [`FenceIndex::search_seek`]: the number of entries whose user key is
-//!   `< key`.
+//! Range deletes are found with it. [`FenceIndex::search_seek`] gives exactly the
+//! result of `partition_point`: the number of entries whose user key is `< key`.
 //!
 //! # Design
 //!
@@ -40,8 +35,7 @@
 //!   constant `ntit` for every key.
 //! - **Ties.** Entries whose heads equal the needle's are settled by a
 //!   binary search with full-key compares, by `mismatch` from the shared
-//!   prefix; a get then skips the needle's own versions with seqs above
-//!   the snapshot by a galloping search on seqs.
+//!   prefix.
 //!
 //! When the needle's head A differs from every entry's (the common case for
 //! random and sequential keys), a search is one `rank16_i32` per level and
@@ -51,20 +45,16 @@ use std::cmp::Ordering;
 
 use gluon_simd::Kernels;
 
-use crate::key::{HEAD_PAD, Seq, head};
+use crate::key::{HEAD_PAD, head};
 
 /// The index entries a fence index is built over and settles ties against.
 ///
-/// Entry `i` is data block `i`'s last internal key `(key(i), seq(i))`.
-/// Entries are strictly increasing in internal order (`cmp_internal`), as
-/// `Table::open` verifies.
+/// The keys never decrease.
 pub trait FenceKeys {
     /// Number of entries.
     fn count(&self) -> usize;
     /// User key of entry `i`, for `i < count()`.
     fn key(&self, i: usize) -> &[u8];
-    /// Seq of entry `i`, for `i < count()`.
-    fn seq(&self, i: usize) -> Seq;
 }
 
 /// Lanes per node.
@@ -73,7 +63,7 @@ const FANOUT: usize = 16;
 #[cfg(debug_assertions)]
 thread_local! {
     /// Fence searches run on this thread (debug builds only): lets tests
-    /// check that `Table`'s point and seek paths go through the fence.
+    /// check that a table's point and seek paths search its heads.
     static SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -84,9 +74,8 @@ fn count_search() {
     SEARCHES.with(|c| c.set(c.get() + 1));
 }
 
-/// The number of fence searches ([`FenceIndex::search_get`] and
-/// [`FenceIndex::search_seek`]) run on the calling thread so far, in debug
-/// builds; `None` in release builds, which keep no counter. For tests.
+/// The number of fence searches ([`FenceIndex::search_seek`] and `Heads::below`)
+/// run on the calling thread so far, in debug builds; `None` in release builds, which keep no counter. For tests.
 #[doc(hidden)]
 pub fn debug_search_count() -> Option<u64> {
     #[cfg(debug_assertions)]
@@ -383,8 +372,7 @@ fn land(nodes: &[Node], levels: &[Level], h: i32, k: &Kernels) -> Landing {
 
 /// First `i` in `lo..hi` with `key(i) >= key` (comparing from byte `off`,
 /// which every key there shares with `key`), given every entry before `lo`
-/// is below `key`; or `hi`. Also whether `key(i) == key` (false when no
-/// compare was made at the result).
+/// is below `key`; or `hi`.
 #[inline]
 fn settle<K: FenceKeys + ?Sized>(
     keys: &K,
@@ -393,22 +381,15 @@ fn settle<K: FenceKeys + ?Sized>(
     mut lo: usize,
     mut hi: usize,
     k: &Kernels,
-) -> (usize, bool) {
-    let mut eq = false;
+) -> usize {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         match cmp_from(k, keys.key(mid), key, off) {
             Ordering::Less => lo = mid + 1,
-            o => {
-                eq = o == Ordering::Equal;
-                hi = mid;
-            }
+            _ => hi = mid,
         }
     }
-    // `eq` records the compare at the final `hi`, where the search ends.
-    // When no compare was made there, `hi` is the initial bound, whose
-    // entry (if any) has a larger head than the needle and so differs.
-    (lo, eq)
+    lo
 }
 
 impl FenceIndex {
@@ -524,53 +505,6 @@ impl FenceIndex {
             + self.prefixes.len()
     }
 
-    /// `partition_point` of `cmp_internal(key(i), seq(i), key, snapshot) ==
-    /// Less` over `keys`, which must be the entries the index was built
-    /// from. In `0..=len()`.
-    pub fn search_get<K: FenceKeys + ?Sized>(
-        &self,
-        keys: &K,
-        key: &[u8],
-        snapshot: Seq,
-        kernels: &Kernels,
-    ) -> usize {
-        count_search();
-        let (p, eq) = self.lower_bound(keys, key, kernels);
-        if !eq {
-            return p;
-        }
-        // Entries from `p` on with the needle's key, newest first, while
-        // their seqs are above the snapshot, sort below `(key, snapshot)`.
-        let n = self.n.min(keys.count());
-        let above = |i: usize| {
-            i < n && keys.seq(i) > snapshot && cmp_from(kernels, keys.key(i), key, self.cp).is_eq()
-        };
-        if !above(p) {
-            return p;
-        }
-        // Gallop: `above` holds for `p..lo`.
-        let mut lo = p + 1;
-        let mut step = 1usize;
-        let hi = loop {
-            let probe = lo.saturating_add(step - 1);
-            if probe >= n || !above(probe) {
-                break probe.min(n);
-            }
-            lo = probe + 1;
-            step = step.saturating_mul(2);
-        };
-        let (mut lo, mut hi) = (lo, hi);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if above(mid) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    }
-
     /// `partition_point` of `key(i) < key` over `keys`, which must be the
     /// entries the index was built from. In `0..=len()`.
     pub fn search_seek<K: FenceKeys + ?Sized>(
@@ -580,26 +514,20 @@ impl FenceIndex {
         kernels: &Kernels,
     ) -> usize {
         count_search();
-        self.lower_bound(keys, key, kernels).0
+        self.lower_bound(keys, key, kernels)
     }
 
-    /// The number of entries whose user key is below `key`, and whether
-    /// the entry there has user key `key`.
+    /// The number of entries whose user key is below `key`.
     #[inline]
-    fn lower_bound<K: FenceKeys + ?Sized>(
-        &self,
-        keys: &K,
-        key: &[u8],
-        k: &Kernels,
-    ) -> (usize, bool) {
+    fn lower_bound<K: FenceKeys + ?Sized>(&self, keys: &K, key: &[u8], k: &Kernels) -> usize {
         let n = self.n.min(keys.count());
         if n == 0 {
-            return (0, false);
+            return 0;
         }
         let cp = self.cp;
         match against_prefix(k, key, self.prefixes.get(..cp).unwrap_or_default()) {
-            Ordering::Less => return (0, false),
-            Ordering::Greater => return (n, false),
+            Ordering::Less => return 0,
+            Ordering::Greater => return n,
             Ordering::Equal => {}
         }
         let a_levels = self.levels.get(..self.a_levels).unwrap_or_default();
@@ -607,7 +535,7 @@ impl FenceIndex {
         if a.lt >= a.le {
             // No entry's head A equals the needle's: entry `lt` (if any) is
             // above it, every earlier one below.
-            return (a.lt.min(n), false);
+            return a.lt.min(n);
         }
         let lo = a.lt;
         if !a.open {
@@ -635,7 +563,7 @@ impl FenceIndex {
         run: &Run,
         n: usize,
         k: &Kernels,
-    ) -> (usize, bool) {
+    ) -> usize {
         let end = (run.start + run.len).min(n);
         let rcp = run.rcp;
         // The needle starts with the common prefix; check the rest of the
@@ -645,8 +573,8 @@ impl FenceIndex {
             .get(run.p_off..run.p_off + rcp.saturating_sub(self.cp))
             .unwrap_or_default();
         match against_prefix(k, key.get(self.cp..).unwrap_or_default(), prefix) {
-            Ordering::Less => return (run.start, false),
-            Ordering::Greater => return (end, false),
+            Ordering::Less => return run.start,
+            Ordering::Greater => return end,
             Ordering::Equal => {}
         }
         let levels = self
@@ -656,10 +584,78 @@ impl FenceIndex {
         let b = land(&self.nodes, levels, head_at(key, rcp), k);
         let lo = run.start + b.lt;
         if b.lt >= b.le {
-            return (lo.min(end), false);
+            return lo.min(end);
         }
         let hi = if b.open { end } else { run.start + b.le };
         settle(keys, key, rcp, lo, hi.min(end), k)
+    }
+}
+
+/// The head-A tree of a [`FenceIndex`] alone, for a reader that finds an equal
+/// head by other means: it holds no way to settle ties.
+#[derive(Debug, Default)]
+pub(crate) struct Heads {
+    /// Number of entries.
+    n: usize,
+    /// The common prefix of every key.
+    prefix: Box<[u8]>,
+    nodes: Vec<Node>,
+    levels: Vec<Level>,
+}
+
+impl Heads {
+    /// Over `n >= 1` sorted keys, the first `first` and the last `last`; `heads`
+    /// calls its argument with each key in order.
+    pub(crate) fn build(
+        n: usize,
+        first: &[u8],
+        last: &[u8],
+        heads: impl FnOnce(&mut dyn FnMut(&[u8])),
+    ) -> Heads {
+        let cp = common_prefix(first, last);
+        let mut column = Vec::with_capacity(n);
+        heads(&mut |key| column.push(head_at(key, cp)));
+        debug_assert_eq!(column.len(), n);
+        let (l, m) = tree_shape(n);
+        let (mut nodes, mut levels) = (Vec::with_capacity(m), Vec::with_capacity(l));
+        push_tree_heads(&column, &mut nodes, &mut levels);
+        Heads {
+            n,
+            prefix: first.get(..cp).unwrap_or_default().into(),
+            nodes,
+            levels,
+        }
+    }
+
+    /// The number of keys below `key`, if no key has its head: then none is
+    /// equal to `key` either. `None`: a compare of whole keys must tell.
+    #[inline]
+    pub(crate) fn below(&self, key: &[u8], k: &Kernels) -> Option<usize> {
+        count_search();
+        match against_prefix(k, key, &self.prefix) {
+            Ordering::Less => return Some(0),
+            Ordering::Greater => return Some(self.n),
+            Ordering::Equal => {}
+        }
+        let a = land(
+            &self.nodes,
+            &self.levels,
+            head_at(key, self.prefix.len()),
+            k,
+        );
+        (a.lt >= a.le).then_some(a.lt)
+    }
+
+    /// The bytes of [`Heads::memory_bytes`] for `n` keys, but for the prefix.
+    pub(crate) fn bytes_of(n: usize) -> usize {
+        let (levels, nodes) = tree_shape(n);
+        nodes * size_of::<Node>() + levels * size_of::<Level>()
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.prefix.len()
+            + self.nodes.capacity() * size_of::<Node>()
+            + self.levels.capacity() * size_of::<Level>()
     }
 }
 
@@ -668,17 +664,14 @@ mod tests {
     use super::*;
     use gluon_simd::SimdLevel;
 
-    struct Keys(Vec<(Vec<u8>, Seq)>);
+    struct Keys(Vec<Vec<u8>>);
 
     impl FenceKeys for Keys {
         fn count(&self) -> usize {
             self.0.len()
         }
         fn key(&self, i: usize) -> &[u8] {
-            &self.0[i].0
-        }
-        fn seq(&self, i: usize) -> Seq {
-            self.0[i].1
+            &self.0[i]
         }
     }
 
@@ -694,7 +687,7 @@ mod tests {
         let mut v = Vec::new();
         for t in 0..20 {
             for e in 0..40 {
-                v.push((shape3(t, e, 15), 1));
+                v.push(shape3(t, e, 15));
             }
         }
         let keys = Keys(v);
@@ -706,7 +699,7 @@ mod tests {
             assert_eq!(r.rcp, "tenant000:entity000".len());
         }
         let k = Kernels::for_level(SimdLevel::Scalar).unwrap();
-        for (i, (key, _)) in keys.0.iter().enumerate() {
+        for (i, key) in keys.0.iter().enumerate() {
             assert_eq!(f.search_seek(&keys, key, k), i);
         }
     }
@@ -719,18 +712,12 @@ mod tests {
     }
 
     /// Checks every probe at every level against `partition_point`.
-    fn check(keys: &Keys, probes: &[Vec<u8>], snaps: &[Seq]) {
+    fn check(keys: &Keys, probes: &[Vec<u8>]) {
         let f = FenceIndex::build(keys);
         for k in all_levels() {
             for p in probes {
-                let want = keys.0.partition_point(|(x, _)| x.as_slice() < p.as_slice());
+                let want = keys.0.partition_point(|x| x.as_slice() < p.as_slice());
                 assert_eq!(f.search_seek(keys, p, k), want, "seek {p:?}");
-                for &s in snaps {
-                    let want = keys.0.partition_point(|(x, xs)| {
-                        crate::key::cmp_internal(x, *xs, p, s) == Ordering::Less
-                    });
-                    assert_eq!(f.search_get(keys, p, s, k), want, "get {p:?} at {s}");
-                }
             }
         }
     }
@@ -762,43 +749,33 @@ mod tests {
         probes.push(vec![0x00; 7]);
         for stride in [1usize, 2, 3, 5] {
             for skip in 0..stride.min(3) {
-                let keys = Keys(
-                    all.iter()
-                        .skip(skip)
-                        .step_by(stride)
-                        .enumerate()
-                        .map(|(i, k)| (k.clone(), i as Seq % 3 + 1))
-                        .collect(),
-                );
-                check(&keys, &probes, &[0, 1, 2, 3, crate::key::MAX_SEQ]);
+                let keys = Keys(all.iter().skip(skip).step_by(stride).cloned().collect());
+                check(&keys, &probes);
             }
         }
     }
 
     /// Runs of 15 to 40 equal heads A (equal first 4 bytes, then a
-    /// counter), starting at every lane of a node, and runs of one key at
-    /// many seqs straddling nodes.
+    /// counter), starting at every lane of a node, and runs of one key that
+    /// straddle nodes.
     #[test]
     fn runs_at_every_offset() {
         for lead in 0..17u8 {
             for len in [15u8, 16, 17, 31, 32, 33, 40] {
-                let mut v: Vec<(Vec<u8>, Seq)> = (0..lead).map(|i| (vec![b'a', i], 1)).collect();
+                let mut v: Vec<Vec<u8>> = (0..lead).map(|i| vec![b'a', i]).collect();
                 for i in 0..len {
-                    v.push((vec![b'm', b'm', b'm', b'm', i], 1));
+                    v.push(vec![b'm', b'm', b'm', b'm', i]);
                 }
-                // One key at many seqs, then a tail.
-                for s in (1..=len as Seq).rev() {
-                    v.push((b"n".to_vec(), s * 2));
-                }
-                v.push((b"z".to_vec(), 1));
+                // One key many times, then a tail.
+                v.extend((0..len).map(|_| b"n".to_vec()));
+                v.push(b"z".to_vec());
                 let keys = Keys(v);
-                let mut probes: Vec<Vec<u8>> = keys.0.iter().map(|(k, _)| k.clone()).collect();
+                let mut probes: Vec<Vec<u8>> = keys.0.clone();
                 for i in 0..=len {
                     probes.push(vec![b'm', b'm', b'm', b'm', i, 0]);
                 }
                 probes.extend([b"mmm".to_vec(), b"mmmm".to_vec(), b"mmmn".to_vec()]);
-                let snaps: Vec<Seq> = (0..=2 * len as Seq + 1).collect();
-                check(&keys, &probes, &snaps);
+                check(&keys, &probes);
             }
         }
     }

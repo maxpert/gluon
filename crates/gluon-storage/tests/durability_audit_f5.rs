@@ -27,9 +27,8 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 const POWER_LOSSES: u64 = 16;
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.block_cache_bytes = 0;
     o.l0_compaction_trigger = 8;
     o.background = Background::Manual;

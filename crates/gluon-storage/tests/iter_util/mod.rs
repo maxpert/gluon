@@ -257,7 +257,7 @@ impl VModel {
 /// triggered by size unless a test lowers it, two L0 tables trigger a
 /// compaction, the block cache is off and the I/O gate is static.
 pub fn pin_opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 64 << 20;
     o.table_bytes = 1 << 20;
@@ -473,10 +473,6 @@ impl Op {
             Op::SyncDir(a) => format!("sync_dir {}", p(a)),
             Op::SyncFile(a) => format!("sync_file {}", p(a)),
         }
-    }
-
-    pub fn is_mutating(&self) -> bool {
-        !matches!(self, Op::Open(_) | Op::Read(..))
     }
 }
 

@@ -55,13 +55,14 @@ const LONG: Duration = Duration::from_secs(60);
 const ROUNDS: u32 = 32;
 
 fn options(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.table_bytes = 1 << 20;
     // Two L0 tables trigger an L0 → L1 compaction.
     o.l0_compaction_trigger = 2;
     o.l0_stop_trigger = 10_000;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 4 << 30;
     // No level is ever over its target: only L0's count triggers.
     o.level_base_bytes = 1 << 40;
     o.level_multiplier = 16;

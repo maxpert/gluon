@@ -43,12 +43,11 @@ pub fn tail<P: Policy>(des: &Des<P>, n: usize) -> String {
         .iter()
         .map(|r| {
             format!(
-                "  round {} {:?} T={} B={} g={} W={:.0} r_fg={:.3} done={} fg={} bg={}",
+                "  round {} {:?} T={} B={} W={:.0} r_fg={:.3} done={} fg={} bg={}",
                 r.round.round,
                 r.round.mode,
                 r.round.target,
                 r.round.bg_cap,
-                r.round.gap,
                 r.round.work_rate,
                 r.round.r_fg,
                 r.completions,
@@ -384,19 +383,14 @@ pub fn db_get_err_releases_permit() {
 // Table bytes
 
 /// One deterministic run on `SimFs` (`Manual`): loads, reads, overwrites,
-/// compacts; returns every table file's bytes, and the live gap at the
-/// end if `want_gap`.
+/// compacts; returns every table file's bytes.
 pub struct BytesRun {
     pub device: Option<SimDevice>,
     pub adaptive: bool,
-    pub read_gap_pages: u8,
-    pub forced_gap: Option<u8>,
 }
 
-/// The bytes workload's values. The page-close rule that uses `R` closes a key page only for run
-/// values of at most `S` = 128 B, so the store keeps values above 16 B in runs (`inline_value_max`
-/// 16) and most values are 17 to 128 B; one in 401 is 3,000 B (a group holding one escapes that
-/// rule, so they are rare). Reads of key pages with whole groups vary in size for the fit.
+/// The bytes workload's values: 17 to 128 B, and one in 401 of 3,000 B, so that the sizes of the
+/// reads vary.
 pub fn bytes_val(i: usize, tag: usize) -> Vec<u8> {
     let len = if i % 401 == 3 {
         3_000
@@ -416,26 +410,21 @@ pub fn bytes_val(i: usize, tag: usize) -> Vec<u8> {
 }
 
 impl BytesRun {
-    pub fn run(&self, want_gap: bool) -> (BTreeMap<String, Vec<u8>>, Option<u8>) {
+    pub fn run(&self) -> BTreeMap<String, Vec<u8>> {
         let fs = SimFs::new();
         if let Some(d) = self.device {
             fs.set_device(Some(d));
         }
         let mut o = small_opts(Background::Manual);
         o.adaptive_io = self.adaptive;
-        o.read_gap_pages = self.read_gap_pages;
-        o.inline_value_max = 16;
         let db = Db::open(Arc::new(fs.clone()), Path::new(DIR), o).unwrap();
-        if let Some(g) = self.forced_gap {
-            db.force_io_gap(Some(g));
-        }
         let n = 6_000;
         for i in 0..n {
             put_manual(&db, &a_key(i), &bytes_val(i, 0));
         }
         let mut rng = SimRng::new(46);
         // Steady rounds count samples, and a thread's foreground reads are sampled 1 in 8, so it
-        // takes 8 times 12,000 gets to complete the Steady rounds the `g` vote needs.
+        // takes 8 times 12,000 gets to complete the Steady rounds of a fit.
         for _ in 0..96_000 {
             let i = pick(&mut rng, n);
             assert_eq!(db.get(&a_key(i)).unwrap(), Some(bytes_val(i, 0)), "get {i}");
@@ -448,10 +437,9 @@ impl BytesRun {
             put_manual(&db, &a_key(i), &bytes_val(i, 1));
         }
         db.compact_all().unwrap();
-        let gap = want_gap.then(|| db.io_stats().gap);
         let files = table_files(&fs, Path::new(DIR));
         db.close().unwrap();
-        (files, gap)
+        files
     }
 }
 
@@ -476,50 +464,22 @@ pub fn diff_tables(a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>)
     "equal".to_string()
 }
 
-/// Canary target (`RFollowsGap`): with the live gap forced to 32, the
-/// tables written are byte-identical to a static run's at the option's
-/// `g` = 1 (`R` = 2).
-pub fn forced_gap_writes_identical_tables() {
-    let base = BytesRun {
-        device: Some(SimDevice::mac()),
-        adaptive: false,
-        read_gap_pages: 1,
-        forced_gap: None,
-    };
-    let forced = BytesRun {
-        adaptive: true,
-        forced_gap: Some(32),
-        ..base
-    };
-    let (want, _) = base.run(false);
-    let (got, gap) = forced.run(true);
-    assert_eq!(gap, Some(32), "fixture: the forced gap did not hold");
-    assert!(
-        got == want,
-        "a live gap of 32 changed the tables written: {}",
-        diff_tables(&got, &want)
-    );
-}
-
-/// Canary target (`RFollowsGap`): the same workload in adaptive mode (on
-/// the Mac device, whose fitted `g` is about 32) and in static mode writes
-/// byte-identical tables.
+/// The same workload in adaptive mode (on the Mac device) and in static
+/// mode writes byte-identical tables.
 pub fn adaptive_and_static_write_identical_tables() {
     let base = BytesRun {
         device: Some(SimDevice::mac()),
         adaptive: false,
-        read_gap_pages: 1,
-        forced_gap: None,
     };
     let adaptive = BytesRun {
         adaptive: true,
         ..base
     };
-    let (want, _) = base.run(false);
-    let (got, gap) = adaptive.run(true);
+    let want = base.run();
+    let got = adaptive.run();
     assert!(
         got == want,
-        "adaptive mode (live g {gap:?} at the end) wrote other tables than static mode: {}",
+        "adaptive mode wrote other tables than static mode: {}",
         diff_tables(&got, &want)
     );
 }

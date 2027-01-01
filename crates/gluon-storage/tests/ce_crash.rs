@@ -9,8 +9,8 @@
 //! `PowerLoss`, a `Process` crash or a `Process` crash then a `PowerLoss`.
 //! The reopened store must equal the model exactly (full scan, gets of a
 //! sample, `multi_get`), and verify clean (every packed value decoded,
-//! every dictionary checked against its `dict_id`). Three cycles per seed,
-//! runs and ILV alternating by seed; one cycle in three runs with
+//! every dictionary checked against its `dict_id`). Three cycles per seed;
+//! one cycle in three runs with
 //! compression off, so stores mix raw and packed tables.
 //!
 //! Over all seeds, some recovered store must hold packed values and some
@@ -31,7 +31,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gluon_storage::compress::Codec;
-use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{CrashKind, SimFs, SimRng};
 use gluon_storage::{Db, Options, WriteBatch};
 
@@ -56,17 +55,8 @@ static PACKED: AtomicU64 = AtomicU64::new(0);
 static DICT_TABLES: AtomicU64 = AtomicU64::new(0);
 static CUT_IN_JOB: AtomicU64 = AtomicU64::new(0);
 
-fn options(seed: u64, cycle: u32) -> Options {
-    let layout = if seed.is_multiple_of(2) {
-        ValueLayout::Runs
-    } else {
-        cc_util::ilv4()
-    };
-    let mut o = if cycle % 3 == 2 {
-        off(layout)
-    } else {
-        on(layout)
-    };
+fn options(cycle: u32) -> Options {
+    let mut o = if cycle % 3 == 2 { off() } else { on() };
     o.wal_segment_bytes = 2 << 20;
     o
 }
@@ -118,10 +108,10 @@ fn one_seed(seed: u64) {
     let mut fs = SimFs::new();
     let mut m: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     for cycle in 0..3u32 {
-        let o = options(seed, cycle);
+        let o = options(cycle);
         let ctx = format!(
-            "seed {seed} cycle {cycle} ({:?}, codec {:?})",
-            o.value_layout, o.compression.codec
+            "seed {seed} cycle {cycle} (codec {:?})",
+            o.compression.codec
         );
         let db = reopen(&fs, &o, &ctx);
         // About 5 MiB of writes, synced: one key in four overwritten from
@@ -159,9 +149,10 @@ fn one_seed(seed: u64) {
             db.write(&b, true)
                 .unwrap_or_else(|e| panic!("{ctx}: write: {e}"));
         }
-        // The job, cut (or not) after a seeded number of mutating ops.
-        let cut = rng.below(600);
-        if cut < 500 {
+        // The job, cut (or not) after a seeded number of mutating ops. A job makes 33
+        // to 223 of them: a larger number cuts nothing.
+        let cut = rng.below(300);
+        if cut < 250 {
             fs.cut_power_after(cut);
         }
         let job = if rng.chance(1, 2) {

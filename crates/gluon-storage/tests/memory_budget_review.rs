@@ -256,7 +256,7 @@ fn wal_bytes(fs: &SimFs, dir: &Path) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// F1
+// Recovery
 
 /// A store of 600 WAL segments opens through a file system that allows only
 /// 64 open files: recovery holds no file per segment.
@@ -264,7 +264,7 @@ fn wal_bytes(fs: &SimFs, dir: &Path) -> u64 {
 fn open_holds_a_bounded_number_of_wal_files() {
     let scratch = Scratch::new("f1");
     let dir = scratch.0.join("db");
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.wal_segment_bytes = 0;
     o.background = Background::Inline;
     let db = Db::open(Arc::new(StdFs), &dir, o.clone()).unwrap();
@@ -289,7 +289,7 @@ fn open_holds_a_bounded_number_of_wal_files() {
 }
 
 // ---------------------------------------------------------------------------
-// F2
+// Batches
 
 /// 3.6 million deletes of the empty key encode to about 10.8 MB, well within
 /// `max_batch_bytes`, but charge the memtables about 288 MB, more than the
@@ -299,7 +299,7 @@ fn open_holds_a_bounded_number_of_wal_files() {
 fn a_batch_charging_more_than_the_shares_is_refused() {
     let fs = SimFs::new();
     let dir = Path::new("/db");
-    let o = Options::legacy_runs();
+    let o = Options::plain();
     let db = Db::open(Arc::new(fs.clone()), dir, o.clone()).unwrap();
     db.put(b"a", b"1").unwrap();
     let before = wal_bytes(&fs, dir);
@@ -329,13 +329,13 @@ fn a_batch_charging_more_than_the_shares_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// F3
+// The reserve
 
 /// The reserve is a flush's plus a compaction's in every mode.
 #[test]
 fn the_reserve_covers_a_flush_and_a_compaction_in_every_mode() {
     for mode in [Background::Inline, Background::Manual, Background::Threads] {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.background = mode;
         let (flush, compaction) = reserve_terms(&o);
         assert_eq!(background_reserve(&o), flush + compaction, "{mode:?}");
@@ -351,7 +351,7 @@ fn the_reserve_covers_a_flush_and_a_compaction_in_every_mode() {
 #[test]
 fn manual_runs_a_flush_and_a_compaction_at_once_within_the_reserve() {
     let fs = HookFs::new(Arc::new(SimFs::new()), u64::MAX);
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Manual;
     o.memtable_bytes = 256 << 10;
     o.l0_compaction_trigger = 2;
@@ -423,7 +423,7 @@ fn manual_runs_a_flush_and_a_compaction_at_once_within_the_reserve() {
 }
 
 // ---------------------------------------------------------------------------
-// F6
+// Compactions
 
 /// A compaction of tiny entries (3-byte keys, empty values and tombstones)
 /// keeps `background.live` within its limit, sampled at every table append:
@@ -432,7 +432,7 @@ fn manual_runs_a_flush_and_a_compaction_at_once_within_the_reserve() {
 #[test]
 fn a_compaction_of_tiny_entries_stays_within_the_reserve() {
     let fs = HookFs::new(Arc::new(SimFs::new()), u64::MAX);
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Inline;
     o.table_bytes = 32 << 20;
     o.l0_compaction_trigger = 64;
@@ -496,7 +496,7 @@ fn a_compaction_of_tiny_entries_stays_within_the_reserve() {
 #[test]
 fn a_writer_waiting_for_the_share_wakes_when_a_flush_drops_a_memtable() {
     let fs = HookFs::new(Arc::new(SimFs::new()), u64::MAX);
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Threads;
     o.memtable_bytes = 1 << 20;
     o.max_imms = 3;

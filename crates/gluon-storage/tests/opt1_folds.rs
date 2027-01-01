@@ -1,6 +1,6 @@
 //! Two limits that a large value or compressed values could break: the
 //! prefix a table's dictionary is trained on, and repair's memory budget.
-//! (The unit tests `keep_rule_t_*` in `src/compaction/pack.rs` cover the
+//! (The unit tests of `src/compaction/encode.rs` cover the sizes behind the
 //! rule that decides whether a table keeps its dictionary.)
 //!
 //! - **A training prefix cut short by a large entry:** a flush in
@@ -13,16 +13,14 @@
 //!   `KeepScore::keep` on the buffered candidates: trained on all but their
 //!   last 256 KiB, scored on those, scaled only to the buffered candidate
 //!   bytes (the smallest total the rule can use), it keeps. The control
-//!   (the same data without the large value) gets a dictionary too. Under
-//!   both layouts.
+//!   (the same data without the large value) gets a dictionary too.
 //! - **Repair's budget in no-dictionary mode:** repair compares its
 //!   cursors' need with the background share of the mode the options open
 //!   in (`budget::reserve_terms_no_dictionary` in
-//!   `WriteMode::NoDictionary`), not the full reserve. A store of `n` L0
-//!   ILV tables whose cursors need between the two (each 81..=97 pages:
-//!   `tests/ilv_repair.rs`'s window rule) repairs at the budget that holds
-//!   the full reserve, and is `OverBudget` before any write one byte under
-//!   it (no-dictionary mode).
+//!   `WriteMode::NoDictionary`), not the full reserve. A store of so many L0
+//!   tables that their cursors need between the two repairs at the budget
+//!   that holds the full reserve, and is `OverBudget` before any write one
+//!   byte under it (no-dictionary mode).
 //!
 //! Run: `cargo test -p gluon-storage --release --test opt1_folds`.
 
@@ -31,17 +29,16 @@ mod verify_util;
 
 use gluon_storage::budget::{MIN_METADATA_BYTES, background_reserve, reserve_terms_no_dictionary};
 use gluon_storage::compress::{
-    self, Codec, HELD_OUT_BYTES, PREFIX_BUFFER_BYTES, PREFIX_BYTES, PREFIX_ENTRY_OVERHEAD,
-    ValueEncoder, WriteMode,
+    self, Codec, HELD_OUT_BYTES, PREFIX_BUFFER_BYTES, PREFIX_BYTES, ValueEncoder, WriteMode,
 };
-use gluon_storage::db::{Background, ValueLayout};
+use gluon_storage::db::Background;
 use gluon_storage::fs::{SimFs, SimRng};
-use gluon_storage::page::ValueKind;
 use gluon_storage::repair::{RepairOptions, repair};
-use gluon_storage::table2::Table2;
 use gluon_storage::{Db, Error, Options, WriteBatch};
 
 const MIN: usize = 512;
+/// What a buffered entry counts besides its key and value.
+const ENTRY_OVERHEAD: usize = 16;
 
 fn text(r: &mut SimRng, n: usize) -> Vec<u8> {
     const W: [&str; 12] = [
@@ -64,10 +61,6 @@ fn text(r: &mut SimRng, n: usize) -> Vec<u8> {
     v
 }
 
-fn noise(r: &mut SimRng, n: usize) -> Vec<u8> {
-    (0..n).map(|_| r.next_u64() as u8).collect()
-}
-
 fn need(o: &Options, background: u64) -> u64 {
     (o.memtable_bytes as u64) * (o.max_imms as u64 + 1)
         + o.block_cache_bytes
@@ -77,8 +70,8 @@ fn need(o: &Options, background: u64) -> u64 {
 
 // ───────────────────────────── a training prefix cut short ─────────────────────────────
 
-fn f1_opts(layout: ValueLayout) -> Options {
-    let mut o = Options::legacy_runs();
+fn f1_opts() -> Options {
+    let mut o = Options::plain();
     o.memtable_bytes = 32 << 20;
     o.wal_segment_bytes = 16 << 20;
     o.table_bytes = 64 << 20;
@@ -87,8 +80,6 @@ fn f1_opts(layout: ValueLayout) -> Options {
     o.block_cache_bytes = 1 << 20;
     o.reserve_bytes = Some(0);
     o.background = Background::Inline;
-    o.inline_value_max = 1_024;
-    o.value_layout = layout;
     o.compression.codec = Codec::Simdlz;
     o.memory_budget = o.memory_budget.max(need(&o, background_reserve(&o)));
     o
@@ -108,7 +99,7 @@ fn f1_key(i: u64) -> Vec<u8> {
 fn f1_entries(large: bool) -> (Pairs, usize) {
     let mut r = SimRng::new(0x0F71_F001);
     let big = 512 << 10;
-    let m_big = (PREFIX_ENTRY_OVERHEAD + f1_key(0).len() + big) as u64;
+    let m_big = (ENTRY_OVERHEAD + f1_key(0).len() + big) as u64;
     let lo = PREFIX_BUFFER_BYTES - m_big; // above this, the big entry passes the buffer
     let hi = PREFIX_BYTES as u64; // below this, the prefix has not ended
     let aim = lo + (hi - lo) / 2;
@@ -118,7 +109,7 @@ fn f1_entries(large: bool) -> (Pairs, usize) {
     while cum < aim {
         let n = 1_000 + r.below(2_000) as usize;
         let v = text(&mut r, n);
-        cum += (PREFIX_ENTRY_OVERHEAD + f1_key(i).len() + v.len()) as u64;
+        cum += (ENTRY_OVERHEAD + f1_key(i).len() + v.len()) as u64;
         out.push((f1_key(i), v));
         i += 1;
     }
@@ -128,7 +119,7 @@ fn f1_entries(large: bool) -> (Pairs, usize) {
     );
     let before = out.len();
     if large {
-        out.push((f1_key(i), noise(&mut r, big)));
+        out.push((f1_key(i), text(&mut r, big)));
     }
     i += 1;
     let mut more = 0usize;
@@ -162,11 +153,11 @@ fn keep_on_buffered(cands: &[&[u8]]) -> bool {
     s.keep(d.as_bytes().len(), t)
 }
 
-/// One flush of `pairs` under `layout`; the table's dictionary count and
-/// its packed entries under slot 1 and slot 0.
-fn f1_flush(layout: ValueLayout, pairs: &[(Vec<u8>, Vec<u8>)], what: &str) -> (usize, u64, u64) {
+/// One flush of `pairs`; the table's dictionary count and
+/// its packed blocks with the dictionary and without.
+fn f1_flush(pairs: &[(Vec<u8>, Vec<u8>)], what: &str) -> (usize, u64, u64) {
     let fs = SimFs::new();
-    let o = f1_opts(layout);
+    let o = f1_opts();
     let db = Db::open(verify_util::arc(&fs), verify_util::dir(), o).expect("open");
     assert_eq!(
         db.compression_mode(),
@@ -190,25 +181,20 @@ fn f1_flush(layout: ValueLayout, pairs: &[(Vec<u8>, Vec<u8>)], what: &str) -> (u
     let ts = verify_util::sim_tables(&fs);
     assert_eq!(ts.len(), 1, "{what}: fixture: one flushed table");
     let t = &ts[0];
-    let dfs = verify_util::arc(&fs);
-    let table = Table2::open(&dfs, &t.path, t.pages(), t.identity()).expect("open table");
-    let mut it = table.iter();
+    // Rows in blocks packed with the dictionary, and with none.
     let (mut d1, mut d0) = (0u64, 0u64);
-    while let Some(e) = it.next().expect("read table") {
-        if matches!(e.kind, ValueKind::PackedValue | ValueKind::PackedRun) {
-            if e.dict == 0 {
-                d0 += 1;
-            } else {
-                d1 += 1;
-            }
-        }
+    for f in t.frames() {
+        let n = f.blocks.iter().filter(|b| b.1 < b.2).count() as u64;
+        *(if f.slot == 0 { &mut d0 } else { &mut d1 }) += n;
     }
     (t.footer.codec.dicts.len(), d1, d0)
 }
 
-/// CE fold 1: "A prefix cut short by a large entry (over about 256 KiB,
-/// near the 4 MiB mark) ends buffering with no held-out entry, so a table
-/// that continues gets slot 0."
+/// The large value packs, as its pieces are among the last samples, which decide.
+///
+/// An entry of over about 256 KiB near the 4 MiB mark must not end the
+/// buffering with nothing held out: the table that continues would get no
+/// dictionary.
 #[test]
 fn a_prefix_cut_short_by_a_large_entry_still_gets_a_dictionary() {
     let (with_big, before) = f1_entries(true);
@@ -222,30 +208,27 @@ fn a_prefix_cut_short_by_a_large_entry_still_gets_a_dictionary() {
         "test bug: CA's keep rule must keep a dictionary on the buffered candidates"
     );
     let (control, _) = f1_entries(false);
-    for layout in [ValueLayout::Runs, ValueLayout::Interleaved { max_back: 4 }] {
-        let what = format!("{layout:?}, no large value (control)");
-        let (dicts, d1, _) = f1_flush(layout, &control, &what);
-        assert!(
-            dicts == 1 && d1 > 0,
-            "{what}: fixture: the same candidates without the large value keep a dictionary \
-             (dicts {dicts}, {d1} values under it)"
-        );
-        let what = format!("{layout:?}, a 512 KiB value at the 3.9 MB mark");
-        let (dicts, d1, d0) = f1_flush(layout, &with_big, &what);
-        assert!(
-            dicts == 1 && d1 > 0,
-            "{what}: the table continues past the prefix, its candidates are compressible \
-             (the keep rule keeps on them): want a dictionary, got dict_count {dicts} with {d1} \
-             values under slot 1 and {d0} under slot 0"
-        );
-    }
+    let what = "no large value (control)";
+    let (dicts, d1, _) = f1_flush(&control, what);
+    assert!(
+        dicts == 1 && d1 > 0,
+        "{what}: fixture: the same candidates without the large value keep a dictionary \
+         (dicts {dicts}, {d1} values under it)"
+    );
+    let what = "a 512 KiB value at the 3.9 MB mark";
+    let (dicts, d1, d0) = f1_flush(&with_big, what);
+    assert!(
+        dicts == 1 && d1 > 0,
+        "{what}: the table continues past the prefix, its candidates are compressible \
+         (the keep rule keeps on them): want a dictionary, got dict_count {dicts} with {d1} \
+         values under slot 1 and {d0} under slot 0"
+    );
 }
 
 // ───────────────────────────── repair's budget ─────────────────────────────
 
-/// `tests/ilv_verify_util`'s `small_opts`, under ILV `max_back` 4.
 fn r_small_opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 1;
     o.l0_compaction_trigger = 1;
@@ -254,30 +237,21 @@ fn r_small_opts() -> Options {
     o.block_cache_bytes = 1 << 20;
     o.reserve_bytes = Some(0);
     o.background = Background::Inline;
-    o.value_layout = ValueLayout::Interleaved { max_back: 4 };
     o
 }
 
-/// `tests/ilv_verify_util::named::l0_store`: `tables` L0 tables, each one
-/// flush of 16 entries, the first 5 of 60,000 B (so each table has 64
-/// value pages or more: an 81-page window and a 16-page owned buffer).
+/// `tables` L0 tables of one row each.
 fn r_l0_store(tables: u64) -> SimFs {
     let fs = SimFs::new();
     let mut o = r_small_opts();
-    o.l0_compaction_trigger = 128;
-    o.l0_stop_trigger = 128;
-    o.table_bytes = 64 << 20;
+    o.l0_compaction_trigger = 1 << 14;
+    o.l0_stop_trigger = 1 << 15;
+    // A merge of so many tables has a large reserve.
+    o.memory_budget = 16 << 30;
     let db = Db::open(verify_util::arc(&fs), verify_util::dir(), o).expect("open");
     for t in 0..tables {
-        let mut b = WriteBatch::new();
-        for i in 0..16usize {
-            let n = if i < 5 { 60_000 } else { 1 };
-            b.put(
-                format!("w{t:04}/e{i:02}").as_bytes(),
-                &verify_util::fill(t << 8 | i as u64, n),
-            );
-        }
-        db.write(&b, true).expect("write");
+        db.put(format!("w{t:05}").as_bytes(), b"value")
+            .expect("put");
         db.flush().expect("flush");
     }
     assert_eq!(
@@ -299,9 +273,8 @@ fn r_opts(budget: Option<u64>) -> Options {
     o
 }
 
-/// CE fold 3: "`repair.rs:986` checks the need against the full
-/// `budget::background_reserve` term, which is not write-mode aware
-/// (NoDictionary)."
+/// Repair checks its need against the background share of the write mode, not
+/// against the full reserve, which has room for a dictionary.
 #[test]
 fn repair_budget_check_uses_the_write_modes_share() {
     let full_o = r_opts(None);
@@ -324,15 +297,31 @@ fn repair_budget_check_uses_the_write_modes_share() {
         assert_eq!(db.compression_mode(), mode, "fixture: the write mode");
         db.close().expect("close");
     }
-    let page = 4_096u64;
-    let n = nd_share / (81 * page) + 1;
+    let refused = |fs: &SimFs, what: &str| {
+        let before = verify_util::image(&*verify_util::arc(fs), verify_util::dir());
+        let ro = RepairOptions::new(nd_o.clone());
+        let e = match repair(verify_util::arc(fs), verify_util::dir(), &ro) {
+            Err(e @ Error::OverBudget(_)) => e,
+            other => panic!("{what}: want OverBudget, got {:?}", other.map(|r| r.lost())),
+        };
+        assert!(
+            verify_util::image(&*verify_util::arc(fs), verify_util::dir()) == before,
+            "{what}: a repair refused OverBudget changed the store"
+        );
+        e
+    };
+    // What a cursor and the encoder need. A cursor has a window of 64 KiB and more.
+    let many = nd_share / (64 << 10) + 1;
+    let (cursors, encoder) = verify_util::repair_needs(&refused(&r_l0_store(many), "many"), many);
+    let each = cursors / many;
+    let n = (nd_share - encoder) / each + 1;
     assert!(
-        n * 81 * page > nd_share && n * 97 * page <= full_share,
-        "test bug: {n} cursors of 81..=97 pages must need more than the no-dictionary share \
-         {nd_share} B and at most the full {full_share} B"
+        n * each + encoder > nd_share && n * each + encoder <= full_share,
+        "test bug: {n} cursors of {each} B and an encoder of {encoder} B must need more than the \
+         no-dictionary share {nd_share} B and at most the full {full_share} B"
     );
     let fs = r_l0_store(n);
-    // Dictionaries mode: the need fits the full share.
+    refused(&fs, "one byte under the budget of the dictionary mode");
     let mut ro = RepairOptions::new(full_o.clone());
     ro.rebuild_manifest = false;
     let r = repair(verify_util::arc(&fs), verify_util::dir(), &ro);
@@ -340,24 +329,5 @@ fn repair_budget_check_uses_the_write_modes_share() {
         r.is_ok(),
         "{n} cursors in dictionary mode (share {full_share} B): repair must run: {:?}",
         r.err()
-    );
-    // A fresh copy of the store for the refusal.
-    let fs = r_l0_store(n);
-    let before = verify_util::image(&*verify_util::arc(&fs), verify_util::dir());
-    match repair(
-        verify_util::arc(&fs),
-        verify_util::dir(),
-        &RepairOptions::new(nd_o),
-    ) {
-        Err(Error::OverBudget(_)) => {}
-        other => panic!(
-            "{n} cursors needing more than the no-dictionary share {nd_share} B (budget one \
-             under the full reserve's, NoDictionary): want OverBudget, got {:?}",
-            other.map(|r| r.lost())
-        ),
-    }
-    assert!(
-        verify_util::image(&*verify_util::arc(&fs), verify_util::dir()) == before,
-        "a repair refused OverBudget changed the store"
     );
 }

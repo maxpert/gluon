@@ -248,11 +248,13 @@ fn interleaved(n: u64) -> Vec<u64> {
 }
 
 const L1_KEYS: u64 = 3_000_000;
-const N: u64 = 40_000;
+/// A delete takes 69.3 B of the merged list (2,772,208 B for 40,000). So these take 3.81 MB,
+/// more than the fallback (2,911,024 B) and what the share has unused (about 0.32 MB).
+const N: u64 = 55_000;
 const META_LIMIT: u64 = 10 * MIB;
 
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Manual;
     o.memtable_bytes = 8 << 20;
     o.max_imms = 4;

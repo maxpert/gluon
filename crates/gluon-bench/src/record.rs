@@ -24,7 +24,7 @@ use crate::workload::{Distribution, Workload, WorkloadSpec};
 /// One run, as written to the JSON-lines output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
-    /// Engine measured: `gluon-m0` is Gluon.
+    /// The engine measured: `gluon`.
     pub engine: String,
     /// `buffered`: Gluon reads through the OS page cache.
     pub io_mode: String,
@@ -80,7 +80,7 @@ pub struct RunRecord {
 
 impl RunRecord {
     /// The record of `report`, a run of `workload` under `spec`: engine
-    /// `gluon-m0`, io mode `buffered`, one thread, an empty `dir`, and the
+    /// `gluon`, io mode `buffered`, one thread, an empty `dir`, and the
     /// process metrics sampled now.
     pub fn new(workload: Workload, spec: &WorkloadSpec, report: &RunReport) -> RunRecord {
         let (distribution, zipf_theta) = match spec.distribution {
@@ -89,7 +89,7 @@ impl RunRecord {
         };
         let ops = report.counts.ops;
         RunRecord {
-            engine: "gluon-m0".to_string(),
+            engine: "gluon".to_string(),
             io_mode: "buffered".to_string(),
             workload: workload.to_string(),
             seed: spec.seed,

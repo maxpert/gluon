@@ -1,10 +1,9 @@
 //! Hand-built stores for the fixed cases of the range-delete tests:
-//! tables written by the reference encoder
-//! (`rdel_fmt_util::section::rd_table`) at chosen levels, with chosen
+//! tables made by `rdel_fmt_util::section::rd_table` at chosen levels, with chosen
 //! entries and fragments, added by one hand-written manifest edit
-//! (`rdel_fmt_util::store`). Nothing here calls the engine's writers.
+//! (`rdel_fmt_util::store`).
 //!
-//! Included by path, beside `g1_util`, `g2_util`, `g3a_util`, `g3b_util`,
+//! Included by path, beside `table_util`, `g3b_util`,
 //! `rdel_fmt_util` and `rdel_util`:
 //!
 //! ```ignore
@@ -17,14 +16,12 @@
 use gluon_storage::fs::SimFs;
 use gluon_storage::key::Seq;
 use gluon_storage::manifest::TableMeta;
-use gluon_storage::table2::Table2Options;
 
-use crate::g1_util::{Kind, Model as PModel, cfg};
-use crate::g3a_util::topts;
 use crate::rdel_e2e_util::model::{Model, Op};
 use crate::rdel_fmt_util::section::rd_table;
 use crate::rdel_fmt_util::store::{self, Placed, Wal};
 use crate::rdel_fmt_util::{Frag, fr};
+use crate::table_util::{Kind, Model as PModel};
 
 /// One table to place.
 #[derive(Debug, Clone)]
@@ -63,10 +60,6 @@ impl Spec {
     }
 }
 
-pub fn table_options() -> Table2Options {
-    topts(cfg(0, 0, 75, 128, 2))
-}
-
 /// A store holding `specs` (and nothing else), with `last_seq` its last
 /// sequence and one empty WAL segment; the records written, by number.
 pub fn store(specs: &[Spec], last_seq: Seq) -> (SimFs, Vec<(u8, TableMeta)>) {
@@ -81,12 +74,7 @@ pub fn store(specs: &[Spec], last_seq: Seq) -> (SimFs, Vec<(u8, TableMeta)>) {
                 None => pm.put(k, *q, Kind::Tombstone, b""),
             }
         }
-        let t = rd_table(
-            &pm,
-            &table_options(),
-            store::table_id(&ident, s.number),
-            &s.frags,
-        );
+        let t = rd_table(&pm, store::table_id(&ident, s.number), &s.frags);
         store::write_table(&fs, s.number, &t.pages);
         let meta = t.meta();
         placed.push(Placed {

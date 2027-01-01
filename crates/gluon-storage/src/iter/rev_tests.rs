@@ -16,21 +16,18 @@
 //! every SIMD level, over keys that tie on their 8-byte prefix, and the
 //! stream is strictly decreasing and equals the forward stream reversed
 //! (the mirror of `linear_and_tree_selection_agree`); the reverse skip
-//! drains a key from every source; the reverse seeks; a reverse call on a
-//! v1 source is `InvalidArgument`, never a panic.
+//! drains a key from every source; the reverse seeks.
 
 use std::cmp::Ordering;
-use std::path::Path;
 use std::sync::Arc;
 
 use gluon_simd::Kernels;
 
 use super::{MergingIter, Source};
-use crate::block::Entry;
-use crate::error::Error;
-use crate::fs::{Fs, SimFs, SimRng};
+use crate::fs::SimRng;
 use crate::key::{Kind, cmp_internal};
 use crate::memtable::Memtable;
+use crate::table_base::scan::Entry;
 
 /// `k` memtables holding 400 entries between them over keys that tie on
 /// the 7-byte head `abcdefg` (so most compares go past the prefix to
@@ -224,50 +221,4 @@ fn reverse_seeks_position_every_source() {
         }
         assert!(fwd == all, "tree {tree}: forward after reverse differs");
     }
-}
-
-/// A reverse call on a merge.
-type ReverseCall = fn(&mut MergingIter<'_>) -> crate::error::Result<()>;
-
-/// `Source::V1` (the `scan_sources` test hook's) is forward-only: a reverse
-/// call on a merge holding one is `InvalidArgument`, never a panic.
-#[test]
-fn a_reverse_call_on_a_v1_source_is_invalid_argument() {
-    use crate::table::{Table, TableBuilder, TableOptions, table_path};
-    let fs: Arc<dyn Fs> = Arc::new(SimFs::new());
-    fs.create_dir_all(Path::new("db")).unwrap();
-    let path = table_path(Path::new("db"), 1);
-    let mut b = TableBuilder::new(&fs, &path, 1, TableOptions::default()).unwrap();
-    for i in 0..10u64 {
-        b.add(format!("k{i}").as_bytes(), 100 - i, Kind::Value, b"v")
-            .unwrap();
-    }
-    b.finish().unwrap();
-    let t = Table::open_with_kernels(&fs, &path, 1, gluon_simd::kernels()).unwrap();
-    let mem = Arc::new(Memtable::new());
-    mem.insert(b"k5", 500, Kind::Value, b"m");
-    let make = || {
-        let sources = vec![Source::mem(&mem), Source::V1(t.iter_with(true))];
-        MergingIter::new(sources, None).unwrap()
-    };
-    let calls: [(&str, ReverseCall); 2] = [
-        ("seek_rev(None)", |it| it.seek_rev(None)),
-        ("seek_rev_before", |it| it.seek_rev_before(b"k5")),
-    ];
-    for (what, f) in calls {
-        let mut it = make();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut it)))
-            .unwrap_or_else(|_| panic!("{what} on a v1 source panicked"));
-        assert!(
-            matches!(r, Err(Error::InvalidArgument(_))),
-            "{what} on a v1 source: {r:?}, want InvalidArgument"
-        );
-    }
-    let mut it = make();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.seek_rev(Some(b"k3"))))
-        .unwrap_or_else(|_| panic!("seek_rev(Some) on a v1 source panicked"));
-    assert!(
-        matches!(r, Err(Error::InvalidArgument(_))),
-        "seek_rev(Some) on a v1 source: {r:?}"
-    );
 }

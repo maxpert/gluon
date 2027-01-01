@@ -1,5 +1,5 @@
 //! A corrupt compaction input isolates its table and does not poison the
-//! store. One flipped key-page byte in an L1 table makes `compact_all`
+//! store. One flipped frame byte in an L1 table makes `compact_all`
 //! fail with `Corruption` naming the table, and the store is not poisoned:
 //! `put`, a `get` of an unaffected key, `flush` and `close` succeed;
 //! `bad_tables()` lists the table; reopening and compacting again isolates
@@ -14,7 +14,7 @@ mod isolate_util;
 mod verify_util;
 
 use isolate_util::named;
-use verify_util::{PAGE, fresh, in_page, key_page_near, open_rw, rot_in, sim_tables, table_where};
+use verify_util::{PAGE, frame_near, fresh, in_page, open_rw, rot_in, sim_tables, table_where};
 
 #[test]
 fn poc_compact_all_isolates() {
@@ -39,7 +39,7 @@ fn verify_alone_isolates_nothing() {
     let fs = fresh();
     let ts = sim_tables(&fs);
     let t = table_where(&ts, "L1+", |t| t.level > 0);
-    let p = key_page_near(&t, 0.4);
+    let p = frame_near(&t, 0.4);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
     let db = open_rw(&fs);
     let r = db.verify().expect("verify");

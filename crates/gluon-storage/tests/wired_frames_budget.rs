@@ -1,8 +1,8 @@
 //! With the frame arena on, the heap the arena holds tracks the frames it has
 //! handed out, plus at most one slab and the slabs' side tables. This is the
-//! property behind `table_cache_metadata::metadata_within_share` (the arena
-//! must not hold the block cache's whole capacity as heap while the cache is
-//! not full), at a small size, in a fast file.
+//! property behind `table_cache_metadata`'s `metadata_within_share_*` tests
+//! (the arena must not hold the block cache's whole capacity as heap while the
+//! cache is not full), at a small size, in a fast file.
 //!
 //! This binary installs a global allocator that forwards to `System` and,
 //! on the thread that armed it, tracks the net bytes allocated minus freed
@@ -23,10 +23,11 @@
 //!
 //! - Premise: both runs cache the same pages and charge the same bytes
 //!   after every get (the cache's charge is unchanged by the arena).
-//! - The wired run's arena hands out the frames (`FrameStats::frames_out` at
-//!   least the pages cached, no fallback), and its slabs hold them: `slabs ×
-//!   256 >= frames_out`, with at most one slab beyond what they fill (`slabs
-//!   <= frames_out / 256 + 1`).
+//! - The blocks of a table are entries of their own size, not pages in frames. So
+//!   the arena hands out few frames in a fill, no fallback, and its slabs hold
+//!   them: `slabs × 256 >= frames_out`, with at most one slab beyond what they
+//!   fill (`slabs <= frames_out / 256 + 1`). That slabs open one at a time as
+//!   many frames go out is `wired_frames_slabs` of `gluon-sys`.
 //! - **The bound.** The boxed run is the oracle for everything but the
 //!   frames: it holds one 4 KiB heap frame per frame in use. So after each
 //!   get, the wired run's net heap is at most the boxed run's plus one slab
@@ -179,7 +180,7 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn opts(wire: bool) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 16 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 64;
@@ -340,9 +341,8 @@ fn arena_heap_tracks_the_frames_in_use_through_a_fill() {
         "premise: the wired run's frames all come from its arena: {st:?}"
     );
     assert!(
-        st.frames_out >= on.entries[last] && st.frames_out > 0,
-        "the arena reports {} frames handed out with {} pages cached, each in a frame of its \
-         own: {st:?}",
+        (1..on.entries[last]).contains(&st.frames_out),
+        "the arena reports {} frames handed out with {} blocks cached, which take none: {st:?}",
         st.frames_out,
         on.entries[last]
     );

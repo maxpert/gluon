@@ -3,9 +3,9 @@
 //!
 //! # The API these tests define
 //!
-//! The slice asks for a copying constructor and a way to allocate a read
-//! buffer without zeroing it. The contract chosen here, the smallest one
-//! that keeps every uninitialised byte out of reach of safe code:
+//! A copying constructor, and a way to allocate a read buffer without zeroing
+//! it. The contract is the smallest one that keeps every uninitialised byte out
+//! of reach of safe code:
 //!
 //! - `AlignedBuf::copy_from(src: &[u8], align) -> io::Result<AlignedBuf>`:
 //!   exactly `src.len()` bytes equal to `src`, at an address that is a

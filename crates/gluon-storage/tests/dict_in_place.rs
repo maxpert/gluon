@@ -19,7 +19,6 @@
 
 mod audit_util;
 mod cc_util;
-mod cd_util;
 mod verify_util;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -28,19 +27,16 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Barrier, Mutex};
 
-use gluon_storage::compress::{Codec, DECODER_CONTEXT_BYTES};
-use gluon_storage::db::ValueLayout;
+use gluon_storage::compress::Codec;
 use gluon_storage::fs::{SimFs, SimRng};
-use gluon_storage::{Db, IterOptions};
+use gluon_storage::{Db, IterOptions, Options};
 
-use cc_util::{Twin, ilv4, key, opts};
-use cd_util::{Multi, TableSpec, dict_of, live, several_tables};
+use cc_util::{Texts, key, opts, packed_keys};
+use verify_util::{TableInfo, arc, dir, sim_tables};
 
 /// More than the 8 decoders a store once held by default.
 const TABLES: u64 = 20;
-const KEYS: u64 = TABLES * 40;
-/// The bytes of a dictionary.
-const DICT: usize = 40_000;
+const KEYS: u64 = TABLES * 300;
 
 // ───────────────────────────── allocator ─────────────────────────────
 
@@ -52,8 +48,11 @@ thread_local! {
     static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Live blocks, of any thread, of the size of a buffer for the largest
+/// What a decode context of `simdlz` holds that copies a dictionary of 65,535 B: the
 /// dictionary and the largest block behind it.
+const DECODER_CONTEXT_BYTES: usize = 131_391;
+
+/// Live blocks of that size, of any thread.
 static CONTEXTS: AtomicIsize = AtomicIsize::new(0);
 
 fn count(size: usize, by: isize) {
@@ -115,61 +114,74 @@ fn largest<R>(f: impl FnOnce() -> R) -> (usize, R) {
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// Key `i`'s value: pieces of its table's dictionary, 700 to 1,500 B, or for
-/// one key in 10 of each table 9,000 B, stored out of line.
-fn value(i: u64, dict: &[u8]) -> Vec<u8> {
+/// Key `i`'s value, made of the texts of its table: 700 to 1,500 B, or for one key in
+/// 10 of each table 9,000 B, longer than a block.
+fn value(i: u64, texts: &Texts) -> Vec<u8> {
     let mut r = SimRng::new(i);
     let n = if i / TABLES % 10 == 9 {
         9_000
     } else {
         700 + r.below(800) as usize
     };
-    let mut v = Vec::new();
-    while v.len() < n {
-        let at = r.below(dict.len() as u64 - 60) as usize;
-        v.extend_from_slice(&dict[at..at + 60]);
-    }
-    v.truncate(n);
-    v
+    texts.value(&mut r, n)
 }
 
 struct Store {
-    m: Multi,
+    fs: SimFs,
+    opts: Options,
+    /// The tables in L0.
+    tables: Vec<TableInfo>,
     /// Every pair, in key order.
     want: Pairs,
 }
 
 impl Store {
-    fn new(layout: ValueLayout) -> Store {
-        let tables: Vec<TableSpec> = (0..TABLES)
-            .map(|t| {
-                let dict = dict_of(DICT, t);
-                let pairs = (t..KEYS)
-                    .step_by(TABLES as usize)
-                    .map(|i| (key(i), value(i, &dict)))
-                    .collect();
-                (pairs, Some(dict))
-            })
-            .collect();
-        let mut m = several_tables(layout, &tables, Twin::Packed, "20 dictionaries");
-        m.opts.compression.codec = Codec::Simdlz;
-        m.opts.block_cache_bytes = 16 << 20;
-        let ids: BTreeSet<u64> = m
-            .tables
+    fn new() -> Store {
+        let fs = SimFs::new();
+        let mut o = opts();
+        o.compression.codec = Codec::Simdlz;
+        o.block_cache_bytes = 32 << 20;
+        let db = Db::open(arc(&fs), dir(), o.clone()).expect("open");
+        let mut want = Pairs::new();
+        for t in 0..TABLES {
+            let texts = Texts::new(t);
+            for i in (t..KEYS).step_by(TABLES as usize) {
+                let v = value(i, &texts);
+                db.put(&key(i), &v).expect("put");
+                want.push((key(i), v));
+            }
+            db.flush().expect("flush");
+        }
+        db.close().expect("close");
+        want.sort();
+        let tables = sim_tables(&fs);
+        let ids: BTreeSet<u64> = tables
             .iter()
             .flat_map(|t| t.footer.codec.dicts.iter().map(|d| d.dict_id))
             .collect();
-        assert_eq!(
-            (ids.len(), m.packed()),
-            (TABLES as usize, KEYS as usize),
-            "fixture: a dictionary of its own for each table, every value packed"
+        let packed: usize = tables.iter().map(|t| packed_keys(t).0.len()).sum();
+        assert!(
+            ids.len() == TABLES as usize && tables.len() == ids.len() && packed > KEYS as usize / 2,
+            "fixture: {} tables, {} dictionaries, {packed} packed values",
+            tables.len(),
+            ids.len()
         );
-        let want = live(&m.model);
-        Store { m, want }
+        Store {
+            fs,
+            opts: o,
+            tables,
+            want,
+        }
     }
 
     fn open(&self) -> Db {
-        self.m.open(self.m.opts.clone())
+        Db::open(arc(&self.fs), dir(), self.opts.clone()).expect("open")
+    }
+
+    /// The bytes of the smallest dictionary.
+    fn dict(&self) -> usize {
+        let dicts = self.tables.iter().flat_map(|t| &t.footer.codec.dicts);
+        dicts.map(|d| d.len as usize).min().expect("a dictionary")
     }
 }
 
@@ -230,55 +242,65 @@ fn read(db: &Db, want: &Pairs, r: &mut SimRng, n: usize) {
 #[test]
 fn no_read_copies_a_dictionary() {
     let _one = one_at_a_time();
-    for layout in [ValueLayout::Runs, ilv4()] {
-        let s = Store::new(layout);
-        let db = s.open();
-        // Every dictionary loaded, every page cached.
-        assert!(db.scan(b"", None, usize::MAX).expect("scan") == s.want);
-        let small: Vec<_> = s.want.iter().filter(|(_, v)| v.len() < 2_000).collect();
-        let (mut most, mut spare) = (0, 0);
-        for (k, v) in small.iter().take(20 * TABLES as usize) {
-            let (n, got) = largest(|| db.get(k).expect("get").expect("live"));
-            assert!(got == *v, "a get");
-            most = most.max(n);
-            spare = spare.max(got.capacity() - got.len());
+    let s = Store::new();
+    let db = s.open();
+    // Every dictionary loaded, every value cached.
+    for _ in 0..2 {
+        for (k, v) in &s.want {
+            assert!(db.get(k).expect("get").as_ref() == Some(v), "a first get");
         }
-        for some in small[..20 * TABLES as usize].chunks(TABLES as usize) {
-            let keys: Vec<&[u8]> = some.iter().map(|(k, _)| &k[..]).collect();
-            let (n, got) = largest(|| db.multi_get(&keys).expect("multi_get"));
-            most = most.max(n);
-            for (g, (_, v)) in got.iter().zip(some) {
-                let g = g.as_ref().expect("live");
-                assert!(g == v, "a multi_get");
-                spare = spare.max(g.capacity() - g.len());
-            }
-        }
-        println!(
-            "dict_in_place report: {layout:?}: dictionaries of {} B; largest block of a read {most} B, spare capacity {spare} B",
-            DICT
-        );
-        assert!(
-            most < DICT,
-            "{layout:?}: a read allocated {most} B, enough for a dictionary of {} B",
-            DICT
-        );
-        assert!(spare <= 256, "{layout:?}: {spare} B of spare capacity");
-        assert_eq!(
-            CONTEXTS.load(Ordering::Relaxed),
-            0,
-            "{layout:?}: buffers of {DECODER_CONTEXT_BYTES} B that dictionaries are copied into"
-        );
-        db.close().expect("close");
     }
+    assert!(db.scan(b"", None, usize::MAX).expect("scan") == s.want);
+    let dict = s.dict();
+    let small: Vec<_> = s.want.iter().filter(|(_, v)| v.len() < 2_000).collect();
+    let (mut most, mut spare) = (0, 0);
+    let mut seen = |n: usize, got: &Vec<u8>| {
+        most = most.max(n);
+        spare = spare.max(got.capacity() - got.len());
+    };
+    for (k, v) in small.iter().take(20 * TABLES as usize) {
+        let (n, got) = largest(|| db.get(k).expect("get").expect("live"));
+        assert!(got == *v, "a get");
+        seen(n, &got);
+    }
+    for some in small[..20 * TABLES as usize].chunks(TABLES as usize) {
+        let keys: Vec<&[u8]> = some.iter().map(|(k, _)| &k[..]).collect();
+        let (n, got) = largest(|| db.multi_get(&keys).expect("multi_get"));
+        for (g, (_, v)) in got.iter().zip(some) {
+            let g = g.as_ref().expect("live");
+            assert!(g == v, "a multi_get");
+            seen(n, g);
+        }
+        let (n, got) = largest(|| db.scan(&some[0].0, None, 5).expect("scan"));
+        assert!(got.len() == 5 && got[0] == *some[0], "a scan");
+        for (_, v) in &got {
+            seen(n, v);
+        }
+    }
+    println!(
+        "dict_in_place report: dictionaries of at least {dict} B; largest block of a read \
+         {most} B, spare capacity {spare} B"
+    );
+    assert!(
+        most < dict,
+        "a read allocated {most} B, enough for a dictionary of {dict} B"
+    );
+    assert!(spare <= 256, "{spare} B of spare capacity");
+    assert_eq!(
+        CONTEXTS.load(Ordering::Relaxed),
+        0,
+        "buffers of {DECODER_CONTEXT_BYTES} B that dictionaries are copied into"
+    );
+    db.close().expect("close");
 }
 
 #[test]
 fn the_metadata_share_is_all_that_the_others_leave() {
     let _one = one_at_a_time();
     for codec in [Codec::None, Codec::Simdlz] {
-        let mut o = opts(ValueLayout::Runs);
+        let mut o = opts();
         o.compression.codec = codec;
-        let db = Db::open(verify_util::arc(&SimFs::new()), verify_util::dir(), o).expect("open");
+        let db = Db::open(arc(&SimFs::new()), dir(), o).expect("open");
         let u = db.memory_usage();
         assert_eq!(
             u.metadata.limit,
@@ -292,73 +314,60 @@ fn the_metadata_share_is_all_that_the_others_leave() {
 #[test]
 fn eight_threads_read_the_model() {
     let _one = one_at_a_time();
-    for layout in [ValueLayout::Runs, ilv4()] {
-        let s = Store::new(layout);
-        let db = s.open();
-        let go = Barrier::new(8);
-        std::thread::scope(|sc| {
-            for t in 0..8 {
-                let (db, s, go) = (&db, &s, &go);
-                sc.spawn(move || {
-                    go.wait();
-                    read(db, &s.want, &mut SimRng::new(t), 30);
-                });
-            }
-        });
-        for back in [false, true] {
-            assert!(walk(&db, back) == s.want, "{layout:?}: back {back}");
+    let s = Store::new();
+    let db = s.open();
+    let go = Barrier::new(8);
+    std::thread::scope(|sc| {
+        for t in 0..8 {
+            let (db, s, go) = (&db, &s, &go);
+            sc.spawn(move || {
+                go.wait();
+                read(db, &s.want, &mut SimRng::new(t), 30);
+            });
         }
-        db.close().expect("close");
+    });
+    for back in [false, true] {
+        assert!(walk(&db, back) == s.want, "back {back}");
     }
+    db.close().expect("close");
 }
 
 #[test]
 fn a_value_outlives_its_table() {
     let _one = one_at_a_time();
-    for layout in [ValueLayout::Runs, ilv4()] {
-        let s = Store::new(layout);
-        let db = s.open();
-        let mut its: Vec<_> = (0..2 * TABLES as usize)
-            .map(|i| {
-                let at = 19 * i;
-                let mut it = db.iter(IterOptions::default()).expect("iter");
-                it.seek(&s.want[at].0).expect("seek");
-                (at, it)
-            })
-            .collect();
-        db.compact_all().expect("compact_all");
-        db.empty_table_cache();
-        assert!(
-            verify_util::sim_tables(&s.m.fs).iter().all(|t| s
-                .m
-                .tables
-                .iter()
-                .all(|old| old.number != t.meta.number)),
-            "{layout:?}: fixture: every L0 table was merged away"
-        );
-        for (at, it) in &mut its {
-            for (k, v) in &s.want[*at..*at + 25] {
-                assert!(
-                    it.key() == Some(k) && it.value() == Some(v),
-                    "{layout:?}: from {at}"
-                );
-                it.next().expect("next");
-            }
+    let s = Store::new();
+    let db = s.open();
+    let mut its: Vec<_> = (0..2 * TABLES as usize)
+        .map(|i| {
+            let at = 19 * i;
+            let mut it = db.iter(IterOptions::default()).expect("iter");
+            it.seek(&s.want[at].0).expect("seek");
+            (at, it)
+        })
+        .collect();
+    db.compact_all().expect("compact_all");
+    db.empty_table_cache();
+    assert!(
+        sim_tables(&s.fs)
+            .iter()
+            .all(|t| s.tables.iter().all(|old| old.meta.number != t.meta.number)),
+        "fixture: every L0 table was merged away"
+    );
+    for (at, it) in &mut its {
+        for (k, v) in &s.want[*at..*at + 25] {
+            assert!(it.key() == Some(k) && it.value() == Some(v), "from {at}");
+            it.next().expect("next");
         }
-        drop(its);
-        db.close().expect("close");
     }
+    drop(its);
+    db.close().expect("close");
 }
 
 #[test]
 fn reads_race_a_compaction_and_evictions() {
     let _one = one_at_a_time();
-    for round in 0..6 {
-        let s = Store::new(if round % 2 == 0 {
-            ValueLayout::Runs
-        } else {
-            ilv4()
-        });
+    for round in 0..3 {
+        let s = Store::new();
         let db = s.open();
         let stop = AtomicBool::new(false);
         let go = Barrier::new(9);

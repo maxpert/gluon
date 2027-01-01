@@ -34,12 +34,13 @@ const MAX_OPEN_PER_LEVEL: usize = 2;
 
 fn options(base: u64, mult: u64) -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 1 << 20;
-        o.block_bytes = 256;
         o.table_bytes = 1024;
         o.l0_compaction_trigger = 1000;
         o.l0_stop_trigger = 1000;
+        // A merge of that many tables has a large reserve.
+        o.memory_budget = 512 << 20;
         o.level_base_bytes = base;
         o.level_multiplier = mult;
         o.block_cache_bytes = 0;

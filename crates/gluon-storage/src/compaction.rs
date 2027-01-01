@@ -76,7 +76,7 @@
 //! lies beneath, so every such sequence is dropped from the outputs before
 //! any is written (a refusal ends the job before any output). It is a
 //! debug assertion. Footer and manifest `max_seq` stay the largest original
-//! seq ([`Table2Builder::add_original`]).
+//! seq.
 //!
 //! # Parts
 //!
@@ -93,54 +93,46 @@
 //! between two user keys, so one key's versions never span two outputs of a
 //! level. Outputs of one compaction are therefore sorted and non-overlapping.
 //!
-//! # Large values
+//! # Long values
 //!
-//! A value over 64 KiB is not read by the merge. The output takes its
-//! length and `check` from the input's reference and keeps a
-//! [`LargeInput`](crate::page::LargeInput), which holds the input's file
-//! (not its `Table2`, so the table cache can still evict the metadata). [`Output::finish_attributed`]
-//! then reads, checks and writes each value, at most 1 MiB at a time. So:
-//!
-//! - an output holds the files of only the inputs it took a large value
-//!   from, until it is finished. Each is a slot of the table cache, open
-//!   only within `max_open_files` and in use only during a read, so a
-//!   compaction needs one descriptor at a time for them and the bound
-//!   holds whatever the number of inputs;
-//! - damage in a large value is found when its output is finished. The
-//!   error still names the input ([`Ran::Corrupt`]). Damage in a value the
-//!   compaction drops is not found.
+//! An output takes a value when it takes its row, a step at a time ([`frames`]).
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-mod pack;
+mod encode;
+pub(crate) mod frames;
 mod parts;
 
-pub(crate) use pack::{Encode, TargetSize};
+pub(crate) use encode::Encode;
 #[cfg(test)]
-pub(crate) use parts::LAST_PARTS;
+pub(crate) use encode::{TRAINERS, TURNS, Trainers};
+pub(crate) use frames::{DICT_SPAN, Samples};
 pub(crate) use parts::Split;
+#[cfg(test)]
+pub(crate) use parts::{LAST_PARTS, WAITS};
+
+use frames::{FrameOutput, Steps, Trained};
 
 use crate::bounds::{self, Bounds, QueryEnd, handle_bounds};
 use crate::budget::{self, Charge, Ledger};
 use crate::coding;
 use crate::db::{TableHandle, Version, alloc_shared};
 use crate::error::{Error, Result};
+use crate::frame::writer::Given;
 use crate::fs::Fs;
 use crate::iter::{Fault, MergingIter, ReadSet, Val};
 use crate::key::{Kind, MAX_KEY_LEN, Seq};
 use crate::manifest::{Identity, TableMeta, TableRd};
-use crate::page::{
-    BuildError, BuilderConfig, Canary, LargeSource, PAYLOAD_END, ValueLayout, planted,
-};
+use crate::planted::{Canary, planted};
 use crate::range_del::{self, FragError, FragList};
-use crate::table::table_path;
+use crate::table::TableOptions;
+use crate::table_base::pages::{ObjectIdentity, PAGE_SIZE, PAYLOAD_END};
+use crate::table_base::sink::BuildCharge;
+use crate::table_base::{self, table_path};
 use crate::table_cache::TableCache;
-use crate::table2::{
-    self, BuildCharge, FileSink, ObjectIdentity, PAGE_SIZE, Table2Builder, Table2Meta,
-    Table2Options,
-};
 
 /// Levels L0 to L(MAX_LEVELS - 1). Level numbers are a `u8` in the
 /// manifest; this bound also guarantees that triggered compaction ends
@@ -204,55 +196,29 @@ impl Pick {
 }
 
 /// The hash of everything but the entries that shapes the bytes of an output
-/// ([`FooterForm::id`](crate::table2::FooterForm)): two outputs of equal ids
+/// ([`FooterForm::id`](crate::table_base::footer::FooterForm)): two outputs of equal ids
 /// and entries are cut and written alike. Never 0. A new writer option, or a
 /// writer that packs better, must change it.
-pub(crate) fn form_id(
-    opts: &Table2Options,
-    lean: bool,
-    table_bytes: u64,
-    encode: Option<&Encode>,
-) -> u64 {
-    // Every field is named, so that a new one does not compile until it is
-    // decided here.
-    let Table2Options {
-        groups,
-        filter_millibits_per_key,
-    } = *opts;
-    let BuilderConfig {
-        inline_max,
-        old_inline_max,
-        tie_min_fill,
-        small_value_max,
-        run_cap_pages,
-        lean_pages,
-        value_layout,
-    } = groups;
-    let max_back = match value_layout {
-        ValueLayout::Runs => 0,
-        ValueLayout::Interleaved { max_back } => u64::from(max_back),
-    };
+pub(crate) fn form_id(lean: bool, table_bytes: u64, encode: Option<&Encode>) -> u64 {
     // The encode workers change no byte.
     let (dictionaries, min_value_bytes, target) = match encode {
         None => (0, 0, 0),
         Some(Encode {
             dictionaries,
             min_value_bytes,
-            target: TargetSize::Raw(t) | TargetSize::Stored(t),
+            target_stored,
             pool: _,
-        }) => (1 + u64::from(*dictionaries), *min_value_bytes as u64, *t),
+        }) => (
+            // The codec's number stands for the bytes that its encoder gives.
+            (crate::compress::Codec::Simdlz as u64) << 8 | (1 + u64::from(*dictionaries)),
+            *min_value_bytes as u64,
+            *target_stored,
+        ),
     };
     let fields = [
         FORM_VERSION,
-        inline_max as u64,
-        old_inline_max as u64,
-        u64::from(tie_min_fill),
-        small_value_max as u64,
-        run_cap_pages as u64,
-        u64::from(lean_pages),
-        max_back,
-        u64::from(filter_millibits_per_key),
         u64::from(lean),
+        u64::from(TableOptions::default().filter_millibits_per_key),
         table_bytes,
         dictionaries,
         min_value_bytes,
@@ -265,7 +231,7 @@ pub(crate) fn form_id(
     coding::xxh3(&b, coding::SEED_FILE).max(1)
 }
 
-/// The writer's own version in [`form_id`]: raised when the same options and
+/// The writer's own version in [`form_id`]: changed when the same options and
 /// entries give other bytes.
 const FORM_VERSION: u64 = 1;
 
@@ -295,7 +261,7 @@ pub(crate) fn moves(job: &Job<'_>, pick: &Pick, settle: bool) -> bool {
 /// A table written above other data keeps its sequence numbers in the bottom
 /// level then: they cost reads a little and change no answer. With `settle`
 /// (`Db::compact_all`) that is not enough, and the bottom level takes only
-/// tables in its own form ([`FooterForm::settled`](crate::table2::FooterForm)).
+/// tables in its own form ([`FooterForm::settled`](crate::table_base::footer::FooterForm)).
 ///
 /// It reads the footer, so it may load the table. A table that does not load
 /// is left to the merge, which reports it.
@@ -662,14 +628,11 @@ impl DropRule {
     }
 }
 
-/// A table builder's charge to the background share: what `Table2Builder`
-/// buffers (its open group, the large values it owns, the filter hashes and
-/// the index entries), released when the builder finishes or is dropped. A
-/// compaction's or a flush's builder owns no large value: it leaves them in
-/// the inputs or the memtable until its `finish`, which charges the 1 MiB
-/// buffer it copies them through.
+/// A table builder's charge to the background share: what it buffers
+/// (its open frames, the filter hashes and the index entries), released when the
+/// builder finishes or is dropped.
 #[derive(Debug)]
-struct Background(Charge);
+pub(crate) struct Background(pub Charge);
 
 impl BuildCharge for Background {
     fn set(&mut self, bytes: u64) {
@@ -700,248 +663,48 @@ pub(crate) fn place_tables(
     Ok(())
 }
 
-/// A table v2 being written: a flush's or a compaction output's. Its identity
-/// is the file number, the store's uuid and shard, and the table's own
-/// `Fs::nonce` draw, taken when the table is created; its pages stream to the
-/// file through a `FileSink`, and what the builder buffers is charged to the
-/// background share.
-#[derive(Debug)]
-pub(crate) struct Output {
-    builder: Table2Builder<FileSink>,
+/// The manifest record of table `id` of `pages` pages with footer `f` and range
+/// tombstones `range_dels`. A table with a section is
+/// recorded by tag 8, with its extended bounds
+/// (`table_base::footer::extended_bounds`), its `rd_*` values from the footer and
+/// `rd_covered = 0` (a hint nothing computes yet); one without, by tag 7
+/// with its point bounds.
+pub(crate) fn table_meta(
     id: ObjectIdentity,
-    /// Distinct user keys added.
-    keys: u64,
-    /// The packed writer, when the table's codec is simdlz; `None`: every
-    /// entry goes to the builder as it comes.
-    packer: Option<Box<pack::Packer>>,
-}
-
-impl Output {
-    /// Creates table `number` in `dir` under its final name (the file must
-    /// not exist), for tests. Its values are encoded as `encode` says (`None`:
-    /// codec 0).
-    #[cfg(test)]
-    pub(crate) fn create(
-        fs: &Arc<dyn Fs>,
-        dir: &Path,
-        number: u64,
-        origin: &Identity,
-        opts: Table2Options,
-        ledger: &Arc<Ledger>,
-        encode: Option<&Encode>,
-    ) -> Result<Output> {
-        let path = table_path(dir, number);
-        Output::create_at(fs, &path, number, origin, opts, ledger, encode)
-    }
-
-    /// Creates table `number` in `dir` under [`build_path`] (the file must not
-    /// exist): the caller must rename it ([`place_tables`]) before a manifest
-    /// lists it. Its values are encoded as `encode` says (`None`: codec 0).
-    pub(crate) fn create_build(
-        fs: &Arc<dyn Fs>,
-        dir: &Path,
-        number: u64,
-        origin: &Identity,
-        opts: Table2Options,
-        ledger: &Arc<Ledger>,
-        encode: Option<&Encode>,
-    ) -> Result<Output> {
-        let path = build_path(dir, number);
-        Output::create_at(fs, &path, number, origin, opts, ledger, encode)
-    }
-
-    fn create_at(
-        fs: &Arc<dyn Fs>,
-        path: &Path,
-        number: u64,
-        origin: &Identity,
-        opts: Table2Options,
-        ledger: &Arc<Ledger>,
-        encode: Option<&Encode>,
-    ) -> Result<Output> {
-        let id = ObjectIdentity {
-            store_uuid: origin.store_uuid,
-            origin_shard: origin.origin_shard,
-            object_id: number,
-            nonce: fs.nonce(),
-        };
-        let sink = FileSink::create(fs, path)?;
-        let charge = Background(Charge::new(ledger, budget::Kind::Background, 0));
-        let builder = Table2Builder::new(sink, opts, id)?.charged(Box::new(charge));
-        Ok(Output {
-            builder,
-            id,
-            keys: 0,
-            packer: encode.map(|e| Box::new(pack::Packer::new(e.clone(), ledger))),
-        })
-    }
-
-    /// With a packer, whether the output's stored size plus `pending` reaches
-    /// `table_bytes` (`Packer::reaches`); `None` without one (the caller's raw
-    /// estimate).
-    pub(crate) fn reaches(&mut self, table_bytes: u64, pending: u64) -> Result<Option<bool>> {
-        match self.packer.as_mut() {
-            Some(p) => p.reaches(&mut self.builder, table_bytes, pending).map(Some),
-            None => Ok(None),
+    pages: u32,
+    f: &table_base::footer::Footer,
+    range_dels: Option<&FragList>,
+) -> TableMeta {
+    let (smallest, largest, rd) = match (&f.rd, range_dels) {
+        (Some(frd), Some(list)) if !list.is_empty() => {
+            let (smallest, largest, bound_flags) = if planted(Canary::BoundsIgnoreFragments) {
+                (f.smallest.clone(), f.largest.clone(), 0)
+            } else {
+                table_base::footer::extended_bounds(f, Some(list))
+            };
+            let rd = TableRd {
+                bound_flags,
+                fragments: frd.fragments,
+                min_seq: frd.min_seq,
+                max_seq: frd.max_seq,
+                covered: 0,
+            };
+            (smallest, largest, Some(rd))
         }
-    }
-
-    /// Appends one entry, in internal order; `new_key` says it is the
-    /// first of its user key in this table.
-    #[inline]
-    pub(crate) fn add(
-        &mut self,
-        key: &[u8],
-        seq: Seq,
-        kind: Kind,
-        value: &[u8],
-        new_key: bool,
-    ) -> Result<()> {
-        self.add_stored(key, seq, seq, kind, value, new_key)
-    }
-
-    /// [`Output::add`] of an entry stored at `seq` whose original seq is at
-    /// most `original` (the footer's `max_seq` is the largest original seq).
-    #[inline]
-    pub(crate) fn add_stored(
-        &mut self,
-        key: &[u8],
-        seq: Seq,
-        original: Seq,
-        kind: Kind,
-        value: &[u8],
-        new_key: bool,
-    ) -> Result<()> {
-        match self.packer.as_mut() {
-            Some(p) => p.push(&mut self.builder, key, seq, original, kind, value)?,
-            None => self.builder.add_original(key, seq, original, kind, value)?,
-        }
-        self.keys += u64::from(new_key);
-        Ok(())
-    }
-
-    /// [`Output::add_stored`] of a large value of a compaction's input or a
-    /// flush's memtable, left there until the output's `finish` copies it.
-    pub(crate) fn add_large(
-        &mut self,
-        key: &[u8],
-        seq: Seq,
-        original: Seq,
-        large: &LargeSource,
-        new_key: bool,
-    ) -> Result<()> {
-        match self.packer.as_mut() {
-            Some(p) => p.push_large(&mut self.builder, key, seq, original, large)?,
-            None => self.builder.add_large_original(key, seq, original, large)?,
-        }
-        self.keys += u64::from(new_key);
-        Ok(())
-    }
-
-    /// Distinct user keys added.
-    pub(crate) fn keys(&self) -> u64 {
-        self.keys
-    }
-
-    /// The table's range tombstones (canonical; an empty list means none),
-    /// written as its section at `finish`.
-    pub(crate) fn range_dels(&mut self, frags: Arc<FragList>) -> Result<()> {
-        self.builder.range_dels(frags)
-    }
-
-    /// Writes the large region, filter, index and footer, syncs the file
-    /// (not its directory entry: the caller's `sync_dir`) and closes it.
-    /// Returns the table's manifest record: its size in whole pages, its
-    /// key range, seqs and entries from the footer, its nonce and origin.
-    pub(crate) fn finish(self) -> Result<TableMeta> {
-        self.finish_attributed().map_err(|e| e.error)
-    }
-
-    /// [`Output::finish`], an error that came from copying a large value out
-    /// of an input table naming that table.
-    pub(crate) fn finish_attributed(self) -> std::result::Result<TableMeta, BuildError> {
-        let Output {
-            mut builder,
-            id,
-            packer,
-            ..
-        } = self;
-        if let Some(mut p) = packer {
-            p.finish(&mut builder)?;
-        }
-        Ok(Output::record(id, builder.finish_attributed()?)?)
-    }
-
-    /// The builder keeps no key hash: the output is finished by
-    /// [`Output::finish_with_key_hashes`] (a flush, from its memtable). Before
-    /// the first `add`.
-    pub(crate) fn without_hashes(mut self) -> Output {
-        self.builder = self.builder.without_hashes();
-        self
-    }
-
-    /// As [`Output::finish`], building the filter from the distinct keys'
-    /// `key_hash`es `key_hashes` gives (`Memtable::for_each_key_hash`).
-    pub(crate) fn finish_with_key_hashes(
-        self,
-        key_hashes: impl FnOnce(&mut dyn FnMut(u64)),
-    ) -> Result<TableMeta> {
-        let Output {
-            mut builder,
-            id,
-            packer,
-            ..
-        } = self;
-        if let Some(mut p) = packer {
-            p.finish(&mut builder)?;
-        }
-        Output::record(id, builder.finish_with_key_hashes(key_hashes)?)
-    }
-
-    /// The manifest record of the finished table. A table with a section is
-    /// recorded by tag 8, with its extended bounds
-    /// (`table2::extended_bounds`), its `rd_*` values from the footer and
-    /// `rd_covered = 0` (a hint nothing computes yet); one without, by tag 7
-    /// with its point bounds.
-    fn record(id: ObjectIdentity, (sink, meta): (FileSink, Table2Meta)) -> Result<TableMeta> {
-        drop(sink);
-        let Table2Meta {
-            pages,
-            footer: f,
-            range_dels,
-            ..
-        } = meta;
-        let (smallest, largest, rd) = match (&f.rd, range_dels.as_deref()) {
-            (Some(frd), Some(list)) if !list.is_empty() => {
-                let (smallest, largest, bound_flags) = if planted(Canary::BoundsIgnoreFragments) {
-                    (f.smallest.clone(), f.largest.clone(), 0)
-                } else {
-                    table2::extended_bounds(&f, Some(list))
-                };
-                let rd = TableRd {
-                    bound_flags,
-                    fragments: frd.fragments,
-                    min_seq: frd.min_seq,
-                    max_seq: frd.max_seq,
-                    covered: 0,
-                };
-                (smallest, largest, Some(rd))
-            }
-            _ => (f.smallest.clone(), f.largest.clone(), None),
-        };
-        Ok(TableMeta {
-            number: id.object_id,
-            size: u64::from(pages) * PAGE_SIZE as u64,
-            smallest,
-            largest,
-            min_seq: f.min_seq,
-            max_seq: f.max_seq,
-            entries: f.entries,
-            nonce: id.nonce,
-            store_uuid: id.store_uuid,
-            origin_shard: id.origin_shard,
-            rd,
-        })
+        _ => (f.smallest.clone(), f.largest.clone(), None),
+    };
+    TableMeta {
+        number: id.object_id,
+        size: u64::from(pages) * PAGE_SIZE as u64,
+        smallest,
+        largest,
+        min_seq: f.min_seq,
+        max_seq: f.max_seq,
+        entries: f.entries,
+        nonce: id.nonce,
+        store_uuid: id.store_uuid,
+        origin_shard: id.origin_shard,
+        rd,
     }
 }
 
@@ -950,8 +713,6 @@ impl Output {
 pub(crate) struct Job<'a> {
     pub fs: &'a Arc<dyn Fs>,
     pub dir: &'a Path,
-    /// The table v2 writer numbers.
-    pub table_opts: Table2Options,
     /// The store's identity: every output's origin.
     pub identity: Identity,
     /// Cut outputs once they reach about this many bytes.
@@ -965,7 +726,7 @@ pub(crate) struct Job<'a> {
     /// `oldest` that is not a tombstone is written with seq 0.
     pub lean: bool,
     /// The store's table cache: each output's builder charges its buffers
-    /// to its ledger's background share (everything a table v2 builder
+    /// to its ledger's background share (everything a table builder
     /// buffers).
     pub tables: &'a Arc<TableCache>,
     /// The inputs' read size in pages (`P_c`, at most `READAHEAD_PAGES`), the
@@ -999,16 +760,12 @@ pub(crate) struct Job<'a> {
 impl Job<'_> {
     /// [`form_id`] of this job's outputs.
     fn form_id(&self) -> u64 {
-        form_id(
-            &self.table_opts,
-            self.lean,
-            self.table_bytes,
-            self.encode.as_ref(),
-        )
+        form_id(self.lean, self.table_bytes, self.encode.as_ref())
     }
 }
 
-/// What one [`run`]'s GC dropped, for the store's counters (`RangeDelStats`).
+/// What one [`run`]'s GC dropped, for the store's counters (`RangeDelStats`), and
+/// the parts it ran in.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GcDropped {
     /// Point versions dropped as covered by a fragment of `M` with
@@ -1021,6 +778,8 @@ pub(crate) struct GcDropped {
     pub skipped: u64,
     /// The size of their files.
     pub skipped_bytes: u64,
+    /// The parts of a split merge; 0: it was not split.
+    pub parts: u64,
 }
 
 /// What [`run`] did.
@@ -1131,7 +890,7 @@ pub(crate) struct Refused {
     pub room: u64,
     /// The most room this carry can ever have: the borrow cap within the
     /// metadata share's limit, plus the fallback ([`carry_most`]), less
-    /// what the pick's own pinned tables keep of it.
+    /// what the pick's own pinned tables and the store itself keep of it.
     pub most: u64,
 }
 
@@ -1143,7 +902,7 @@ impl Refused {
     }
 }
 
-/// Merges the inputs of `pick` and writes the outputs (table v2), each synced
+/// Merges the inputs of `pick` and writes the output tables, each synced
 /// (the directory is not). Output numbers come from the store's shared counter
 /// `next_file`; this runs under no engine lock. Returns the outputs' manifest
 /// records in key order, each with its nonce (one `Fs::nonce` draw per output,
@@ -1252,7 +1011,7 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
         .as_deref()
         .map(|l| range_del::GcCursor::new(l, job.oldest, planted(Canary::GcIgnoresOldest)));
     dropped.floors = carry.as_ref().map_or(0, |c| c.floors);
-    // The inputs are read straight from their files (read ahead, every group
+    // The inputs are read straight from their files (read ahead, every frame
     // verified when reached), never through the block cache: a compaction
     // reads each page once, and its inputs are about to be deleted.
     //
@@ -1337,13 +1096,10 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
             let pending = w.section_cap(last, Some(key))?;
             let cut = match w.out.as_mut() {
                 None => false,
-                Some((b, size)) => {
+                Some((b, _)) => {
                     b.keys() >= key_limit
                         // A packed output is cut on its stored bytes.
-                        || match b.reaches(job.table_bytes, pending)? {
-                            Some(r) => r,
-                            None => size.saturating_add(pending) >= job.table_bytes,
-                        }
+                        || b.reaches(job.table_bytes, pending)?
                 }
             };
             if cut {
@@ -1389,19 +1145,20 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
                     if b.keys() == 0 && *size == 0 {
                         new_key = true;
                     }
-                    b.add_stored(key, stored, original, kind, value, new_key)?;
+                    let given = Given::Bytes(value);
+                    b.add(key, (stored, original), kind, given, new_key)?;
                     *size = size
                         .saturating_add(key.len() as u64)
                         .saturating_add(value.len() as u64)
                         .saturating_add(ENTRY_OVERHEAD);
                 }
-                // It stays in its table until the output's `finish` copies it.
-                Ok(Val::Large(at)) => {
-                    let large = match at.input() {
-                        Ok(l) => LargeSource::Input(l),
-                        Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
-                    };
-                    keep_large(w, key, (stored, original), &large, new_key)?;
+                // It is read while it is written.
+                Ok(Val::End(at)) => {
+                    let next = |part, out: &mut Vec<u8>| at.append_part(part, out);
+                    let len = at.place().len();
+                    if let Err(e) = keep_read(w, key, (stored, original), len, next, new_key) {
+                        return Err(w.read_error(e, || fault_table(pick, s.fault(wi))));
+                    }
                 }
                 Err(e) => return Err(input_error(pick, e, fault_table(pick, s.fault(wi)))),
             }
@@ -1420,24 +1177,26 @@ fn merge(job: &Job<'_>, pick: &Pick, w: &mut Writer<'_, '_>) -> std::result::Res
     Ok(Ran::Outputs(std::mem::take(&mut w.outputs), dropped))
 }
 
-/// Adds a kept entry whose value is large to the output, by reference, under
-/// its `(stored, original)` seqs. Out of line: the merge loop keeps the code of
-/// the values it copies.
-#[cold]
+/// Adds a kept entry whose value of `len` bytes is read a step at a time while a
+/// table takes it ([`frames::Steps::give`]).
 #[inline(never)]
-fn keep_large(
+fn keep_read(
     w: &mut Writer<'_, '_>,
     key: &[u8],
-    (stored, original): (Seq, Seq),
-    large: &LargeSource,
+    seqs: (Seq, Seq),
+    len: usize,
+    next: impl FnMut(Range<usize>, &mut Vec<u8>) -> Result<()>,
     new_key: bool,
 ) -> Result<()> {
-    let (b, size) = w.open()?;
+    w.steps.reset();
+    w.open()?;
+    let (Some((b, size)), steps) = (&mut w.out, &mut w.steps) else {
+        return Err(Error::corruption("compaction: no open output"));
+    };
     let new_key = new_key || (b.keys() == 0 && *size == 0);
-    b.add_large(key, stored, original, large, new_key)?;
+    steps.give(len, next, |v| b.add(key, seqs, Kind::Value, v, new_key))?;
     *size = size
-        .saturating_add(key.len() as u64)
-        .saturating_add(large.len() as u64)
+        .saturating_add((key.len() + len) as u64)
         .saturating_add(ENTRY_OVERHEAD);
     Ok(())
 }
@@ -1458,7 +1217,7 @@ struct Part<'j> {
     /// Set once a part failed: the others end.
     stop: Option<&'j AtomicBool>,
     /// What the parts' encoders share.
-    encoders: Option<&'j Arc<pack::Shared>>,
+    encoders: Option<&'j Arc<encode::Shared>>,
 }
 
 impl Default for Part<'_> {
@@ -1486,7 +1245,11 @@ struct Writer<'j, 'a> {
     created: Vec<u64>,
     outputs: Vec<TableMeta>,
     /// The output being written and its estimated entry bytes.
-    out: Option<(Output, u64)>,
+    out: Option<(Box<FrameOutput>, u64)>,
+    /// Where long values go through to a table.
+    steps: Steps,
+    /// The dictionary of the last output, for the next one.
+    trained: Option<Trained>,
     /// The carried fragments, if any input had some.
     sections: Option<Sections>,
     /// How many of `pick.cuts` were made.
@@ -1508,6 +1271,8 @@ impl<'j, 'a> Writer<'j, 'a> {
             created: Vec::new(),
             outputs: Vec::new(),
             out: None,
+            steps: Steps::new(job, budget::part_step(part.read_pages, frames::STEP)),
+            trained: None,
             sections: None,
             planned: 0,
             part,
@@ -1516,7 +1281,7 @@ impl<'j, 'a> Writer<'j, 'a> {
 
     /// The open output, created if there is none.
     #[inline(always)]
-    fn open(&mut self) -> Result<&mut (Output, u64)> {
+    fn open(&mut self) -> Result<&mut (Box<FrameOutput>, u64)> {
         if self.out.is_none() {
             let b = self.create()?;
             self.out = Some((b, 0));
@@ -1524,6 +1289,16 @@ impl<'j, 'a> Writer<'j, 'a> {
         match self.out.as_mut() {
             Some(o) => Ok(o),
             None => Err(Error::corruption("compaction: no open output")),
+        }
+    }
+
+    /// The failure `e` of a row whose value was read while it was added: that of the
+    /// input `table` names if the value could not be read, else the output's.
+    fn read_error(&self, e: Error, table: impl FnOnce() -> Option<u64>) -> Fail {
+        if self.steps.failed() {
+            input_error(self.pick, e, table())
+        } else {
+            Fail::Other(e)
         }
     }
 
@@ -1539,24 +1314,14 @@ impl<'j, 'a> Writer<'j, 'a> {
         remove_outputs(self.job, &numbers)
     }
 
-    fn create(&mut self) -> Result<Output> {
+    fn create(&mut self) -> Result<Box<FrameOutput>> {
         let n = alloc_shared(self.next_file)?;
-        let mut out = Output::create_build(
-            self.job.fs,
-            self.job.dir,
-            n,
-            &self.job.identity,
-            self.job.table_opts,
-            self.job.tables.ledger(),
-            self.job.encode.as_ref(),
-        )?;
-        self.created.push(n);
-        if let (Some(p), Some(s)) = (out.packer.as_mut(), self.part.encoders) {
-            p.share(Arc::clone(s));
-        }
         let bottom = self.job.bottom.then_some(self.job.oldest);
-        out.builder.set_form(self.job.form_id(), bottom);
-        Ok(out)
+        let form = (self.job.form_id(), bottom);
+        let before = self.trained.take();
+        let out = FrameOutput::create(self.job, n, form, self.part.encoders, before)?;
+        self.created.push(n);
+        Ok(Box::new(out))
     }
 
     /// Ends the open output at `c` (the first key of the next output;
@@ -1564,9 +1329,6 @@ impl<'j, 'a> Writer<'j, 'a> {
     /// `[lo, c)`. An output with entries is finished whatever its
     /// section; one with no entries only if its section is not empty
     /// (an entry-free table); none is written with neither.
-    ///
-    /// Finishing reads the large values the output took from the inputs, so a
-    /// corrupt one is found here: `Fail::Input`, as if the merge had read it.
     fn cut(&mut self, c: Option<&[u8]>) -> std::result::Result<(), Fail> {
         let piece = match self.sections.as_mut() {
             Some(sec) => sec.take(c)?,
@@ -1581,15 +1343,11 @@ impl<'j, 'a> Writer<'j, 'a> {
         if let Some(p) = piece
             && !planted(Canary::CarryDropsFragments)
         {
-            b.range_dels(p)?;
+            b.range_dels(p);
         }
-        let meta = b
-            .finish_attributed()
-            .map_err(|BuildError { error, input }| match input {
-                Some(_) => input_error(self.pick, error, input),
-                None => Fail::Other(error),
-            })?;
+        let (meta, trained) = b.finish()?;
         self.outputs.push(meta);
+        self.trained = trained;
         Ok(())
     }
 
@@ -2180,11 +1938,11 @@ fn piece_bound(list: &FragList, cap: u64) -> u64 {
 }
 
 /// Stream bytes per range-tombstone section page (the page's payload less its
-/// `used` and reserved words; table2's `RD_USED_MAX`, fixed by the format and
+/// `used` and reserved words; `RD_USED_MAX`, fixed by the format and
 /// its goldens).
 const SECTION_PAGE_STREAM: u64 = (PAYLOAD_END - 8) as u64;
 
-/// An upper bound on the page buffer (`table2::write_section`: whole pages,
+/// An upper bound on the page buffer (`table_base::range_dels::write_section`: whole pages,
 /// built at once, charged to the builder's background charge) of any output
 /// section [`Sections`] takes from `list` with section cap `cap`. A piece's
 /// stream is at most:
@@ -2443,7 +2201,7 @@ fn refused(job: &Job<'_>, own: u64, room: u64, what: &str, bytes: u64, need: u64
     let (_, borrow) = carry_terms(limit, builder, rd);
     let kept = borrow
         .min(meta_limit)
-        .saturating_sub(borrow.min(meta_limit.saturating_sub(own)));
+        .saturating_sub(borrow.min(meta_limit.saturating_sub(own.saturating_add(ledger.fixed()))));
     let most = carry_most(ledger, builder, rd).saturating_sub(kept);
     let short = if need <= most {
         format!(

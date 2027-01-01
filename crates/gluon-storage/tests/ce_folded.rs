@@ -1,46 +1,29 @@
-//! Dictionaries at the edges: the held-out cap, repair without a footer, and I/O errors while
+//! Dictionaries at the edges: the held-out cap, and I/O errors while
 //! loading.
 //!
 //! - **The held-out cap:** `compress::score_dictionary` applies the 256 KiB held-out cap itself:
 //!   given 1 MiB of 1 KiB candidates, it scores at most `HELD_OUT_BYTES` of them (whole values, so
 //!   at least `HELD_OUT_BYTES` less one value).
-//! - **Repair, the dictionary id check (`repair::dictionary_start`):** with no footer, a region
-//!   after the last group whose bytes do not hash to an id a key page names is not taken as a
-//!   dictionary: a table whose dictionary bytes are damaged keeps those pages in its group region
-//!   (ILV: counted in `unreferenced_value_bytes`). The undamaged control counts 0.
-//! - **Repair, a dictionary that ends in a zero byte:** not recognised
-//!   (its length is taken to its last non-zero byte), so repair falls back
-//!   to the walk: it completes, salvages every raw entry and loses the
-//!   packed ones (in lost ranges), and the repaired store reads that.
 //! - **An I/O error loading a dictionary is not remembered:** a packed get whose dictionary read
-//!   fails returns `Err(Io)`; the next get, the fault gone, reads the dictionary and answers (a
-//!   `Corruption` is kept, see `corrupt_dictionary_is_read_once_and_remembered` in `cd_get.rs`; an
-//!   `Io` must not be).
+//!   fails returns `Err(Io)`; the next get, the fault gone, reads the dictionary and answers.
 //!
-//! Elsewhere: `TableDicts::mark_pending` per slot (unit test in
-//! `src/table_cache.rs`), the iterator charge without a dictionary and
-//! `multi_get`'s cross-page scratch (`cd_alloc.rs`), no context across a
-//! read for scans and compactions (`dict_in_place.rs`).
+//! Elsewhere: a damaged dictionary is remembered (`cc_dict_charge.rs`), and no context
+//! across a read for scans and compactions (`dict_in_place.rs`).
 //!
 //! Run: `cargo test -p gluon-storage --release --test ce_folded`.
 
 mod audit_util;
 mod cc_util;
-mod cd_util;
 mod verify_util;
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use gluon_storage::compress::{self, HELD_OUT_BYTES, ValueEncoder};
-use gluon_storage::db::ValueLayout;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, SimRng, WritableFile};
-use gluon_storage::page::PAGE_SIZE;
-use gluon_storage::repair::{RepairOptions, RepairReport, TableRepair, repair};
-use gluon_storage::{Db, Error, WriteBatch};
+use gluon_storage::{Db, Error};
 
 use cc_util::*;
 
@@ -64,172 +47,6 @@ fn score_dictionary_applies_the_held_out_cap() {
          {HELD_OUT_BYTES} (the cap) and no fewer than one value under it: {s:?}",
         s.held_out_raw
     );
-}
-
-// ───────────────────────────── repair ─────────────────────────────
-
-fn run_repair(fx: &Fixture, fs: &SimFs, what: &str) -> RepairReport {
-    let ro = RepairOptions::new(fx.opts.clone());
-    no_panic(|| repair(verify_util::arc(fs), verify_util::dir(), &ro))
-        .unwrap_or_else(|p| panic!("{what}: repair panicked: {p}"))
-        .unwrap_or_else(|e| panic!("{what}: repair returned Err: {e:?}"))
-}
-
-fn table<'a>(r: &'a RepairReport, number: u64, what: &str) -> &'a TableRepair {
-    r.tables
-        .iter()
-        .find(|t| t.number == number)
-        .unwrap_or_else(|| panic!("{what}: table {number} is not in the report: {r:?}"))
-}
-
-/// The ILV dictionary fixture with no large region and its largest key
-/// raw (as `cc_repair::lost_footer_does_not_walk_the_dictionary_region`).
-fn ilv_dict_fixture() -> Fixture {
-    let spec = Spec::new(Shape::L1, ilv4(), true)
-        .with_value(LARGE_AT, b"no large value here".to_vec(), None)
-        .with_value(KEYS - 1, text(&mut SimRng::new(0xCD_0001), 60), None);
-    let fx = packed_store(&spec);
-    assert!(
-        fx.table.large_pages().is_empty(),
-        "fixture: no large region"
-    );
-    assert!(
-        fx.table.footer.codec.dict_pages > 0,
-        "fixture: a dictionary region"
-    );
-    fx
-}
-
-/// `repair::dictionary_start`'s XXH3 / aux match: a damaged dictionary region is not skipped as a
-/// dictionary (the XXH3-64 of a dictionary's bytes is its id, whose low 32 bits a key page names in
-/// `aux`).
-#[test]
-fn lost_footer_keeps_a_region_whose_id_matches_no_key_page() {
-    let clean = ilv_dict_fixture();
-    let what = format!("{}: footer damaged", clean.what());
-    edit_byte(&clean, clean.table.pages() - 1, 0x200, |b| b ^ 0x01);
-    let r = run_repair(&clean, &clean.fs, &what);
-    assert_eq!(
-        table(&r, clean.table.meta.number, &what).unreferenced_value_bytes,
-        0,
-        "{what}: control: the dictionary region is recognised"
-    );
-
-    let fx = ilv_dict_fixture();
-    let dict = fx.table.footer.codec.dict_first;
-    let what = format!("{}: dictionary byte 0 and the footer damaged", fx.what());
-    // Both edits in one image (`edit_byte` starts from the fixture's bytes
-    // each time).
-    let mut bytes = fx.table.bytes.clone();
-    let d = dict as usize * PAGE_SIZE;
-    bytes[d] = if bytes[d] == 0xFF {
-        0xFE
-    } else {
-        (bytes[d] ^ 0x80) | 0x01
-    };
-    let f = (fx.table.pages() as usize - 1) * PAGE_SIZE + 0x200;
-    bytes[f] ^= 0x01;
-    verify_util::rewrite(&*fx.dyn_fs(), &fx.table.path, &bytes);
-    let r = run_repair(&fx, &fx.fs, &what);
-    let tr = table(&r, fx.table.meta.number, &what);
-    assert!(
-        tr.unreferenced_value_bytes
-            >= u64::from(fx.table.footer.codec.dict_pages) * PAGE_SIZE as u64 / 2,
-        "{what}: the damaged region's id matches no key page's aux, so it is not a \
-         dictionary and stays in the group region: unreferenced_value_bytes {} (dictionary \
-         pages {}): {tr:?}",
-        tr.unreferenced_value_bytes,
-        fx.table.footer.codec.dict_pages
-    );
-    let packed = fx.packed_keys();
-    assert_eq!(
-        tr.entries_recovered,
-        KEYS - packed.len() as u64,
-        "{what}: every raw entry salvaged: {tr:?}"
-    );
-}
-
-/// The `dictionary_start` fallback: a dictionary whose last byte is zero.
-#[test]
-fn lost_footer_with_a_dictionary_ending_in_zero_falls_back_to_the_walk() {
-    for layout in [ValueLayout::Runs, ilv4()] {
-        let spec = Spec::new(Shape::L1, layout, true);
-        let what = format!("{}: dictionary ends in zero", spec.name());
-        // The engine's raw table, repacked with a source ending in zeros.
-        let fs = SimFs::new();
-        let o = opts(layout);
-        let db = Db::open(verify_util::arc(&fs), verify_util::dir(), o.clone()).unwrap();
-        let mut b = WriteBatch::new();
-        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        for i in 0..KEYS {
-            let v = spec.value_of(i);
-            b.put(&key(i), &v);
-            model.insert(key(i), v);
-        }
-        db.write(&b, true).unwrap();
-        db.flush().unwrap();
-        db.compact_all().unwrap();
-        db.close().unwrap();
-        let t = verify_util::sim_tables(&fs).remove(0);
-        let src = [dict_source(), vec![0u8; 5]].concat();
-        let none = BTreeMap::new();
-        let rp = repack(
-            &fs,
-            &t,
-            &RepackSpec {
-                layout,
-                dict_source: Some(&src),
-                plants: &[],
-                forced: &none,
-                twin: Twin::Packed,
-            },
-            &what,
-        );
-        let d = rp.dict.clone().expect("fixture: a dictionary");
-        assert_eq!(
-            d.last(),
-            Some(&0),
-            "fixture: the dictionary's last byte is zero"
-        );
-        install_tables(&fs, &[&rp]);
-        let packed: Vec<Vec<u8>> = rp
-            .ents
-            .iter()
-            .filter(|e| e.is_packed())
-            .map(|e| e.key.clone())
-            .collect();
-        assert!(!packed.is_empty(), "{what}: fixture: packed entries");
-        let ti = verify_util::sim_tables(&fs).remove(0);
-        let mut bytes = ti.bytes.clone();
-        let at = bytes.len() - PAGE_SIZE + 0x200;
-        bytes[at] ^= 1;
-        verify_util::rewrite(&*verify_util::arc(&fs), &ti.path, &bytes);
-        let ro = RepairOptions::new(o.clone());
-        let r = no_panic(|| repair(verify_util::arc(&fs), verify_util::dir(), &ro))
-            .unwrap_or_else(|p| panic!("{what}: repair panicked: {p}"))
-            .unwrap_or_else(|e| panic!("{what}: repair returned Err: {e:?}"));
-        let tr = table(&r, ti.meta.number, &what);
-        assert_eq!(
-            tr.entries_recovered,
-            KEYS - packed.len() as u64,
-            "{what}: every raw entry salvaged: {tr:?}"
-        );
-        for k in &packed {
-            assert!(
-                tr.lost_ranges.iter().any(|lr| lr.contains(k)),
-                "{what}: packed key {} in no lost range: {:?}",
-                show(k),
-                tr.lost_ranges
-            );
-        }
-        let db = Db::open(verify_util::arc(&fs), verify_util::dir(), o.clone())
-            .unwrap_or_else(|e| panic!("{what}: open the repaired store: {e}"));
-        for (k, v) in &model {
-            let want = (!packed.contains(k)).then_some(v);
-            check_get(&db, k, want, false, &what);
-        }
-        db.close().unwrap();
-    }
 }
 
 // ───────────────────────────── an I/O error loading a dictionary ─────────────────────────────
@@ -334,46 +151,33 @@ impl Fs for FailRange {
 /// region again.
 #[test]
 fn an_io_error_loading_a_dictionary_is_not_remembered() {
-    for layout in [ValueLayout::Runs, ilv4()] {
-        let fx = packed_store(&Spec::new(Shape::L1, layout, true));
-        let what = format!("{}: dictionary read fails once", fx.what());
-        let c = &fx.table.footer.codec;
-        let lo = u64::from(c.dict_first) * PAGE_SIZE as u64;
-        let hi = lo + u64::from(c.dict_pages) * PAGE_SIZE as u64;
-        let fs = FailRange {
-            inner: fx.fs.clone(),
-            armed: Arc::new(AtomicBool::new(false)),
-            lo: Arc::new(AtomicU64::new(lo)),
-            hi: Arc::new(AtomicU64::new(hi)),
-            failed: Arc::new(AtomicU64::new(0)),
-        };
-        let db = Db::open(Arc::new(fs.clone()), verify_util::dir(), fx.opts.clone())
-            .unwrap_or_else(|e| panic!("{what}: open: {e}"));
-        db.check_table_cache()
-            .unwrap_or_else(|e| panic!("{what}: load the tables: {e}"));
-        let k = fx.nth_packed(fx.first_kind2()).key.clone();
-        fs.armed.store(true, Ordering::SeqCst);
-        let got = no_panic(|| db.get(&k)).unwrap_or_else(|p| panic!("{what}: get panicked: {p}"));
-        assert!(
-            fs.failed.load(Ordering::SeqCst) > 0,
-            "{what}: fixture: the first packed get read the dictionary region"
-        );
-        assert!(
-            matches!(got, Err(Error::Io(_))),
-            "{what}: the get whose dictionary read failed: want Err(Io), got {:?}",
-            got.map(|v| v.map(|v| v.len()))
-        );
-        fs.armed.store(false, Ordering::SeqCst);
-        check_get(
-            &db,
-            &k,
-            fx.model[&k].as_ref(),
-            false,
-            &format!("{what}: after the fault"),
-        );
-        for e in fx.packed().iter().take(30) {
-            check_get(&db, &e.key, fx.model[&e.key].as_ref(), false, &what);
-        }
-        db.close().unwrap();
+    let fx = packed_store();
+    let at = fx.dict_range();
+    let fs = FailRange {
+        inner: fx.fs.clone(),
+        armed: Arc::new(AtomicBool::new(false)),
+        lo: Arc::new(AtomicU64::new(at.start)),
+        hi: Arc::new(AtomicU64::new(at.end)),
+        failed: Arc::new(AtomicU64::new(0)),
+    };
+    let db = Db::open(Arc::new(fs.clone()), verify_util::dir(), fx.opts.clone()).expect("open");
+    db.check_table_cache().expect("load the tables");
+    let k = &fx.packed[0];
+    fs.armed.store(true, Ordering::SeqCst);
+    let got = no_panic(|| db.get(k)).unwrap_or_else(|p| panic!("get panicked: {p}"));
+    assert!(
+        fs.failed.load(Ordering::SeqCst) > 0,
+        "fixture: the first packed get read the dictionary region"
+    );
+    assert!(
+        matches!(got, Err(Error::Io(_))),
+        "the get whose dictionary read failed: want Err(Io), got {:?}",
+        got.map(|v| v.map(|v| v.len()))
+    );
+    fs.armed.store(false, Ordering::SeqCst);
+    fx.check(&db, k, "after the fault");
+    for k in fx.packed.iter().take(30) {
+        fx.check(&db, k, "after the fault");
     }
+    db.close().unwrap();
 }

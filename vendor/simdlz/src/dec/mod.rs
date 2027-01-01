@@ -10,6 +10,9 @@
 //! for 16-bit offsets. A dictionary right before the output makes no difference to them: it is output
 //! that came before. For one that is elsewhere they are compiled twice more: see [`SEAM`].
 //!
+//! The parts of a block of more than [`PART`] bytes are decoded in the same way, one after the other
+//! ([`decode_parts`]): what is before a part, up to 65,535 bytes, is its dictionary.
+//!
 //! The output may be memory that nothing has written, such as the spare capacity of a `Vec`. A copy of
 //! 32 bytes from a match closer than that also copies bytes which the block has not written yet. That
 //! is what [`Simd::copy32`] allows, and nothing else ever looks at bytes of the output: no branch,
@@ -18,12 +21,17 @@
 //! Corrupt input is an error, never a panic or an access out of bounds. The loops only find out that
 //! a block is wrong; [`error_of`] then tells what is wrong with it.
 
-use core::hint::{cold_path, select_unpredictable};
+#[cfg(target_arch = "x86_64")]
+use core::hint::assert_unchecked;
+use core::hint::{black_box, cold_path, select_unpredictable};
 use core::mem::MaybeUninit;
+#[cfg(any(feature = "frame", test))]
+use core::ops::Range;
 use core::ptr;
 
 use crate::format::{
-    kind, offsets_len, Kind, FIRST_LITERAL, FIRST_REPEAT, HEADER, NARROW_MAX, OPS,
+    kind, long_len, next_part, offsets_len, Kind, Op, FIRST_LITERAL, FIRST_REPEAT, HEADER, LONG,
+    LONG_NEW, MAX_OP_MATCH, NARROW_MAX, OPS, PART,
 };
 use crate::simd::{Kernels, Simd, OFFSETS_OVERRUN};
 use crate::Error;
@@ -41,12 +49,11 @@ pub(crate) const BTAIL: usize = ZPAD + 64;
 /// Up to this length, a block without working room behind its destination is decoded elsewhere and
 /// copied. That is faster than to take many of its last ops one by one.
 pub(crate) const COPY_MAX: usize = 4096;
-/// As many bytes as a match copy reads. A match is not longer than that.
+/// As many bytes as a match copy reads. A longer match takes several copies.
 ///
-/// So where a dictionary is in another place than right before the output, a match that starts at
-/// least `SEAM` bytes before its end is copied from the dictionary, and the copy reads nothing else.
-/// One that starts later may run on into the output. It is copied from a place that has the last
-/// `SEAM` bytes of the dictionary and then the start of the output: see [`BEHIND_SEAM`] and [`APART`].
+/// In a valid block, a match that starts in the dictionary ends there too. So where a dictionary is in
+/// another place than right before the output, each copy of such a match is from the dictionary alone.
+/// It may read less than `SEAM` bytes behind its end: see [`BEHIND_SEAM`] and [`APART`].
 pub(crate) const SEAM: usize = 32;
 
 // Where the dictionary is: a const parameter of the loops.
@@ -55,9 +62,23 @@ const JOINED: u8 = 0;
 /// Anywhere, and its last [`SEAM`] bytes, or all if it has fewer, are also right before the output.
 /// That is the faster way for a buffer that has room for them.
 pub(crate) const BEHIND_SEAM: u8 = 1;
-/// Anywhere, and nothing is known about what is before the output. The loops keep the last [`SEAM`]
-/// bytes of the dictionary and the first `SEAM` bytes of the output in an array.
+/// Anywhere, with [`SEAM`] bytes behind it that never change: the slice that the loops get has them at
+/// its end. Nothing is known about what is before the output. A damaged block whose match runs over the
+/// end of the dictionary gets those bytes, where the other two get the start of the output.
 pub(crate) const APART: u8 = 2;
+
+/// The length of the dictionary in the slice `dict` that the loops get.
+#[inline(always)]
+fn dict_len<const DICT: u8>(dict: &[u8]) -> usize {
+    if DICT == APART {
+        // A shorter slice breaks the contract of `ops_in_place`. No unsafe code may run then.
+        dict.len()
+            .checked_sub(SEAM)
+            .expect("no room behind the dictionary")
+    } else {
+        dict.len()
+    }
+}
 
 /// The largest offset.
 const MAX_OFFSET: usize = 0xFFFF;
@@ -111,7 +132,8 @@ pub(crate) unsafe fn ops_wide<S: Simd>(
 ///
 /// # Safety
 /// As [`ops_wide`], but the dictionary does not have to be before `dst`. With `BEHIND_SEAM`, the last
-/// [`SEAM`] bytes of it, or all if it has fewer, are there, in the allocation of `dst`.
+/// [`SEAM`] bytes of it, or all if it has fewer, are there, in the allocation of `dst`. With `APART`,
+/// the last `SEAM` bytes of `dict` are not part of the dictionary, but the ones behind it.
 #[inline(always)]
 pub(crate) unsafe fn ops_in_place<S: Simd, const DICT: u8>(
     src: &[u8],
@@ -180,6 +202,10 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
     // - Offsets: with NARROW there is one for each op. Without, the loops check that all that a step
     //   may take are behind the header. No offset is read before the first match, which has to take
     //   one.
+    // - Long matches: the token and its byte are read only if both are there. The copies write 64 bytes at
+    //   a time, less than 64 past the end of the match, for which there is room or the loop is left. The
+    //   offset is at least 32 or `bad` tells, and each copy starts as far back as the first, so none
+    //   starts before the floor. What is said below about matches holds for each copy of 32 bytes.
     // - Output: each op writes at most OP_ROOM bytes from d, which the loops check first.
     // - Matches: the offset is compared with the bytes before the match before the copy, so this
     //   reads from the floor on, and ends at most 32 bytes behind the start of the match, inside what
@@ -190,19 +216,16 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
     //   systems that the tests run on do not give a program memory there.
     // - Matches in a dictionary that is not JOINED: an address below the output stands for the byte of
     //   the dictionary that is as far from its end. The comparison with the floor is the same, so there
-    //   is one. If the match starts more than SEAM bytes before the output, the 32 bytes from that byte
-    //   on end inside the dictionary. Otherwise it starts in the SEAM bytes before the output or, with
-    //   APART, in the first half of `edge`. The 32 bytes from there on end inside what the op may write,
-    //   or inside `edge`, which has twice that length.
-    // - `edge` is right when a match is copied from it: its second half is copied from the output right
-    //   before that, until there are 32 bytes of output, and then once more. They do not change after
-    //   that. If a loop stops before there are so many, there is no room for the loops after it either.
-    //   That copy reads the first 32 bytes of the output, which has at least OP_ROOM.
+    //   is one. With APART, the match starts at least one byte before the end of the dictionary, whatever
+    //   its length says, so the 32 bytes from there on end inside the SEAM bytes behind it, which are
+    //   part of `dict`. With BEHIND_SEAM, if it starts more than SEAM bytes before the output, they end
+    //   inside the dictionary; otherwise it starts in the SEAM bytes before the output, and they end
+    //   inside what the op may write.
     //
     // Why dst[..n] is initialised in a valid block, whatever was there before: after each op, all bytes
     // before d are. Its literals are bytes of the block. The bytes of its match come from before the
     // match, since the offset is not less than the length, and so from the ops before it, its own
-    // literals or the dictionary, some by way of `edge`. The copies are at least as long as the lengths
+    // literals or the dictionary, or are the ones behind it. The copies are at least as long as the lengths
     // by which d advances, and what they write past the new d, initialised or not, is overwritten: the
     // next op writes from d on, and the last literals go up to n.
     //
@@ -214,24 +237,17 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
         let (mut o, mut d) = (offsets, dst);
         // Its top bit is set once an offset was less than the length of its match.
         let mut bad = 0usize;
-        let dn = dict.len();
+        let dn = dict_len::<DICT>(dict);
         let floor = if DICT == JOINED {
             dst as usize - dn
         } else {
             // The output may have a lower address than the dictionary is long: then no loops.
             (dst as usize).saturating_sub(dn)
         };
-        // Added to the address of a match below `seam`, `moved` gives its place in the dictionary.
+        // Added to the address of a match below `seam`, or with APART below the output, `moved` gives
+        // its place in the dictionary.
         let seam = (dst as usize).wrapping_sub(SEAM);
         let moved = dict.as_ptr().wrapping_add(dn).wrapping_sub(dst as usize);
-        // With APART, `moved_edge` does the same for one between `seam` and the output, in `edge`.
-        let mut edge = [MaybeUninit::new(0u8); 2 * SEAM];
-        let edge = edge.as_mut_ptr() as *mut u8;
-        if DICT == APART {
-            let k = dn.min(SEAM);
-            ptr::copy_nonoverlapping(dict.as_ptr().add(dn - k), edge.add(SEAM - k), k);
-        }
-        let moved_edge = edge.wrapping_sub(seam);
         if floor > MAX_OFFSET && cap >= OP_ROOM && src.len() >= OP_ROOM {
             // An op needs d <= d_last, l <= l_last and o >= o_last.
             let (d_last, l_last) = (dst.add(cap - OP_ROOM), t_end.sub(OP_ROOM));
@@ -239,7 +255,7 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
 
             // The ops before the first match. That must have a new offset: there is no last one that
             // it could repeat. From then on, the last offset is always one that was in reach.
-            while t < t_end && *t >= FIRST_LITERAL && d <= d_last && l <= l_last {
+            while t < t_end && (FIRST_LITERAL..LONG).contains(&*t) && d <= d_last && l <= l_last {
                 S::copy16(d, l);
                 S::copy32(d.add(16), l.add(16));
                 let k = OPS[*t as usize].output();
@@ -247,15 +263,38 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
                 l = l.add(k);
                 d = d.add(k);
             }
-            if t < t_end && (FIRST_REPEAT..FIRST_LITERAL).contains(&*t) {
+            if t < t_end && ((FIRST_REPEAT..FIRST_LITERAL).contains(&*t) || *t > LONG_NEW) {
                 return false;
             }
             // If the next op still has no match, there is no room for it, and so none for the loops.
 
+            // Where the bytes of a match are that starts at this address, as far as the offset goes.
+            let place = |from: *mut u8| {
+                let (from, at) = (from as *const u8, from as usize);
+                if DICT == BEHIND_SEAM {
+                    select_unpredictable(at < seam, moved.wrapping_add(at), from)
+                } else if DICT == APART {
+                    select_unpredictable(at < dst as usize, moved.wrapping_add(at), from)
+                } else {
+                    from
+                }
+            };
+            // Hidden: from the contents of the table, the compiler would turn the test of the bit for a long
+            // match into one of the token, which takes more instructions.
+            let ops = black_box(OPS.as_ptr());
+            // The op of the token $at behind the next one.
+            macro_rules! load {
+                ($at:expr) => {
+                    *ops.add(*t.add($at) as usize)
+                };
+            }
             macro_rules! op {
-                ($check_reach:expr, $first:expr) => {
-                    let op = *OPS.get_unchecked(*t as usize);
-                    t = t.add(1);
+                ($op:expr, $check_reach:expr) => {
+                    let op: Op = $op;
+                    // On x86-64, `more_lits` would need an instruction to mask the mark of a long match.
+                    // SAFETY: each use of this macro comes after a test that left if the op is one.
+                    #[cfg(target_arch = "x86_64")]
+                    assert_unchecked(!op.is_long());
                     S::copy16(d, l);
                     l = l.add(op.lits());
                     let to = d.add(op.lits());
@@ -270,40 +309,68 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
                     }
                     bad |= offset.wrapping_sub(op.matched());
                     let more = op.more_lits();
-                    let mut from = from as *const u8;
-                    let at = from as usize;
-                    if DICT == BEHIND_SEAM {
-                        from = select_unpredictable(at < seam, moved.wrapping_add(at), from);
-                    }
-                    if DICT == APART {
-                        if $first && at.wrapping_sub(seam) < SEAM {
-                            cold_path();
-                            S::copy32(edge.add(SEAM), dst);
-                        }
-                        let there = select_unpredictable(at < seam, moved, moved_edge);
-                        from =
-                            select_unpredictable(at < dst as usize, there.wrapping_add(at), from);
-                    }
-                    S::copy32(to, select_unpredictable(more == 0, from, l));
+                    S::copy32(to, select_unpredictable(more == 0, place(from), l));
                     l = l.add(more);
                     d = d.add(op.output());
                 };
             }
-            macro_rules! one_by_one {
-                ($more:expr, $first:expr) => {
-                    while $more
-                        && t < t_end
-                        && d <= d_last
-                        && l <= l_last
-                        && (NARROW || o >= o_last)
-                    {
-                        op!(true, $first);
+            // A long match, which is next; o >= o_last. If there is no room for it, $out leaves the loop.
+            macro_rules! long {
+                ($out:expr) => {
+                    if t_end.offset_from(t) < 2 {
+                        $out;
                     }
+                    let new = *t == LONG_NEW;
+                    let m = long_len(*t, *t.add(1));
+                    // Copied in steps of 64 bytes: up to 63 more.
+                    if dst.add(cap).offset_from(d) < m as isize + 63 {
+                        $out;
+                    }
+                    let after = d.add(m);
+                    t = t.add(2);
+                    o = o.sub(2 * new as usize);
+                    let offset = le16(o);
+                    let from = d.wrapping_sub(offset);
+                    if (from as usize) < floor {
+                        return false;
+                    }
+                    bad |= offset.wrapping_sub(MAX_OP_MATCH);
+                    loop {
+                        S::copy32(d, place(d.wrapping_sub(offset)));
+                        let half = d.add(MAX_OP_MATCH);
+                        S::copy32(half, place(half.wrapping_sub(offset)));
+                        d = half.add(MAX_OP_MATCH);
+                        if d >= after {
+                            break;
+                        }
+                    }
+                    d = after;
                 };
             }
-            if DICT == APART {
-                one_by_one!(d < dst.add(SEAM), true);
-                S::copy32(edge.add(SEAM), dst);
+            // Two ops, or leaves the loop $long before them if one is a long match: one test for both.
+            macro_rules! two {
+                ($step:ident, $at:literal, $check_reach:expr, $long:lifetime) => {
+                    if $step[$at].or($step[$at + 1]).is_long() {
+                        cold_path();
+                        break $long $at;
+                    }
+                    op!($step[$at], $check_reach);
+                    op!($step[$at + 1], $check_reach);
+                };
+            }
+            macro_rules! one_by_one {
+                () => {
+                    while t < t_end && d <= d_last && l <= l_last && (NARROW || o >= o_last) {
+                        let next = load!(0);
+                        if next.is_long() {
+                            cold_path();
+                            long!(break);
+                        } else {
+                            op!(next, true);
+                            t = t.add(1);
+                        }
+                    }
+                };
             }
             if cap >= STEP * OP_ROOM && src.len() >= STEP * OP_ROOM {
                 let (d_last, l_last) = (
@@ -313,15 +380,33 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
                 let o_last = o_last.add((STEP - 1) * 2);
                 macro_rules! steps {
                     ($check_reach:expr) => {
-                        while t_end.offset_from(t) >= STEP as isize
-                            && d <= d_last
-                            && l <= l_last
-                            && (NARROW || o >= o_last)
-                        {
-                            op!($check_reach, false);
-                            op!($check_reach, false);
-                            op!($check_reach, false);
-                            op!($check_reach, false);
+                        'steps: loop {
+                            let passed = 'step: loop {
+                                if !(t_end.offset_from(t) >= STEP as isize
+                                    && d <= d_last
+                                    && l <= l_last
+                                    && (NARROW || o >= o_last))
+                                {
+                                    break 'steps;
+                                }
+                                // All four are loaded before the first copy: measured faster than each one
+                                // right before its own copies, for the same number of instructions.
+                                let step: [Op; STEP] = [load!(0), load!(1), load!(2), load!(3)];
+                                two!(step, 0, $check_reach, 'step);
+                                two!(step, 2, $check_reach, 'step);
+                                t = t.add(STEP);
+                            };
+                            // One of the next two ops is the long match. The step has the room for them.
+                            t = t.add(passed);
+                            loop {
+                                let next = load!(0);
+                                if next.is_long() {
+                                    break;
+                                }
+                                op!(next, true);
+                                t = t.add(1);
+                            }
+                            long!(break 'steps);
                         }
                     };
                 }
@@ -332,7 +417,7 @@ unsafe fn ops<S: Simd, const NARROW: bool, const DICT: u8>(
                     steps!(true);
                 }
             }
-            one_by_one!(true, false);
+            one_by_one!();
             if (bad as isize) < 0 {
                 return false;
             }
@@ -379,18 +464,32 @@ unsafe fn ops_at_end<S: Simd, const NARROW: bool, const DICT: u8>(
     n: usize,
     cap: usize,
 ) -> bool {
+    // What a match in a dictionary reads, if that is not JOINED. It starts
+    // `before` bytes before its end, at least 1 and at most all of it. If that is SEAM or more, the 32
+    // bytes of a copy are inside it. With APART they are always inside `dict`, which has SEAM bytes more.
+    // Otherwise the match takes no more than those `before` bytes, and the rest from the start of the
+    // output: that is not more than there is so far, since the offset is not less than m. Of a longer
+    // match than 32 bytes, this holds for each 32: the offset is not less than that, and `before` gets
+    // less with each.
+    //
     // SAFETY: before each copy, the lengths and the offset are compared with what is left of the block
-    // and of the output, and with what is before the match. The pointers to compare are in one
-    // allocation each, and none is past its end. A match in a dictionary that is not JOINED starts
-    // `before` bytes before its end, at most all of it. If that is SEAM or more, the 32 bytes of a copy
-    // are inside it. Otherwise the match takes no more than those `before` bytes, and the rest from the
-    // start of the output: that is not more than there is so far, since the offset is not less than m.
+    // and of the output, and with what is before the match; for another dictionary see above. The
+    // pointers to compare are in one allocation each, and none is past its end.
     unsafe {
+        let dn = dict_len::<DICT>(dict);
         let t_end = src.as_ptr().add(src.len());
         while c.t < t_end {
-            let op = OPS[*c.t as usize];
+            let token = *c.t;
+            let op = OPS[token as usize];
             c.t = c.t.add(1);
-            let (lits, m) = (op.lits() + op.more_lits(), op.matched());
+            let (lits, mut m) = (op.lits() + op.more_lits(), op.matched());
+            if op.is_long() {
+                if c.t == t_end {
+                    return false;
+                }
+                m = long_len(token, *c.t);
+                c.t = c.t.add(1);
+            }
             let done = c.d.offset_from(dst) as usize;
             let readable = t_end.offset_from(c.l) as usize;
             if lits > readable || done + lits + m > n {
@@ -416,16 +515,36 @@ unsafe fn ops_at_end<S: Simd, const NARROW: bool, const DICT: u8>(
                 return false;
             }
             let offset = le16(c.o);
-            if offset < m || offset > done + lits + dict.len() {
+            if offset < m.min(MAX_OP_MATCH) || offset > done + lits + dn {
                 return false;
             }
+            // A long match is copied 32 bytes at a time.
+            while m > MAX_OP_MATCH {
+                m -= MAX_OP_MATCH;
+                let done = c.d.offset_from(dst) as usize;
+                let before = offset.saturating_sub(done);
+                if DICT == JOINED || before == 0 {
+                    ptr::copy_nonoverlapping(c.d.sub(offset), c.d, MAX_OP_MATCH);
+                } else {
+                    let from = dict.as_ptr().add(dn - before);
+                    let k = if DICT == APART {
+                        MAX_OP_MATCH
+                    } else {
+                        before.min(MAX_OP_MATCH)
+                    };
+                    ptr::copy_nonoverlapping(from, c.d, k);
+                    ptr::copy_nonoverlapping(dst, c.d.add(k), MAX_OP_MATCH - k);
+                }
+                c.d = c.d.add(MAX_OP_MATCH);
+            }
+            let done = c.d.offset_from(dst) as usize;
             // How far before the output the match starts, or 0.
-            let before = offset.saturating_sub(done + lits);
+            let before = offset.saturating_sub(done);
             let from = if DICT == JOINED || before == 0 {
                 c.d.sub(offset) as *const u8
             } else {
-                let from = dict.as_ptr().add(dict.len() - before);
-                if before < SEAM {
+                let from = dict.as_ptr().add(dn - before);
+                if DICT != APART && before < SEAM {
                     let k = before.min(m);
                     ptr::copy_nonoverlapping(from, c.d, k);
                     ptr::copy_nonoverlapping(dst, c.d.add(k), m - k);
@@ -434,7 +553,7 @@ unsafe fn ops_at_end<S: Simd, const NARROW: bool, const DICT: u8>(
                 }
                 from
             };
-            if cap - (done + lits) >= 32 {
+            if cap - done >= 32 {
                 S::copy32(c.d, from);
             } else {
                 // Not longer than its offset: no overlap.
@@ -454,8 +573,22 @@ unsafe fn ops_at_end<S: Simd, const NARROW: bool, const DICT: u8>(
 #[inline(never)]
 fn error_of(src: &[u8], n_ops: usize, narrow: bool, dn: usize, n: usize) -> Error {
     let (body, tokens) = src.split_at(src.len() - n_ops);
-    let ops = || tokens.iter().map(|&t| OPS[t as usize]);
-    let n_off = ops().filter(|o| o.offset_bytes() > 0).count();
+    // Each op and the length of its match: none for a token whose length is missing.
+    let ops = || {
+        let mut tokens = tokens.iter();
+        core::iter::from_fn(move || {
+            let t = *tokens.next()?;
+            let op = OPS[t as usize];
+            Some((
+                op,
+                match op.is_long() {
+                    true => tokens.next().map(|&b| long_len(t, b)),
+                    false => Some(op.matched()),
+                },
+            ))
+        })
+    };
+    let n_off = ops().filter(|(o, _)| o.offset_bytes() > 0).count();
     let sections = HEADER + offsets_len(n_off, narrow);
     if sections > body.len() {
         return Error::Corrupt;
@@ -471,14 +604,16 @@ fn error_of(src: &[u8], n_ops: usize, narrow: bool, dn: usize, n: usize) -> Erro
         }
     };
     let (mut done, mut taken, mut last) = (0, 0, 0);
-    for op in ops() {
+    for (op, m) in ops() {
+        let Some(m) = m else {
+            return Error::Corrupt;
+        };
         let k = op.lits() + op.more_lits();
         if k > lits {
             return Error::Corrupt;
         }
         lits -= k;
         done += k;
-        let m = op.matched();
         if m == 0 {
             continue;
         }
@@ -487,7 +622,7 @@ fn error_of(src: &[u8], n_ops: usize, narrow: bool, dn: usize, n: usize) -> Erro
             taken += 1;
         }
         // Also a first match without an offset: `last` is 0 then.
-        if last < m {
+        if last < m.min(MAX_OP_MATCH) {
             return Error::Corrupt;
         }
         if last > done + dn {
@@ -503,11 +638,11 @@ fn error_of(src: &[u8], n_ops: usize, narrow: bool, dn: usize, n: usize) -> Erro
 
 // ------------------------------------------------------------------ entries
 
-/// Decodes the block `src` of `n` bytes to `dst`. On `Ok`, `dst[..n]` is the block. The rest, and all
+/// Decodes the block or part `src` of `n` bytes to `dst`. On `Ok`, `dst[..n]` is the block. The rest, and all
 /// of `dst` after an error, is unspecified. With `cap >= n + ZPAD` it is fastest.
 ///
 /// # Safety
-/// The level of `k` is available; `n` is in 1..=MAX_BLOCK_SIZE; `cap >= n` writable bytes at `dst`,
+/// The level of `k` is available; `n` is in 1..=PART; `cap >= n` writable bytes at `dst`,
 /// which may be uninitialised, and before it, in the same allocation, the `dn` bytes of the
 /// dictionary. On `Ok`, `dst[..n]` is initialised.
 #[inline(always)]
@@ -575,7 +710,7 @@ pub(crate) unsafe fn decode_in_place<const DICT: u8>(
             if unsafe { ops(src, n_ops, dst, dict, n, cap) } {
                 Ok(())
             } else {
-                Err(error_of(src, n_ops, false, dict.len(), n))
+                Err(error_of(src, n_ops, false, dict_len::<DICT>(dict), n))
             }
         }
         // SAFETY: forwarded caller contract. A raw or a narrow block has no dictionary.
@@ -583,10 +718,267 @@ pub(crate) unsafe fn decode_in_place<const DICT: u8>(
     }
 }
 
+/// Decodes the block `src` of `n` bytes, which has no dictionary, to `dst`, as [`decode`] does.
+///
+/// # Safety
+/// As [`decode`] without a dictionary, but `n` is in 1..=MAX_BLOCK_SIZE.
+#[inline(always)]
+pub(crate) unsafe fn decode_plain(
+    k: &'static Kernels,
+    src: &[u8],
+    dst: *mut u8,
+    n: usize,
+    cap: usize,
+) -> Result<(), Error> {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        if n <= PART {
+            decode(k, src, dst, 0, n, cap)
+        } else {
+            decode_parts(k, src, dst, n, n, cap).map(|_| ())
+        }
+    }
+}
+
+/// Decodes the parts of the block `src` of `n` > [`PART`] bytes to `dst`, up to the one with the byte
+/// `until - 1` of the content. Returns how many bytes that are: `dst` begins with them. The parts behind
+/// it are not looked at.
+///
+/// # Safety
+/// The level of `k` is available; `cap >= n` writable bytes at `dst`, which may be uninitialised. On
+/// `Ok(at)`, `dst[..at]` is initialised.
+#[inline(never)]
+pub(crate) unsafe fn decode_parts(
+    k: &'static Kernels,
+    mut src: &[u8],
+    dst: *mut u8,
+    n: usize,
+    until: usize,
+    cap: usize,
+) -> Result<usize, Error> {
+    debug_assert!(n > PART && cap >= n);
+    let mut at = 0;
+    while at < until.min(n) {
+        let part = next_part(&mut src)?;
+        let len = (n - at).min(PART);
+        // SAFETY: at + len <= n <= cap, and the `at` bytes before are the parts before, initialised.
+        unsafe { decode(k, part, dst.add(at), at.min(MAX_OFFSET), len, cap - at)? };
+        at += len;
+    }
+    if at == n && !src.is_empty() {
+        return Err(Error::LengthMismatch);
+    }
+    Ok(at)
+}
+
+/// Decodes a block part by part, without a buffer for all of it: the last two parts are kept, since the
+/// next one may refer to the one before it.
+///
+/// A part may come in pieces: a stream that sends what it has ends the record there, and goes on in the
+/// same block. Each piece is decoded behind the ones before it. None of them may go over the end of the
+/// part.
+#[cfg(any(feature = "frame", test))]
+pub(crate) struct PartRing {
+    /// `[SEAM | a part | the next part | ZPAD]`, zero-initialised. For blocks of up to [`PART`] bytes there
+    /// is one place, which need not be longer than what is in it, as long as nothing follows in the block.
+    buf: Vec<u8>,
+    /// Where the part begins that the last piece belongs to: at SEAM or at SEAM + PART.
+    at: usize,
+    /// How much there is of it.
+    len: usize,
+    /// The other place holds the part before it.
+    before: bool,
+    /// How many bytes of the block are there, up to the end of the last piece.
+    #[cfg(feature = "frame")]
+    held: usize,
+    /// The bytes of the last piece that the reader has not taken.
+    left: Range<usize>,
+}
+
+#[cfg(any(feature = "frame", test))]
+impl PartRing {
+    /// The place behind the first one.
+    const SECOND: usize = SEAM + PART;
+
+    /// The most that it allocates for blocks of up to `block` bytes.
+    pub(crate) const fn most_bytes(block: usize) -> usize {
+        SEAM + ZPAD + if block > PART { 2 * PART } else { block }
+    }
+    /// Allocates nothing.
+    pub(crate) fn new() -> PartRing {
+        PartRing {
+            buf: Vec::new(),
+            at: SEAM,
+            len: 0,
+            before: false,
+            #[cfg(feature = "frame")]
+            held: 0,
+            left: 0..0,
+        }
+    }
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+    /// The next piece is the first one of a block.
+    pub(crate) fn start(&mut self) {
+        (self.at, self.len, self.before) = (SEAM, 0, false);
+        #[cfg(feature = "frame")]
+        {
+            self.held = 0;
+        }
+        self.left = 0..0;
+    }
+    /// Makes room for a piece of `n` bytes, and if another one follows it, for all of a block of `block`
+    /// bytes. If the memory grows, nothing is in it that counts.
+    fn reserve(&mut self, n: usize, block: usize, follows: bool) {
+        let most = Self::most_bytes(block);
+        let need = if follows {
+            most
+        } else {
+            self.at + self.len + n + ZPAD
+        };
+        if self.buf.len() < need {
+            debug_assert!(self.len == 0 && !self.before);
+            let size = (2 * self.buf.len()).min(most).max(need);
+            // The old memory is freed first.
+            self.buf = Vec::new();
+            self.buf = vec![0; size];
+        }
+    }
+    /// Decodes the next piece of a block, of `n` bytes. `block` is the most that the block can have, and
+    /// `follows` is whether another piece of it can come. After an error, the same piece can be tried
+    /// again, or the next one has to be the first of a block.
+    pub(crate) fn decode(
+        &mut self,
+        k: &'static Kernels,
+        src: &[u8],
+        n: usize,
+        block: usize,
+        follows: bool,
+    ) -> Result<(), Error> {
+        if self.len == PART {
+            (self.at, self.len, self.before) = (SEAM + Self::SECOND - self.at, 0, true);
+            #[cfg(feature = "frame")]
+            {
+                self.held = self.held.min(PART);
+            }
+        }
+        assert!(n > 0 && n <= PART - self.len);
+        self.left = 0..0;
+        self.reserve(n, block, follows);
+        if self.at == SEAM && self.before && n < PART && follows {
+            // The next piece needs both this one and the part before, which has to be in front.
+            self.buf
+                .copy_within(Self::SECOND..Self::SECOND + PART, SEAM);
+            self.at = Self::SECOND;
+        }
+        let to = self.at + self.len;
+        if self.at == SEAM && self.before {
+            // The part before is behind this one, and there is no more working room than up to it.
+            debug_assert!(self.len == 0);
+            let (a, b) = self.buf.split_at_mut(Self::SECOND);
+            let room = &mut a[..SEAM + (n + ZPAD).min(PART)];
+            crate::dec_behind_seam(k, &b[1..PART], src, n, room)?;
+        } else {
+            let there = if self.before { MAX_OFFSET } else { self.len };
+            let cap = (self.buf.len() - to).min(n + ZPAD);
+            assert!(cap >= n && there <= to);
+            // SAFETY: the level is available; there are cap >= n bytes at `to`, initialised, and `there`
+            // bytes before them, in the same allocation, which are the pieces before.
+            unsafe {
+                decode(
+                    k,
+                    src,
+                    self.buf.as_mut_ptr().add(to),
+                    there.min(MAX_OFFSET),
+                    n,
+                    cap,
+                )?
+            };
+        }
+        self.len += n;
+        #[cfg(feature = "frame")]
+        {
+            self.held += n;
+        }
+        self.left = to..to + n;
+        Ok(())
+    }
+    /// The last piece, but for what was taken of it.
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[self.left.clone()]
+    }
+}
+
+/// What only streams and cursors need.
+#[cfg(feature = "frame")]
+impl PartRing {
+    /// Whether all of the last piece was taken.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.left.is_empty()
+    }
+    /// Room for a block of `n` bytes that is one piece and has nothing before it, with working room.
+    /// After [`PartRing::whole`] was called with it, the bytes are there.
+    pub(crate) fn room(&mut self, n: usize, block: usize) -> &mut [u8] {
+        self.start();
+        self.reserve(n, block, false);
+        &mut self.buf[SEAM..][..n + ZPAD]
+    }
+    pub(crate) fn whole(&mut self, n: usize) {
+        (self.len, self.held, self.left) = (n, n, SEAM..SEAM + n);
+    }
+    /// Takes over a block that was decoded elsewhere up to here: `done` bytes, and `tail` ends with the
+    /// last 65,535 of them, or with all if there are fewer. Another piece follows.
+    pub(crate) fn resume(&mut self, tail: &[u8], done: usize, block: usize) {
+        self.start();
+        self.reserve(0, block, true);
+        let part = done % PART;
+        if done > PART && part > 0 {
+            (self.at, self.len, self.before) = (Self::SECOND, part, true);
+        } else {
+            self.len = done.min(PART);
+        }
+        let end = self.at + self.len;
+        let n = tail.len().min(end - SEAM).min(PART);
+        self.buf[end - n..end].copy_from_slice(&tail[tail.len() - n..]);
+        self.held = n;
+        self.left = end..end;
+    }
+    /// The content of the block from `n` bytes before the end of the last piece on: up to that end, or up to the
+    /// end of the part before. Empty if it is not there any more.
+    pub(crate) fn back(&self, n: usize) -> &[u8] {
+        if n > self.held {
+            return &[];
+        }
+        let (end, n) = if n <= self.len {
+            (self.at + self.len, n)
+        } else {
+            // The part before is in the other place, and that is full.
+            (SEAM + Self::SECOND - self.at + PART, n - self.len)
+        };
+        &self.buf[end - n..end]
+    }
+    /// Drops the first `n` of these bytes.
+    #[inline]
+    pub(crate) fn take(&mut self, n: usize) {
+        self.left.start += n;
+    }
+    /// Moves as many of them as fit to the start of `to`, and returns how many.
+    #[inline]
+    pub(crate) fn give(&mut self, to: &mut [u8]) -> usize {
+        let n = self.left.len().min(to.len());
+        to[..n].copy_from_slice(&self.bytes()[..n]);
+        self.take(n);
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{Op, LITERALS, OPS};
+    use crate::format::LITERALS;
     use crate::Isa;
 
     /// A block of literals, matches at `offset` and `tail` literals, and what it decodes to.
@@ -645,6 +1037,308 @@ mod tests {
         Case {
             block: [&header.to_le_bytes()[..], &lits, &stored, &tokens].concat(),
             out: all.split_off(dict.len()),
+        }
+    }
+
+    /// What the ops of a wide block and its last literals give, byte by byte, and how many matches run
+    /// over the end of the dictionary: behind it are zeros. For blocks that the decoder accepts.
+    fn model(block: &[u8], dict: &[u8], n: usize) -> (Vec<u8>, usize) {
+        if block.len() == n {
+            return (block.to_vec(), 0);
+        }
+        let n_ops = u16::from_le_bytes([block[0], block[1]]) as usize;
+        let (body, tokens) = block.split_at(block.len() - n_ops);
+        let (mut l, mut o, mut last) = (HEADER, body.len(), 0);
+        let (mut out, mut crossing) = (Vec::new(), 0);
+        let mut tokens = tokens.iter();
+        while let Some(&t) = tokens.next() {
+            let op = OPS[t as usize];
+            let (k, mut m) = (op.lits() + op.more_lits(), op.matched());
+            if op.is_long() {
+                m = long_len(t, *tokens.next().unwrap());
+            }
+            out.extend_from_slice(&body[l..l + k]);
+            l += k;
+            if m > 0 && op.offset_bytes() > 0 {
+                o -= 2;
+                last = u16::from_le_bytes([body[o], body[o + 1]]) as usize;
+            }
+            // A long match is copied 32 bytes at a time.
+            while m > 0 {
+                let k = m.min(MAX_OP_MATCH);
+                let before = last.saturating_sub(out.len());
+                crossing += (k > before && before > 0) as usize;
+                for i in 0..k {
+                    out.push(match before {
+                        0 => out[out.len() - last],
+                        _ => *dict.get(dict.len() - before + i).unwrap_or(&0),
+                    });
+                }
+                m -= k;
+            }
+        }
+        out.extend_from_slice(&body[l..o]);
+        (out, crossing)
+    }
+
+    /// The encoder ends each match that starts in the dictionary there. The loops for a dictionary in
+    /// another place give what [`model`] gives: the content, and for damaged blocks the same bytes or
+    /// the same error on every level, with and without room. Nothing is written outside of `cap` bytes.
+    #[test]
+    fn no_match_crosses_the_end_of_the_dictionary() {
+        let mut x = 1u64;
+        let mut random = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        let noise: Vec<u8> = (0..0xFFFF).map(|_| random(256) as u8).collect();
+        let (mut joints, mut refused, mut crossed) = (0, 0, 0);
+        for dn in [6, 20, 31, 32, 33, 100, 5000, 0xFFFF] {
+            let dict = &noise[..dn];
+            let followed = crate::Dict::followed(dict);
+            let encoder = crate::EncoderDict::new(dict).unwrap();
+            for n in [100, 1000, 4096, 20_000, 65_536] {
+                // Literals, parts of the dictionary, and its end with the start of the block.
+                let mut raw: Vec<u8> = (0..40).map(|_| random(256) as u8).collect();
+                while raw.len() < n {
+                    let end = dn - random(dn.min(16));
+                    match random(3) {
+                        0 => raw.extend((0..random(20)).map(|_| random(256) as u8)),
+                        1 => raw.extend_from_slice(&dict[end - end.min(random(40))..end]),
+                        _ => {
+                            raw.extend_from_slice(&dict[dn - dn.min(6 + random(20))..]);
+                            raw.extend_from_within(..6 + random(20));
+                            joints += 1;
+                        }
+                    }
+                }
+                raw.truncate(n);
+                let mut good = Vec::new();
+                crate::Compressor::new()
+                    .compress_block_append(&raw, Some(&encoder), &mut good)
+                    .unwrap();
+                assert!(model(&good, dict, n) == (raw, 0), "{dn} {n}");
+                for damage in 0..400 {
+                    let mut block = good.clone();
+                    for _ in 0..damage.min(3) {
+                        // Often an offset, which is before the tokens.
+                        let n_ops = u16::from_le_bytes([good[0], good[1]]) as usize;
+                        let near = block.len().saturating_sub(n_ops + 1 + random(60));
+                        let at = [random(block.len()), near.max(2)][random(2)];
+                        block[at] = random(256) as u8;
+                    }
+                    let mut first = None;
+                    for isa in [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2] {
+                        let Ok(k) = Kernels::for_isa(isa) else {
+                            continue;
+                        };
+                        for room in [0, 1, OP_ROOM, ZPAD] {
+                            let ctx = format!("{isa:?} {dn} {n} {damage} {room}");
+                            let cap = n + room;
+                            let mut out = vec![0xA5; cap + OP_ROOM];
+                            let p = out.as_mut_ptr();
+                            // SAFETY: the level is available; cap bytes at p; SEAM bytes behind the
+                            // dictionary.
+                            let r = unsafe {
+                                decode_in_place::<APART>(k, &block, p, &followed, n, cap)
+                            };
+                            assert!(out[cap..].iter().all(|&x| x == 0xA5), "{ctx}");
+                            out.truncate(n);
+                            let got = r.map(|()| out);
+                            let first = first.get_or_insert_with(|| {
+                                // A narrow block has no dictionary.
+                                if let (Ok(got), true) = (&got, block[1] < 0x80 || n > NARROW_MAX) {
+                                    let (want, k) = model(&block, dict, n);
+                                    assert!(*got == want, "{ctx}");
+                                    crossed += k;
+                                }
+                                refused += got.is_err() as usize;
+                                got.clone()
+                            });
+                            assert!(got == *first, "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            joints > 1000 && refused > 1000 && crossed > 50,
+            "{joints} {refused} {crossed}"
+        );
+    }
+
+    /// A block with long matches and matches of up to 64 KiB back, and its content of `n` bytes.
+    fn long_block(seed: u64, n: usize) -> (Vec<u8>, Vec<u8>) {
+        let piece = |i: usize, k| crate::enc::tests::mixture(seed + i as u64, k);
+        let mut v = piece(0, 30_000);
+        while v.len() < n {
+            let i = v.len();
+            v.extend(piece(i, 500 + i % 3000));
+            let (from, k) = (i.saturating_sub(65_535 - i % 40_000), 100 + i % 2000);
+            v.extend_from_within(from..from + k);
+        }
+        v.truncate(n);
+        let block = crate::block::compress(&v).unwrap();
+        assert!(block.len() < n);
+        (block, v)
+    }
+
+    /// All parts of `block`, by a [`PartRing`].
+    fn by_ring(k: &'static Kernels, mut block: &[u8], n: usize) -> Result<Vec<u8>, Error> {
+        let (mut ring, mut out) = (PartRing::new(), Vec::new());
+        // Something else before the block.
+        ring.decode(k, &[9; 700], 700, n, false).unwrap();
+        assert_eq!(ring.bytes(), [9; 700]);
+        ring.start();
+        while out.len() < n {
+            let part = next_part(&mut block)?;
+            let k_n = (n - out.len()).min(PART);
+            ring.decode(k, part, k_n, n, out.len() + k_n < n)?;
+            out.extend_from_slice(ring.bytes());
+        }
+        assert_eq!(ring.capacity(), PartRing::most_bytes(n));
+        Ok(out)
+    }
+
+    /// As far as the byte that is asked for, in a destination without working room.
+    fn up_to(k: &'static Kernels, block: &[u8], n: usize, until: usize) -> Result<Vec<u8>, Error> {
+        let mut out = vec![0; n];
+        // SAFETY: the level is available, and out has n bytes.
+        let at = unsafe { decode_parts(k, block, out.as_mut_ptr(), n, until, n)? };
+        out.truncate(at);
+        Ok(out)
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn long_blocks_part_by_part() {
+        for isa in [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2] {
+            let Ok(k) = Kernels::for_isa(isa) else {
+                continue;
+            };
+            for (n, last) in [
+                (PART + 1, 1),
+                (PART + 100, 100),
+                (2 * PART, PART),
+                (3 * PART + 5000, 5000),
+                (4 * PART + 65_500, 65_500),
+            ] {
+                let (block, v) = long_block(n as u64, n);
+                assert!(by_ring(k, &block, n).as_ref() == Ok(&v), "{isa:?} {n}");
+                for until in [
+                    1,
+                    PART - 1,
+                    PART,
+                    PART + 1,
+                    n - last,
+                    n - last + 1,
+                    n,
+                    n + 9,
+                ] {
+                    let want = until.div_ceil(PART) * PART;
+                    let got = up_to(k, &block, n, until).unwrap();
+                    assert!(got == v[..want.min(n)], "{isa:?} {n} {until}");
+                    // What is behind is not read.
+                    let mut rest = &block[..];
+                    for _ in 0..want.min(n).div_ceil(PART) {
+                        next_part(&mut rest).unwrap();
+                    }
+                    let start = &block[..block.len() - rest.len()];
+                    assert!(up_to(k, start, n, until) == Ok(got), "{isa:?} {n} {until}");
+                    assert!(up_to(k, &start[..start.len() - 1], n, until).is_err());
+                }
+            }
+        }
+    }
+
+    /// The ring gives the bytes and the errors of the other way, on every level.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn damaged_long_blocks_part_by_part() {
+        let n = 3 * PART + 3000;
+        let (block, _) = long_block(3, n);
+        let (mut bad, mut good) = (0, 0);
+        for i in 0..150 {
+            let mut b = block.clone();
+            // Anywhere, or near the end of a part, where its offsets and tokens are.
+            let mut at = (i * 7919 + 13) % b.len();
+            if i % 2 == 0 {
+                let mut rest = &block[..];
+                for _ in 0..1 + i / 2 % 4 {
+                    next_part(&mut rest).unwrap();
+                }
+                at = b.len() - rest.len() - 1 - at % 20_000.min(b.len() - rest.len());
+            }
+            b[at] = b[at].wrapping_add(1 + (i * 31) as u8 % 255);
+            let mut first = None;
+            for isa in [Isa::Scalar, Isa::Neon, Isa::Sse42, Isa::Avx2] {
+                let Ok(k) = Kernels::for_isa(isa) else {
+                    continue;
+                };
+                for got in [by_ring(k, &b, n), up_to(k, &b, n, n)] {
+                    let first = first.get_or_insert_with(|| {
+                        *(if got.is_ok() { &mut good } else { &mut bad }) += 1;
+                        got.clone()
+                    });
+                    assert!(got == *first, "{isa:?}, {i}: byte {at}");
+                }
+            }
+        }
+        assert!(good > 10 && bad > 10, "{good} {bad}");
+    }
+
+    /// The error of a block with a long match, for each rule about it.
+    #[test]
+    fn errors_of_long_matches() {
+        const N: usize = 400;
+        let block = |lits: usize, off: u16, tokens: &[u8]| {
+            let head = (tokens.len() as u16).to_le_bytes();
+            let mut b = [&head[..], &vec![5; lits], &off.to_le_bytes(), tokens].concat();
+            if off == 0 {
+                b.drain(2 + lits..4 + lits);
+            }
+            b
+        };
+        let k = Kernels::detect();
+        for (block, want) in [
+            // 32 literals and 288 + 80 bytes.
+            (block(32, 32, &[235, 253, 255, 254, 47]), Ok(())),
+            (block(48, 32, &[236, 253, 63, 255, 0]), Ok(())),
+            // No length behind the last token.
+            (block(32, 32, &[235, 253, 255, 254]), Err(Error::Corrupt)),
+            // The offset is less than 32.
+            (
+                block(32, 31, &[235, 253, 255, 254, 47]),
+                Err(Error::Corrupt),
+            ),
+            // It is new only if the token says so.
+            (block(32, 0, &[235, 254, 255, 254, 47]), Err(Error::Corrupt)),
+            (
+                block(32, 33, &[235, 253, 255, 254, 47]),
+                Err(Error::BadOffset),
+            ),
+            (
+                block(32, 32, &[235, 253, 255, 254, 48]),
+                Err(Error::LengthMismatch),
+            ),
+            (
+                block(32, 32, &[235, 253, 255, 254, 46]),
+                Err(Error::LengthMismatch),
+            ),
+            (
+                block(32, 32, &[235, 253, 255, 255, 255]),
+                Err(Error::LengthMismatch),
+            ),
+        ] {
+            for room in [0, OP_ROOM, ZPAD] {
+                let mut out = vec![0; N + room];
+                // SAFETY: the level is available, and out has N + room bytes.
+                let r = unsafe { decode(k, &block, out.as_mut_ptr(), 0, N, N + room) };
+                assert_eq!(r, want, "{:?} {room}", &block[2..]);
+                assert!(r.is_err() || out[..N].iter().all(|&b| b == 5));
+            }
         }
     }
 

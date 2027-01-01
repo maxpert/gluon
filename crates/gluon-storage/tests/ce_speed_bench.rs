@@ -10,7 +10,7 @@
 //!
 //! Data: `GLUON_CE_BENCH_KEYS` keys (default 20,000) of 20 B with
 //! compressible JSON-like values of 600-3,000 B (one in ten random), about
-//! 36 MB raw; runs layout, `inline_value_max` 1,024. Each round builds a
+//! 36 MB raw; Each round builds a
 //! fresh `SimFs` store; the times are medians of `GLUON_CE_BENCH_ROUNDS`
 //! rounds (default 5, the first a warm-up dropped).
 //!
@@ -34,7 +34,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gluon_storage::db::{Background, ValueLayout};
+use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng, StdFs};
 use gluon_storage::{Db, Options, WriteBatch};
 
@@ -81,13 +81,13 @@ fn data(n: u64) -> (Pairs, u64) {
 }
 
 fn opts(codec: bool, mode: Background, threads: u8) -> Option<Options> {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 20;
     o.table_bytes = 64 << 20;
     o.l0_compaction_trigger = 64;
     o.l0_stop_trigger = 128;
-    o.inline_value_max = 1_024;
-    o.value_layout = ValueLayout::Runs;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 284 << 20;
     o.background = mode;
     o.reserve_bytes = Some(0);
     if !ce_bench_codec::set_codec(&mut o, codec, threads) {
@@ -112,8 +112,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 /// One round: (flush seconds, compaction seconds) of `pairs` written as 4
-/// flushes then a `compact_all`, on `fs` in `dir`; with `packed_inputs`,
-/// the flushes run under codec 1 first and only the compaction is timed.
+/// flushes then a `compact_all`, on `fs` in `dir`.
 fn round(fs: Arc<dyn Fs>, dir: &Path, o: &Options, pairs: &[(Vec<u8>, Vec<u8>)]) -> (f64, f64) {
     let db = Db::open(fs, dir, o.clone()).expect("open");
     let mut flush = 0.0;

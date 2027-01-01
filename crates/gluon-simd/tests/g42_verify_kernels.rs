@@ -19,10 +19,7 @@ use std::fmt::Debug;
 
 use g2_util::{Rng, kinds_at, levels, seeds};
 use gluon_simd::Kernels;
-use gluon_simd::page::{
-    self, FLAG_ALL_PLAIN, FLAG_HAS_LARGE, FLAG_HAS_RUN, FLAG_HAS_TOMBSTONE, FLAG_UNIQUE_KEYS,
-    HeadOrder, PAGE_LEN, PAYLOAD_END, ValueCheck, ValueRole, ValueSummary,
-};
+use gluon_simd::page::{self, HeadOrder, PAGE_LEN, PAYLOAD_END, ValueCheck};
 
 /// Checks one kernel on `inputs`: the scalar reference against `oracle`,
 /// then every level against the scalar reference.
@@ -196,125 +193,18 @@ fn rd16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-fn rd32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-/// K17 from its documented semantics: code 2 (`PackedValue`, inline) takes
-/// code 0's class rule with a floor of 2 (`2 ≤ vlen ≤ lim`) and a `rend` step
-/// of 0; code 5 (`PackedRun`) takes code 4's (`vlen = 0`, step above `lim`)
-/// with a `rend` step in `2..=65,535`, sets `HAS_RUN`, and counts as a run for
-/// `all_run` (`code & 6 == 4`).
-fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> ValueSummary {
-    let fail = ValueSummary {
-        ok: false,
-        flags: 0,
-        all_run: false,
-        run_len: 0,
-        large: [0; 4],
-    };
-    let n = usize::from(p.n);
-    let (vo, ro, ho) = (
-        usize::from(p.vend_off),
-        usize::from(p.rend_off),
-        usize::from(p.vheap_off),
-    );
-    if !(1..=256).contains(&n)
-        || vo + 2 * n > PAYLOAD_END
-        || (ro != 0 && ro + 4 * n > PAYLOAD_END)
-        || (p.role == ValueRole::Index0 && ho + 2 * n > PAYLOAD_END)
-    {
-        return fail;
+/// K17 from its documented semantics.
+fn o_value_rules(b: &[u8; PAGE_LEN], p: &ValueCheck) -> bool {
+    let (n, vo) = (usize::from(p.n), usize::from(p.vend_off));
+    if !(1..=256).contains(&n) || vo + 2 * n > PAYLOAD_END {
+        return false;
     }
-    let vend = |i: isize| -> u32 {
-        if i < 0 {
-            0
-        } else {
-            u32::from(rd16(b, vo + 2 * i as usize))
-        }
-    };
-    let rend = |i: isize| -> u64 {
-        if i < 0 || ro == 0 {
-            0
-        } else {
-            u64::from(rd32(b, ro + 4 * i as usize))
-        }
-    };
-    let mut ok = true;
-    let mut out = ValueSummary {
-        ok: true,
-        flags: 0,
-        all_run: true,
-        run_len: rend(n as isize - 1) as u32,
-        large: [0; 4],
-    };
-    let (mut same_later, mut fancy, mut tomb, mut big, mut run) =
-        (false, false, false, false, false);
-    for i in 0..n {
-        let ii = i as isize;
-        let k = b[kinds_at(i)];
-        let code = k & 7;
-        let same = k & 0x80 != 0;
-        let (v, vp) = (vend(ii), vend(ii - 1));
-        ok &= vp <= v && v <= u32::from(p.vheap_len);
-        let vlen = i64::from(v) - i64::from(vp);
-        let (r, rp) = (rend(ii), rend(ii - 1));
-        let step = r as i64 - rp as i64;
-        if ro != 0 {
-            ok &= rp <= r && r <= 262_144;
-            // A kind 5 step is in `2..=65,535`.
-            ok &= match code {
-                4 => (1..=65_536).contains(&step),
-                5 => (2..=65_535).contains(&step),
-                _ => step == 0,
-            };
-        }
-        ok &= match p.role {
-            ValueRole::Key {
-                inline_max,
-                old_inline_max,
-            } => {
-                let lim = i64::from(if same { old_inline_max } else { inline_max }.min(2048));
-                match code {
-                    0 => vlen <= lim,
-                    1 => vlen == 0,
-                    // Code 2 is code 0 with a floor of 2.
-                    2 => (2..=lim).contains(&vlen),
-                    3 => vlen == 16,
-                    4 | 5 => vlen == 0 && step > lim,
-                    _ => false,
-                }
-            }
-            ValueRole::Index0 => {
-                let (run, front) = (b[ho + 2 * i], b[ho + 2 * i + 1]);
-                code == 0 && v == 2 * (i as u32 + 1) && run <= 64 && (1..=64).contains(&front)
-            }
-            ValueRole::IndexUpper => code == 0 && v == 0,
-        };
-        same_later |= i > 0 && same;
-        fancy |= k & 0x3F != 0;
-        tomb |= code == 1;
-        big |= code == 3;
-        run |= code == 4 || code == 5;
-        out.all_run &= code & 6 == 4;
-        if code == 3 {
-            out.large[i / 64] |= 1 << (i % 64);
-        }
-    }
-    ok &= vend(n as isize - 1) == u32::from(p.vheap_len);
-    out.ok = ok;
-    for (bit, on) in [
-        (FLAG_UNIQUE_KEYS, !same_later),
-        (FLAG_ALL_PLAIN, !fancy),
-        (FLAG_HAS_TOMBSTONE, tomb),
-        (FLAG_HAS_LARGE, big),
-        (FLAG_HAS_RUN, run),
-    ] {
-        if on {
-            out.flags |= bit;
-        }
-    }
-    out
+    let ends: Vec<i64> = (0..n).map(|i| rd16(b, vo + 2 * i).into()).collect();
+    let starts = [0].iter().chain(&ends);
+    ends.iter()
+        .zip(starts)
+        .all(|(e, s)| (0..=i64::from(p.limit)).contains(&(e - s)))
+        && ends[n - 1] == i64::from(p.vheap_len)
 }
 
 /// A K17 case: a page and its parameters.
@@ -327,159 +217,66 @@ fn w16(b: &mut [u8; PAGE_LEN], at: usize, v: u16) {
     b[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn w32(b: &mut [u8; PAGE_LEN], at: usize, v: u32) {
-    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-/// A page whose value columns are valid for `role` (when they fit), then
-/// with one rule broken at a random position when `break_one`.
+/// A page whose value column is valid for `limit` (when it fits), then with one rule
+/// broken at a random position when `break_one`.
 fn value_page(
     rng: &mut Rng,
     n: usize,
-    role: ValueRole,
-    with_rend: bool,
+    limit: u16,
     edge: bool,
     break_one: bool,
 ) -> ([u8; PAGE_LEN], ValueCheck) {
     let mut b = [0u8; PAGE_LEN];
     rng.fill(&mut b);
     let live = n.min(256);
-    // Columns after the groups, at any alignment, or ending at the payload
-    // edge (and one byte past it).
-    let groups_end = 0x80 + 128 * live.div_ceil(16);
+    // The column after the groups, at any alignment, or ending at the payload edge
+    // (and one byte past it).
     let vend_off = if edge {
         (PAYLOAD_END + rng.below(3) as usize).saturating_sub(1 + 2 * live)
     } else {
-        groups_end + rng.below(40) as usize
+        0x80 + 128 * live.div_ceil(16) + rng.below(40) as usize
     };
-    let rend_off = if !with_rend {
-        0
-    } else if edge && rng.chance(1, 2) {
-        (PAYLOAD_END + rng.below(3) as usize).saturating_sub(1 + 4 * live)
-    } else {
-        (vend_off + 2 * live + rng.below(9) as usize).min(PAYLOAD_END - 4 * live.min(1))
-    };
-    let vheap_off = if edge && rng.chance(1, 2) {
-        (PAYLOAD_END + rng.below(3) as usize).saturating_sub(1 + 2 * live)
-    } else {
-        (vend_off + 2 * live + 4 * live * usize::from(with_rend) + rng.below(9) as usize)
-            .min(PAYLOAD_END)
-    };
-    let (c, o) = match role {
-        ValueRole::Key {
-            inline_max,
-            old_inline_max,
-        } => (inline_max.min(2048), old_inline_max.min(2048)),
-        _ => (0, 0),
-    };
-    let mut kinds = vec![0u8; live];
+    // No sum passes a `u16`.
+    let most = limit.min(u16::MAX / 256);
     let mut vends = vec![0u16; live];
-    let mut rends = vec![0u32; live];
-    let mut pairs = vec![(0u8, 0u8); live];
-    let (mut v, mut r) = (0u16, 0u32);
-    for i in 0..live {
-        let same = i > 0 && rng.chance(1, 3);
-        let code = match role {
-            ValueRole::Key { .. } => {
-                if with_rend {
-                    rng.pick(&[0u8, 0, 1, 3, 4, 4, 4])
-                } else {
-                    rng.pick(&[0u8, 0, 0, 1, 3])
-                }
-            }
-            _ => 0,
+    let mut v = 0u16;
+    for end in &mut vends {
+        v += match rng.below(4) {
+            0 => most,
+            1 => 0,
+            _ => rng.below(u64::from(most) + 1) as u16,
         };
-        let hc = if rng.chance(1, 4) {
-            rng.below(5) as u8
-        } else {
-            0
-        };
-        kinds[i] = code | (hc << 3) | if same { 0x80 } else { 0 };
-        let lim = if same { o } else { c };
-        let (vlen, step) = match (role, code) {
-            (ValueRole::Key { .. }, 0) => {
-                let l = match rng.below(4) {
-                    0 => lim,
-                    1 => 0,
-                    _ => rng.below(u64::from(lim) + 1) as u16,
-                };
-                (l.min(40), 0u32)
-            }
-            (ValueRole::Key { .. }, 3) => (16, 0),
-            (ValueRole::Key { .. }, 4) => {
-                let s = match rng.below(4) {
-                    0 => u32::from(lim) + 1,
-                    1 => 65_536,
-                    _ => rng.range(u64::from(lim) + 1, 65_536) as u32,
-                };
-                (0, s.min(262_144 / live as u32).max(u32::from(lim) + 1))
-            }
-            (ValueRole::Index0, _) => (2, 0),
-            _ => (0, 0),
-        };
-        v = v.wrapping_add(vlen);
-        r = r.wrapping_add(step);
-        vends[i] = v;
-        rends[i] = r;
-        pairs[i] = (rng.below(65) as u8, 1 + rng.below(64) as u8);
+        *end = v;
     }
     let mut vheap_len = v;
     if break_one && live > 0 {
         let i = rng.below(live as u64) as usize;
-        match rng.below(9) {
+        match rng.below(5) {
             0 => vends[i] = vends[i].wrapping_add(1),
             1 => vends[i] = vends[i].wrapping_sub(1),
-            2 => rends[i] = rends[i].wrapping_add(rng.pick(&[1, 4096, 65_536])),
-            3 => rends[i] = rends[i].wrapping_sub(1),
-            4 => kinds[i] = (kinds[i] & !7) | rng.pick(&[0u8, 1, 2, 3, 4, 5, 6, 7]),
-            5 => kinds[i] ^= 0x80,
-            6 => vheap_len = vheap_len.wrapping_add(rng.pick(&[1, u16::MAX])),
-            7 => pairs[i] = (rng.pick(&[64, 65, 255]), rng.pick(&[0, 1, 64, 65])),
-            _ => kinds[i] ^= 0x40,
+            // Lengths of `limit` + 1 and more, at one entry alone.
+            2 => vends[i..]
+                .iter_mut()
+                .for_each(|x| *x = x.wrapping_add(limit)),
+            3 => vheap_len = vheap_len.wrapping_add(rng.pick(&[1, u16::MAX])),
+            _ => vends[i] = rng.pick(&[0, 0x7FFF, 0x8000, u16::MAX]),
+        }
+        if rng.chance(1, 2) {
+            vheap_len = vends[live - 1];
         }
     }
-    for i in 0..live {
-        b[kinds_at(i)] = kinds[i];
-    }
-    let fits = |off: usize, w: usize| off + w * live <= PAGE_LEN;
-    if fits(vend_off, 2) {
-        for (i, &x) in vends.iter().enumerate() {
-            w16(&mut b, vend_off + 2 * i, x);
-        }
-    }
-    if with_rend && fits(rend_off, 4) {
-        for (i, &x) in rends.iter().enumerate() {
-            w32(&mut b, rend_off + 4 * i, x);
-        }
-    }
-    if role == ValueRole::Index0 && fits(vheap_off, 2) {
-        for (i, &(run, front)) in pairs.iter().enumerate() {
-            b[vheap_off + 2 * i] = run;
-            b[vheap_off + 2 * i + 1] = front;
+    if vend_off + 2 * live <= PAGE_LEN {
+        for (i, v) in vends.iter().enumerate() {
+            w16(&mut b, vend_off + 2 * i, *v);
         }
     }
     let p = ValueCheck {
         n: n as u16,
         vend_off: vend_off as u16,
-        vheap_off: vheap_off as u16,
         vheap_len,
-        rend_off: rend_off as u16,
-        role,
+        limit,
     };
     (b, p)
-}
-
-fn roles(rng: &mut Rng) -> Vec<ValueRole> {
-    let c = rng.pick(&[0u16, 1, 16, 100, 512, 2048, 3000, u16::MAX]);
-    let o = rng.pick(&[0u16, 1, c / 2, c]);
-    vec![
-        ValueRole::Key {
-            inline_max: c,
-            old_inline_max: o,
-        },
-        ValueRole::Index0,
-        ValueRole::IndexUpper,
-    ]
 }
 
 #[test]
@@ -488,18 +285,14 @@ fn k17_value_rules_matches_scalar_and_oracle() {
         let mut rng = Rng::new(seed ^ 0x0042_0017);
         let mut inputs = Vec::new();
         for n in 0..=257usize {
-            for role in roles(&mut rng) {
-                for case in 0..6 {
-                    let with_rend = case % 2 == 1;
-                    let edge = case == 4 || (n % 16 == 0 && case == 5);
-                    let break_one = case >= 2 && rng.chance(2, 3);
-                    let (b, p) = value_page(&mut rng, n, role, with_rend, edge, break_one);
+            for limit in [0u16, 1, 5, 22, 255, 0x7FFF, 0x8000, u16::MAX] {
+                for case in 0..4 {
+                    let edge = case == 3;
+                    let break_one = case >= 1 && rng.chance(2, 3);
+                    let (b, p) = value_page(&mut rng, n, limit, edge, break_one);
                     let off = (n * 13 + case) % 64;
                     inputs.push((
-                        format!(
-                            "n {n} {role:?} rend {with_rend} edge {edge} broken {break_one} \
-                             offset {off} {p:?}"
-                        ),
+                        format!("n {n} edge {edge} broken {break_one} offset {off} {p:?}"),
                         ValueCase {
                             page: PlacedPage::new(&b, off),
                             p,
@@ -510,7 +303,7 @@ fn k17_value_rules_matches_scalar_and_oracle() {
         }
         let oks = inputs
             .iter()
-            .filter(|(_, c)| page::value_rules(c.page.get(), &c.p).ok)
+            .filter(|(_, c)| page::value_rules(c.page.get(), &c.p))
             .count();
         assert!(
             oks > 500 && oks < inputs.len() - 500,
@@ -527,39 +320,29 @@ fn k17_value_rules_matches_scalar_and_oracle() {
     }
 }
 
-/// Every parameter edge: each column ending exactly at the payload end, one
-/// byte past it, and the counts 0, 1, 256, 257.
+/// Every parameter edge: the column ending exactly at the payload end, one and two
+/// bytes past it, and the counts 0, 1, 256, 257.
 #[test]
 fn k17_parameter_edges() {
     let mut rng = Rng::new(0x0042_0170);
     let mut inputs = Vec::new();
     for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 255, 256, 257] {
-        for role in roles(&mut rng) {
-            for d in [0usize, 1, 2] {
-                let mut b = [0u8; PAGE_LEN];
-                rng.fill(&mut b);
-                for (vo, ro, ho) in [
-                    ((PAYLOAD_END + d).saturating_sub(2 * n), 0, 0x100),
-                    (0x100, (PAYLOAD_END + d).saturating_sub(4 * n), 0x100),
-                    (0x100, 0, (PAYLOAD_END + d).saturating_sub(2 * n)),
-                ] {
-                    let p = ValueCheck {
-                        n: n as u16,
-                        vend_off: vo as u16,
-                        vheap_off: ho as u16,
-                        vheap_len: rng.below(1 << 16) as u16,
-                        rend_off: ro as u16,
-                        role,
-                    };
-                    inputs.push((
-                        format!("n {n} d {d} {p:?}"),
-                        ValueCase {
-                            page: PlacedPage::new(&b, d * 5),
-                            p,
-                        },
-                    ));
-                }
-            }
+        for d in [0usize, 1, 2] {
+            let mut b = [0u8; PAGE_LEN];
+            rng.fill(&mut b);
+            let p = ValueCheck {
+                n: n as u16,
+                vend_off: (PAYLOAD_END + d).saturating_sub(2 * n) as u16,
+                vheap_len: rng.below(1 << 16) as u16,
+                limit: rng.below(1 << 16) as u16,
+            };
+            inputs.push((
+                format!("n {n} d {d} {p:?}"),
+                ValueCase {
+                    page: PlacedPage::new(&b, d * 5),
+                    p,
+                },
+            ));
         }
     }
     check_kernel(

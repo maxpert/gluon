@@ -25,9 +25,8 @@ use gluon_storage::{Db, Error, Options, WriteBatch};
 const DIR: &str = "/db";
 
 fn opts(paranoid: bool) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
-    o.block_bytes = 256;
     o.block_cache_bytes = 0;
     o.paranoid_checks = paranoid;
     o
@@ -170,11 +169,10 @@ fn r7_a_bad_header_with_no_record_is_garbage() {
 /// Options whose replay must flush (as `tests/memory_budget_replay.rs`):
 /// 64 KiB memtables and a block cache that leaves metadata its floor.
 fn small(paranoid: bool) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 64 << 10;
     o.max_imms = 1;
     o.wal_segment_bytes = 1 << 20;
-    o.block_bytes = 4096;
     o.table_bytes = 4 << 20;
     o.background = Background::Manual;
     o.memory_budget = MIN_MEMORY_BUDGET;
@@ -189,7 +187,7 @@ fn small(paranoid: bool) -> Options {
 /// every record of the tail before the second-to-last, so damage to them is provable.
 fn big_log() -> SimFs {
     let fs = SimFs::new();
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 8 << 20;
     o.max_imms = 2;
     o.wal_segment_bytes = 1 << 20;
@@ -389,7 +387,7 @@ const RECORD_BODY_AT: usize = audit_util::WAL_RECORD_HEADER_LEN;
 /// `sync_wal` on a store a background step poisoned syncs the healthy WAL, then returns `Poisoned`;
 /// after a power loss every acked write is there.
 #[test]
-fn ruling4_sync_wal_after_a_background_poison_syncs_then_returns_poisoned() {
+fn sync_wal_after_a_background_poison_syncs_then_returns_poisoned() {
     let fs = SimFs::new();
     let mut o = opts(true);
     o.background = Background::Manual;

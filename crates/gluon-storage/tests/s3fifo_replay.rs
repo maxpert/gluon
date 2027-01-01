@@ -1,27 +1,18 @@
 //! **The replay of the real cache.** The real `BlockCache` driven with a trace
 //! as the engine drives it: get each page, and on a miss insert it `Normal` at
-//! `PAGE_CHARGE`.
+//! `PAGE_CHARGE`. Its timed misses must be at most the S3-FIFO model's + 1% and
+//! at most 0.90 x those of CLOCK, a simpler policy.
 //!
-//! - **(a) A recorded YCSB C trace** (`s3fifo_util/ycsb-c-1m-8m.gets`, 1.26
-//!   MB): 1M keys, 600,000 gets after a warm-up scan, through an 8 MiB cache
-//!   of 16 shards of 121 pages. Limits: timed misses at most the 267,601 of
-//!   `cache_replay`'s `s3fifo` model + 1% (270,277), and at most 0.90 × the
-//!   306,312 of CLOCK, a simpler policy (275,680).
-//! - **(b) A hot set through a one-hit stream** (generated, no randomness):
-//!   one shard of 121 pages; 48 hot pages warmed by 3 gets each, then 50
-//!   rounds of one get of each hot page followed by 5 pages never seen again.
-//!   Limits: at most the model's 12,000 (the one-hit pages alone, compulsory)
-//!   + 1% (12,120), and at most 0.90 × CLOCK's 14,365 (12,928). This case
-//!     exists for the canary: on the YCSB C trace, removing promotion out of the
-//!     small FIFO (`S3fifoNeverPromotes`) costs nothing measurable (the model
-//!     gives 267,843 misses, within 0.1% of `s3fifo`), because hot pages reach
-//!     main through the ghost anyway. Here a hot page's reuse distance (288
-//!     gets) is beyond the ghost's memory (about 109 keys), so only promotion
-//!     keeps the hot set: the model without it misses 13,350.
-//!
-//! The ghost's charge shrinks each shard's data room; the model does not
-//! charge it. At 120 pages a shard (one page less) the `s3fifo` model misses
-//! 268,060 on (a), +0.17%, inside the 1% allowance.
+//! - **(a) YCSB C**, generated with a fixed seed: 1M keys, 600,000 Zipf 0.99
+//!   gets after a pass over all pages, through an 8 MiB cache of 16 shards of
+//!   121 pages.
+//! - **(b) A hot set through a one-hit stream** (no randomness): one shard of
+//!   121 pages; 48 hot pages warmed by 3 gets each, then 50 rounds of one get of
+//!   each hot page followed by 5 pages never seen again. This case exists for
+//!   the planted bug `S3fifoNeverPromotes`: on YCSB C hot pages reach main
+//!   through the ghost anyway. Here a hot page's reuse distance (288 gets) is
+//!   beyond the ghost's memory (about 109 keys), so only promotion keeps the
+//!   hot set: the model without it misses 13,350.
 //!
 //! After each replay, the shards' S3-FIFO state is checked: every entry on
 //! a queue, the queues' charge equal to `usage()`, and each shard's
@@ -33,20 +24,23 @@ mod s3fifo_util;
 
 use s3fifo_util::*;
 
-/// The fixture is the trace the constants were calibrated on.
+/// The pinned counts are those of the models on these requests.
 #[test]
-fn the_ycsb_c_fixture_is_the_calibrated_trace() {
-    let h = xxhash_rust::xxh3::xxh3_64(YCSB_C);
-    assert_eq!(
-        h, YCSB_C_XXH3,
-        "the fixture changed (xxh3 {h:#018x}): recalibrate the constants with cache_replay"
-    );
-    let t = ycsb_c();
-    assert_eq!(t.timed_from, 31_495, "warm-up gets (the scan)");
-    assert_eq!(t.keys.len() - t.timed_from, 600_000, "timed gets");
+fn the_models_give_the_pinned_counts() {
+    let (ycsb, hot) = (ycsb_c(), hot_set_trace());
+    let (c, one) = (h2h_cache(), ReplayCache::with_shards(HOT_CAPACITY, 1));
+    let clock = || Clock::new(SHARD_PAGES);
+    let s3 = |threshold| move || S3Fifo::new(SHARD_PAGES, threshold);
+    assert_eq!(ycsb.keys.len() - ycsb.timed_from, YCSB_GETS);
+    assert_eq!(model_misses(&c, &ycsb, clock), C_OLD_MISSES);
+    assert_eq!(model_misses(&c, &ycsb, s3(1)), C_S3FIFO_MODEL);
+    assert_eq!(model_misses(&c, &ycsb, s3(0)), C_S3FIFO_1_MODEL);
+    assert_eq!(model_misses(&one, &hot, clock), HOT_OLD_MISSES);
+    assert_eq!(model_misses(&one, &hot, s3(1)), HOT_S3FIFO_MODEL);
+    assert_eq!(model_misses(&one, &hot, s3(0)), HOT_S3FIFO_MODEL);
 }
 
-/// The real cache on the recorded YCSB C trace.
+/// The real cache on YCSB C.
 #[test]
 fn ycsb_c_replay_meets_the_s3fifo_model() {
     ycsb_c_case();

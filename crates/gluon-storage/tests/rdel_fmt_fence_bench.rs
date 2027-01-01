@@ -11,7 +11,7 @@
 //!   shape on the bench stores: no long run.
 //! - `shape3`: `tenantTTT:entityEEEEE:IIIIIIII`, 40 keys per tenant: one
 //!   head-B run per tenant.
-//! - `one_key`: one key at `n` seqs: one run of `n`.
+//! - `one_key`: one key `n` times: one run of `n`.
 //!
 //! Sizes `GLUON_FENCE_BUILD_BENCH_SIZES` (default `94,1500,8192,262144`).
 //!
@@ -30,19 +30,15 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use gluon_storage::fence::{FenceIndex, FenceKeys};
-use gluon_storage::key::Seq;
 
-struct Keys(Vec<(Vec<u8>, Seq)>);
+struct Keys(Vec<Vec<u8>>);
 
 impl FenceKeys for Keys {
     fn count(&self) -> usize {
         self.0.len()
     }
     fn key(&self, i: usize) -> &[u8] {
-        &self.0[i].0
-    }
-    fn seq(&self, i: usize) -> Seq {
-        self.0[i].1
+        &self.0[i]
     }
 }
 
@@ -53,21 +49,15 @@ fn env_str(name: &str, default: &str) -> String {
 fn shape(name: &str, n: usize) -> Keys {
     Keys(match name {
         "seq16" => (0..n)
-            .map(|i| (format!("k{:015}", i * 7).into_bytes(), 1))
+            .map(|i| format!("k{:015}", i * 7).into_bytes())
             .collect(),
         "shape3" => (0..n)
             .map(|i| {
                 let (t, e) = (i / 40, i % 40);
-                (
-                    format!("tenant{t:03}:entity{e:05}:{:08}", 15).into_bytes(),
-                    1,
-                )
+                format!("tenant{t:03}:entity{e:05}:{:08}", 15).into_bytes()
             })
             .collect(),
-        _ => (0..n)
-            .rev()
-            .map(|s| (b"one-key".to_vec(), s as Seq + 1))
-            .collect(),
+        _ => vec![b"one-key".to_vec(); n],
     })
 }
 

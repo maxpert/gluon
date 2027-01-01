@@ -5,9 +5,10 @@
 //! and only while a measurement runs, so tests running in parallel do not
 //! disturb each other. Each scan runs once untimed first, so one-time
 //! per-thread setup (epoch registration, `arc_swap` debt slots) is not
-//! charged to it. Every store has a block cache large enough for all of
-//! its blocks, warmed by full scans before measuring, so the measured
-//! scans read no block and the "blocks read" term is 0.
+//! charged to it. The blocks are not packed, so they lie in the pages that a scan
+//! reads and are not cached. A source reads them through one buffer, which
+//! doubles from 1 page to 64 as the scan goes on, [`READ_GROWTH`] times at most:
+//! that is the "blocks read" term.
 //!
 //! Every measured scan returns N pairs whose keys and values have the same
 //! lengths in every region, so the output costs the same; what differs
@@ -23,15 +24,16 @@
 //!
 //! - **Tables only, exact.** All regions in one L0 table, an empty
 //!   memtable. Hidden, shadowed, newer-than-snapshot and deleted entries
-//!   add exactly 0 allocations over the baseline.
+//!   add nothing over the baseline but the growth of the read buffer.
 //! - **Mixed sources.** The memtable, three L0 tables and L1, each holding
 //!   versions of the scanned keys. A region with 4x the hidden versions of
 //!   another costs exactly the same allocations, at the newest snapshot
 //!   (shadowed) and at an older one (newer than the snapshot). Against the
 //!   baseline, which passes over no hidden entry, the allowance is 2
 //!   allocations per source: the memtable cursor's buffer may grow once as
-//!   its refills go from the first (smaller) one to full size. And the
-//!   whole scan stays within 2N + 16 + 8 per source.
+//!   its refills go from the first (smaller) one to full size, and the growth of
+//!   each table's read buffer. And the whole scan stays within 2N + 16 + 8 per
+//!   source, and that growth.
 //!
 //! The constants these tests use:
 //!
@@ -142,10 +144,9 @@ fn value(r: u8, i: usize, v: usize) -> Vec<u8> {
 
 fn opts() -> Options {
     {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = 256 << 20;
         o.wal_segment_bytes = 256 << 20;
-        o.block_bytes = 512;
         o.table_bytes = 256 << 20;
         o.l0_compaction_trigger = 1000;
         o.level_base_bytes = 1 << 30;
@@ -204,13 +205,16 @@ fn warm(db: &Db, snaps: &[&Snapshot]) {
     }
 }
 
+/// How often the read buffer of one table grows: 1, 2, 4 and so on to 64 pages.
+const READ_GROWTH: u64 = 6;
+
 /// Versions per key in the hidden-heavy regions of the tables-only store.
 const K: usize = 32;
 
 /// Tables only: every region in one L0 table and an empty memtable; one
 /// snapshot `s` after the newer region's first version.
 #[test]
-fn tables_only_hidden_entries_add_zero_allocations() {
+fn tables_only_hidden_entries_add_only_the_growth_of_the_read_buffer() {
     let db = open();
     // base: one version.
     for i in 0..KEYS {
@@ -258,10 +262,11 @@ fn tables_only_hidden_entries_add_zero_allocations() {
         N * 2 * K,
         N * (K - 1)
     );
-    assert_eq!(shadowed, base, "shadowed versions allocate: {report}");
-    assert_eq!(deleted, base, "deleted keys allocate: {report}");
-    assert_eq!(
-        newer, base,
+    let most = base + READ_GROWTH;
+    assert!(shadowed <= most, "shadowed versions allocate: {report}");
+    assert!(deleted <= most, "deleted keys allocate: {report}");
+    assert!(
+        newer <= most,
         "versions newer than the snapshot allocate: {report}"
     );
     assert!(
@@ -272,8 +277,12 @@ fn tables_only_hidden_entries_add_zero_allocations() {
 
 /// Versions per key per source in the two hidden-heavy regions of the
 /// mixed store: `s` gets `LO`, `t` gets `HI`.
-const LO: usize = 4;
-const HI: usize = 16;
+///
+/// A scan of `N` keys passes 20,480 rows of each table in `s`. A frame holds at most
+/// 4,096 / 24 = 170 of them, so that is 120 pages or more, and the read buffers of
+/// both regions reach their full size (1 + 2 + 4 + .. + 32 pages come before it).
+const LO: usize = 320;
+const HI: usize = 1_280;
 /// L0 tables in the mixed store.
 const L0_TABLES: usize = 3;
 /// Sources of the mixed store: the memtable, the L0 tables and L1.
@@ -338,13 +347,14 @@ fn mixed_sources_hidden_versions_do_not_scale() {
         ("newer", lo_old),
         ("newer", hi_old),
     ] {
+        let growth = READ_GROWTH * (MIXED_SOURCES - 1);
         assert!(
-            n <= base + 2 * MIXED_SOURCES,
-            "{what}: {n} is more than the baseline plus 2 per source: {report}"
+            n <= base + 2 * MIXED_SOURCES + growth,
+            "{what}: {n} is more than the baseline plus 2 per source and {growth}: {report}"
         );
         assert!(
-            n <= (2 * N) as u64 + 16 + 8 * MIXED_SOURCES,
-            "{what}: {n} is above 2N + 16 + 8 per source: {report}"
+            n <= (2 * N) as u64 + 16 + 8 * MIXED_SOURCES + growth,
+            "{what}: {n} is above 2N + 16 + 8 per source and {growth}: {report}"
         );
     }
 }

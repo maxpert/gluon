@@ -25,11 +25,6 @@
 //!   ([`AlignedBuf::copy_from`]) or by reading into a [`ReadBuf`]
 //!   ([`AlignedBuf::for_read`]), which keeps every byte that was never written
 //!   out of reach of safe code.
-//! - [`SharedBuf`] is immutable bytes shared by a reference count kept in the
-//!   same allocation, after the bytes: what the block cache holds for a data
-//!   block. It can take over an [`AlignedBuf`] with room for the count
-//!   ([`SharedBuf::adopt`]), so a block read into a buffer of exactly its
-//!   framed length is cached with no copy.
 //! - [`pread`] is the positional read the uncached `StdFs` issues for its
 //!   table reads. [`record_preads`] records the calls the current thread
 //!   makes through it (offset, length and buffer address): that is how the
@@ -108,8 +103,9 @@ pub fn nocache(fd: RawFd) -> io::Result<bool> {
     Ok(r & FNOCACHE != 0)
 }
 
-/// The path of the file open on `fd` (`fcntl(fd, F_GETPATH)`). An fd that
-/// is not open is an error.
+/// For tests. The path of the file open on `fd` (`fcntl(fd, F_GETPATH)`). An fd
+/// that is not open is an error.
+#[doc(hidden)]
 #[cfg(target_os = "macos")]
 pub fn fd_path(fd: RawFd) -> io::Result<PathBuf> {
     use std::ffi::OsStr;
@@ -796,7 +792,8 @@ impl ReadBuf {
         self.filled
     }
 
-    /// The filled bytes, `[0, filled)`.
+    /// For tests. The filled bytes, `[0, filled)`.
+    #[doc(hidden)]
     pub fn filled_bytes(&self) -> &[u8] {
         // SAFETY: `[0, filled)` lies inside the allocation (`filled <=
         // len`) and every byte of it was written (the type's invariant).
@@ -816,9 +813,10 @@ impl ReadBuf {
         (p, self.len - self.filled)
     }
 
-    /// Copies `src` to `[filled, filled + src.len())` and advances
+    /// For tests. Copies `src` to `[filled, filled + src.len())` and advances
     /// `filled`. If `src` does not fit in what is left, this is an
     /// `InvalidInput` error and nothing is written.
+    #[doc(hidden)]
     pub fn fill_from(&mut self, src: &[u8]) -> io::Result<()> {
         let (dst, room) = self.spare();
         if src.len() > room {
@@ -910,268 +908,6 @@ impl Drop for ReadBuf {
         // hands the allocation over without running this. Freeing reads no
         // byte, so the uninitialised tail is never observed.
         unsafe { free_aligned(self.ptr, self.len, self.align) }
-    }
-}
-
-/// Alignment of a [`SharedBuf`]'s count.
-const COUNT_ALIGN: usize = std::mem::align_of::<AtomicUsize>();
-/// Size of a [`SharedBuf`]'s count.
-const COUNT_SIZE: usize = std::mem::size_of::<AtomicUsize>();
-
-/// Where a [`SharedBuf`] of `len` bytes keeps its count: `len` rounded up
-/// to the count's alignment. `None` on overflow.
-fn count_offset(len: usize) -> Option<usize> {
-    len.checked_next_multiple_of(COUNT_ALIGN)
-}
-
-/// Immutable bytes shared by a reference count that lives in the same
-/// allocation: what the block cache holds for a data block.
-///
-/// The count sits right after the bytes, at the first offset at or past
-/// `len` that is aligned for an `AtomicUsize`, so one allocation holds
-/// both, and no reference to the bytes ever covers the count. Clones share
-/// the allocation, as with `Arc<[u8]>`; the last one dropped frees it. The
-/// bytes never change once made.
-///
-/// Two ways to make one:
-///
-/// - [`SharedBuf::adopt`] takes over an [`AlignedBuf`] that has room for
-///   the count past the bytes it is to expose. A table block read into a
-///   buffer of exactly its framed length has its 16-byte trailer there,
-///   no longer needed once checked, so the read buffer becomes the shared
-///   one with no copy and no allocation.
-/// - [`SharedBuf::copy_from`] copies bytes into a fresh allocation of
-///   `len` rounded up to the count's alignment, plus the count.
-///
-/// The handle is two words: the pointer, the length (a `u32`), and the
-/// two bytes that rebuild the allocation's layout to free it.
-pub struct SharedBuf {
-    /// The allocation's first byte; the bytes start there.
-    ptr: NonNull<u8>,
-    /// The bytes exposed.
-    len: u32,
-    /// The allocation's size minus `len`: at least the count's offset
-    /// past `len` plus its size.
-    tail: u8,
-    /// `log2` of the allocation's alignment.
-    align_log2: u8,
-}
-
-// SAFETY: a `SharedBuf` is an `Arc<[u8]>` in all but layout: the bytes are
-// never written after construction, so shared access from any thread is
-// safe, and the count is only touched atomically, with the
-// `Release`/`Acquire` pair before the free that `Arc` uses.
-unsafe impl Send for SharedBuf {}
-// SAFETY: as above; `&SharedBuf` allows reads of the bytes and atomic
-// operations on the count only.
-unsafe impl Sync for SharedBuf {}
-
-impl std::fmt::Debug for SharedBuf {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SharedBuf")
-            .field("len", &self.len)
-            .field("alloc_len", &self.alloc_len())
-            .finish()
-    }
-}
-
-impl SharedBuf {
-    /// Takes over `buf`'s allocation and exposes its first `len` bytes,
-    /// with no copy and no allocation. The count goes in the bytes past
-    /// `len`, which must have room for it, aligned: `len` rounded up to the
-    /// count's alignment (8 on 64-bit targets), plus its size, at most
-    /// `buf.len()`. `buf` is handed back unchanged if there is no room,
-    /// its address is not aligned for the count, `len` does not fit a
-    /// `u32`, or `buf.len() - len` exceeds 255.
-    ///
-    /// The bytes past `len` are overwritten by the count and never exposed.
-    pub fn adopt(buf: AlignedBuf, len: usize) -> Result<SharedBuf, AlignedBuf> {
-        let Some(off) = count_offset(len) else {
-            return Err(buf);
-        };
-        let fits = off.checked_add(COUNT_SIZE).is_some_and(|e| e <= buf.len);
-        let aligned = buf.ptr.as_ptr().addr().is_multiple_of(COUNT_ALIGN);
-        let (Ok(len32), Ok(tail)) = (u32::try_from(len), u8::try_from(buf.len - len.min(buf.len)))
-        else {
-            return Err(buf);
-        };
-        if !fits || !aligned {
-            return Err(buf);
-        }
-        // `buf.len >= COUNT_SIZE > 0`, so `buf` owns a live allocation of
-        // `buf.len` bytes at `buf.align`; it moves to the `SharedBuf`, whose
-        // `Drop` frees it with that layout. `ManuallyDrop` keeps
-        // `AlignedBuf`'s `Drop` from freeing it too.
-        let buf = std::mem::ManuallyDrop::new(buf);
-        // SAFETY: `[off, off + COUNT_SIZE)` lies inside the allocation
-        // (`fits`) and is aligned for an `AtomicUsize` (the address and
-        // `off` are both multiples of `COUNT_ALIGN`). No reference covers
-        // it: `buf` was the allocation's only owner and is consumed, and
-        // the bytes the new value exposes end at `len <= off`. A raw write.
-        unsafe {
-            buf.ptr
-                .as_ptr()
-                .add(off)
-                .cast::<AtomicUsize>()
-                .write(AtomicUsize::new(1));
-        }
-        Ok(SharedBuf {
-            ptr: buf.ptr,
-            len: len32,
-            tail,
-            align_log2: buf.align.trailing_zeros() as u8,
-        })
-    }
-
-    /// A copy of `src`, in a fresh allocation at a multiple of `align`
-    /// (raised to the count's alignment) of `src.len()` rounded up to the
-    /// count's alignment plus the count's size. The bytes are copied, never
-    /// zeroed first. Errors as [`AlignedBuf::zeroed`] (`InvalidInput` for
-    /// an `align` that is not a power of two or a size that does not fit),
-    /// and `InvalidInput` for a `src` longer than `u32::MAX` bytes.
-    pub fn copy_from(src: &[u8], align: usize) -> io::Result<SharedBuf> {
-        let len = src.len();
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("shared buffer of {len} B at alignment {align}"),
-            )
-        };
-        if !align.is_power_of_two() {
-            return Err(invalid());
-        }
-        let len32 = u32::try_from(len).map_err(|_| invalid())?;
-        let off = count_offset(len).ok_or_else(invalid)?;
-        let end = off.checked_add(COUNT_SIZE).ok_or_else(invalid)?;
-        // At most `COUNT_ALIGN - 1 + COUNT_SIZE` bytes.
-        let tail = u8::try_from(end - len).map_err(|_| invalid())?;
-        let align = align.max(COUNT_ALIGN);
-        // `end > 0`: a live allocation of `end` bytes at `align`, or an
-        // error.
-        let ptr = alloc_aligned(end, align, Fill::Uninit)?;
-        // SAFETY: `ptr` is a fresh allocation of `end >= len` writable
-        // bytes, which `src` cannot overlap; after the copy, `[0, len)` is
-        // initialised, which `Deref` relies on. `[off, off + COUNT_SIZE)`
-        // lies inside it and is aligned for an `AtomicUsize` (`ptr` is a
-        // multiple of `align >= COUNT_ALIGN`, `off` of `COUNT_ALIGN`); the
-        // count is written through a raw pointer. The bytes between `len`
-        // and `off` stay uninitialised and are never read.
-        unsafe {
-            if len > 0 {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr(), len);
-            }
-            ptr.as_ptr()
-                .add(off)
-                .cast::<AtomicUsize>()
-                .write(AtomicUsize::new(1));
-        }
-        Ok(SharedBuf {
-            ptr,
-            len: len32,
-            tail,
-            align_log2: align.trailing_zeros() as u8,
-        })
-    }
-
-    /// The number of bytes exposed.
-    pub fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    /// Whether no bytes are exposed.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The size of the whole allocation, the count included: the memory
-    /// every clone of this value shares.
-    pub fn alloc_len(&self) -> usize {
-        self.len as usize + usize::from(self.tail)
-    }
-
-    /// The allocation's alignment.
-    pub fn align(&self) -> usize {
-        1 << self.align_log2
-    }
-
-    /// The address of the first byte.
-    pub fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
-    }
-
-    /// How many values share the allocation, for tests. Another thread may
-    /// change it at any time.
-    pub fn ref_count(this: &SharedBuf) -> usize {
-        this.count().load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Whether `a` and `b` share one allocation.
-    pub fn ptr_eq(a: &SharedBuf, b: &SharedBuf) -> bool {
-        a.ptr == b.ptr
-    }
-
-    fn count(&self) -> &AtomicUsize {
-        // `len` rounded up: at most `alloc_len() - COUNT_SIZE`, as both
-        // constructors checked, so it neither overflows nor leaves the
-        // allocation.
-        let off = (self.len as usize).next_multiple_of(COUNT_ALIGN);
-        // SAFETY: `[off, off + COUNT_SIZE)` lies inside the allocation,
-        // which lives while `self` does, is aligned for an `AtomicUsize`,
-        // and was initialised with one by the constructor. It is only ever
-        // accessed atomically, through references like this one; no `&[u8]`
-        // covers it (`Deref` stops at `len <= off`).
-        unsafe { &*self.ptr.as_ptr().add(off).cast::<AtomicUsize>() }
-    }
-}
-
-impl Clone for SharedBuf {
-    fn clone(&self) -> SharedBuf {
-        // Relaxed, as `Arc::clone`: a new reference is made from an
-        // existing one, which keeps the allocation alive meanwhile.
-        let old = self
-            .count()
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if old > isize::MAX as usize {
-            // As `Arc`: a count this high means leaked clones; wrapping
-            // would free the allocation while it is still in use.
-            std::process::abort();
-        }
-        SharedBuf {
-            ptr: self.ptr,
-            len: self.len,
-            tail: self.tail,
-            align_log2: self.align_log2,
-        }
-    }
-}
-
-impl Drop for SharedBuf {
-    fn drop(&mut self) {
-        use std::sync::atomic::{Ordering, fence};
-        if self.count().fetch_sub(1, Ordering::Release) != 1 {
-            return;
-        }
-        // As `Arc`'s drop: every other clone's use of the bytes happens
-        // before the free.
-        fence(Ordering::Acquire);
-        // SAFETY: this was the last reference, so nothing uses the
-        // allocation any more. `ptr` came from `alloc_aligned(alloc_len(),
-        // align(), _)`, directly (`copy_from`) or through the `AlignedBuf`
-        // that `adopt` took over (whose `len` is `alloc_len()` and whose
-        // `align` is `align()`), and this is its only free.
-        unsafe { free_aligned(self.ptr, self.alloc_len(), self.align()) }
-    }
-}
-
-impl Deref for SharedBuf {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        // SAFETY: `[0, len)` lies inside the allocation (`len <
-        // alloc_len()`), which lives while `self` does. Every byte of it is
-        // initialised (an `AlignedBuf`'s bytes all are; `copy_from` copied
-        // them) and is never written again: the count lies at or past
-        // `len`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
     }
 }
 
@@ -1484,8 +1220,8 @@ pub fn record_preads<T>(f: impl FnOnce() -> T) -> (T, Vec<Pread>) {
 //   table charged with it. The allocation is aligned to `SLAB_ALIGN` (2 MiB,
 //   more than its length), so a frame's slab starts at the frame's address
 //   rounded down to it, and the head lies a fixed 1 MiB further: a dropped
-//   frame finds its arena and slot with no lookup and no process-wide lock
-//   (the registry of live regions is gone). A short last slab is allocated at
+//   frame finds its arena and slot with no lookup and no process-wide lock.
+//   A short last slab is allocated at
 //   full length all the same; only its frames and head are ever written, so
 //   the gap costs no resident memory.
 // - The arena keeps a directory of its slabs (one pointer per slab of its
@@ -1535,6 +1271,23 @@ const SLAB_ALIGN: usize = SLAB_ALLOC.next_power_of_two();
 /// The low bit of a [`PageFrame`]'s pointer: set for an arena frame (frames
 /// are 4 KiB-aligned, so the bit is free).
 const ARENA_TAG: usize = 1;
+/// The second low bit: set for a heap frame of its own length
+/// ([`PageFrame::long`]).
+const LONG_TAG: usize = 2;
+/// The third low bit, beside [`LONG_TAG`]: set for a frame of [`BARE`] bytes,
+/// which has no [`LongHead`].
+const BARE_TAG: usize = 4;
+/// The one length of a long frame that needs no head: a whole piece of a value.
+/// With a head an allocator with size classes gives it the next one (macOS: 20 KiB).
+const BARE: usize = 16 << 10;
+/// Bytes in front of a long frame's own ([`LongHead`]): one line, so that the
+/// frame starts on a line.
+const LONG_HEAD: usize = 64;
+/// A long frame's allocation is a multiple of this.
+const LONG_UNIT: usize = 256;
+/// The alignment of a long frame's allocation. The engine's cache names a
+/// frame by its distance from another allocation, in these units.
+const LONG_ALIGN: usize = 1024;
 
 /// Every slab's allocation (a short last slab's too).
 const SLAB_LAYOUT: Layout = match Layout::from_size_align(SLAB_ALLOC, SLAB_ALIGN) {
@@ -2084,12 +1837,16 @@ impl DerefMut for WiredFrame {
 
 /// A 4 KiB-aligned page frame of the engine's cache: an arena frame
 /// ([`WiredFrame`], converted with `From`) or a frame of its own on the heap
-/// ([`PageFrame::zeroed`]). One pointer (8 bytes), its low bit telling the two
-/// apart. Derefs to the frame's 4,096 bytes; dropping it gives an arena frame
-/// back and frees a heap one. A clone is a heap frame with the same bytes.
+/// ([`PageFrame::zeroed`]), which may have any length
+/// ([`PageFrame::long`], aligned to a line only). One pointer (8 bytes), its
+/// low bits telling them apart. Derefs to the frame's first 4,096 bytes, and
+/// panics if it is shorter ([`PageFrame::all`] has the bytes of any frame);
+/// dropping it gives an arena frame back and frees a heap one. A clone is a
+/// heap frame with the same bytes.
 #[doc(hidden)]
 pub struct PageFrame {
-    /// The frame's address, `| ARENA_TAG` for an arena frame.
+    /// The frame's address, `| ARENA_TAG` for an arena frame, `| LONG_TAG` for
+    /// a long one, `| BARE_TAG` too if that has no head.
     ptr: NonNull<u8>,
 }
 
@@ -2105,7 +1862,148 @@ const HEAP_FRAME: Layout = match Layout::from_size_align(ARENA_FRAME, ARENA_FRAM
     Err(_) => panic!("4 KiB at 4 KiB is a layout"),
 };
 
+/// The start of a long frame's allocation.
+#[repr(C)]
+struct LongHead {
+    len: usize,
+}
+
+const _: () = assert!(std::mem::size_of::<LongHead>() <= LONG_HEAD);
+
+/// The bytes in front of a long frame of `len` bytes.
+#[inline]
+const fn long_head_of(len: usize) -> usize {
+    if len == BARE { 0 } else { LONG_HEAD }
+}
+
+/// The layout of a long frame of `len` bytes.
+fn long_layout(len: usize) -> Layout {
+    match len
+        .checked_add(long_head_of(len))
+        .and_then(|n| n.checked_next_multiple_of(LONG_UNIT))
+        .and_then(|n| Layout::from_size_align(n, LONG_ALIGN).ok())
+    {
+        Some(l) => l,
+        None => panic!("a frame of {len} bytes"),
+    }
+}
+
 impl PageFrame {
+    /// A frame on the heap that holds `bytes`, any number of them, in one
+    /// allocation of [`PageFrame::held`] bytes. The frame starts 64 bytes after
+    /// a multiple of 1,024, one of 16,384 bytes at such a multiple. Aborts on
+    /// allocation failure, as `Box::new` does.
+    pub fn long(bytes: &[u8]) -> PageFrame {
+        let layout = long_layout(bytes.len());
+        // SAFETY: `layout` has a size of at least `LONG_HEAD` or `BARE`.
+        let p = unsafe { std::alloc::alloc(layout) };
+        let Some(head) = NonNull::new(p) else {
+            std::alloc::handle_alloc_error(layout)
+        };
+        let front = long_head_of(bytes.len());
+        // SAFETY: the allocation holds `front + bytes.len()` bytes, is aligned to
+        // `LONG_ALIGN`, more than a `LongHead` needs, and is new, so it does not
+        // overlap `bytes`. A head is written only if `front` has room for it.
+        let ptr = unsafe {
+            if front != 0 {
+                head.cast::<LongHead>().write(LongHead { len: bytes.len() });
+            }
+            let to = head.add(front);
+            to.copy_from_nonoverlapping(NonNull::from(bytes).cast(), bytes.len());
+            to
+        };
+        let tag = if front == 0 {
+            LONG_TAG | BARE_TAG
+        } else {
+            LONG_TAG
+        };
+        PageFrame {
+            ptr: ptr.map_addr(|a| a | tag),
+        }
+    }
+
+    /// Whether the frame is a long one ([`PageFrame::long`]).
+    #[inline]
+    pub fn is_long(&self) -> bool {
+        self.ptr.as_ptr().addr() & LONG_TAG != 0
+    }
+
+    /// All bytes of the frame: a page, or those of a long one.
+    #[inline]
+    pub fn all(&self) -> &[u8] {
+        if !self.is_long() {
+            return &self[..];
+        }
+        let p = self.frame().cast::<u8>();
+        // SAFETY: `long` wrote `long_len` bytes at a long frame's address, in an
+        // allocation that lives. This value alone holds them, and the borrow is
+        // tied to `&self`.
+        unsafe { std::slice::from_raw_parts(p, self.long_len()) }
+    }
+
+    /// Whether the frame is a long one without a head.
+    #[inline]
+    fn is_bare(&self) -> bool {
+        self.ptr.as_ptr().addr() & BARE_TAG != 0
+    }
+
+    /// The bytes of a long frame ([`PageFrame::is_long`]).
+    #[inline]
+    fn long_len(&self) -> usize {
+        if self.is_bare() {
+            BARE
+        } else {
+            self.long_head().len
+        }
+    }
+
+    /// The start of a long frame's allocation.
+    #[inline]
+    fn long_start(&self) -> *mut u8 {
+        // In its allocation: `long` put the frame that far behind the start.
+        self.frame()
+            .cast::<u8>()
+            .wrapping_sub(long_head_of(self.long_len()))
+    }
+
+    /// What the allocator says it gave for a long frame, 0 if it was not asked.
+    #[cfg(target_os = "macos")]
+    fn long_given(&self) -> usize {
+        // SAFETY: the start of a live allocation. For one that is not from a
+        // `malloc` zone the answer is 0.
+        unsafe { libc::malloc_size(self.long_start().cast()) }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn long_given(&self) -> usize {
+        0
+    }
+
+    /// The head of a long frame ([`PageFrame::is_long`]) that is not bare.
+    #[inline]
+    fn long_head(&self) -> &LongHead {
+        assert!(self.is_long() && !self.is_bare());
+        // SAFETY: such a frame's address lies `LONG_HEAD` bytes into a live
+        // allocation that starts with the `LongHead` that `long` wrote;
+        // nothing changes it after, and the borrow is tied to `&self`.
+        unsafe { &*self.frame().cast::<u8>().sub(LONG_HEAD).cast::<LongHead>() }
+    }
+
+    /// Bytes the frame takes: a page, or what the allocator gave for a long frame.
+    ///
+    /// On macOS the allocator is asked, as it rounds up to its size classes (5,120
+    /// bytes for 4,352). Elsewhere it is the size asked for: glibc adds a few bytes
+    /// only, and its `malloc_usable_size` must not see the memory of another global
+    /// allocator.
+    pub fn held(&self) -> usize {
+        if self.is_long() {
+            let asked = long_layout(self.long_len()).size();
+            asked.max(self.long_given())
+        } else {
+            ARENA_FRAME
+        }
+    }
+
     /// A zeroed frame on the heap. Aborts on allocation failure, as
     /// `Box::new` does.
     pub fn zeroed() -> PageFrame {
@@ -2127,12 +2025,31 @@ impl PageFrame {
     /// The frame's address.
     #[inline]
     pub fn addr(&self) -> usize {
-        self.ptr.as_ptr().addr() & !ARENA_TAG
+        self.frame().addr()
+    }
+
+    /// The frame's address, if it has the 4,096 bytes of a page.
+    #[inline(always)]
+    fn page(&self) -> *mut [u8; 4096] {
+        if self.is_long() {
+            self.long_page();
+        }
+        self.frame()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn long_page(&self) {
+        let len = self.long_len();
+        assert!(len >= ARENA_FRAME, "a frame of {len} bytes read as a page");
     }
 
     #[inline(always)]
     fn frame(&self) -> *mut [u8; 4096] {
-        self.ptr.as_ptr().map_addr(|a| a & !ARENA_TAG).cast()
+        self.ptr
+            .as_ptr()
+            .map_addr(|a| a & !(ARENA_TAG | LONG_TAG | BARE_TAG))
+            .cast()
     }
 }
 
@@ -2148,6 +2065,9 @@ impl From<WiredFrame> for PageFrame {
 
 impl Clone for PageFrame {
     fn clone(&self) -> PageFrame {
+        if self.is_long() {
+            return PageFrame::long(self.all());
+        }
         let mut c = PageFrame::zeroed();
         c.copy_from_slice(&self[..]);
         c
@@ -2158,6 +2078,11 @@ impl Drop for PageFrame {
     fn drop(&mut self) {
         if self.is_arena() {
             give_back(self.frame().cast());
+        } else if self.is_long() {
+            let layout = long_layout(self.long_len());
+            // SAFETY: `long` made the allocation that starts there with this
+            // layout, and it is freed only here.
+            unsafe { std::alloc::dealloc(self.long_start(), layout) };
         } else {
             // SAFETY: an untagged pointer came from `zeroed`'s
             // `alloc_zeroed(HEAP_FRAME)`, freed only here.
@@ -2172,7 +2097,11 @@ impl std::fmt::Debug for PageFrame {
             f,
             "PageFrame({:#x}, {})",
             self.addr(),
-            if self.is_arena() { "arena" } else { "heap" }
+            match (self.is_arena(), self.is_long()) {
+                (true, _) => "arena",
+                (_, true) => "long",
+                _ => "heap",
+            }
         )
     }
 }
@@ -2181,11 +2110,11 @@ impl Deref for PageFrame {
     type Target = [u8; 4096];
     #[inline(always)]
     fn deref(&self) -> &[u8; 4096] {
-        // SAFETY: the untagged pointer is a live, initialised 4,096-byte
-        // frame (an arena frame, whose arena the frame keeps alive, or a
-        // zeroed heap frame) held by this value alone; the borrow is tied
-        // to `&self`.
-        unsafe { &*self.frame() }
+        // SAFETY: `page` leads to at least 4,096 live, initialised bytes (an
+        // arena frame, whose arena the frame keeps alive, a zeroed heap frame,
+        // or a long one whose length it checked) held by this value alone; the
+        // borrow is tied to `&self`.
+        unsafe { &*self.page() }
     }
 }
 
@@ -2193,7 +2122,7 @@ impl DerefMut for PageFrame {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [u8; 4096] {
         // SAFETY: as in `deref`; `&mut self` makes the borrow unique.
-        unsafe { &mut *self.frame() }
+        unsafe { &mut *self.page() }
     }
 }
 

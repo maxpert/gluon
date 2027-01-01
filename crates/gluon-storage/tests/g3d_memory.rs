@@ -18,8 +18,8 @@
 //!   level of tables, L0 empty, the memtable empty: a scan merges one
 //!   `LevelIter`, which holds one table iterator at a time);
 //! - **PER_ITERATOR** (our statement of the bound): the read-ahead buffer
-//!   at its largest (`READAHEAD_PAGES` = 64 pages), one group the iterator
-//!   holds (one page here: the values are inline), and 64 KiB for the
+//!   at its largest (`READAHEAD_PAGES` = 64 pages), one frame the iterator
+//!   holds (one page here: the values are short), and 64 KiB for the
 //!   iterator's and the scan's own buffers (the entry and value buffers,
 //!   the merge, and the 100 pairs a scan returns, about 25 KiB);
 //! - **FIXED**: 1 MiB for the threads themselves and the cache's
@@ -60,7 +60,7 @@
 //!   ```
 //!
 //!   bytes read: its read-ahead buffers, at most the bytes it reads;
-//!   pages verified (`table2::page_checks`): each page it verifies becomes
+//!   pages verified (`table_base::counters::page_checks`): each page it verifies becomes
 //!   one cached `CachedPage` allocation (`cache::PAGE_CHARGE`); the
 //!   result: the returned pairs' buffers and the result `Vec`, counted
 //!   exactly; `SCAN_FIXED` (24 KiB): the iterators' own buffers and the
@@ -78,8 +78,6 @@
 //! The tests of this file run one at a time ([`SERIAL`]): the live-heap
 //! test reads process-wide counters.
 
-mod g3d_util;
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io;
@@ -87,12 +85,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 
-use g3d_util::knob;
 use gluon_storage::cache::PAGE_CHARGE;
 use gluon_storage::db::Background;
 use gluon_storage::fs::{BlockBuf, FileLock, Fs, ReadableFile, SimFs, SimRng, StdFs, WritableFile};
-use gluon_storage::table2::{PAGE_SIZE, READAHEAD_PAGES, page_checks};
+use gluon_storage::table_base::counters::page_checks;
+use gluon_storage::table_base::pages::PAGE_SIZE;
+use gluon_storage::table_base::scan::READAHEAD_PAGES;
 use gluon_storage::{Db, Options, WriteBatch};
+
+fn knob(name: &str, default: u64) -> u64 {
+    let v = std::env::var(name).ok();
+    v.map_or(default, |v| v.trim().parse().expect("a number"))
+}
 
 /// The tests of this file run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -262,7 +266,7 @@ fn value(i: u64) -> Vec<u8> {
 }
 
 fn opts(cache: u64) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 32 << 20;
     o.table_bytes = 8 << 20;
     o.l0_compaction_trigger = 4;

@@ -434,3 +434,47 @@ fn across_slabs(seed: u64, frames: usize, wire: bool, threads: usize, hold: usiz
         slab_of(&regions, f.addr(), &ctx);
     }
 }
+
+/// A long frame holds all its bytes behind one pointer and starts on a line; a
+/// clone is another one. It reads as a page if it has the bytes of one.
+#[test]
+fn a_long_frame_holds_all_its_bytes() {
+    for len in [
+        0, 1, 191, 192, 193, 4_095, 4_096, 4_097, 12_345, 16_383, 16_384, 16_385, 69_632,
+    ] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+        let mut f = PageFrame::long(&bytes);
+        assert!(f.is_long() && !f.is_arena());
+        assert_eq!(f.all(), &bytes[..]);
+        // One of 16 KiB needs no head.
+        let head: usize = if len == 16_384 { 0 } else { 64 };
+        let asked = (len + head).next_multiple_of(256);
+        // What the allocator gave: on macOS it has size classes, a quarter apart or
+        // less, but powers of two below 4 KiB.
+        if cfg!(target_os = "macos") {
+            assert!(f.held() >= asked && f.held() <= asked.max(512) * 2, "{len}");
+            assert!(len != 16_384 || f.held() == 16_384, "{}", f.held());
+        } else {
+            assert_eq!(f.held(), asked);
+        }
+        assert_eq!(f.all().as_ptr().addr(), f.addr());
+        assert_eq!(f.addr() % 1_024, head);
+        let c = f.clone();
+        assert!(c.is_long() && c.all() == &bytes[..] && c.addr() != f.addr());
+        assert!(format!("{f:?}").contains("long"));
+        if len < 4_096 {
+            let page = std::panic::AssertUnwindSafe(|| f[0]);
+            assert!(std::panic::catch_unwind(page).is_err(), "{len} bytes");
+            continue;
+        }
+        assert_eq!(f[..], bytes[..4_096]);
+        f[1] = !bytes[1];
+        assert_eq!(f.all()[2..], bytes[2..]);
+        assert_eq!(c.all(), &bytes[..]);
+    }
+    let page = PageFrame::zeroed();
+    assert!(!page.is_long() && page.all().len() == 4_096 && page.held() == 4_096);
+    let a = WiredFrames::new(4, false).unwrap();
+    let page: PageFrame = a.take().unwrap().into();
+    assert!(page.is_arena() && !page.is_long() && page.all().len() == 4_096);
+}

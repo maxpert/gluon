@@ -36,7 +36,7 @@ fn arc(fs: &SimFs) -> Arc<dyn Fs> {
 /// Nothing flushes or compacts unless the test asks. Every write is synced,
 /// so the model is exact after any crash.
 fn opts() -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.wal_segment_bytes = 8 << 10;
     o.table_bytes = 4 << 10;

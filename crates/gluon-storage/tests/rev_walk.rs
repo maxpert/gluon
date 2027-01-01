@@ -28,7 +28,7 @@
 //!
 //! Variations per seed: `Inline` or `Manual`; the block cache off, 8 MiB or 8
 //! pages; the keys of `iter_diff` (empty key, `00`/`FF` keys, 8- and 16-byte
-//! prefix ties, `FF` runs, 1,024-byte keys) and its values (inline, run and
+//! prefix ties, `FF` runs, 1,024-byte keys) and its values (short, long and
 //! large).
 //!
 //! **The reader cap** (the memory open iterators may hold) is handled as in
@@ -253,7 +253,7 @@ fn run_seed(seed: u64) {
                 }
             }
             37 => {
-                // The hot key under a snapshot: its versions span key pages.
+                // The hot key under a snapshot: its versions span frames.
                 if snaps.len() < MAX_SNAPSHOTS {
                     snaps.push(db.snapshot());
                 }

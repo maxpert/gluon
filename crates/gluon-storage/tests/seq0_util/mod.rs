@@ -1,4 +1,4 @@
-//! Shared helpers for `tests/seq0_*.rs` and `tests/lean_off_identity.rs`. They
+//! Shared helpers for `tests/seq0_*.rs`. They
 //! share no code with `compaction` or `page`: every expectation is computed on
 //! plain data.
 //!
@@ -16,12 +16,10 @@
 //!
 //! ```text
 //! Options::lean_pages: bool                  (db.rs; default false)
-//! page::BuilderConfig::lean_pages: bool      (page.rs; default false)
 //! entry_cache::Point::GetSeqLoaded           (a cached get loaded S, before its probe)
 //! page::canary::Canary::{Seq0AboveOldest, Seq0NotBottom, Seq0Tombstone,
-//!     Seq0KeepsFloor, Seq0IgnoresOption, NoVendIgnoresHeap}
+//!     Seq0KeepsFloor, Seq0IgnoresOption}
 //! entry_cache::canary::Canary::Seq0FillsZero
-//! gluon_simd::page::canary::Canary::NoVendKernelReadsHeader
 //! ```
 //!
 //! A table's footer and manifest `max_seq` is the largest *original* seq of
@@ -35,6 +33,8 @@
 #![allow(dead_code)]
 
 pub mod cases;
+#[path = "../frame_util/mod.rs"]
+mod format;
 pub mod identity;
 #[path = "../rdel_e2e_util/model.rs"]
 pub mod model;
@@ -47,7 +47,8 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
 use gluon_storage::key::{MAX_SEQ, Seq};
 use gluon_storage::manifest::{TableMeta, recover};
-use gluon_storage::table2::{Footer, ObjectIdentity, PAGE_SIZE, Table2, ValueKind};
+use gluon_storage::table_base::footer::Footer;
+use gluon_storage::table_base::pages::ObjectIdentity;
 use gluon_storage::{Db, IterOptions, Options, Snapshot};
 
 pub use model::{Model, Op, Pairs, holds, show};
@@ -57,9 +58,6 @@ pub const DIR: &str = "/db";
 pub fn dir() -> &'static Path {
     Path::new(DIR)
 }
-
-/// `NO_VEND`, key-page header flag bit 8.
-pub const NO_VEND: u16 = 1 << 8;
 
 // ---------------------------------------------------------------------------
 // Seeds
@@ -79,11 +77,10 @@ pub fn seeds(count: &str, one: &str, default: u64) -> Vec<u64> {
 // ---------------------------------------------------------------------------
 // Options
 
-/// The options every seq0 store opens with: `C` = 0 (key-only pages, so
-/// `NO_VEND` applies), a 1 MiB memtable, no trigger reached by the tests'
+/// The options every seq0 store opens with: a 1 MiB memtable, no trigger reached by the tests'
 /// data, no block cache, `Inline` background, and `lean_pages` = `lean`.
 pub fn opts(lean: bool) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.table_bytes = 1 << 20;
     o.l0_compaction_trigger = 8;
@@ -91,7 +88,6 @@ pub fn opts(lean: bool) -> Options {
     o.level_base_bytes = 64 << 20;
     o.block_cache_bytes = 0;
     o.background = Background::Inline;
-    o.inline_value_max = 0;
     o.lean_pages = lean;
     o
 }
@@ -330,34 +326,21 @@ pub fn assert_pairs(got: &Pairs, want: &Pairs, ctx: &str) {
 // ---------------------------------------------------------------------------
 // What the files hold
 
-/// A key page's header fields, read from its bytes.
+/// What a frame's key block says of the sequence numbers of its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageHdr {
-    pub page: u32,
-    pub flags: u16,
-    pub n: usize,
-    pub seq_w: u8,
-    pub seq_off: u16,
-    pub vend_off: u16,
-    pub vheap_len: u16,
-    pub seq_base: u64,
-    pub seq_max: u64,
+pub struct Seqs {
+    pub page: usize,
+    /// Bytes for each row's distance from `low`.
+    pub width: u8,
+    pub low: u64,
 }
 
-impl PageHdr {
-    pub fn of(page: u32, b: &[u8]) -> PageHdr {
-        let le16 = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
-        let le64 = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
-        PageHdr {
-            page,
-            flags: le16(0x02),
-            n: usize::from(le16(0x04)),
-            seq_w: b[0x08],
-            seq_off: le16(0x0A),
-            vend_off: le16(0x0C),
-            vheap_len: le16(0x14),
-            seq_base: le64(0x18),
-            seq_max: le64(0x20),
+impl Seqs {
+    fn of(f: &format::Frame) -> Seqs {
+        Seqs {
+            page: f.page(),
+            width: f.key_block[8],
+            low: format::u64_at(&f.key_block, 12),
         }
     }
 }
@@ -371,10 +354,10 @@ pub struct StoredTable {
     pub level: usize,
     pub meta: TableMeta,
     pub footer: Footer,
-    /// Every entry in internal order (`Table2::iter`).
+    /// Every entry in internal order.
     pub entries: Vec<Ent>,
-    /// Every key page's header.
-    pub pages: Vec<PageHdr>,
+    /// Of every frame.
+    pub seqs: Vec<Seqs>,
 }
 
 pub fn table_path(number: u64) -> PathBuf {
@@ -402,8 +385,7 @@ pub fn file_bytes(fs: &Arc<dyn Fs>, path: &Path) -> Vec<u8> {
 }
 
 /// Every live table of the store on `fs` (the manifest as recovered now),
-/// L0 first, each read whole: entries through `Table2::iter`, key page
-/// headers through index level 0.
+/// L0 first, each read whole.
 pub fn stored_tables(fs: &Arc<dyn Fs>, ctx: &str) -> Vec<StoredTable> {
     let v = recover(fs, dir()).unwrap_or_else(|e| panic!("{ctx}: recover the manifest: {e}"));
     let mut out = Vec::new();
@@ -418,34 +400,15 @@ pub fn stored_tables(fs: &Arc<dyn Fs>, ctx: &str) -> Vec<StoredTable> {
 pub fn read_table(fs: &Arc<dyn Fs>, level: usize, meta: TableMeta, ctx: &str) -> StoredTable {
     let path = table_path(meta.number);
     let bytes = file_bytes(fs, &path);
-    let pages = (bytes.len() / PAGE_SIZE) as u32;
-    let t = Table2::open(fs, &path, pages, identity(&meta))
-        .unwrap_or_else(|e| panic!("{ctx}: open table {}: {e}", meta.number));
-    let mut entries = Vec::new();
-    let mut it = t.iter();
-    while let Some(e) = it
-        .next()
-        .unwrap_or_else(|e| panic!("{ctx}: read table {}: {e}", meta.number))
-    {
-        entries.push((
-            e.key.to_vec(),
-            e.seq,
-            (e.kind != ValueKind::Tombstone).then(|| e.value.to_vec()),
-        ));
-    }
-    drop(it);
-    let mut hdrs = Vec::new();
-    for ord in 0..t.footer().key_pages {
-        let g = t.group(ord).expect("a key page");
-        let at = g.page as usize * PAGE_SIZE;
-        hdrs.push(PageHdr::of(g.page, &bytes[at..at + PAGE_SIZE]));
-    }
+    let t = format::TableFile::read(&bytes, &identity(&meta))
+        .unwrap_or_else(|e| panic!("{ctx}: read table {}: {e}", meta.number));
+    let rows = t.rows().map(|r| (r.key.clone(), r.seq, r.value.clone()));
     StoredTable {
         level,
-        footer: t.footer().clone(),
+        footer: t.footer.clone(),
         meta,
-        entries,
-        pages: hdrs,
+        entries: rows.collect(),
+        seqs: t.frames.iter().map(Seqs::of).collect(),
     }
 }
 
@@ -550,8 +513,8 @@ pub fn assert_bottom(got: &[Ent], want: &[Exp], ctx: &str) {
     }
 }
 
-/// Every stored entry of every table of `ts` has seq 0, and every key
-/// page has `seq_w` 0, `seq_off` 0 and `seq_base` = `seq_max` = 0.
+/// Every stored entry of every table of `ts` has seq 0, and no key block spends
+/// a byte for each row on it.
 #[track_caller]
 pub fn assert_all_zero(ts: &[StoredTable], ctx: &str) {
     assert!(!ts.is_empty(), "{ctx}: no table");
@@ -566,11 +529,11 @@ pub fn assert_all_zero(ts: &[StoredTable], ctx: &str) {
                 show(k)
             );
         }
-        for h in &t.pages {
+        for h in &t.seqs {
             assert_eq!(
-                (h.seq_w, h.seq_off, h.seq_base, h.seq_max),
-                (0, 0, 0, 0),
-                "{ctx}: L{} table {} key page {}: (seq_w, seq_off, seq_base, seq_max)",
+                (h.width, h.low),
+                (0, 0),
+                "{ctx}: L{} table {} frame at page {}: sequence numbers take room",
                 t.level,
                 t.meta.number,
                 h.page
@@ -642,34 +605,6 @@ pub fn assert_seq_bounds(ts: &[StoredTable], want: &[Exp], ctx: &str) {
             "{what}: manifest max_seq (the largest original seq)"
         );
     }
-}
-
-/// Every key page with an empty value heap has `NO_VEND` and `vend_off` 0
-/// (lean), or neither (not lean).
-#[track_caller]
-pub fn assert_no_vend(ts: &[StoredTable], lean: bool, ctx: &str) {
-    let mut empty = 0;
-    for t in ts {
-        for h in &t.pages {
-            if h.vheap_len == 0 {
-                empty += 1;
-                assert_eq!(
-                    h.flags & NO_VEND != 0,
-                    lean,
-                    "{ctx}: L{} table {} key page {}: NO_VEND with lean_pages {lean}",
-                    t.level,
-                    t.meta.number,
-                    h.page
-                );
-                if lean {
-                    assert_eq!(h.vend_off, 0, "{ctx}: NO_VEND page {} has vend_off", h.page);
-                }
-            } else {
-                assert_eq!(h.flags & NO_VEND, 0, "{ctx}: NO_VEND with a value heap");
-            }
-        }
-    }
-    assert!(empty > 0, "{ctx}: test bug: no key page with an empty heap");
 }
 
 // ---------------------------------------------------------------------------

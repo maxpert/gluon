@@ -3,7 +3,7 @@
 //!
 //! The store: 2,000 keys merged by `compact_all` into one L2 table (L1's
 //! target is below the data, L2's above it; one table, since `table_bytes`
-//! is above the data). One key page of it rots at rest. Then, `Inline`,
+//! is above the data). One frame of it rots at rest. Then, `Inline`,
 //! rounds of rewrites over its key range, two flushes each (the L0
 //! trigger is 2): each round's L0 → L1 compaction runs, and L1 grows past
 //! its target, so the triggered L1 → L2 pick, which overlaps the one L2
@@ -21,7 +21,7 @@ use gluon_storage::db::Background;
 use gluon_storage::fs::SimFs;
 
 use isolate_util::{assert_bad, assert_writable, bad_numbers, open_with, write_synced};
-use verify_util::{PAGE, fill, in_page, key, key_page_near, rot_in, sim_tables};
+use verify_util::{PAGE, fill, frame_near, in_page, key, rot_in, sim_tables};
 
 const KEYS: u64 = 2_000;
 const ROUNDS: u64 = 5;
@@ -69,9 +69,9 @@ fn bad_l2_table_leaves_l0_compacting() {
     let ts = sim_tables(&fs);
     let t = ts[0].clone();
     assert_eq!(t.level, 2, "test bug: the table is in L2");
-    let p = key_page_near(&t, 0.5);
+    let p = frame_near(&t, 0.5);
     let rot = rot_in(&fs, &t.path, in_page(p, 0, PAGE));
-    let ctx = format!("{rot:?}: key page {p} of L2 table {}", t.name);
+    let ctx = format!("{rot:?}: frame {p} of L2 table {}", t.name);
 
     let db = open_with(&fs, opts3()).unwrap_or_else(|e| panic!("{ctx}: open: {e}"));
     let mut newest: Vec<Option<Vec<u8>>> = vec![None; KEYS as usize];

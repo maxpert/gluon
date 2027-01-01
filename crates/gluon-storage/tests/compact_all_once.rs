@@ -33,11 +33,13 @@ const KEYS: usize = 300;
 
 /// No level reaches its target: only the call compacts.
 fn opts(mode: Background) -> Options {
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.memtable_bytes = 1 << 20;
     o.table_bytes = 16 << 10;
     o.l0_compaction_trigger = NO_TRIGGER;
     o.l0_stop_trigger = NO_TRIGGER;
+    // A merge of that many tables has a large reserve.
+    o.memory_budget = 512 << 20;
     o.level_base_bytes = 1 << 30;
     o.level_multiplier = 1000;
     o.block_cache_bytes = 0;

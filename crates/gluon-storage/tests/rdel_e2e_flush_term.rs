@@ -17,19 +17,22 @@ use rdel_e2e_util::open_ok;
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 
-/// The defaults' flush term is unchanged: its fixed part, its write
-/// buffer and four blocks; the derived list caps (at most 256 KiB) add
-/// nothing.
+/// 1.5 MiB (the fixed part of the job and its write buffer) and 1,338,160 B, what the
+/// builder of a table holds without compression.
+const FLUSH_TERM: u64 = 1_572_864 + 1_338_160;
+
+/// The defaults' flush term: the derived list caps (at most 256 KiB) add
+/// nothing to it.
 #[test]
 fn default_flush_term_unchanged() {
-    let o = Options::legacy_runs();
-    assert_eq!(reserve_terms(&o).0, 1_589_248, "1.5 MiB + 4 × 4 KiB");
+    let o = Options::plain();
+    assert_eq!(reserve_terms(&o).0, FLUSH_TERM);
     for memtable_bytes in [4 * MIB, 16 * MIB, 64 * MIB, 256 * MIB] {
-        let mut o = Options::legacy_runs();
+        let mut o = Options::plain();
         o.memtable_bytes = memtable_bytes as usize;
         assert_eq!(
             reserve_terms(&o).0,
-            1_589_248,
+            FLUSH_TERM,
             "derived cap at {memtable_bytes} B"
         );
     }
@@ -42,7 +45,7 @@ fn default_flush_term_unchanged() {
 #[test]
 fn flush_term_covers_list_at_maximum_cap() {
     let ctx = "flush term at the 16 MiB list cap";
-    let mut o = Options::legacy_runs();
+    let mut o = Options::plain();
     o.background = Background::Manual;
     o.memtable_bytes = 128 << 20;
     o.memtable_range_del_bytes = 16 * MIB;
@@ -116,9 +119,9 @@ fn flush_term_covers_list_at_maximum_cap() {
         );
     }
     // A 16 KiB more list cap than the defaults' largest adds its work.
-    let mut d = Options::legacy_runs();
+    let mut d = Options::plain();
     d.memtable_range_del_bytes = 256 * KIB + 16 * KIB;
-    assert!(reserve_terms(&d).0 > reserve_terms(&Options::legacy_runs()).0);
+    assert!(reserve_terms(&d).0 > reserve_terms(&Options::plain()).0);
 }
 
 /// The 1,000-byte bound `{i:06}{c}` padded with `x`.

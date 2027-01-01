@@ -3,10 +3,9 @@
 //!
 //! - **Bytes on disk with the cache off**: the fixed workload of `entry_cache_util/base.rs` over
 //!   the default options (the share defaults to 0), pinned by a golden XXH3 of every file. Any
-//!   change to a format, or to what the engine writes, changes it; only the versions in the
-//!   manifest's header and the tables' footers do not ([`with_first_versions`]). A second golden pins the same
-//!   files with the store key taken out of the log's headers. `entry_cache_off.rs` checks the same
-//!   workload with the cache on writes the same bytes.
+//!   change to a format, or to what the engine writes, changes it; `GLUON_BLESS=1` then writes the
+//!   new one here. A second golden pins the same files with the store key taken out of the log's
+//!   headers. `entry_cache_off.rs` checks the same workload with the cache on writes the same bytes.
 //! - **The control of `entry_cache_engine.rs`'s hit test:** with the cache
 //!   off, a `get` of a key whose table a compaction rewrote reads that
 //!   table. Without it, "a hit reads no table" would prove nothing.
@@ -16,6 +15,7 @@
 #[path = "entry_cache_util/base.rs"]
 mod base;
 mod bg_util;
+mod bless_util;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,20 +25,14 @@ use bg_util::{Ev, HookFs, is_table};
 use gluon_simd::{Kernels, SimdLevel};
 use gluon_storage::db::Background;
 use gluon_storage::fs::{Fs, SimFs, SimRng};
-use gluon_storage::page::ObjectIdentity;
-use gluon_storage::table2::Table2Options;
+use gluon_storage::table::TableOptions;
 
 /// The workload with the cache off, at 11,000 millibits of filter per key, with the store key taken
 /// out of the log's headers ([`without_store_keys`]).
-///
-/// Recorded again when compactions began to move tables and `compact_all` to merge every level at
-/// once: both write fewer files, so the later files have lower numbers, and the manifest has one
-/// edit less. The entries and pages of the four tables stayed the same, but for what follows from
-/// the number (object id, nonce and checksums) and the footer's `FORM` and `SETTLED` fields.
-const GOLDEN_OFF_11_BITS: u64 = 0x51de_ab32_3ae1_b2e5;
+const GOLDEN_OFF_11_BITS: u64 = 0x63b8_e3f7_3872_a5c9;
 /// The files as the engine writes them, with the store key in each log segment's header (0x30), at
 /// 11,000 millibits per key.
-const GOLDEN_OFF_11_BITS_KEYED: u64 = 0x6794_3a13_d772_e5bc;
+const GOLDEN_OFF_11_BITS_KEYED: u64 = 0xf869_7cd1_c5f4_5e32;
 
 /// `files` with the store key in every log segment's header set to 0 and the header's checksum made
 /// right again. The key also seeds the records' checksums, so this holds only for segments without
@@ -62,87 +56,33 @@ fn without_store_keys(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// `files` with manifest version 1 and table version 2, the ones the goldens were recorded with, and
-/// the two checksums over them made right again.
-fn with_first_versions(mut files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
-    let sum = |b: &[u8], seed| xxhash_rust::xxh3::xxh3_64_with_seed(b, seed).to_le_bytes();
-    let file_seed = u64::from_le_bytes(*b"GLNFILE-");
-    let (mut manifests, mut tables) = (0, 0);
-    for (p, b) in &mut files {
-        if p.contains("MANIFEST-") {
-            assert_eq!(b[0x38..0x40], sum(&b[..0x38], file_seed), "{p}: checksum");
-            b[0x08] = 1;
-            let s = sum(&b[..0x38], file_seed);
-            b[0x38..0x40].copy_from_slice(&s);
-            manifests += 1;
-        } else if p.ends_with(".gtb") {
-            let at = b.len() - 4096;
-            let f = &mut b[at..];
-            let id = ObjectIdentity {
-                store_uuid: f[0x20..0x30].try_into().unwrap(),
-                origin_shard: u32::from_le_bytes(f[0x30..0x34].try_into().unwrap()),
-                object_id: u64::from_le_bytes(f[0x10..0x18].try_into().unwrap()),
-                nonce: u64::from_le_bytes(f[0x18..0x20].try_into().unwrap()),
-            };
-            assert_eq!(f[0xFF8..], sum(&f[..0xFF8], id.seed()), "{p}: checksum");
-            f[0x08] = 2;
-            let s = sum(&f[..0xFF8], id.seed());
-            f[0xFF8..].copy_from_slice(&s);
-            tables += 1;
-        }
-    }
-    assert!(
-        manifests > 0 && tables > 0,
-        "{manifests} and {tables} files"
-    );
-    files
-}
-
-/// The golden of the default filter density, without the store key. The
+/// The goldens of the default filter density, without the store key and with it. The
 /// store's options carry no filter density (a flush takes
-/// `Table2Options::default()`), so the density cannot be pinned here: each
+/// `TableOptions::default()`), so the density cannot be pinned here: each
 /// density this file knows has its pinned bytes, and any other is a failure.
-fn golden_off() -> u64 {
-    match Table2Options::default().filter_millibits_per_key {
-        11_000 => GOLDEN_OFF_11_BITS,
+fn golden_off() -> (u64, u64) {
+    match TableOptions::default().filter_millibits_per_key {
+        11_000 => (GOLDEN_OFF_11_BITS, GOLDEN_OFF_11_BITS_KEYED),
         mb => panic!("no golden for the default filter density {mb}"),
     }
 }
 
 #[test]
 fn bytes_on_disk_with_the_cache_off_match_the_golden_hash() {
-    let f = with_first_versions(files(&workload(base_options(Background::Inline))));
+    let f = files(&workload(base_options(Background::Inline)));
     assert!(
         f.iter().any(|(p, _)| p.ends_with(".gtb")),
         "the workload made tables"
     );
-    let names = || {
-        f.iter()
-            .map(|(p, b)| (p.as_str(), b.len()))
-            .collect::<Vec<_>>()
-    };
+    for (p, b) in &f {
+        println!("{p}: {} B", b.len());
+    }
     // The store key and the checksum over it are in the log's headers and nowhere else: with the
     // key taken out, every file must have the bytes of the golden.
-    let d = digest(&without_store_keys(&f));
-    let golden = golden_off();
-    assert_eq!(
-        d,
-        golden,
-        "store bytes with the cache off, store keys zeroed: {d:#018x}, golden {golden:#018x}; \
-         files: {:?}",
-        names()
-    );
-    let golden = match Table2Options::default().filter_millibits_per_key {
-        11_000 => GOLDEN_OFF_11_BITS_KEYED,
-        mb => panic!("no golden with the store key for the default filter density {mb}"),
-    };
-    let d = digest(&f);
-    assert_eq!(
-        d,
-        golden,
-        "store bytes with the cache off: {d:#018x}, golden {golden:#018x}; files: {:?}",
-        names()
-    );
+    let (plain, keyed) = golden_off();
+    let pin = |name, want, got| bless_util::digest("entry_cache_baseline.rs", name, want, got);
+    pin("GOLDEN_OFF_11_BITS", plain, digest(&without_store_keys(&f)));
+    pin("GOLDEN_OFF_11_BITS_KEYED", keyed, digest(&f));
 }
 
 #[test]

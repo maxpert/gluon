@@ -1,26 +1,18 @@
 //! The named tests: each passes with nothing planted and must fail with its
-//! canary planted (`tests/rdel_fmt_canary.rs`). The normal test files call
-//! them too. (`charge_before_section_allocation` needs the counting allocator,
-//! so it lives in `rdel_fmt_util/alloc.rs`.)
+//! canary planted (`tests/rdel_fmt_canary.rs`). The normal test files call them
+//! too. (`hostile_totals_cannot_size_an_allocation` needs the counting
+//! allocator, so it lives in `rdel_fmt_util/alloc.rs`.)
 
 use gluon_storage::Error;
 use gluon_storage::fs::SimFs;
 use gluon_storage::key::Seq;
 use gluon_storage::manifest::TableMeta;
-use gluon_storage::table2::Table2;
 
 use super::section::{RdTable, rd_table};
 use super::store::{self, Placed, Wal};
 use super::{fr, list};
-use crate::g1_util::{ID, Kind, Model, cfg};
-use crate::g2_util::{levels, no_panic};
-use crate::g3a_util::{Table2Options, fs_with, scan_all, topts};
 use crate::rdel_util::oracle::Frag;
-
-/// The writer numbers of these fixtures: `(0, 0, 75, 128, 2)`.
-pub fn o() -> Table2Options {
-    topts(cfg(0, 0, 75, 128, 2))
-}
+use crate::table_util::{ID, Kind, Model, no_panic, open_pages};
 
 /// 50 keys `m000` to `m049`, one version each at 2,000 + i.
 pub fn m50() -> Model {
@@ -45,15 +37,12 @@ pub fn expect_corruption<T: std::fmt::Debug>(r: &gluon_storage::Result<T>, what:
     }
 }
 
-/// `Table2::open` of `t` at every level: `Corruption`, never a panic.
+/// `Table::open` of `t`: `Corruption`, never a panic.
 #[track_caller]
 pub fn table_open_is_corruption(t: &RdTable, what: &str) {
-    for k in levels() {
-        let (fs, p) = fs_with(&t.pages, &t.id);
-        let r = no_panic(|| Table2::open_with_kernels(&fs, &p, t.n_pages(), t.id, k))
-            .unwrap_or_else(|e| panic!("{what}: level {}: open panicked: {e}", k.level()));
-        expect_corruption(&r, &format!("{what}: level {}", k.level()));
-    }
+    let r = no_panic(|| open_pages(&t.pages, &t.id))
+        .unwrap_or_else(|e| panic!("{what}: open panicked: {e}"));
+    expect_corruption(&r, what);
 }
 
 /// Touching fragments with equal lists (a list that is not canonical, written
@@ -86,14 +75,13 @@ pub fn stream_touching_equal_lists() {
         } else {
             "entries"
         };
-        let t = rd_table(&model, &o(), ID, &good);
-        let (fs, p) = fs_with(&t.pages, &t.id);
-        let tb = Table2::open(&fs, &p, t.n_pages(), t.id)
-            .unwrap_or_else(|e| panic!("control ({tag}): open: {e}"));
+        let t = rd_table(&model, ID, &good);
+        let tb =
+            open_pages(&t.pages, &t.id).unwrap_or_else(|e| panic!("control ({tag}): open: {e}"));
         let got = tb.range_dels().expect("control: the section decodes");
         assert!(**got == list(&good), "control ({tag}): the list read back");
         for (what, bad) in &bad_cases {
-            let t = rd_table(&model, &o(), ID, bad);
+            let t = rd_table(&model, ID, bad);
             table_open_is_corruption(&t, &format!("{what} ({tag})"));
         }
     }
@@ -107,7 +95,7 @@ pub fn bounds_fixture(ident: &gluon_storage::manifest::Identity) -> RdTable {
         fr(b"a", Some(b"b"), &[3000]),
         fr(b"z", Some(b"zz"), &[3001]),
     ];
-    rd_table(&m50(), &o(), store::table_id(ident, 100), &frags)
+    rd_table(&m50(), store::table_id(ident, 100), &frags)
 }
 
 /// A store holding `t` at `level` with the manifest record `meta`.
@@ -225,12 +213,7 @@ pub fn manifest_bounds_disagree() {
 /// `[q, r) {500, 400}` as table `number`.
 pub fn tombstone_only(ident: &gluon_storage::manifest::Identity, number: u64) -> RdTable {
     let frags = vec![fr(b"q", Some(b"r"), &[500, 400])];
-    rd_table(
-        &Model::default(),
-        &o(),
-        store::table_id(ident, number),
-        &frags,
-    )
+    rd_table(&Model::default(), store::table_id(ident, number), &frags)
 }
 
 /// An entry-free tag 8 table whose `rd_max_seq` (500) is the manifest's last
@@ -284,14 +267,4 @@ pub fn tombstone_only_table_holds_last_seq() {
             ),
         }
     }
-}
-
-/// Every entry of `t` read back through a fresh `Table2::open`: `get` at
-/// the latest snapshot of every key, and the scan (g3a's helpers).
-pub fn reads_back(t: &RdTable, what: &str) {
-    let (fs, p) = fs_with(&t.pages, &t.id);
-    let tb =
-        Table2::open(&fs, &p, t.n_pages(), t.id).unwrap_or_else(|e| panic!("{what}: open: {e}"));
-    let all = scan_all(&tb).unwrap_or_else(|e| panic!("{what}: scan: {e}"));
-    assert_eq!(all.len(), t.model.len(), "{what}: entries");
 }

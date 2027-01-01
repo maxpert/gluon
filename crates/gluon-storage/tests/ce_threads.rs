@@ -22,7 +22,6 @@
 
 mod audit_util;
 mod cc_util;
-mod cd_util;
 mod ce_util;
 mod verify_util;
 
@@ -76,8 +75,7 @@ fn script_pairs() -> (Pairs, Pairs) {
 }
 
 fn script_opts(mode: Background, threads: u8) -> Options {
-    let mut o = on(cc_util::ilv4());
-    o.inline_value_max = 2_048;
+    let mut o = on();
     o.background = mode;
     o.compression.threads = threads;
     o.l0_compaction_trigger = 64;
@@ -125,7 +123,7 @@ fn has_packed(dir: &Path) -> bool {
         if p.extension().is_some_and(|x| x == "gtb") {
             let b = std::fs::read(&p).expect("read");
             let f = &b[b.len() - 4096..];
-            any |= f[0xF1] == 1 << 4 && f[0xF0] == 1;
+            any |= f[0xF1] == 1 << 5 && f[0xF0] == 1;
         }
     }
     any
